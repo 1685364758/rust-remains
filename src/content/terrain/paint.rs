@@ -35,6 +35,49 @@ pub(super) fn over(dst: &mut Color, src: Color) {
     }
 }
 
+fn hard_light(base: u8, light: u8) -> u8 {
+    let (base, light) = (u16::from(base), u16::from(light));
+    if light < 128 {
+        (base * light / 127) as u8
+    } else {
+        (255 - (255 - base) * (255 - light) / 127) as u8
+    }
+}
+
+pub(super) fn overlay(base: u8, src: u8) -> u8 {
+    hard_light(src, base)
+}
+
+pub(super) fn multiply(base: u8, src: u8) -> u8 {
+    mix(0, base, src)
+}
+
+#[inline]
+pub(super) fn blend(dst: &mut Color, mut src: Color, channel: impl Fn(u8, u8) -> u8) {
+    if src[3] == 0 {
+        return;
+    }
+    for c in 0..3 {
+        let color = channel(dst[c], src[c]);
+        src[c] = if dst[3] == 255 {
+            color
+        } else {
+            mix(src[c], color, dst[3])
+        };
+    }
+    over(dst, src);
+}
+
+pub(super) fn cover(back: &mut [Color], layer: &[Color], recovery: &mut [[u8; 3]]) {
+    for ((d, light), &s) in back.iter_mut().zip(recovery).zip(layer) {
+        if s[3] != 0 {
+            over(d, s);
+            // These decorations are in front of the cast shadow.
+            *light = light.map(|v| mix(v, 0, s[3]));
+        }
+    }
+}
+
 pub(super) struct Palette {
     channels: [[u8; 256]; 3],
     identity: bool,
@@ -68,16 +111,6 @@ impl Palette {
         }
     }
 
-    pub fn overlay(&self, back: &mut [Color], layer: &[Color], recovery: &mut [[u8; 3]]) {
-        for ((d, light), &s) in back.iter_mut().zip(recovery).zip(layer) {
-            if s[3] != 0 {
-                over(d, self.tint(s));
-                // These decorations are in front of the cast shadow.
-                *light = light.map(|v| mix(v, 0, s[3]));
-            }
-        }
-    }
-
     pub fn illuminate(&self, back: &mut [Color], light: &[Color], darkness: u8, sky: bool) {
         // Most pixels receive only the ambient light. Fold it into the tint.
         let mut ambient = Self {
@@ -87,32 +120,27 @@ impl Palette {
         for v in ambient.channels.iter_mut().flatten() {
             *v = mix(*v, 0, darkness);
         }
-        if light.is_empty() {
-            for px in back {
-                *px = ambient.tint(*px);
-                if !sky && px[3] != 255 {
-                    px[3] = mix(px[3], 255, darkness);
-                }
-            }
-            return;
-        }
-        for (px, &lamp) in back.iter_mut().zip(light) {
-            if lamp[3] == 0 || lamp == [0, 0, 0, darkness] {
+        let shade = [0, 0, 0, darkness];
+        let illuminate = |px: &mut Color, lamp: Color| {
+            let alpha = px[3];
+            let lamp = if lamp[3] == 0 { shade } else { lamp };
+            if alpha == 255 && lamp == shade {
                 *px = ambient.tint(*px);
             } else {
                 *px = self.tint(*px);
-                for c in 0..3 {
-                    let (base, shade) = (px[c] as u32, lamp[c] as u32);
-                    let lit = if shade < 128 {
-                        base * shade / 127
-                    } else {
-                        255 - (255 - base) * (255 - shade) / 127
-                    };
-                    px[c] = mix(px[c], lit as u8, lamp[3]);
+                blend(px, lamp, hard_light);
+                if sky {
+                    px[3] = alpha;
                 }
             }
-            if !sky && px[3] != 255 {
-                px[3] = mix(px[3], 255, lamp[3].max(darkness));
+        };
+        if light.is_empty() {
+            for px in back {
+                illuminate(px, shade);
+            }
+        } else {
+            for (px, &lamp) in back.iter_mut().zip(light) {
+                illuminate(px, lamp);
             }
         }
     }
@@ -145,4 +173,14 @@ pub(super) fn cast_shadow(
             }
         }
     }
+}
+
+#[test]
+fn indoor_shade_does_not_reveal_rgb_from_erased_pixels() {
+    let palette = Palette::new(&(0..768).map(|v| v as u8).collect::<Vec<_>>()).unwrap();
+    let mut pixels = [[150, 160, 180, 0], [255, 255, 255, 255]];
+    palette.illuminate(&mut pixels, &[], 100, false);
+    assert_eq!(pixels, [[0, 0, 0, 100], [155, 155, 155, 255]]);
+    blend(&mut pixels[1], [255, 0, 0, 255], multiply);
+    assert_eq!(pixels[1], [155, 0, 0, 255]);
 }

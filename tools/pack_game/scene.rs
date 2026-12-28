@@ -1288,6 +1288,7 @@ struct Location {
     shaft: u8,
     region: String,
     sky: String,
+    outdoor: u8,
     sky_tint: String,
     folder: String,
     autolevel: u8,
@@ -1603,7 +1604,7 @@ pub(super) fn compile(
         if !loc.sky.is_empty() && !art.join("skies").join(format!("{}.png", loc.sky)).is_file() {
             return Err(format!("missing sky {}", loc.sky).into());
         }
-        let sky = SkyLayer::new(loc.sky, &loc.sky_tint);
+        let sky = SkyLayer::new(loc.sky, &loc.sky_tint, loc.outdoor != 0);
         let template = libraries.get_mut(&loc.region);
         if template.is_some() || (loc.x.is_none() && loc.y.is_none()) {
             let [row]: [Metadata; 1] = read(&path.join("template.csv"))?

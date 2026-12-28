@@ -1753,7 +1753,7 @@ impl Brain {
         let thrown = self.thrown > 0 && wall.is_none();
         let through = self.through || self.flight.is_some() || alicorn_flight;
         let follow = self.ground.is_some().then_some((self.slope, climb));
-        let (mut hit, seam) = body.vertical_step(step, v.y, dt, through, thrown, follow);
+        let (mut hit, seam) = body.vertical_step(step, v.y * dt, through, thrown, follow, physical);
         let mut feet = step;
         let bottom = hit.y == 0.
             && v.y < 0.
@@ -1914,17 +1914,17 @@ impl Body<'_> {
     fn vertical_step(
         &self,
         step: Vec2,
-        vy: f32,
-        dt: f32,
+        dy: f32,
         through: bool,
         thrown: bool,
         follow: Option<(i8, bool)>,
+        physical: bool,
     ) -> (crate::terrain::VerticalContact, bool) {
         use crate::terrain::Platforms;
         let skip = through || self.lifted;
         if !skip
             && !self.wet
-            && vy <= 0.
+            && dy <= 0.
             && let Some((previous, climb)) = follow
             && let Some(hit) = self.room.follow_slope_for(
                 vec2(self.feet.x, step.y),
@@ -1938,14 +1938,22 @@ impl Body<'_> {
         }
         // A throw passes through beams, but can still land on a ramp.
         // A solid floor takes priority in that case.
-        let platforms = if skip || thrown && (self.wet || vy >= 0.) {
+        let platforms = if skip || thrown && (self.wet || dy >= 0.) {
             Platforms::None
         } else if thrown {
             Platforms::SlopesOnly
         } else {
             Platforms::All
         };
-        self.vertical_motion(step, vy * dt, platforms)
+        let (hit, seam) = self.vertical_motion(step, dy, platforms);
+        if physical
+            && hit.y < 1.
+            && let Some(floor) = self.room.exit_support(step.x, self.size.x)
+            && hit.y < floor.y
+        {
+            return (floor, false);
+        }
+        (hit, seam)
     }
 
     fn authored_center(&self, center: Vec2, size: Vec2) -> Vec2 {
@@ -4257,6 +4265,9 @@ fn simulate(
 
 #[cfg(feature = "client")]
 pub(crate) mod view;
+
+#[cfg(all(test, feature = "client"))]
+pub(crate) mod bench;
 
 #[cfg(test)]
 pub(crate) mod tests {

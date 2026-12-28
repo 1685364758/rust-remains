@@ -304,7 +304,7 @@ impl Drop {
             &mut center,
             &mut self.velocity,
             bounds,
-            free && !self.grounded,
+            (free && !self.grounded).then_some(Layer::Pickup),
         );
         // The drawing origin can sit on the hull's right edge. Keep the
         // saved point within the room's half-open coordinate range.

@@ -32,6 +32,45 @@ mod story;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+// A standalone edition owns every line. The original tables still describe
+// bindings, portraits, text styles and the order of dialogue.
+enum Wording {
+    Staged,
+    Chinese(std::collections::BTreeMap<String, String>),
+}
+
+impl Wording {
+    fn load(code: &str, draft: Option<&Path>) -> Result<Self> {
+        if code != "zh" {
+            if draft.is_some() {
+                return Err("drafts require --lang zh".into());
+            }
+            return Ok(Self::Staged);
+        }
+        let published = Path::new(env!("CARGO_MANIFEST_DIR")).join("content/lang/zh.csv");
+        let mut lines = std::collections::BTreeMap::new();
+        for (kind, id, text) in read::<(String, String, String)>(draft.unwrap_or(&published))? {
+            let key = format!("{kind}/{id}");
+            if lines.insert(key.clone(), text).is_some() {
+                return Err(format!("duplicate Chinese translation: {key}").into());
+            }
+        }
+        Ok(Self::Chinese(lines))
+    }
+
+    fn optional(&mut self, key: &str, staged: Option<String>) -> Option<String> {
+        match self {
+            Self::Staged => staged,
+            Self::Chinese(lines) => lines.remove(key),
+        }
+    }
+
+    fn line(&mut self, key: &str, staged: String) -> Result<String> {
+        self.optional(key, Some(staged))
+            .ok_or_else(|| format!("missing Chinese translation: {key}").into())
+    }
+}
+
 fn read<T: DeserializeOwned>(file: &Path) -> Result<Vec<T>> {
     let mut reader =
         csv::Reader::from_path(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -70,9 +109,20 @@ fn write_language(
     code: &str,
     programs: &Programs,
     pip: &PipData,
+    draft: Option<&Path>,
 ) -> Result<()> {
-    let ui = presentation::language(&source.join("scene"), code, &pip.quick_items)?;
-    let texts = story::language(&source.join(format!("story/{code}.csv")), programs)?;
+    let mut wording = Wording::load(code, draft)?;
+    let ui = presentation::language(&source.join("scene"), code, &pip.quick_items, &mut wording)?;
+    let texts = story::language(
+        &source.join(format!("story/{code}.csv")),
+        programs,
+        &mut wording,
+    )?;
+    if let Wording::Chinese(lines) = wording
+        && let Some(key) = lines.keys().next()
+    {
+        return Err(format!("unknown Chinese translation: {key}").into());
+    }
     fs::create_dir_all(output.join("lang"))?;
     let mut language = Writer::create(output.join(content::language_path(code)))?;
     language.add("ui", &postcard::to_allocvec(&ui)?)?;
@@ -94,17 +144,17 @@ fn main() -> Result<()> {
         [] => {}
         [flag, code, rest @ ..] if flag == "--lang" && rest.len() <= 1 => {
             let code = content::language_code(code).ok_or("unsupported language")?;
-            let tables = rest.first().map_or(source.as_path(), Path::new);
             let game = Pack::game(&output)?;
             return write_language(
-                tables,
+                &source,
                 &output,
                 code,
                 &game.decode("story")?,
                 &game.decode("pip")?,
+                rest.first().map(Path::new),
             );
         }
-        _ => return Err("usage: pack_game [--lang CODE [TABLES]]".into()),
+        _ => return Err("usage: pack_game [--lang CODE [CATALOG.csv]]".into()),
     }
 
     let scene = source.join("scene");
@@ -141,7 +191,7 @@ fn main() -> Result<()> {
     game.finish()?;
 
     for code in content::LANGUAGES {
-        write_language(&source, &output, code, &programs, &pip)?;
+        write_language(&source, &output, code, &programs, &pip, None)?;
     }
     #[cfg(feature = "client")]
     rust_remains::play::save::write_debug_save(&output, &catalog, &pip)?;

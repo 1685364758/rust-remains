@@ -1,4 +1,6 @@
 kind,id,text
+info,takeStack,Найдено: @1 (@2)
+pip,currency,крышки
 info_armor,socks,"Враги не нападают на вас, пока вы их не спровоцируете. На боссов не действует."
 pip,drugDuration,Действие препаратов
 info_pip,drugDuration,Длительность действия препаратов относительно обычной.

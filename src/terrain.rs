@@ -82,9 +82,52 @@ impl Tile {
     fn blocks_body(self, row: i32, bottom: f32) -> bool {
         self.solid && bottom < self.surface_y(row)
     }
+
+    pub(crate) fn shaft(self) -> bool {
+        !self.solid && self.slope == 0
+    }
 }
 
 impl Room {
+    /// Small gaps beside a ladder belong to that exit. A clear route wide
+    /// enough for a standing player is an open fall even beside a ladder.
+    pub(crate) fn guarded_exits(&self) -> impl Iterator<Item = VerticalContact> + '_ {
+        let width = self.standing_size.map_or(self.player.width, |size| size[0]);
+        let supported = |t: &Tile| t.shaft() && (t.shelf || t.ladder != 0);
+        let mut x = 0.;
+        self.tiles[..self.columns as usize]
+            .chunk_by(|a, b| a.shaft() == b.shaft())
+            .flat_map(move |opening| {
+                let mut edge = x;
+                x += opening.len() as f32;
+                let bridge = opening
+                    .split(supported)
+                    .all(|gap| (gap.len() as f32) < width);
+                opening
+                    .chunk_by(move |a, b| bridge || supported(a) == supported(b))
+                    .filter_map(move |run| {
+                        let left = edge;
+                        let span = run.len() as f32;
+                        edge += span;
+                        let tile = run
+                            .iter()
+                            .filter(|tile| supported(tile))
+                            .min_by_key(|t| t.cut)?;
+                        Some(VerticalContact::shelf(
+                            vec2(left + span * 0.5, tile.surface_y(0)),
+                            span,
+                            tile.mat,
+                        ))
+                    })
+            })
+    }
+
+    pub(crate) fn exit_support(&self, x: f32, width: f32) -> Option<VerticalContact> {
+        let half = width * 0.5;
+        self.guarded_exits()
+            .find(|hit| hit.span.x < x + half && hit.span.y > x - half)
+    }
+
     // Unit.checkWater distinguishes swimming from ankle contact. A short
     // body has just the upper probe, including in a flooded crawlspace.
     pub(crate) fn swimming_at(&self, feet: Vec2, height: f32) -> bool {

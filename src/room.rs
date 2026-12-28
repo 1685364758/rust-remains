@@ -1094,13 +1094,15 @@ pub enum Effect {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SkyLayer {
     pub image: String,
+    pub outdoor: bool,
     pub tint: [f32; 3],
 }
 
 impl SkyLayer {
-    pub fn new(image: String, filter: &str) -> Option<Self> {
+    pub fn new(image: String, filter: &str, outdoor: bool) -> Option<Self> {
         (!image.is_empty()).then(|| Self {
             image,
+            outdoor,
             tint: tint_rgb(filter),
         })
     }

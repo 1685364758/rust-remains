@@ -247,7 +247,13 @@ impl Step<'_, '_, '_, '_, '_> {
             let obj = &room.objects[index];
             let bounds = obj.body_bounds(Rotation::radians(obj.angle));
             let mut pos = Vec2::from(obj.center);
-            if boxes::confine(room, &mut pos, &mut state.0.0, bounds, !state.2.grounded) {
+            if boxes::confine(
+                room,
+                &mut pos,
+                &mut state.0.0,
+                bounds,
+                (!state.2.grounded).then_some(Layer::Movable),
+            ) {
                 fallen.push(index);
             } else if pos != Vec2::from(obj.center) {
                 room.objects[index].remember_position(pos.into());

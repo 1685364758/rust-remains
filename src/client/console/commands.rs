@@ -218,7 +218,8 @@ impl Actions<'_, '_> {
                     stats.recover(&self.pip);
                     player.recover();
                 }
-                stats.health = (stats.max_health - stats.radiation).max(0.);
+                let cap = stats.max_health;
+                stats.set_health(cap);
                 stats.mana = Vitals::MAX_MANA;
                 stats.magic_health = stats.max_magic_health;
                 stats.update_trauma();
@@ -315,7 +316,7 @@ impl Actions<'_, '_> {
             }
             "hp" => {
                 let limit = (stats.max_health - stats.radiation).max(0.);
-                meter(&name, arg, stats.health, limit, |n| stats.health = n).ok_or_else(invalid)
+                meter(&name, arg, stats.health, limit, |n| stats.set_health(n)).ok_or_else(invalid)
             }
             "mana" => meter(
                 &name,

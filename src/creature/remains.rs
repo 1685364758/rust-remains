@@ -400,6 +400,7 @@ impl Body<'_> {
         crate::play::physical_pit(
             self.room,
             Rect::from_center_size(vec2(x, self.size.y * 0.5), self.size),
+            crate::physics::Layer::Movable,
         )
     }
 
@@ -468,7 +469,7 @@ fn a_thrown_body_preserves_lateral_motion_at_the_synthetic_ceiling() {
 }
 
 #[test]
-fn corpses_rest_on_beams_but_a_throw_through_them_reaches_the_room_edge() {
+fn a_corpse_can_only_fall_through_an_uncovered_exit() {
     let mut room = crate::creature::tests::arena();
     room.tiles[3] = default();
     let mut brain = Brain {
@@ -504,6 +505,6 @@ fn corpses_rest_on_beams_but_a_throw_through_them_reaches_the_room_edge() {
     brain.thrown = 45;
     brain.velocity.y = -24. * SPEED;
     let (center, contact) = brain.sweep_body(&body, 0.2, 10., 0., 0., true);
-    assert!(contact.bottom && center.y == body.size.y * 0.5);
-    assert!(contact.impact.is_none());
+    assert!(!contact.bottom && center.y == 1.5);
+    assert_eq!(contact.rim.y, 0.);
 }

@@ -1,5 +1,5 @@
 //! Validate tutorial actions and compile localizable spans outside the client.
-use super::{Result, read};
+use super::{Result, Wording, read};
 use StoryCommand as Cmd;
 use rust_remains::{room::Effect, story::data::*};
 use serde::Deserialize;
@@ -162,10 +162,13 @@ fn parts(mut text: &str, keys: [&str; 5]) -> Result<Box<[Part]>> {
     Ok(result.into_boxed_slice())
 }
 
-pub(super) fn language(path: &Path, data: &Programs) -> Result<Texts> {
+pub(super) fn language(path: &Path, data: &Programs, wording: &mut Wording) -> Result<Texts> {
     let mut texts = Texts::default();
     for row in csv::Reader::from_path(path)?.deserialize::<TextRow>() {
-        let r = row?;
+        let mut r = row?;
+        let index = texts.lines.get(&r.id).map_or(0, Vec::len);
+        let key = format!("{}/{index}", r.id);
+        r.text = wording.line(&format!("story/{key}"), r.text)?;
         if let Some(name) = r.id.strip_prefix("key/") {
             texts.mouse.insert(name.into(), r.text);
             continue;
@@ -174,6 +177,7 @@ pub(super) fn language(path: &Path, data: &Programs) -> Result<Texts> {
             return Err(format!("missing portrait {}", r.portrait).into());
         }
         if r.importance > 0 {
+            r.title = wording.line(&format!("story/{}/title", r.id), r.title)?;
             if r.title.is_empty() || texts.notes.contains_key(&r.id) {
                 return Err(format!("missing or duplicate note title for {}", r.id).into());
             }
@@ -189,8 +193,8 @@ pub(super) fn language(path: &Path, data: &Programs) -> Result<Texts> {
             append: r.push != 0,
             info: r.mode != 0,
             parts: parts(&r.text, keys)?,
-            unfiltered: r
-                .unfiltered
+            unfiltered: wording
+                .optional(&format!("story_raw/{key}"), r.unfiltered)
                 .as_deref()
                 .map(|s| parts(s, keys))
                 .transpose()?,

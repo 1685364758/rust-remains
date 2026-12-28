@@ -15,7 +15,7 @@ from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from .audit_inventory import graphics, labels, tags, unpack_swf
 from .audit_reference import INPUT, ROOT, source, tables
-from .stage_room import (art_variants, frame_cell, loot_records, selection, sky_for,
+from .stage_room import (art_variants, frame_cell, loot_records, open_air, selection, sky_for,
                          tile_rows, trial_nodes)
 from .terrain import compile_bank, recipe
 from .vector_shapes import Stream
@@ -268,15 +268,14 @@ class Cell:
     stair: int = 0
     water: bool = False
     cut: int = 0
-    detail: int = 0
-    detail_rear: bool = False
+    details: tuple[tuple[int, bool], ...] = ()
     door: bool = False
 
     def frame(self, border):
         # AS cuts passages before mainFrame. Our rim is cut at runtime, so
         # only replace its front. Even an empty back reveals the room wallpaper.
         self.front, self.solid, self.cut = border, True, 0
-        self.detail_rear = True
+        self.details = tuple((frame, True) for frame, _ in self.details)
 
 
 def decode(room, forms):
@@ -301,9 +300,10 @@ def decode(room, forms):
                     if form.get("ed") == "2":
                         cell.back = char
                     elif "vid" in form.attrib:
-                        cell.detail = int(form.get("vid"))
-                        cell.detail_rear = form.get("rear") == "1"
-                        cell.stair = int(form.get("stair", 0))
+                        if "stair" in form.attrib:
+                            ladder = len(cell.details)
+                            cell.stair = int(form.get("stair"))
+                        cell.details += ((int(form.get("vid")), form.get("rear") == "1"),)
                     else:
                         if "shelf" in form.attrib:
                             cell.beam = char
@@ -316,30 +316,36 @@ def decode(room, forms):
             if (cell.stair and y and not cell.solid and not cell.shelf
                     and cell.stair != grid[-1][x].stair):
                 cell.shelf = True
-                cell.detail += 1
+                cell.details = tuple((frame + (i == ladder), rear)
+                                     for i, (frame, rear) in enumerate(cell.details))
             line.append(cell)
         grid.append(line)
     if len(grid) != 25:
         raise ValueError("invalid room height, expected 25 rows")
     return grid
 
-def contour(grid, x, y, front):
+def contour(grid, x, y, front, sky=False):
     """Location.tileKontur / insKontur. Each corner is a five-frame clip."""
     cell = grid[y][x]
 
-    def occupied(i, j):
+    def occupied(i, j, diagonal=False):
         if i < 0 or j < 0 or j >= len(grid) or i >= len(grid[j]):
             return True
         neighbor = grid[j][i]
-        if front:
-            return neighbor.solid or neighbor.door
-        return neighbor.solid or neighbor.shelf or neighbor.back == cell.back
+        if front or cell.solid:
+            if neighbor.solid or neighbor.door:
+                return True
+            # A solid tile extends its backing under an adjoining wall or
+            # beam. Diagonals still follow the foreground contour.
+            return not front and not diagonal and (neighbor.shelf or bool(neighbor.back))
+        return (neighbor.solid or neighbor.shelf or neighbor.back == cell.back
+                or sky and bool(neighbor.back))
 
     def corner(dx, dy):
         top = occupied(x, y + dy)
         side = occupied(x + dx, y)
         if top and side:
-            return 1 if occupied(x + dx, y + dy) else 2
+            return 1 if occupied(x + dx, y + dy, diagonal=True) else 2
         if side:
             return 3
         if top:
@@ -457,11 +463,12 @@ def material_tints(alpha, effect):
 
 
 class Terrain:
-    def __init__(self, ui, materials, textures, grid):
+    def __init__(self, ui, materials, textures, grid, *, sky=False):
         self.ui = ui
         self.materials = materials
         self.textures = textures
         self.grid = grid
+        self.sky = sky
         self.size = (len(grid[0]) * TILE, len(grid) * TILE)
 
     @lru_cache(maxsize=256)
@@ -485,7 +492,7 @@ class Terrain:
         return image, dx, dy
 
     @lru_cache(maxsize=256)
-    def partial_mask(self, symbol, frames, cut):
+    def tile_mask(self, symbol, frames, cut=0):
         # Grafon scales the assembled texture and border masks around a
         # common origin. Rounding four independent heights leaves a slit
         # in half-height and quarter-height blocks.
@@ -495,7 +502,7 @@ class Terrain:
         for i, (child, matrix) in enumerate(clips):
             pixels, x, y = self.corner(child, frames[i] if len(clips) > 1 else 1, matrix)
             tile.paste(255, (x, y, x + pixels.width, y + pixels.height), pixels)
-        return tile.resize((full, (TILE - cut) * ZOOM), Image.Resampling.BOX)
+        return tile.resize((full, (TILE - cut) * ZOOM), Image.Resampling.BOX) if cut else tile
 
     def layers(self, key, *, home=False):
         rear, letter = key
@@ -504,7 +511,7 @@ class Terrain:
         for y, row in enumerate(self.grid):
             for x, cell in enumerate(row):
                 if letter == (cell.back if rear else cell.front) or (not rear and letter == cell.beam):
-                    frames = contour(self.grid, x, y, not rear)
+                    frames = contour(self.grid, x, y, not rear, self.sky)
                     cells.append((x, y, frames, 0 if rear else cell.cut))
         for part in material:
             if "tex" not in part.attrib:
@@ -514,7 +521,7 @@ class Terrain:
             mask = Image.new("L", tuple(d * ZOOM for d in self.size))
             for x, y, frames, cut in cells:
                 if cut and part.tag != "floor":
-                    pixels = self.partial_mask(name, frames, cut)
+                    pixels = self.tile_mask(name, frames, cut)
                     dx, dy = x * TILE * ZOOM, (y * TILE + cut) * ZOOM
                     mask.paste(255, (dx, dy, dx + pixels.width, dy + pixels.height), pixels)
                     continue
@@ -547,9 +554,9 @@ class Terrain:
         for x in range(len(self.grid[0])):
             for y, row in enumerate(self.grid):
                 cell = row[x]
-                if cell.detail:
-                    detail = natural(self.ui.image(sprite, cell.detail))
-                    layer = rear if cell.detail_rear and rear is not None else front
+                for frame, behind in cell.details:
+                    detail = natural(self.ui.image(sprite, frame))
+                    layer = rear if behind and rear is not None else front
                     layer.alpha_composite(detail, (x * TILE + round(dx), y * TILE + round(dy)))
         return front, self.water(water_type)
 
@@ -655,8 +662,10 @@ def decorate(bank, entries, scenery, randomizer, opts):
                     # The renderer applies brightness for the actual power
                     # state before compositing overlapping near decorations.
                     plane = 5 if "l" in ids else 3
+                elif layer == -2:
+                    plane = 6 if spec.get("blend") == "overlay" else 4
                 else:
-                    plane = 4 if layer == -2 else 0
+                    plane = 7 if spec.get("blend") == "multiply" else 0
                 yield plane, states, bank.sprite(sprite), pos
 
 
@@ -851,7 +860,7 @@ def backdrop_form(room, opts):
     return int(opts.get("backform", default))
 
 
-def draw_room(data, land, room, ui, scenery, props, entries, seed, bank, room_path):
+def draw_room(data, land, room, ui, scenery, props, entries, seed, bank, room_path, haze=None):
     opts = {}
     for node in (land.find("options"), room.find("options")):
         if node is not None:
@@ -877,7 +886,7 @@ def draw_room(data, land, room, ui, scenery, props, entries, seed, bank, room_pa
     if "right" in variants:
         names.add("tWindows2")
     textures = bitmaps(names)
-    terrain = Terrain(ui, materials, textures, grid)
+    terrain = Terrain(ui, materials, textures, grid, sky=sky)
     steps = Image.new("RGBA", terrain.size)
     front, water = terrain.details(water_type, steps)
     walls, rear = [], []
@@ -920,12 +929,14 @@ def draw_room(data, land, room, ui, scenery, props, entries, seed, bank, room_pa
     shade = shadow(front.getchannel("A"), 16, 7, 0.75).getchannel("A")
     shadows = bank.patches("shadow", shade)
     objects = list(decorate(bank, entries, scenery, random.Random(seed), opts))
+    if haze:
+        objects.append(haze)
     rgb = COLORS.get(opts.get("color"), (1, 1, 1))
     print(f"{room.attrib['name']} {terrain.size}: {len(entries)} decorations, "
           f"{len(materials)} materials")
     def compose_room(surface, background=wallpaper, wall_layer=walls):
         layers = (wall_layer, rear, ground, bank.patches("water", surface), shadows)
-        return recipe(terrain.size, background, darkness, rgb, layers, objects, bool(sky_for(land, room)))
+        return recipe(terrain.size, background, darkness, rgb, layers, objects, open_air(land, room))
     # Variants only add pages for tiles that actually differ.
     for variant in variants:
         if variant == "home":
@@ -945,7 +956,8 @@ def compile_rooms(map_name, room_names, seed=0, out=OUTPUT, other=()):
     data, game = tables(ui_data)
     selected = list(selection(game, source, [(map_name, *room_names), *other]))
     wanted = {path: room for land, room, path in selected}
-    skies = {key for land, room, _ in selected if (key := sky_for(land, room))}
+    cutouts = {b.get("id") for b in data.findall("back[@er]")}
+    skies = {key for land, room, _ in selected if (key := sky_for(land, room, cutouts))}
     if skies:
         texture = Movie("texture", source("texture.swf"))
         texture.prepare(texture.symbols[sky] for sky in skies)
@@ -966,8 +978,22 @@ def compile_rooms(map_name, room_names, seed=0, out=OUTPUT, other=()):
     write_props(scenery, props, out, ui)
     write_loot(ui, data, selected, out)
     write_debris(ui, data, out)
+
+    @lru_cache(maxsize=1)
+    def haze(bank):
+        # Grafon places this unlit layer after the lamps and before the stairs.
+        number = scenery.symbols["back_pink_t"]
+        scenery.prepare([number])
+        cloud = natural(scenery.image(number, 1))
+        cloud.putalpha(cloud.getchannel("A").point(lambda a: a * 0.3))
+        left, _, top, _ = scenery.bounds(number)
+        return 8, 7, bank.sprite(cloud), (round(left), round(520 + top))
+
     def draw(bank, land, room, name):
-        return draw_room(data, land, room, ui, scenery, props, entries[name], seed, bank, name)
+        fog = (land.get("conf") == "5" and "frame" in room.attrib
+               and room.find("options").get("tip") != "beg0")
+        return draw_room(data, land, room, ui, scenery, props, entries[name], seed, bank, name,
+                         haze(bank) if fog else None)
 
     compile_bank(out.parent.parent / "terrain.bin", draw, selected)
     print(f"{map_name}: {len(wanted)} rooms with {len(props)} shared prop types")

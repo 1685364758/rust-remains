@@ -1,5 +1,5 @@
-//! Reuse only changed pixels of a foreground. The unchanged rectangles
-//! refer to the current room image, so this cache cannot pin an entire map.
+//! Cache only changed terrain pixels. Unchanged rectangles refer to the
+//! current room images, so this cache cannot pin an entire map.
 use super::*;
 use bevy::tasks::ComputeTaskPool;
 use std::collections::VecDeque;
@@ -216,7 +216,7 @@ pub(super) type Drawn = HashMap<(IVec2, IVec2, AssetId<Image>), Entity>;
 pub(super) fn display(
     commands: &mut Commands,
     room: &Room,
-    source: &Handle<Image>,
+    layers: &RoomImages,
     prepared: Option<&Prepared>,
     drawn: &mut Drawn,
 ) {
@@ -234,25 +234,31 @@ pub(super) fn display(
         });
         drawn.insert(key, entity);
     };
+    let size = ivec2(room.columns, room.rows);
+    // A relit patch replaces its part of the background. Drawing both would
+    // double the opacity of glass and sky edges across the entire patch.
+    let relit = prepared.is_some_and(|set| set.patches.iter().any(|p| p.back.is_some()));
+    if !relit {
+        paint(IVec2::ZERO, size, &layers.background, 0., false);
+    }
     if let Some(prepared) = prepared {
         for part in &prepared.unchanged {
-            paint(part.min, part.max, source, 7., true);
+            paint(part.min, part.max, &layers.foreground, 7., true);
+            if relit {
+                paint(part.min, part.max, &layers.background, 0., true);
+            }
         }
         for patch in &prepared.patches {
             let area = &patch.area;
             paint(area.min, area.max, &patch.front, 7., false);
             if let Some(bg) = &patch.back {
-                paint(area.min, area.max, bg, 0.5, false);
+                paint(area.min, area.max, bg, 0., false);
+            } else if relit {
+                paint(area.min, area.max, &layers.background, 0., true);
             }
         }
     } else {
-        paint(
-            IVec2::ZERO,
-            ivec2(room.columns, room.rows),
-            source,
-            7.,
-            false,
-        );
+        paint(IVec2::ZERO, size, &layers.foreground, 7., false);
     }
     for entity in old.into_values() {
         commands.entity(entity).despawn();
@@ -399,13 +405,7 @@ fn another_shot_keeps_distant_wall_textures_and_sprites() {
         let set = cache
             .prepare(&room, &layers, &mask, &marks, &mut images)
             .unwrap();
-        display(
-            &mut world.commands(),
-            &room,
-            &layers.foreground,
-            Some(set),
-            &mut drawn,
-        );
+        display(&mut world.commands(), &room, &layers, Some(set), &mut drawn);
         world.flush();
         let first = set
             .patches
@@ -418,4 +418,18 @@ fn another_shot_keeps_distant_wall_textures_and_sprites() {
         (entity, first.front.id())
     };
     assert_eq!(add(1), add(25));
+
+    // A window under either hole must be composited exactly once, just
+    // like the undamaged tiles between them.
+    let mut coverage = vec![0; room.columns as usize];
+    for (sprite, transform) in world.query::<(&Sprite, &Transform)>().iter(&world) {
+        if transform.translation.z == 0. {
+            let width = sprite.custom_size.unwrap().x;
+            let start = (transform.translation.x - width * 0.5) as usize;
+            for count in &mut coverage[start..start + width as usize] {
+                *count += 1;
+            }
+        }
+    }
+    assert!(coverage.iter().all(|&count| count == 1));
 }

@@ -387,8 +387,10 @@ def line_text(text):
 
 def text_rows(raw, lang, ids):
     records = ET.fromstring(raw)
-    with (ROOT / "content" / "lang" / f"{lang}.csv").open(encoding="utf-8-sig", newline="") as stream:
-        edits = {r["id"]: r["text"] for r in csv.DictReader(stream) if r["kind"] == "txt"}
+    edits = {}
+    if lang != "zh":
+        with (ROOT / "content" / "lang" / f"{lang}.csv").open(encoding="utf-8-sig", newline="") as stream:
+            edits = {r["id"]: r["text"] for r in csv.DictReader(stream) if r["kind"] == "txt"}
     # The defeat scene has its own live text field and waits for a single click.
     yield "end_bad", "", "0", "0", records.findtext("gui[@id='end_bad']/n").strip(), *[""] * 5, 0, "", ""
     if "dial_endgame" in ids:

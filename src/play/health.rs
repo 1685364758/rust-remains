@@ -844,7 +844,7 @@ impl Vitals {
     // shrinks. Continued exposure, unlike a change of stats, can be fatal.
     pub(crate) fn limit_radiation(&mut self) {
         self.radiation = self.radiation.min((self.max_health - 1.).max(0.));
-        self.health = self.health.min(self.max_health - self.radiation);
+        self.set_health(self.health);
     }
 
     fn irradiate(&mut self, seconds: f32, transmission: f32) {
@@ -859,6 +859,7 @@ impl Vitals {
         if self.health > capacity {
             self.lose_hp(self.health - capacity);
         }
+        self.limit_healing();
     }
 
     /// Returns the suffocation damage dealt during this step.
@@ -868,11 +869,7 @@ impl Vitals {
         }
         self.pip_off = (self.pip_off - frames).max(0.);
         if self.alicorn {
-            let limit = self.max_health - self.radiation;
-            if self.health < limit {
-                self.health =
-                    (self.health + self.bonuses.value("alicornHeal", 2.) * frames).min(limit);
-            }
+            self.recover_health(self.bonuses.value("alicornHeal", 2.) * frames);
             self.magic_health = (self.magic_health
                 + self.bonuses.value("alicornManaHeal", 0.1) * frames)
                 .min(self.max_magic_health);
@@ -908,11 +905,8 @@ impl Vitals {
         if amount <= 0. {
             return;
         }
-        let cap = (self.max_health * self.bonuses.value("regenMax", 0.))
-            .min(self.max_health - self.radiation);
-        if self.health < cap {
-            self.health = (self.health + amount).min(cap);
-        }
+        let cap = self.max_health * self.bonuses.value("regenMax", 0.);
+        self.recover_health(amount.min(cap - self.health));
     }
 
     fn has_magic_keeper(&self) -> bool {
@@ -957,10 +951,30 @@ impl Vitals {
         }
     }
 
+    // Pending recovery belongs to the current wound. An instant heal can
+    // displace it, but a subsequent hit cannot bring the surplus back.
+    fn limit_healing(&mut self) {
+        self.healing = self
+            .healing
+            .min((self.max_health - self.radiation - self.health).max(0.));
+    }
+
+    pub(crate) fn set_health(&mut self, health: f32) {
+        self.health = health.min(self.max_health - self.radiation);
+        self.limit_healing();
+    }
+
     pub(crate) fn recover_health(&mut self, amount: f32) -> f32 {
         let before = self.health;
-        self.health += amount.clamp(0., (self.max_health - self.radiation - before).max(0.));
+        self.set_health(before + amount.max(0.));
         self.health - before
+    }
+
+    pub(super) fn plan_healing(&mut self, amount: f32) -> f32 {
+        let before = self.healing;
+        self.healing += amount;
+        self.limit_healing();
+        self.healing - before
     }
 
     pub(crate) fn recover_magic(&mut self, amount: f32) -> f32 {
@@ -2195,9 +2209,11 @@ fn organ_and_blood_collapse_are_distinct_from_the_hp_penalty() {
 fn radiation_reduces_capacity_before_current_health() {
     let mut stats = Vitals::new(Physiology::default());
     stats.health = 90.;
+    stats.plan_healing(10.);
     stats.exposure = 6.;
     stats.irradiate(1., 0.5);
     assert_eq!((stats.radiation, stats.health), (3., 90.));
+    assert_eq!(stats.healing, 7.);
     stats.bonuses.add_effect(Contribution {
         #[cfg(feature = "client")]
         source: "radchild",
@@ -2206,6 +2222,7 @@ fn radiation_reduces_capacity_before_current_health() {
     });
     stats.irradiate(20., 1.);
     assert_eq!((stats.radiation, stats.health), (80., 20.));
+    assert_eq!(stats.healing, 0.);
 }
 
 #[test]

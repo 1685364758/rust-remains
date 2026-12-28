@@ -30,9 +30,7 @@ impl Line {
     fn resolve(notice: Notice, lang: &Language, catalog: &Catalog) -> Option<Self> {
         let (template, _) = lang.0.get(notice.key.as_ref())?;
         let mut arg = match (notice.item, notice.name) {
-            (Some(item), _) if notice.key != "info/takeMoney" => {
-                pickup::item_name(lang, catalog.get(item))
-            }
+            (Some(item), _) => pickup::item_name(lang, catalog.get(item)),
             (_, Some(key)) => lang.0.get(&key)?.0.clone(),
             _ => notice.value.map(|v| v.to_string()).unwrap_or_default(),
         };
@@ -43,7 +41,6 @@ impl Line {
                         arg.push_str(&format!(" {n}/{total}"));
                     }
                 }
-                "info/take" if n > 1 => arg.push_str(&format!(" ({n})")),
                 "info/skill" | "info/perk" if n > 0 => arg.push_str(&format!("-{n}")),
                 _ => {}
             }

@@ -33,7 +33,10 @@ pub struct WallHit {
 /// Blasts and creature strikes need the result immediately. Avian, scripts
 /// and rendering consume the same transition in the regular damage pass.
 #[derive(Default, Resource)]
-pub(crate) struct WallChanges(Vec<WallChange>);
+pub(crate) struct WallChanges {
+    tiles: Vec<WallChange>,
+    doors: Vec<(usize, bool)>,
+}
 
 struct WallChange {
     hit: WallHit,
@@ -46,8 +49,11 @@ struct WallChange {
 impl WallChanges {
     pub(crate) fn strike(&mut self, room: &mut Room, hit: WallHit) -> bool {
         let before = room.tile(hit.cell.x, hit.cell.y);
-        let destroyed = apply_hit(room, &hit);
-        self.0.push(WallChange {
+        let destroyed = hit.resolve(room, |index| self.doors.push((index, hit.audible)));
+        if destroyed && before.door.is_some() {
+            return true;
+        }
+        self.tiles.push(WallChange {
             before,
             #[cfg(feature = "client")]
             after: room.tile(hit.cell.x, hit.cell.y),
@@ -93,10 +99,9 @@ impl Plugin for BreakablePlugin {
                 damage
                     .after(crate::creature::CreatureStep)
                     .in_set(ResolveDamage)
-                    .run_if(
-                        on_message::<WallHit>
-                            .or_eager(|changes: Res<WallChanges>| !changes.0.is_empty()),
-                    ),
+                    .run_if(on_message::<WallHit>.or_eager(|changes: Res<WallChanges>| {
+                        !changes.tiles.is_empty() || !changes.doors.is_empty()
+                    })),
             );
         #[cfg(feature = "client")]
         app.add_message::<visual::Impact>()
@@ -216,6 +221,8 @@ pub(crate) fn enter(room: Res<Room>, mut walls: ResMut<Walls>, mut commands: Com
 }
 
 impl WallHit {
+    /// Tile.udar accepts an integer hit equal to the threshold and applies all
+    /// of its damage. Location.hitTile eligibility is compiled into positive HP.
     pub(crate) fn effective_damage(&self, tile: &Tile) -> Option<f32> {
         let damage = self.damage.trunc();
         (tile.solid
@@ -225,40 +232,51 @@ impl WallHit {
             && damage >= tile.threshold)
             .then_some(damage)
     }
+
+    pub(crate) fn resolve(&self, room: &mut Room, mut on_door: impl FnMut(usize)) -> bool {
+        let IVec2 { x, y } = self.cell;
+        if room.camp_base() || x < 0 || y < 0 || x >= room.columns || y >= room.rows {
+            return false;
+        }
+        let index = (y * room.columns + x) as usize;
+        let cell = &mut room.tiles[index];
+        let Some(damage) = self.effective_damage(cell) else {
+            return false;
+        };
+        cell.hp = (cell.hp - damage).max(0.);
+        if cell.hp > 0. {
+            return false;
+        }
+        let mut break_door = |room: &mut Room, index: usize| {
+            let door = &mut room.objects[index];
+            door.hp = 0.;
+            door.broken = true;
+            door.interactive = false;
+            door.sign = false;
+            room.set_door(index, true);
+            on_door(index);
+        };
+        if let Some(door) = cell.door_index() {
+            break_door(room, door);
+        } else {
+            room.open_breach(index);
+            // A single wall can anchor two fields. Only a newly lost wall
+            // counts, never a gap in the original layout or an open door.
+            for row in [y - 1, y + 1] {
+                if let Some(door) = room.tile(x, row).door_index()
+                    && room.objects[door].lock.kind == 4
+                    && !room.objects[door].broken
+                {
+                    break_door(room, door);
+                }
+            }
+        }
+        true
+    }
 }
 
-/// Tile.udar accepts an integer hit equal to the threshold and applies all
-/// of its damage. Location.hitTile eligibility is compiled into positive HP.
 pub(crate) fn apply_hit(room: &mut Room, hit: &WallHit) -> bool {
-    if room.camp_base() {
-        return false;
-    }
-    let IVec2 { x, y } = hit.cell;
-    if x < 0 || y < 0 || x >= room.columns || y >= room.rows {
-        return false;
-    }
-    let index = (y * room.columns + x) as usize;
-    let cell = &mut room.tiles[index];
-    let Some(damage) = hit.effective_damage(cell) else {
-        return false;
-    };
-    cell.hp = (cell.hp - damage).max(0.);
-    if cell.hp > 0. {
-        return false;
-    }
-    if let Some(index) = cell.door_index() {
-        // Location.hitTile calls Box.die as soon as one tile gives way.
-        // The opening still owns its ladder or shelf underneath the hatch.
-        let door = &mut room.objects[index];
-        door.hp = 0.;
-        door.broken = true;
-        door.interactive = false;
-        door.sign = false;
-        room.set_door(index, true);
-        return true;
-    }
-    room.open_breach(index);
-    true
+    hit.resolve(room, |_| {})
 }
 
 impl Room {
@@ -319,16 +337,37 @@ fn damage(
     for hit in hits.drain() {
         changes.strike(&mut room, hit);
     }
+    for (index, audible) in changes.doors.drain(..) {
+        let door = &mut room.objects[index];
+        if let Some((entity, _)) = props.iter().find(|(_, prop)| prop.0 == index) {
+            commands.entity(entity).insert(ColliderDisabled);
+        }
+        let center = Vec2::from(door.center);
+        if let Some(event) = TrapTriggered::breach(index, door, center) {
+            commands.write_message(event);
+        }
+        if audible && !door.die_sound.is_empty() {
+            commands.write_message(Alarm::broken(center));
+            let feet = center - Vec2::Y * door.size[1] * 0.5;
+            commands.write_message(SpatialCue(Cue(door.die_sound.clone(), 1.), feet));
+        }
+        #[cfg(feature = "client")]
+        commands.write_message(DoorBreak {
+            center,
+            size: door.size.into(),
+            material: door.mat,
+        });
+        commands.write_message(Trigger::Destroy(index));
+    }
     for WallChange {
         hit,
         before,
         destroyed,
         #[cfg(feature = "client")]
         after,
-    } in changes.0.drain(..)
+    } in changes.tiles.drain(..)
     {
         if destroyed
-            && before.door_index().is_none()
             && hit.impulse != Vec2::ZERO
             && let Some((section, &surface)) = walls
                 .entities
@@ -372,29 +411,6 @@ fn damage(
                     break;
                 }
             }
-        }
-        if destroyed && let Some(index) = before.door_index() {
-            let door = &mut room.objects[index];
-            if let Some((entity, _)) = props.iter().find(|(_, prop)| prop.0 == index) {
-                commands.entity(entity).insert(ColliderDisabled);
-            }
-            let center = Vec2::from(door.center);
-            if let Some(event) = TrapTriggered::breach(index, door, center) {
-                commands.write_message(event);
-            }
-            if hit.audible && !door.die_sound.is_empty() {
-                commands.write_message(Alarm::broken(center));
-                let feet = center - Vec2::Y * door.size[1] * 0.5;
-                commands.write_message(SpatialCue(Cue(door.die_sound.clone(), 1.), feet));
-            }
-            #[cfg(feature = "client")]
-            commands.write_message(DoorBreak {
-                center,
-                size: door.size.into(),
-                material: door.mat,
-            });
-            commands.write_message(Trigger::Destroy(index));
-            continue;
         }
         destroyed_tiles += u32::from(destroyed);
         #[cfg(feature = "client")]
@@ -549,6 +565,34 @@ mod tests {
                 assert_eq!(count, usize::from(p != ivec2(1, 1)));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires compiled expedition libraries"]
+    fn breaking_a_shared_anchor_drops_both_force_fields_once() {
+        let mut room = crate::content::LIBRARIES["random_stable"]
+            .templates
+            .iter()
+            .find(|t| t.name == "лаборатория")
+            .unwrap()
+            .room
+            .clone();
+        let fields = [19, 21].map(|y| room.tile(30, y).door_index().unwrap());
+        let hit = |y, damage| WallHit {
+            cell: ivec2(30, y),
+            damage,
+            audible: true,
+            impulse: Vec2::ZERO,
+            point: None,
+            decal: 0,
+        };
+        let mut changes = WallChanges::default();
+        assert!(!changes.strike(&mut room, hit(20, 2500.)));
+        assert!(fields.iter().all(|&i| !room.objects[i].opened));
+        assert!(changes.strike(&mut room, hit(20, 2500.)));
+        assert!((17..=23).all(|y| !room.tile(30, y).solid));
+        assert!(changes.strike(&mut room, hit(16, 5000.)));
+        assert_eq!(changes.doors, fields.map(|i| (i, true)));
     }
 
     #[test]

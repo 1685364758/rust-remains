@@ -189,14 +189,14 @@ impl Vitals {
         let chance = self.bonuses.value("lastCh", 0.);
         let implant = self.bonuses.value("reanimHp", 0.);
         if chance > 0. && !self.rescue.last_chance {
-            self.health = (1. + chance * 0.1).min(capacity);
-            self.healing += chance * 0.9;
+            self.set_health(1. + chance * 0.1);
+            self.plan_healing(chance * 0.9);
             self.rescue.last_chance = true;
         } else if implant > 0.
             && self.rescue.reanimated == 0.
             && !self.effects.iter().any(|a| a.id == "reanim")
         {
-            self.health = implant.min(capacity);
+            self.set_health(implant);
             self.rescue.reanimated = self.health;
         } else {
             return false;
@@ -309,7 +309,7 @@ fn armor_and_rescues_follow_the_equipped_state() {
     assert_eq!(stats.finish_rescue(&data, |id| ended.push_str(id)), 0.);
     assert_eq!(ended, "potion_chance");
     assert_eq!(stats.health, 31.);
-    assert_eq!(stats.healing, 270.);
+    assert_eq!(stats.healing, stats.max_health - stats.health);
     assert_eq!(stats.wound(100., 0, 0.), 0.);
     assert_eq!(stats.effects.len(), 1);
     stats.tick_effects(5., &data, None, |id, _| assert_eq!(id, "post_chance"));
@@ -317,6 +317,7 @@ fn armor_and_rescues_follow_the_equipped_state() {
     stats.lose_hp(stats.health);
     let restored = stats.max_health - stats.radiation;
     assert_eq!(stats.health, restored);
+    assert_eq!(stats.healing, 0.);
     stats.lose_hp(10.);
     assert_eq!(stats.health, restored - 10.);
     assert_eq!(stats.finish_rescue(&data, |_| unreachable!()), restored);

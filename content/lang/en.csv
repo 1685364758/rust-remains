@@ -1,4 +1,6 @@
 kind,id,text
+info,takeStack,Found: @1 (@2)
+pip,currency,caps
 info_armor,socks,"Enemies other than bosses won't attack you unless provoked."
 pip,drugDuration,Chem duration
 info_pip,drugDuration,Duration of chem effects relative to their base duration.

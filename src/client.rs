@@ -46,6 +46,10 @@ pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend}
 pub(crate) use target::TargetPart;
 pub(crate) use typography::{InkOutline, UiFont};
 
+// UnitPlayer.chSloy moves the body into cover. Weapon and WClub keep
+// their own display layer, including the glow immediately under the weapon.
+pub(crate) const WEAPON_Z: f32 = 4.5;
+pub(crate) const SWING_TRAIL_Z: f32 = 4.6;
 pub(crate) const CARRIED_Z: f32 = 6.;
 // World-space guides sit above all props and water, under the sight mask.
 const WATER_Z: f32 = 8.;
@@ -152,8 +156,7 @@ fn launched_parts_stay_above_props_until_the_launch_ends() {
     assert_eq!(unit_layer(8, false, Some(&body), 0), original);
 }
 
-/// VisualPlayer's local display list moves together into and out of cover.
-/// In the open, weapon and trail keep their own foreground planes.
+/// Body and attached effects move together into and out of cover.
 #[derive(Clone, Copy)]
 pub(crate) struct AvatarLayers(f32);
 
@@ -196,21 +199,10 @@ impl AvatarLayers {
     pub(crate) fn crystal(self) -> f32 {
         ordered_layer(self.0, 5)
     }
-
-    pub(crate) fn weapon(self, trail: bool) -> f32 {
-        if self.0 < 4. {
-            // One slot behind the weapon for its levitation glow.
-            ordered_layer(self.0, 7 + usize::from(trail))
-        } else if trail {
-            4.6
-        } else {
-            4.5
-        }
-    }
 }
 
 #[test]
-fn avatar_equipment_stays_together_behind_cover_and_npcs() {
+fn cover_moves_the_body_and_horn_behind_furniture_but_not_the_weapon() {
     use crate::room::CoverKind;
     for cover in [
         None,
@@ -229,16 +221,16 @@ fn avatar_equipment_stays_together_behind_cover_and_npcs() {
             player.shield(false),
             player.fetter(),
             player.crystal(),
-            player.weapon(false).next_down(),
-            player.weapon(false),
-            player.weapon(true),
+            WEAPON_Z.next_down(),
+            WEAPON_Z,
+            SWING_TRAIL_Z,
         ];
         assert!(layers.is_sorted_by(|a, b| a < b));
         if cover.is_some() {
             assert!(prop_layer(0, 512, true) < player.inhibitor());
-            assert!(player.weapon(true) < prop_layer(1, 0, false).next_down());
-            assert!(player.weapon(true) < prop_layer(1, 512, true));
-            assert!(player.weapon(true) < npc_layer(true, 0, false));
+            assert!(player.crystal() < prop_layer(1, 0, false).next_down());
+            assert!(prop_layer(1, 512, true) < WEAPON_Z.next_down());
+            assert!(npc_layer(true, 0, false) < WEAPON_Z.next_down());
         } else {
             assert!(prop_layer(1, 512, false) < player.inhibitor());
         }
@@ -591,11 +583,9 @@ fn window_icons(
     }
 }
 
+// The still-water plane. The terrain compositor owns both sides of a wall.
 #[derive(Component)]
-enum Backdrop {
-    Background,
-    Water,
-}
+struct Backdrop;
 
 /// Active between the last simulation step and all presentation systems.
 /// Keeping the roots alive also keeps the generated sub-assets available.
@@ -618,14 +608,12 @@ struct BodyMaterials {
 }
 
 fn setup(mut commands: Commands, mut materials: ResMut<Assets<glow::Dash>>) {
-    for (layer, z) in [(Backdrop::Background, 0.), (Backdrop::Water, WATER_Z)] {
-        commands.spawn((
-            layer,
-            Sprite::default(),
-            Visibility::Hidden,
-            Transform::from_xyz(0., 0., z),
-        ));
-    }
+    commands.spawn((
+        Backdrop,
+        Sprite::default(),
+        Visibility::Hidden,
+        Transform::from_xyz(0., 0., WATER_Z),
+    ));
     let body = BodyMaterials {
         normal: materials.add(glow::Dash { frost: 0 }),
         frozen: materials.add(glow::Dash { frost: 1 }),
@@ -647,18 +635,17 @@ fn backdrop(
     mut loaded: MessageReader<crate::play::save::Loaded>,
     mut art: ResMut<RoomArt>,
     visit: revisit::Visit,
-    mut layers: Query<(&Backdrop, &mut Sprite, &mut Transform, &mut Visibility)>,
+    water: Single<(&mut Sprite, &mut Transform, &mut Visibility), With<Backdrop>>,
 ) {
+    let (mut sprite, mut transform, mut visibility) = water.into_inner();
     let replaced = loaded.read().count() != 0;
     if replaced || art.name != room.name {
         art.water.clear(&mut commands);
         visit.enter(&mut art, &room, &server, replaced);
         art.name.clone_from(&room.name);
         art.pending = true;
-        for (_, mut sprite, _, mut visibility) in &mut layers {
-            *visibility = Visibility::Hidden;
-            sprite.image = Handle::default();
-        }
+        *visibility = Visibility::Hidden;
+        sprite.image = Handle::default();
     } else if art.artwork != room.artwork() {
         // Same geometry. Existing sprites retain their image handles while
         // the loader composites the new lighting in the background.
@@ -679,34 +666,25 @@ fn backdrop(
     let Some(ready) = images.get(&art.active) else {
         return;
     };
-    let first = std::mem::take(&mut art.pending);
-    if first {
+    if std::mem::take(&mut art.pending) {
         // A different water texture can have the same simulation revision.
         art.water.clear(&mut commands);
     }
-    let size = vec2(room.columns as f32, room.rows as f32);
-    for (layer, mut sprite, mut transform, mut visibility) in &mut layers {
-        let handle = match layer {
-            Backdrop::Background if !first => continue,
-            Backdrop::Background => Some(&ready.background),
-            Backdrop::Water => ready.water.as_ref(),
-        };
-        let Some(handle) = handle else {
-            continue;
-        };
-        if matches!(layer, Backdrop::Water)
-            && let Some(flow) = flow
-        {
-            *visibility = Visibility::Hidden;
-            art.water.update(&mut commands, &room, flow, handle);
-            continue;
-        }
-        *visibility = Visibility::Inherited;
-        transform.translation = (size * 0.5).extend(transform.translation.z);
-        sprite.custom_size = Some(size);
-        sprite.flip_x = room.mirrored;
-        sprite.image = handle.clone();
+    let Some(handle) = &ready.water else {
+        *visibility = Visibility::Hidden;
+        return;
+    };
+    if let Some(flow) = flow {
+        *visibility = Visibility::Hidden;
+        art.water.update(&mut commands, &room, flow, handle);
+        return;
     }
+    let size = vec2(room.columns as f32, room.rows as f32);
+    *visibility = Visibility::Inherited;
+    transform.translation = (size * 0.5).extend(WATER_Z);
+    sprite.custom_size = Some(size);
+    sprite.flip_x = room.mirrored;
+    sprite.image = handle.clone();
 }
 
 pub(crate) fn display_shortcut(

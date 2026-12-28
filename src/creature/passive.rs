@@ -134,7 +134,7 @@ impl Motion {
             }
             let follow = self.grounded.then_some((self.slope, false));
             let (mut hit, seam) =
-                motion.vertical_step(next, v.y, step, false, self.thrown > 0, follow);
+                motion.vertical_step(next, v.y * step, false, self.thrown > 0, follow, physical);
             fallen = physical && !lifted && v.y < 0. && hit.y == 0. && body.over_pit(next.x);
             if fallen {
                 // An open floor transfers the body's velocity to the room below.

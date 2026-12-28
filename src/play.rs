@@ -877,16 +877,16 @@ pub(in crate::play) fn spawn_static_terrain(commands: &mut Commands, room: &Room
     for y in 0..room.rows {
         let surface = |tile: crate::room::Tile| {
             let solid = tile.solid && tile.hp <= 0. && tile.door.is_none();
-            (solid || tile.shelf).then_some((solid, tile.cut))
+            (solid || tile.shelf).then_some((solid, tile.cut, y == 0 && tile.shaft()))
         };
         let mut x = 0;
         while x < room.columns {
             let left = x;
             x += 1;
-            let Some((solid, cut)) = surface(room.tile(left, y)) else {
+            let Some((solid, cut, guarded)) = surface(room.tile(left, y)) else {
                 continue;
             };
-            while x < room.columns && surface(room.tile(x, y)) == Some((solid, cut)) {
+            while x < room.columns && surface(room.tile(x, y)) == Some((solid, cut, guarded)) {
                 x += 1;
             }
             if solid && cut == 0 {
@@ -907,8 +907,11 @@ pub(in crate::play) fn spawn_static_terrain(commands: &mut Commands, room: &Room
             if solid {
                 commands.spawn((Terrain, Layer::solid(collider), position));
             } else {
-                // A bottom shelf above an exit still supports loose items.
-                commands.spawn((Terrain, Layer::ledge(collider), position));
+                let mut ledge = commands.spawn((Terrain, Layer::ledge(collider), position));
+                if guarded {
+                    // Props already have the full shaft boundary here.
+                    ledge.insert(CollisionLayers::new(Layer::Ledge, Layer::Pickup));
+                }
             }
         }
     }
@@ -1246,7 +1249,11 @@ fn prepare_control(
     surfaces.cover = None;
     surfaces.contact_tolerance = narrow_phase.contact_tolerance;
     let [x, y, z] = journey.at;
-    surfaces.sky_above = journey.region.skies.contains_key(&journey.at)
+    surfaces.sky_above = journey
+        .region
+        .skies
+        .get(&journey.at)
+        .is_some_and(|sky| sky.outdoor)
         && !room.open_sky
         && (room.trial.is_some() || !journey.region.rooms.contains_key(&[x, y - 1, z]));
     surfaces.cliff_below =

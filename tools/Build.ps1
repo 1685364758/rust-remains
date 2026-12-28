@@ -261,7 +261,8 @@ try {
         python -B -c 'from PIL import Image'
         Update-Assets
     } else {
-        foreach ($lang in $languages) {
+        # The packer reads the complete Chinese catalog directly.
+        foreach ($lang in ($languages -ne 'zh')) {
             $csv = Get-Item -LiteralPath "content/lang/$lang.csv"
             $table = Get-Item -LiteralPath ".build/reference/scene/$lang.csv"
             if ($csv.LastWriteTimeUtc -gt $table.LastWriteTimeUtc) {

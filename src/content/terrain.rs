@@ -44,6 +44,9 @@ enum Kind {
     Near,
     Cutout,
     Lamp,
+    CutoutOverlay,
+    BackMultiply,
+    Haze,
 }
 
 #[derive(Deserialize)]
@@ -205,18 +208,7 @@ impl Renderer {
     fn load_materials(&self, room: &Room) -> io::Result<Materials> {
         use material::Kind as Page;
         let mut pages = HashMap::new();
-        // Erasing a mask has no effect without a subsequent cutout.
-        let mask_end = room
-            .objects
-            .iter()
-            .rposition(|o| o.kind == Kind::Cutout)
-            .map_or(0, |i| i + 1);
-        let stamps = room
-            .objects
-            .iter()
-            .enumerate()
-            .filter(|(i, obj)| *i < mask_end || obj.kind != Kind::Erase)
-            .map(|(_, obj)| &obj.stamp);
+        let stamps = room.objects.iter().map(|obj| &obj.stamp);
         for stamp in std::iter::once(&room.wallpaper).chain(stamps) {
             if stamp.index != 0 {
                 pages.insert(
@@ -257,13 +249,12 @@ impl Renderer {
         for batch in loaded {
             pages.extend(batch?);
         }
-        Ok(Materials { pages, mask_end })
+        Ok(Materials { pages })
     }
 }
 
 struct Materials {
     pages: HashMap<u32, Arc<Vec<u8>>>,
-    mask_end: usize,
 }
 
 impl Materials {
@@ -388,43 +379,50 @@ impl Materials {
         Ok(())
     }
 
+    fn composite(&self, room: &Room, obj: &Object, target: &mut [Color]) -> io::Result<()> {
+        self.paint_object(room, obj, |at, span| {
+            for (d, &s) in target[at..].iter_mut().zip(span) {
+                match obj.kind {
+                    Kind::CutoutOverlay => paint::blend(d, s, paint::overlay),
+                    Kind::BackMultiply => paint::blend(d, s, paint::multiply),
+                    _ => over(d, s),
+                }
+            }
+        })
+    }
+
     fn backdrop_objects(&self, room: &Room) -> io::Result<Vec<Color>> {
         let mut back = self.backdrop(room)?;
-        // Between cutouts only painted or erased spans can differ from the
-        // backing alpha. Apply erasures at the next cutout, never earlier.
-        let mut mask: Vec<_> = if self.mask_end > 0 {
-            back.iter().map(|p| p[3]).collect()
-        } else {
-            Vec::new()
-        };
-        let mut changed = Vec::new();
-        for (i, obj) in room.objects.iter().enumerate() {
-            let masked = i < self.mask_end;
-            let erase = obj.kind == Kind::Erase && masked;
-            if !erase && !matches!(obj.kind, Kind::Back | Kind::Cutout) {
-                continue;
-            }
-            self.paint_object(room, obj, |at, span| {
-                if masked {
-                    changed.push(at..at + span.len());
-                }
-                if erase {
-                    for (a, p) in mask[at..].iter_mut().zip(span) {
-                        *a = paint::mix(*a, 0, p[3]);
-                    }
+        // Grafon keeps the original wall coverage separate until every
+        // window and hole has painted its frame and erased its opening.
+        let mut cutouts = room
+            .objects
+            .iter()
+            .filter(|o| matches!(o.kind, Kind::Cutout | Kind::CutoutOverlay | Kind::Erase))
+            .peekable();
+        if cutouts.peek().is_some() {
+            let mut mask: Vec<_> = back.iter().map(|p| p[3]).collect();
+            for obj in cutouts {
+                if obj.kind == Kind::Erase {
+                    self.paint_object(room, obj, |at, span| {
+                        for (a, p) in mask[at..].iter_mut().zip(span) {
+                            *a = paint::mix(*a, 0, p[3]);
+                        }
+                    })?;
                 } else {
-                    for (d, &s) in back[at..].iter_mut().zip(span) {
-                        over(d, s);
-                    }
-                }
-            })?;
-            if obj.kind == Kind::Cutout {
-                for span in changed.drain(..) {
-                    for (p, &a) in back[span.clone()].iter_mut().zip(&mask[span]) {
-                        p[3] = a;
-                    }
+                    self.composite(room, obj, &mut back)?;
                 }
             }
+            for (p, a) in back.iter_mut().zip(mask) {
+                p[3] = a;
+            }
+        }
+        for obj in room
+            .objects
+            .iter()
+            .filter(|o| matches!(o.kind, Kind::Back | Kind::BackMultiply))
+        {
+            self.composite(room, obj, &mut back)?;
         }
         Ok(back)
     }
@@ -432,11 +430,9 @@ impl Materials {
     // Grafon uses independent colorBmp and backBmp2 surfaces. Each needs
     // only its own stamps in display-list order until the final composite.
     fn overlay_plane(&self, room: &Room, kind: Kind) -> io::Result<Vec<Color>> {
-        if !room
-            .objects
-            .iter()
-            .any(|obj| obj.kind == kind || kind == Kind::Near && obj.kind == Kind::Lamp)
-        {
+        if !room.objects.iter().any(|obj| {
+            obj.kind == kind || kind == Kind::Near && matches!(obj.kind, Kind::Lamp | Kind::Haze)
+        }) {
             return Ok(Vec::new());
         }
         let mut layer = vec![[0; 4]; room.width * room.height];
@@ -503,6 +499,10 @@ impl Materials {
             });
             scope.spawn(async {
                 near = self.overlay_plane(&room, Kind::Near)?;
+                near_palette.apply(&mut near);
+                for obj in room.objects.iter().filter(|o| o.kind == Kind::Haze) {
+                    self.composite(&room, obj, &mut near)?;
+                }
                 Ok(())
             });
             scope.spawn(async {
@@ -523,6 +523,9 @@ impl Materials {
                         .or_insert_with(|| Box::new([[0; 4]; PATCH * PATCH]));
                     Self::blit(&mut block[..], PATCH, tile, opaque);
                 })?;
+                for block in rear.values_mut() {
+                    palette.apply(&mut block[..]);
+                }
                 if !room.water.is_empty() {
                     let mut pixels = self.surface(&room, &room.water)?;
                     palette.apply(&mut pixels);
@@ -549,7 +552,6 @@ impl Materials {
         let band = h.div_ceil(pool.thread_num() * PATCH) * PATCH * w;
         let mut gain = vec![[0; 3]; w * h];
         let tint = &palette;
-        let lit_tint = &near_palette;
         let sky = room.transparent;
         pool.scope(|scope| {
             for (i, (dst, recovery)) in back.chunks_mut(band).zip(gain.chunks_mut(band)).enumerate()
@@ -562,11 +564,11 @@ impl Materials {
                 scope.spawn(async move {
                     tint.illuminate(dst, light, room.darkness, sky);
                     paint::cast_shadow(dst, shadow, sky, recovery);
-                    lit_tint.overlay(dst, near, recovery);
+                    paint::cover(dst, near, recovery);
                     for (&at, block) in steps {
                         for (dy, row) in block.as_chunks::<PATCH>().0.iter().enumerate() {
                             let p = at - i * band + dy * w;
-                            tint.overlay(&mut dst[p..], row, &mut recovery[p..]);
+                            paint::cover(&mut dst[p..], row, &mut recovery[p..]);
                         }
                     }
                 });
@@ -581,6 +583,23 @@ impl Materials {
             water,
         })
     }
+}
+
+#[test]
+#[ignore = "requires compiled terrain"]
+fn last_opening_reveals_the_sky_without_erasing_the_window_frames() {
+    bevy::app::TaskPoolOptions::default().create_default_pools();
+    let pack = Arc::new(Pack::terrain(crate::content::TEST_ROOT).unwrap());
+    let bytes = pack.read("rooms/random_encl/облака3.room").unwrap();
+    let room = Renderer::new(pack).draw(&bytes).unwrap();
+    let pixel = |x: usize, y: usize| &room.background[4 * (y * room.width as usize + x)..][..4];
+    // The central opening follows ten windows in the display list.
+    assert_eq!(pixel(970, 450)[3], 0);
+    assert!(pixel(800, 120)[3] > 240);
+    // The darkest part of the rim modulates cloud blue, not bare rock.
+    let rim = pixel(874, 380);
+    assert_eq!(rim[3], 255);
+    assert!(rim[2] > pixel(820, 380)[2] / 2);
 }
 
 #[test]

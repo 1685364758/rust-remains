@@ -220,10 +220,7 @@ impl Vitals {
             self.recalculate(data);
         }
         let (hp, gradual) = item.hp_recovery(self.heal_mult);
-        let immediate = self.recover_health(hp);
-        let unfilled = (self.max_health - self.radiation - self.health - self.healing).max(0.);
-        let hp = immediate + gradual.min(unfilled);
-        self.healing += gradual;
+        let hp = self.recover_health(hp) + self.plan_healing(gradual);
         let before = self.radiation;
         let radiation = item.radiation * self.heal_mult;
         self.radiation = (self.radiation - radiation).max(0.);
@@ -386,7 +383,7 @@ fn quick_heal_can_treat_a_wound_before_gradual_recovery_finishes() {
         .consume(&mut bag, &catalog, &data, medium, true)
         .unwrap();
     assert_eq!(second.hp, 60.);
-    assert_eq!((stats.health, stats.healing), (180., 200.));
+    assert_eq!((stats.health, stats.healing), (180., 0.));
     assert_eq!(bag.quantity(large), 2);
 
     // Only the unclaimed part of the missing health counts as new gradual healing.
@@ -396,7 +393,12 @@ fn quick_heal_can_treat_a_wound_before_gradual_recovery_finishes() {
         .consume(&mut bag, &catalog, &data, small, true)
         .unwrap();
     assert_eq!(top_up.hp, 60.);
-    assert_eq!((stats.health, stats.healing), (140., 80.));
+    assert_eq!((stats.health, stats.healing), (140., 40.));
+    stats.recover_health(30.);
+    assert_eq!(stats.healing, 10.);
+    stats.health -= 50.;
+    stats.sustain(1000., false, false);
+    assert_eq!((stats.health, stats.healing), (130., 0.));
 }
 
 #[test]

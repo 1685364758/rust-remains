@@ -601,13 +601,7 @@ pub(super) fn foreground(
         };
         Some(pieces)
     };
-    patches::display(
-        &mut commands,
-        &room,
-        &layers.foreground,
-        prepared,
-        &mut view.drawn,
-    );
+    patches::display(&mut commands, &room, layers, prepared, &mut view.drawn);
     view.source = Some(scene.active.id());
     view.dirty = false;
 }

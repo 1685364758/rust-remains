@@ -801,12 +801,7 @@ impl RoomMotion {
     // All background damage, including shots and moving bodies, must
     // commit the same one-shot door transition as the active damage pass.
     pub(super) fn hit_wall(&mut self, room: &mut Room, hit: &crate::breakable::WallHit) -> bool {
-        let door = room.tile(hit.cell.x, hit.cell.y).door_index();
-        let destroyed = crate::breakable::apply_hit(room, hit);
-        if destroyed && let Some(index) = door {
-            self.pending.push(Trigger::Destroy(index));
-        }
-        destroyed
+        hit.resolve(room, |index| self.pending.push(Trigger::Destroy(index)))
     }
 
     // A projectile can reach a restored room before its first visit.

@@ -1,5 +1,5 @@
 //! Compile translated UI strings and common sprite layouts.
-use super::{Result, dimensions, read};
+use super::{Result, Wording, dimensions, read};
 use rust_remains::{
     pip_data::QuickItem,
     room::{Frame, HazardArt, HudArt, Language, RemarkLine},
@@ -31,32 +31,51 @@ pub(super) fn title(dir: &Path) -> Result<rust_remains::pip_data::TitleData> {
     Ok(data)
 }
 
-pub(super) fn language(data: &Path, code: &str, quick: &[QuickItem]) -> Result<Language> {
+pub(super) fn language(
+    data: &Path,
+    code: &str,
+    quick: &[QuickItem],
+    wording: &mut Wording,
+) -> Result<Language> {
     let mut lang = Language::default();
-    for (action, text, flagged) in
-        read::<(String, String, u8)>(&data.join(format!("{code}_remarks.csv")))?
-    {
-        let line = RemarkLine::parse(text, flagged != 0)
-            .map_err(|err| format!("{code} {action}: {err}"))?;
-        lang.2.entry(action).or_default().push(line);
+    // Extra translated variants absent from the Chinese bank keep the
+    // original Russian filter flag. Never copy untranslated Russian text.
+    for bank in std::iter::once(code).chain((code == "zh").then_some("ru")) {
+        let mut counts = std::collections::BTreeMap::new();
+        for (action, text, flagged) in
+            read::<(String, String, u8)>(&data.join(format!("{bank}_remarks.csv")))?
+        {
+            let n = counts.entry(action.clone()).or_insert(0usize);
+            *n += 1;
+            let key = format!("remark/{action}/{n:03}");
+            let text = if bank == code {
+                wording.line(&key, text)?
+            } else if let Some(line) = wording.optional(&key, None) {
+                line
+            } else {
+                continue;
+            };
+            let lines = lang.2.entry(action).or_default();
+            if lines.len() + 1 != *n {
+                return Err(format!("missing translation before {key}").into());
+            }
+            lines.push(RemarkLine::parse(text, flagged != 0).map_err(|e| format!("{key}: {e}"))?);
+        }
     }
     for (kind, id, text, binding, style) in
         read::<(String, String, String, String, Option<u8>)>(&data.join(format!("{code}.csv")))?
     {
-        // Include the imported descriptions and messages, not just the
-        // handful of strings overridden in content/lang.
-        let text = if code == "zh" {
-            text.replace("行动点数", "行动点")
-        } else {
-            text
-        };
         if kind == "unfiltered" {
-            if lang.3.other.insert(id, text).is_some() {
+            if matches!(wording, Wording::Staged) && lang.3.other.insert(id, text).is_some() {
                 return Err("duplicate unfiltered label".into());
             }
             continue;
         }
         let key = format!("{kind}/{id}");
+        let text = wording.line(&key, text)?;
+        if let Some(raw) = wording.optional(&format!("unfiltered/{key}"), None) {
+            lang.3.other.insert(key.clone(), raw);
+        }
         if let Some(index) = style {
             lang.1.insert(key.clone(), index);
         }

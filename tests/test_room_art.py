@@ -12,6 +12,17 @@ def signed(value, bits):
 
 
 class Registration(unittest.TestCase):
+    def test_backing_joins_across_materials_without_squaring_the_foreground(self):
+        grid = [[art.Cell(back="outer") for _ in range(3)] for _ in range(3)]
+        cell = grid[1][1] = art.Cell(front="wall", solid=True, back="inner")
+        grid[0][0].door = True
+        grid[2][1] = art.Cell()
+        self.assertEqual(art.contour(grid, 1, 1, True), (5, 5, 5, 5))
+        self.assertEqual(art.contour(grid, 1, 1, False), (1, 2, 3, 3))
+        cell.solid = False
+        self.assertEqual(art.contour(grid, 1, 1, False), (5, 5, 5, 5))
+        self.assertEqual(art.contour(grid, 1, 1, False, sky=True), (1, 1, 3, 3))
+
     def test_partial_coverage_has_no_bright_fringe_outside_the_inner_rim(self):
         # A rounded concrete corner transitions through these coverages.
         wall = art.Image.new("RGBA", (24, 24), (160, 160, 160, 255))
@@ -81,6 +92,13 @@ class Registration(unittest.TestCase):
             self.assertFalse(art.frame_cell(room, 20, 0, 48, 25, False))
             self.assertEqual(art.backdrop_form(room, {**opts, "backform": "3"}), 3)
 
+    def test_windows_reveal_the_landscape_without_opening_the_roof(self):
+        land = ET.fromstring('<land><options fon="clouds"/></land>')
+        room = ET.fromstring('<room><options/><back id="window"/></room>')
+        self.assertEqual(art.sky_for(land, room, {"window"}), "clouds")
+        self.assertFalse(art.open_air(land, room))
+        self.assertEqual(art.sky_for(land, room, set()), "")
+
 
 @unittest.skipUnless((art.INPUT / "texture1.swf").exists(), "1.04 content not imported")
 class SteamRoomArt(unittest.TestCase):
@@ -119,15 +137,21 @@ class SteamRoomArt(unittest.TestCase):
             (46, 10, 1, 3, True),   # existing beam suppresses the extra cap
         ]:
             cell = self.grid[y][x]
-            self.assertEqual((cell.stair, cell.detail, cell.shelf), (stair, frame, shelf))
+            self.assertEqual((cell.stair, cell.details, cell.shelf), (stair, ((frame, False),), shelf))
 
     def test_carving_a_framed_exit_exposes_both_beam_and_ladder(self):
         cell = replace(self.grid[10][46])
         beam = cell.beam
         self.assertTrue(beam)
         cell.frame("A")
-        self.assertTrue(cell.solid and cell.detail_rear)
-        self.assertEqual((cell.front, cell.beam, cell.stair, cell.detail), ("A", beam, 1, 3))
+        self.assertTrue(cell.solid)
+        self.assertEqual((cell.front, cell.beam, cell.stair, cell.details), ("A", beam, 1, ((3, True),)))
+
+    def test_ladder_in_front_of_steps_keeps_both_details(self):
+        room = ET.fromstring(art.source("Rooms/rooms_stable.xml")).find("room[@name='коридор2']")
+        data, _ = art.tables(art.source("pfeUI.swf"))
+        cell = art.decode(room, data.findall("mat"))[23][4]
+        self.assertEqual((cell.stair, cell.details), (-1, ((1, False), (10, True))))
 
     def test_pi_corridor_stays_indoors_but_authored_alicorn_room_stays_open(self):
         rooms = art.selection(self.game, art.source, [

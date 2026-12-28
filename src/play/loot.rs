@@ -1102,6 +1102,50 @@ impl Acquisition<'_> {
     }
 }
 
+impl Focus {
+    fn stack_notice(&mut self, item: crate::catalog::Id, count: u32, category: &str) {
+        let (message, value) = match category {
+            "money" => return self.reward("info/takeStack", "pip/currency".into(), count),
+            "a" => ("info/takeAmmo", Some(count)),
+            "med" => ("info/takeMed", None),
+            "book" => ("info/takeBook", None),
+            "scheme" | "instr" | "art" | "impl" => ("info/take", None),
+            _ if count > 1 => ("info/takeStack", Some(count)),
+            _ => ("info/take", None),
+        };
+        let line = self.notify(message);
+        line.item = Some(item);
+        line.value = value;
+    }
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn pickup_notices_keep_counts_separate_from_highlighted_names() {
+    let items = ["frag", "money"].map(|name| crate::catalog::Definition {
+        name: name.into(),
+        variant: 0,
+        role: Role::Stack,
+        alicorn_only: false,
+        detail: crate::catalog::Detail::Hidden,
+    });
+    let catalog = Catalog::build(items.into()).unwrap();
+    let [item, money] = ["frag", "money"].map(|name| catalog.grant_id(name).unwrap());
+    let mut focus = Focus::default();
+    focus.stack_notice(item, 1, "compw");
+    focus.stack_notice(item, 3, "compw");
+    focus.stack_notice(money, 1, "money");
+    let [single, stack, caps] = focus.notices.make_contiguous() else {
+        panic!("expected one notice per pickup");
+    };
+    assert_eq!(single.key, "info/take");
+    assert_eq!(stack.key, "info/takeStack");
+    assert_eq!((stack.item, stack.value), (Some(item), Some(3)));
+    assert_eq!(caps.key, stack.key);
+    assert_eq!(caps.name.as_deref(), Some("pip/currency"));
+    assert_eq!((caps.item, caps.value), (None, Some(1)));
+}
+
 impl ItemTaken {
     pub(crate) fn acquire(
         &self,
@@ -1190,30 +1234,16 @@ impl ItemTaken {
             #[cfg(feature = "client")]
             Acquisition::Purchase(_) => {
                 if matches!(entry.category.as_str(), "scheme" | "book") {
-                    self.stack_notice(focus, &entry.category);
+                    focus.stack_notice(self.id, self.count, &entry.category);
                 }
             }
             Acquisition::Drop { .. } | Acquisition::Gift => {
                 if !gear && def.role != Role::SpellItem {
-                    self.stack_notice(focus, &entry.category);
+                    focus.stack_notice(self.id, self.count, &entry.category);
                 }
             }
         }
         Ok(())
-    }
-
-    fn stack_notice(&self, focus: &mut Focus, category: &str) {
-        let (message, value) = match category {
-            "a" => ("info/takeAmmo", Some(self.count)),
-            "med" => ("info/takeMed", None),
-            "book" => ("info/takeBook", None),
-            "money" => ("info/takeMoney", Some(self.count)),
-            "scheme" | "instr" | "art" | "impl" => ("info/take", None),
-            _ => ("info/take", Some(self.count)),
-        };
-        let line = focus.notify(message);
-        line.item = Some(self.id);
-        line.value = value;
     }
 
     fn repair_duplicate(
@@ -1242,9 +1272,7 @@ impl ItemTaken {
                 let frag = catalog.find(GoodKind::Item, "frag", 0).unwrap();
                 let count = parts.round() as u32;
                 bag.add_stack(frag, count);
-                let line = focus.notify("info/take");
-                line.item = Some(frag);
-                line.value = (count > 1).then_some(count);
+                focus.stack_notice(frag, count, &data.entry(catalog.get(frag)).category);
             }
         }
         let hp = bag.durability(owned).expect("owned equipment");

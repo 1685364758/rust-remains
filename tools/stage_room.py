@@ -13,8 +13,7 @@ from .stage_story import inline_dialog, inline_name, interaction_script, playabl
 from . import stage_bestiary, stage_waves
 
 
-# These prompts describe new interactions. The pack owns the words and
-# the compiler checks the action arguments in every supported language.
+# Strings specify bound actions. A number counts plain formatting arguments.
 WARNINGS = ("noReturnBase", "noReturnHere", "saveRecovery", "travelFailed", "settingsWriteFailed")
 NATIVE_TEXT = {
     **{("advice", str(i)): "" for i in range(100, 106)},
@@ -22,6 +21,7 @@ NATIVE_TEXT = {
     ("pip", "returnTitle"): "", ("pip", "confirmTitle"): "", ("info_pip", "returnTitle"): "",
     ("pip", "zoom"): "", ("info_pip", "zoom"): "keyZoom,keyLook",
     ("info", "zoom3"): "",
+    ("info", "takeStack"): 2, ("pip", "currency"): "",
     **{(kind, key): "" for kind in ("pip", "info_pip")
        for key in ("drugDuration", "drugResistance", "drugRank")},
     ("title", "ok"): "", ("title", "license"): "",
@@ -42,7 +42,7 @@ NATIVE_TEXT = {
 }
 
 
-def translations(source, keys, corrections, extra=(), native=None, items=None):
+def translations(source, keys, corrections, extra=(), native=None, items=None, *, complete=False):
     native = native or {}
     entries = dict(extra)
     known = set(entries).union(native)
@@ -69,16 +69,23 @@ def translations(source, keys, corrections, extra=(), native=None, items=None):
             seen = set()
             for row in csv.DictReader(stream):
                 key = (row["kind"], row["id"])
+                # Complete catalogs supply final text at packing time. Only
+                # new UI keys need metadata outside the imported tables.
+                if complete and key not in native:
+                    continue
                 # A retired menu tip keeps its original source ID for translators.
                 retired = key[0] == "advice" and row["text"] == ""
                 if key not in known or key in seen or not (row["text"].strip() or retired):
                     raise ValueError(f"{corrections}: invalid text override {key}")
                 seen.add(key)
                 if key in native:
-                    binding = native[key]
-                    count = len(binding.split(",")) if binding else 0
+                    spec = native[key]
+                    if isinstance(spec, int):
+                        binding, count = "", spec
+                    else:
+                        binding, count = spec, len(spec.split(",")) if spec else 0
                     if sorted(re.findall(r"@\d+", row["text"])) != [f"@{i+1}" for i in range(count)]:
-                        raise ValueError(f"{corrections}: invalid action references for {key}")
+                        raise ValueError(f"{corrections}: invalid placeholders for {key}")
                     entries[key] = (row["text"], binding)
                 elif key in entries:
                     original, binding = entries[key]
@@ -224,15 +231,23 @@ def right_wall(land, room):
             and opts.get("backwall", land.find("options").get("backwall")) == "tWindows")
 
 
-def sky_for(land, room):
+def open_air(land, room):
     defaults = land.find("options")
     opts = room.find("options")
     # Land.buildRandomLand sets transpFon on both tower and Enclave grids.
     # Fixed rooms can opt in independently, even with a glass wallpaper.
-    if ((land.get("conf") in ("3", "6") and "frame" in room.attrib)
+    return ((land.get("conf") in ("3", "6") and "frame" in room.attrib)
             or "transpfon" in opts.attrib
             or room.get("form") == "surface"
-            or opts.get("backwall", defaults.get("backwall")) == "sky"):
+            or opts.get("backwall", defaults.get("backwall")) == "sky")
+
+
+def sky_for(land, room, cutouts):
+    # Indoor windows reveal the same distant scenery without opening the ceiling.
+    defaults = land.find("options")
+    opts = room.find("options")
+    if (open_air(land, room) or int(opts.get("backform", defaults.get("backform", 0)))
+            or any(obj.get("id") in cutouts for obj in room.findall("back"))):
         return opts.get("fon", defaults.get("fon", ""))
     return ""
 
@@ -1190,6 +1205,7 @@ def compile_room(files, region, names, other=()):
     write_table("spells.csv", stage_pip.SPELLS, stage_pip.spells(data))
     write_table("sats.csv", "id cost shots precision anti_precision deviation vision melee hide_chance", sats(data))
     selected = list(selection(game, files.__getitem__, [(region, *names), *other]))
+    cutouts = {b.get("id") for b in data.findall("back[@er]")}
     stage_pip.stage_vendors(data, game, write_table, selected)
     lands = {land.attrib["id"]: land for land, _, _ in selected}
     # LandAct can route several missions through one set of room definitions.
@@ -1392,7 +1408,7 @@ def compile_room(files, region, names, other=()):
         color = opts.get("color", "" if "rnd" in land.attrib else defaults.get("color", ""))
         rooms.append((x, y, z, room.attrib["name"], int(start), color,
                       opts.get("music", defaults.get("music", "")), int(shaft),
-                      land.attrib["id"], land.attrib["file"], sky_for(land, room),
+                      land.attrib["id"], land.attrib["file"], sky_for(land, room, cutouts), int(open_air(land, room)),
                       opts.get("colorfon", "") if color else "",
                       key, "|".join(variants), name, int("autolevel" in land.attrib)))
         restricted = "desoff" in defaults or "desoff" in opts
@@ -1451,7 +1467,7 @@ def compile_room(files, region, names, other=()):
         keys.update((row.kind, row.name) for row in loot)
         print(region, name, len(props), "objects", len(loot), "loot records")
     write_table("fixtures.csv", "id", ((key,) for key in sorted(fixtures)))
-    write_table("region.csv", "x y z name start color music shaft region file sky sky_tint art_path art_variants folder autolevel", rooms)
+    write_table("region.csv", "x y z name start color music shaft region file sky outdoor sky_tint art_path art_variants folder autolevel", rooms)
     write_table("sats_targets.csv", "id dexter traits fire cryo spark emp",
                 combat_targets(data, species, mechanisms))
     keys.add(("unit", "littlepip"))
@@ -1493,7 +1509,7 @@ def compile_room(files, region, names, other=()):
                                           "skill", "skillUp", "noSkill", "noUseCombat", "perk", "noPerk"))
     keys.update(("gui", key) for key in ("miss", "stam", "magia", "magiaover", "h2o", "h2over", "lock", "termlock",
                                         "unlock", "termunlock", "block", "zhopa", "infosats", "drop", "hold", "tele", "heavy"))
-    keys.update(("info", key) for key in ("noClose", "noVisible", "take", "takeMoney", "noDrop2",
+    keys.update(("info", key) for key in ("noClose", "noVisible", "take", "noDrop2",
                 "noChArmor", "noChArmor2", "brokenArmor", "trauma1", "trauma2", "trauma3",
                 "blood1", "blood2", "blood3", "tmana2", "tmana3", "tmana4", "killHero",
                 "noHeal", "useAntirad", "noMedic", "noSuitablePot", "weaponSkillLevel", "heal", "usedheal",
@@ -1539,7 +1555,7 @@ def compile_room(files, region, names, other=()):
         rows = translations(source, keys | labels | guide, corrections,
                             chain(loot_names(data, source).items(), stage_quests.strings(quests, source),
                                   trial_text, title_strings(root), unit_text.items(), remarks(root, profiles, combat_banks)),
-                            native=NATIVE_TEXT, items=data)
+                            native=NATIVE_TEXT, items=data, complete=lang == "zh")
         # Res.repText chooses first, then applies the mature-language filter.
         write_table(f"{lang}_remarks.csv", "action text flagged",
                     ((key.rsplit("/", 1)[0], line, flagged)

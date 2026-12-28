@@ -2,6 +2,7 @@
 //! pose. Only the inventory switch decides when that sprite is attached.
 use crate::{
     catalog::{Catalog, Detail, Id, Kind},
+    client::{SWING_TRAIL_Z, WEAPON_Z},
     inventory::Inventory,
     motor::Player,
     pip_data::{HeldPose, Model, PipData, SwingMotion, SwingSpec},
@@ -491,8 +492,7 @@ fn follow(
 }
 
 fn draw(
-    player: Single<(&Player, Option<&crate::creature::Senses>)>,
-    story: Res<crate::story::StoryState>,
+    senses: Single<Option<&crate::creature::Senses>, With<Player>>,
     time: Res<Time<Fixed>>,
     swing: Res<Swing>,
     server: Res<crate::vector::Artwork>,
@@ -509,7 +509,6 @@ fn draw(
     pulse.symbol.clear();
     let id = held.id;
     let Some(art) = &mut held.art else { return };
-    let (player, senses) = *player;
     let alpha = if senses.is_some_and(crate::creature::Senses::cloaked) {
         crate::client::CLOAK_OPACITY
     } else {
@@ -552,8 +551,7 @@ fn draw(
         pulse.angle = art.angle - if sprite.flip_x { PI } else { 0. };
     }
     transform.rotation = rotation;
-    let z = crate::client::AvatarLayers::new(player, &story).weapon(false);
-    transform.translation = origin.extend(z) + transform.rotation * offset.extend(0.);
+    transform.translation = origin.extend(WEAPON_Z) + transform.rotation * offset.extend(0.);
 }
 
 /// The player's and the raider's WClub use the same right-facing trail.
@@ -571,8 +569,6 @@ fn trail(
     swing: Res<Swing>,
     art: Res<HudArt>,
     frames: Res<TrailFrames>,
-    player: Single<&Player>,
-    story: Res<crate::story::StoryState>,
     held: Single<(&Held, &Visibility), Without<Trail>>,
     trail: Single<(&mut Sprite, &mut Transform, &mut Visibility), With<Trail>>,
 ) {
@@ -596,6 +592,5 @@ fn trail(
     let (origin, rotation) = view.transform(time.overstep_fraction());
     let offset = vec2(offset.x, offset.y * swing.side);
     transform.rotation = rotation;
-    let z = crate::client::AvatarLayers::new(*player, &story).weapon(true);
-    transform.translation = origin.extend(z) + transform.rotation * offset.extend(0.);
+    transform.translation = origin.extend(SWING_TRAIL_Z) + transform.rotation * offset.extend(0.);
 }
