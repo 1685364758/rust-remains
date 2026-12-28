@@ -1,0 +1,152 @@
+kind,id,text
+info_armor,socks,"除首领外，敌人不会主动攻击你，除非受到挑衅。"
+pip,drugDuration,药效时长
+info_pip,drugDuration,药物作用时间相对基础时长的比例。
+pip,drugResistance,成瘾抗性
+info_pip,drugResistance,药物增加的成瘾值降低比例。难度另外影响每剂的成瘾值。
+pip,drugRank,药效等级
+info_pip,drugRank,药物生效时采用的等级。实际等级不超过该药物的上限。
+info,trapActivate,陷阱触发
+info,noOutLoc,你无法在战斗状态离开此房间
+console,invalid,Invalid command or argument. Type help.
+console,unavailable,Unavailable
+console,reset,Room reset
+console,no_enemy,No matching hostile target
+console,queued,Queued - close console to resume
+console,blocked,No valid destination
+console,moved,Teleported
+map,debug_quests,试炼大厅
+console,help,hp  mana  ap  rad   [N / +N / -N / max]|combat_mana         [N / +N / -N / max]|caps                [N / +N / -N]|perk skill level    [N / +N / -N] (no rewards)|xp                  N (gain experience)|refill              hp + mana + ap|recover             full recovery + clear effects|room                [info / reset]|rooms  enemies      [page]   rooms phoenix|kill                [nearest / all / ID]|tp                  cursor / spawn / checkpoint / X Y|tp room             X Y [Z]|tp                  debug_quests / camp|vision              [on / off]|clear               clear screen
+pip,diff,难度
+pip,saved,保存时间
+pip,nn,可选
+obj,reactor,反应堆
+pip,lvl,使用等级
+pip,islvl,当前等级
+pip,weapskill,熟练度
+pip,needskill,制作要求
+pip,crekol,制作数量
+info_item,potion_swim,5 分钟内可在水下呼吸，游得更快。
+info_item,antidote,立即清除毒素，短时间内毒素抗性提高 #1。
+info_item,radx,黄红色胶囊，可暂时提高 #1 的辐射抗性。
+info_item,potion_mage,魔法消耗降低 #1，恢复加快，攻击法术伤害提高 #2。
+info_item,potion_might,永久强化近战攻击，每级增加 #1 的伤害。
+info_item,potion_speed,永久增强耐力。每级跑速提高 #1，奔跑消耗的体力减少 #1。
+info_item,potion_prec,永久强化视力，每级命中率提高 #1。
+info_item,potion_elements,永久强化元素亲和力，每级攻击法术伤害提高 #1。
+info_item,potion_dexter,永久强化直觉，每级闪避率提高 #1。
+info_item,potion_crit,永久提升运气，每级暴击率提高 #1。
+info_item,potHP,永久提高生命值上限，每级增加 #1 点。
+info_item,potMP,永久提高魔法上限，每级增加 #1 点。
+info_item,potion_immun,永久提高对中毒、失血和辐射的抗性，每级提高 #1。
+info_item,potion_dskel,永久强化骨骼，身体各部位受到的损伤每级降低 #1。
+info_eff,telethrow,用念力提起物体，按 @1 沿远离自己的方向抛出。重物更费魔力，魔力不足时力度减弱。箱子能撞击敌人，也可以直接把敌人甩向墙壁。升到第二级后，投掷更快，消耗更少。
+info,heal,已使用@1
+info,noReturnBase,尚未抵达基地，无法使用回城符文。
+info,noReturnHere,这里无法使用回城符文。
+info,saveRecovery,部分存档数据异常，处理详情见 recovery.log。
+info,settingsWriteFailed,无法保存设置，请检查 user 文件夹的写入权限。
+info,travelFailed,无法进入目标地区，已留在当前地区。
+info,noRotate,无法旋转
+info,noMedic,暂时不需要@1
+info_eff,f_frpot,速度与耐力提高10%，行动点增加20
+info,created2,已制成@1，现有 @2 份
+info,needSkill,需要「@1」@2 级
+info,skill,获得能力「@1」
+info,perk,获得技能「@1」
+info,zoom0,原始
+info,zoom1,填充
+info,zoom2,完整
+info,zoom3,放大
+txt,trZoom,按住 @1 移动鼠标观察四周，按 @2 切换缩放。
+txt,rblDialBoss/0,这里可以再次挑战首领。已开启的门可直接进入，锁着的门需要对应的钥匙。首领等级与你相同。
+lesson,screwdriver,一把螺丝刀！找个上了简单机械锁的箱子，按住[交互键]试试。没打开也别灰心，松开再试一次。
+lesson,mont,撬棍，物理学圣剑！它能对付敌马，也能砸开门和脆弱的墙壁。碰上螺丝刀打不开的箱子，也可以用它撬开。小心，硬撬会损伤撬棍，还可能毁掉里面的东西。
+lesson,rech,运气不错，捡到了一把充能手枪！这种魔能武器不需要更换电池。停火片刻，电量就会自行恢复。
+lesson,r32,各类枪械使用不同的弹药。按 @1 装填。
+txt,trRun,按住 @1 助跑，到坑边再起跳。
+txt,begDialLevit/0,不妙，我跳不过去……
+txt,trLevit,跳跃过程中，再按一次 @1 进行念力跳跃。[br]这样就能跳得更远。
+pip,invupr1,"[左键] 装备或卸下@[右键] 隐藏或显示@按[槽位键] ([1],[2],...,[=]) 绑定，可以按 [Shift]"
+pip,invupr2,"[左键] 穿上或脱下@按[槽位键] ([1],[2],...,[=]) 绑定，可以按 [Shift]"
+pip,invupr3,"[左键] 使用@[右键] 丢弃　[Shift] 加[右键] 全部丢弃@按[槽位键] ([1],[2],...,[=]) 绑定，可以按 [Shift]"
+pip,invupr5,[左键] 装填
+txt,helpControl/title,拓展控制（原版）
+key,keyAction,交互／投掷
+key,keyCrack,使用开锁道具
+key,keyPunch,蹄击
+key,keyJump,跳跃
+key,keySit,下蹲／向下
+key,keyBeUp,攀爬／向上
+pip,infokeys,"[左键] 更改按键
+[右键] 清除该键位"
+gui,setkeyinfo,"按下新键或鼠标侧键
+[Esc] 或 [Del] 清除　[Tab] 取消"
+controls,conflict,按键已占用或不可用
+controls,keyDash,点按[冲刺键]向前闪避。移动中沿行进方向冲刺。也可按住 @1，再快速连按两次 @2 或 @3。
+controls,keyHover,单独设键后，二段跳时长按 @1 不再耗魔。在空中按住[悬浮键]保持悬空，松开就会下落。
+info_eff,selflevit,在空中按住 @1 悬浮，用 @2、@3、@4、@5 移动。上升会多消耗魔力。升到第二级后耗魔减少，可以飞得更远。
+info_eff,spell_port,按住 @1 为闪现术充能，松开传送，按 @2 取消。必须看得见落点。施放会消耗大量魔力。
+info_eff,grenader,蹄雷击中敌人时会立即爆炸。按住 @1 可暂时关闭这一效果。
+info_item,reboot,这种一次性设备能深度重启终端并清除密码。战前就很难弄到，如今更是稀罕。指向上锁的终端，按 @1 使用。
+info_item,runa,窃取之符可以打开复杂的锁，连卡死的锁也能打开。指向门或容器，按 @1 使用。每枚符文只能用一次。
+pip,begvulner,初始易伤率
+pip,result,结果
+info_pip,allprec,影响远程攻击和攻击魔法的命中率。
+info_pip,allresist,只减免外来伤害。中毒、失血等造成的内部伤害不受影响。
+title,ok,OK
+title,license,音乐许可 CC BY-NC 4.0
+map,art,洛克斯堡垒
+txt,storyStorm3,潜入洛克斯堡垒
+info_eff,trauma_blood,受到的伤害增加#1，武器伤害减少#2。
+info_eff,trauma_legs,奔跑速度加成减少#1，步行速度减少#2。
+info_pip,statMana4,魔法几乎耗尽。只能勉强用念力举起轻物，无法施放其他法术。
+info_pip,statHead3,诊断：头部严重受伤，听力和视力受损。可能出现记忆丢失、幻觉和反应迟钝。施法时魔力消耗增加。伤势危及生命，建议立即就医。
+remark,encl/die/005,我未能完成任务……
+remark,encl/die/006,我让大家失望了……
+info_pip,fullscreen,按[全屏键]进入全屏，默认[回车]。按 [Esc] 退出。[F11] 可切换两种模式。
+info_pip,err_show,显示游戏警告和引擎错误。[Ctrl+Ins] 复制详情，[Ctrl+Del] 关闭。
+info_pip,paint,喷漆是用来在墙上绘画的，按住[Shift]键使用喷枪模式。注意！所有的画在你离开房间后都会消失。
+pip,returnTitle,返回主菜单
+pip,confirmTitle,确认返回
+info_pip,returnTitle,未保存的进度会丢失。
+pip,zoom,视野缩放
+info_pip,zoom,"原始保持 100% 大小。填充铺满屏幕，完整显示整个房间，放大以完整视野的 1.5 倍显示。按 @1 切换，按住 @2 移动鼠标观察四周。"
+info_pip,sys_cur,使用系统光标，立即生效。
+trial_info,tower1,这里的箱子不能旋转或翻倒，箱底悬空超过一半就会滑落。站定后按住 @1 可用念力微调位置。退出再进可重置箱子。
+trial_info,tower2,这里的箱子只能平移，不能旋转，也不会翻倒。把箱子叠在平台上，平台会缓慢起步、平稳停下，箱子会随它一起移动。退出再进，箱子和平台都会归位。
+pip,ap,行动点
+pip,infoload,[鼠标左键] - 加载游戏
+pip,inforepair,[鼠标左键] - 修理
+pip,infosave,[鼠标左键] - 保存游戏
+pip,infoskills,[鼠标左键] - 分配能力点@[Ctrl+左键] 或 [右键] - 取消分配
+pip,infotasks,[鼠标左键] - 接受任务
+pip,infotrade,[左键] 增加　[右键] 减少@[Ctrl] 10 个　[Ctrl+Shift] 100 个@[Shift] 全部
+pip,infotravel,[鼠标左键] - 选择目的地
+pip,usemed1,[鼠标左键] - 使用适当的药物或工具
+pip,usemed2,[鼠标左键] - 支付治疗费用
+pip,confirmOverwrite,文件已存在。要覆盖这份存档吗？
+pip,flashRead,导入 Flash 存档不会修改原件，进度可能有差异。
+pip,flashWrite,另存为 .sav 时仅保留 Flash 支持的进度。
+gui,loadwarn,读档后自动存档会更新。
+gui,magia,魔力
+gui,magiaover,魔力过载！
+info,noMana,魔法不足
+info,overMana,魔力不足
+info,tmana4,警告！魔法已耗尽，无法继续施法。
+pip,mana,魔法
+pip,healmana,恢复魔法
+pip,dmana2,魔法消耗
+info_pip,statMana0,魔法已满。
+info_pip,statMana1,你有些疲劳，但魔法仍然充足。
+info_eff,spirit,每级提高魔法上限 #1 点。
+info_item,potm1,恢复少量魔法，缓解魔法枯竭和疲劳。
+info_item,potm2,恢复中等量的魔法，缓解魔法枯竭和疲劳。
+info_item,potm3,恢复大量魔法，缓解魔法枯竭和疲劳。
+info_item,impl_mrech,脱战后每秒恢复 9 点魔法，自动恢复上限从 20% 提高到 50%。使用魔法时保留最后 1 点。
+advice,100,用念力摆放物体时，站定后按住[Shift]，就能慢慢挪动物体，放得更准。
+advice,101,用念力举起箱子后，按住[Q]或[E]就能转动它。两边都试试，有些缝隙换个角度就能通过。
+advice,102,跑进隔壁房间不一定能甩掉敌人。要是身后有扇门，别忘了随手关上。
+advice,103,从高处落到敌人身上就能踩伤它。在空中按下[F]，这一蹄子还可能踩伤中立生物。
+advice,104,脱离战斗后，魔法会慢慢恢复到上限的20%。装上魔法储存模组，就能恢复到一半。
+advice,105,跟商人交易时，按住[Ctrl]点击，一次就能增减10件商品。同时按住[Ctrl]和[Shift]，一次能增减100件。

@@ -1,0 +1,9 @@
+[build]
+target-dir = ".build/target"
+
+# Isolate the game's static CRT from host build scripts and procedural macros.
+[alias]
+rr-release = [
+    "build", "--locked", "--release", "--target", "x86_64-pc-windows-msvc",
+    "--config", 'target.x86_64-pc-windows-msvc.rustflags=["-Ctarget-feature=+crt-static"]',
+]

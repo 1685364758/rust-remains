@@ -1,0 +1,28 @@
+# Local utilities, generated data and diagnostic reports
+/.tool/
+/.build/
+/user/
+__pycache__/
+*.rrpack
+*.rrsav
+*.sav
+*.swf
+*.exe
+*.dll
+*.zip
+*.pdf
+!/Rust-Remains-Manual.pdf
+
+# Only the source file checksums are needed to build from the original game.
+/original/*
+!/original/manifests/
+/original/manifests/*
+!/original/manifests/steam-26511491.csv
+
+# Rust, Cargo and MSVC diagnostics
+/debug/
+/target/
+*.rs.bk
+*.pdb
+mutants.out*/
+rustc-ice-*.txt

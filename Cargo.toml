@@ -1,0 +1,107 @@
+[package]
+name = "rust-remains"
+version = "0.1.0"
+license = "Unlicense"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[features]
+default = ["client"]
+physics = ["dep:avian2d"]
+client = [
+    "physics",
+    "dep:rodio",
+    "dep:clipboard-win",
+    "dep:windows-sys",
+    "dep:winit",
+    "dep:vello",
+    "bevy/async_executor",
+    "bevy/bevy_asset",
+    "bevy/bevy_winit",
+    "bevy/custom_cursor",
+    "bevy/default_font",
+    "bevy/bevy_core_pipeline",
+    "bevy/bevy_render",
+    "bevy/bevy_sprite_render",
+    "bevy/bevy_ui_render",
+    "bevy/bevy_text",
+    "bevy/bevy_material",
+    "bevy/bevy_input_focus",
+    "bevy/png",
+    "bevy/bevy_audio",
+    "dep:skrifa",
+    "dep:ogg",
+    "dep:opus",
+    "bevy/wav",
+    "bevy/bevy_log",
+]
+
+[dependencies]
+skrifa = { version = "0.44.0", optional = true }
+ogg = { version = "0.9", optional = true }
+opus = { version = "0.4", optional = true }
+rodio = { version = "0.22.2", optional = true, default-features = false, features = ["playback"] }
+avian2d = { version = "0.8.0", optional = true, default-features = false, features = [
+    "2d",
+    "parry-f32",
+    "parallel",
+    "xpbd_joints",
+] }
+bevy = { version = "0.20.1", default-features = false, features = [
+    "std",
+    "multi_threaded",
+    "keyboard",
+    "mouse",
+    "bevy_window",
+] }
+fastrand = "2.5"
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+vello = { version = "0.12.1", optional = true, default-features = false, features = [
+    "wgpu",
+] }
+
+crc32fast = "1"
+zune-jpeg = "0.5.15"
+zstd = { version = "0.13.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+winit = { version = "0.30", default-features = false, optional = true }
+clipboard-win = { version = "5.5", optional = true }
+windows-sys = { version = "0.61.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Time",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+[build-dependencies]
+find-msvc-tools = "0.1.18"
+
+[dev-dependencies]
+csv = "1.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+trim-paths = "object"
+
+[[example]]
+name = "pack_game"
+path = "tools/pack_game.rs"
+required-features = ["physics"]
+
+[[bin]]
+name = "rust-remains"
+path = "src/main.rs"
+required-features = ["client"]
+
+[[example]]
+name = "pack_media"
+path = "tools/pack_media.rs"
+required-features = ["client"]

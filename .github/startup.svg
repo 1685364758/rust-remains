@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="140" viewBox="0 0 880 140" role="img" aria-label="启动耗时。Rust Remains 1.43 秒，原版 1.04 用时 7.19 秒。">
+  <rect width="880" height="140" rx="8" fill="#0b1716"/>
+  <g font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" fill="#eef8f3">
+    <text x="28" y="50">Rust Remains</text>
+    <text x="28" y="105">原版 1.04</text>
+    <rect x="201" y="30" width="102.82" height="24" fill="#55efad"/>
+    <rect x="201" y="85" width="517.73" height="24" fill="#809a95"/>
+    <text x="852" y="50" text-anchor="end" fill="#55efad">1.43 秒</text>
+    <text x="852" y="105" text-anchor="end">7.19 秒</text>
+  </g>
+</svg>

@@ -1,0 +1,68 @@
+Rust Remains  |  第三方作品与软件
+
+原作与翻译
+
+本版沿用了《FoE Remains》的美术、动画、地图、剧情和部分译文。
+原作及既有译文的权利归各自的权利人所有。CREDITS.txt 列出了原作团队、
+译者和音乐作者。项目对中文译文的修订也不在 Unlicense 的授权范围内。
+
+音乐
+
+本版把原版 MP3 转成了 Ogg Opus。各首曲目的许可条件有差别。
+下面先列出作者在作品页公布的许可，再列出原版文件中的许可标记。
+
+作者公布的许可
+
+以下三首曲目采用知识共享署名 4.0 国际许可协议（CC BY 4.0）。
+https://creativecommons.org/licenses/by/4.0/
+
+  Gladiatores et Circenses © 2016 Shane Ivers
+  https://www.silvermansound.com/free-music/gladiatores-et-circenses
+
+  Ascension — Scott Buckley (www.scottbuckley.com.au)
+  https://www.scottbuckley.com.au/library/ascension/
+
+  Red — Scott Buckley (www.scottbuckley.com.au)
+  https://www.scottbuckley.com.au/library/red/
+
+原版音乐文件中的许可标记
+
+  署名 4.0（CC BY 4.0）
+  Kai Engel — Sunset
+  Ars Sonor — Runsten
+  https://creativecommons.org/licenses/by/4.0/
+
+  署名－非商业性使用 4.0（CC BY-NC 4.0）
+  Kai Engel — Idea
+  Sergey Cheremisinov — Lucerna
+  Parvus Decree — A Quiet Place、Latter Days
+  https://creativecommons.org/licenses/by-nc/4.0/
+
+  署名－非商业性使用－相同方式共享 4.0（CC BY-NC-SA 4.0）
+  Kai Engel — Embracing The Sunrise、Without Redemption
+  https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+  署名－非商业性使用－相同方式共享 3.0 美国版（CC BY-NC-SA 3.0 US）
+  Keosz — Unite
+  https://creativecommons.org/licenses/by-nc-sa/3.0/us/
+
+  署名－非商业性使用－禁止演绎 3.0（CC BY-NC-ND 3.0）
+  Sergey Cheremisinov — Morning City
+  https://creativecommons.org/licenses/by-nc-nd/3.0/
+
+音效
+
+本版的音效来自原作的 sound.swf、sound_unit.swf 和 sound_weapon.swf。
+这三份音效库没有逐条注明授权条件，所以不能把上面的音乐许可套用到音效上。
+
+第三方软件
+
+游戏使用了 Bevy、Avian、Vello、Rodio、Opus、Zstandard 等软件。
+各项软件沿用各自的许可。下列链接可查阅主要项目的许可与版权说明。
+
+  Bevy          https://github.com/bevyengine/bevy
+  Avian         https://github.com/Jondolf/avian
+  Vello         https://github.com/linebender/vello
+  Rodio         https://github.com/RustAudio/rodio
+  Opus          https://opus-codec.org/license/
+  Zstandard     https://github.com/facebook/zstd

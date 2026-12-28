@@ -1,0 +1,48 @@
+Rust Remains  |  制作与致谢
+
+《FoE Remains》以 Kkat 的小说《辐射：小马国》（Fallout: Equestria）为背景。
+Rust Remains 参照原作 1.04 版重写了游戏程序，并在原有中文译本的基础上，
+重新翻译和校订了部分界面文字、物品说明和角色对白。
+
+原作团队
+
+  游戏设计、程序、美术    Empalu
+  美术、地图设计          DipFanken
+  剧情                    Voidstar
+  英文翻译                Mihasik
+  协助开发                Apple_Snack、GreyGazer、Shadow_Of_History
+
+原版中文团队
+
+  中文翻译    Griffony（黑派）、EmeraldGalaxy、Simdge、DarkStraw（汲黯）
+  俄语协助    Aleck233
+  其他协助    EBK21、Lyer（里尔）、猫不
+
+音乐
+
+以下曲目按原作署名列出。
+
+  Kai Engel             Embracing The Sunrise、Sunset、Without Redemption
+  Gothic Storm          You Are Not Alone
+  Ars Sonor             Runsten
+  Parvus Decree         Latter Days、A Quiet Place
+  Andrea Parker         After Dark
+  Sergey Cheremisinov   Morning City、Lucerna、Destroyer
+  Matt Harris           Strange Stuff
+  Aphex Twin            Come To Daddy
+  Jingle Punks          Back of the Room Hang、Flying Free
+  CoreX                 Dark Ambient Demo Project
+  Evgeny Bardyuzha      Dynamic
+  Ilya Marfin           Now or Never
+  Dmitriy Diomores      Ghost City
+  Atrium Carceri        Heart Of The Metropolis
+  Keosz                 Unite
+  Shane Ivers           Gladiatores et Circenses
+  Scott Buckley         Ascension、Red
+  Darren Curtis         Danger Around the Corner
+  Alexandr Zhelanov     Metal Echos
+  Keys of Moon          Courage and Willpower
+  Juhani Junkala        Epic Boss Battle
+
+原作官网    https://foe.ucoz.org/main_en.html
+Steam       https://store.steampowered.com/app/3908900/

@@ -1,0 +1,492 @@
+//! Quest starts retain their original save keys. Stages and rewards survive
+//! room changes and reloads independently of the objects that triggered them.
+use super::*;
+use crate::pip_data::{Collection, PipData, Quest, QuestStage};
+
+#[cfg(feature = "client")]
+pub(super) mod vendors;
+
+/// Event totals and quantities already handed over persist independently
+/// of the items the player happens to be carrying.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct QuestProgress {
+    pub(super) counts: std::collections::BTreeMap<String, u32>,
+    pub(crate) reputation: i32,
+}
+
+#[cfg(feature = "client")]
+impl QuestProgress {
+    pub(super) fn validate(&self, data: &PipData) -> Result<(), &'static str> {
+        for (key, count) in &self.counts {
+            if !data.quests.iter().flat_map(|q| &q.stages).any(|s| {
+                s.tracks_count() && s.completion() == *key && (1..=s.count).contains(count)
+            }) {
+                return Err("unknown objective or invalid objective count");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "client")]
+impl Journey {
+    pub(super) fn restore_quest_links(&mut self, data: &PipData, commands: &mut Commands) {
+        // Keep saved counts and reputation authoritative. Only link the
+        // completed quest to its available shipment and follow-up quests.
+        for quest in &data.quests {
+            if !quest.done(self) {
+                continue;
+            }
+            // Quest restores a missing unlock without replaying rewards.
+            // Keep an existing value, including a shipment already released.
+            if let Some(unlock) = &quest.unlock {
+                let key = unlock.split('=').next();
+                if !self
+                    .triggers
+                    .iter()
+                    .any(|flag| flag.split('=').next() == key)
+                {
+                    self.triggers.insert(unlock.clone());
+                }
+            }
+            // Game.prepare starts missing successors only on load. In normal
+            // play the conversations own their timing, deposits and notices.
+            for next in &quest.next {
+                if !self.triggers.contains(next) {
+                    commands.write_message(Change::Start(next.clone()));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Message)]
+pub(crate) enum Change {
+    Start(String),
+    Stage(String, u8),
+    Show(String, u8),
+    Count(String),
+    Defeat(crate::catalog::Id),
+    Bestiary(usize),
+}
+
+impl Change {
+    // Unit.incStat credits a final death regardless of the killer or XP.
+    pub(crate) fn bestiary(obj: &crate::room::Object) -> Option<Self> {
+        obj.actor.as_ref()?.guide.map(Self::Bestiary)
+    }
+}
+
+impl Quest {
+    pub fn active(&self, journey: &Journey) -> bool {
+        journey.triggers.contains(&self.id)
+    }
+
+    pub(super) fn completion(&self) -> String {
+        format!("quest/{}/done", self.id)
+    }
+
+    pub fn done(&self, journey: &Journey) -> bool {
+        journey.triggers.contains(&self.completion())
+    }
+
+    fn objectives_met(&self, journey: &Journey) -> bool {
+        self.stages
+            .iter()
+            .all(|stage| stage.optional || stage.done(journey))
+    }
+
+    // Quest.isResult checks declaration order, including optional stages.
+    // Revealing a step does not complete it or revoke it on later item loss.
+    fn reveal_results(&self, journey: &mut Journey) {
+        if !self.stages.iter().any(|stage| stage.result) {
+            return;
+        }
+        for stage in &self.stages {
+            if stage.result && !stage.visible(journey) {
+                journey
+                    .triggers
+                    .insert(format!("{}/visible", stage.completion()));
+            }
+            if !stage.done(journey) {
+                break;
+            }
+        }
+    }
+
+    pub fn name_key(&self) -> String {
+        format!("txt/{}", self.id)
+    }
+
+    pub fn info_key(&self) -> String {
+        format!("quest_info/{}", self.id)
+    }
+}
+
+#[cfg(feature = "client")]
+pub(crate) struct StageStatus {
+    pub done: bool,
+    pub progress: Option<(u32, u32)>,
+    pub hidden: bool,
+    pub pending: u32,
+}
+
+impl QuestStage {
+    #[cfg(feature = "client")]
+    pub(super) fn tracks_count(&self) -> bool {
+        self.pay.is_some() || matches!(self.collect, Some(Collection::Event(_)))
+    }
+
+    pub(super) fn completion(&self) -> String {
+        format!("quest/{}/{}", self.quest, self.id)
+    }
+
+    pub fn done(&self, journey: &Journey) -> bool {
+        journey.triggers.contains(&self.completion())
+    }
+
+    pub fn visible(&self, journey: &Journey) -> bool {
+        !self.invisible
+            || self.done(journey)
+            || journey
+                .triggers
+                .contains(&format!("{}/visible", self.completion()))
+    }
+
+    pub fn name_key(&self) -> String {
+        format!("txt/{}{}", self.quest, self.id)
+    }
+
+    pub fn collection_item(&self) -> Option<&str> {
+        match self.collect.as_ref()? {
+            Collection::Item(name) => Some(name),
+            Collection::Event(_) | Collection::Weapon(_) => None,
+        }
+    }
+
+    fn item(&self, catalog: &Catalog) -> Option<crate::catalog::Id> {
+        let (kind, name) = match self.collect.as_ref()? {
+            Collection::Item(name) => (GoodKind::Item, name),
+            Collection::Weapon(name) => (GoodKind::Weapon, name),
+            Collection::Event(_) => return None,
+        };
+        catalog.find(kind, name, 0)
+    }
+
+    pub fn progress(
+        &self,
+        journey: &Journey,
+        catalog: &Catalog,
+        bag: &Inventory,
+    ) -> Option<(u32, u32)> {
+        let count = match self.collect.as_ref()? {
+            Collection::Item(_) | Collection::Weapon(_) if self.pay.is_none() => {
+                if self.usable && self.done(journey) {
+                    self.count
+                } else if journey
+                    .triggers
+                    .contains(&format!("quest/{}/done", self.quest))
+                {
+                    // Closing a job must not mark an optional objective accomplished.
+                    if self.done(journey) { self.count } else { 0 }
+                } else {
+                    let id = self.item(catalog)?;
+                    if matches!(self.collect, Some(Collection::Weapon(_))) {
+                        u32::from(bag.owned_variant(id).is_some())
+                    } else {
+                        bag.quantity(id).min(self.count)
+                    }
+                }
+            }
+            _ => self.recorded(journey),
+        };
+        Some((count, self.count))
+    }
+
+    // A paid delivery counts only what was handed over. The journal shows
+    // the full stack still in the bag, even when it exceeds the remainder.
+    #[cfg(feature = "client")]
+    pub(crate) fn status(
+        &self,
+        journey: &Journey,
+        catalog: &Catalog,
+        bag: &Inventory,
+    ) -> StageStatus {
+        let progress = self.progress(journey, catalog, bag);
+        let done = progress.map_or_else(|| self.done(journey), |(have, need)| have == need);
+        let held =
+            if !done && (self.hidden || self.pay.is_some()) && self.collection_item().is_some() {
+                bag.quantity(self.item(catalog).expect("validated collection item"))
+            } else {
+                progress.map_or(0, |(count, _)| count)
+            };
+        StageStatus {
+            done,
+            progress,
+            hidden: self.hidden && !done && held == 0,
+            pending: if self.pay.is_some() && !done { held } else { 0 },
+        }
+    }
+
+    fn recorded(&self, journey: &Journey) -> u32 {
+        journey
+            .objectives
+            .counts
+            .get(&self.completion())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn refresh(&self, journey: &mut Journey, catalog: &Catalog, bag: &Inventory) -> Option<u32> {
+        let (count, needed) = self.progress(journey, catalog, bag)?;
+        if count == needed {
+            journey.triggers.insert(self.completion());
+        } else {
+            journey.triggers.remove(&self.completion());
+        }
+        Some(count)
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct Rewards<'w, 's> {
+    data: Res<'w, PipData>,
+    player: Single<'w, 's, (&'static mut Inventory, &'static mut Vitals, &'static Player)>,
+    focus: ResMut<'w, Focus>,
+    sound: MessageWriter<'w, Cue>,
+    xp: MessageWriter<'w, Experience>,
+    clock: Res<'w, Time<Real>>,
+    commands: Commands<'w, 's>,
+}
+
+impl Rewards<'_, '_> {
+    fn grant(&mut self, catalog: &Catalog, kind: GoodKind, name: &str, variant: u8, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let id = catalog
+            .find(kind, name, variant)
+            .expect("validated quest item");
+        let pickup = ItemTaken {
+            id,
+            count,
+            feet: Some(self.player.2.feet),
+        };
+        let (bag, stats, _) = &mut *self.player;
+        pickup
+            .acquire(
+                (catalog, &self.data),
+                (stats, bag),
+                self.clock.elapsed(),
+                &mut self.focus,
+                Acquisition::Reward,
+            )
+            .expect("validated quest grant");
+        self.commands.write_message(pickup);
+    }
+
+    fn start(&mut self, quest: &Quest, journey: &mut Journey, catalog: &Catalog, sound: bool) {
+        if !journey.triggers.insert(quest.id.clone()) {
+            return;
+        }
+        self.focus.notify("info/addTask").name = Some(quest.name_key());
+        if sound {
+            audible(&mut self.sound, "quest", 1.);
+        }
+        for item in &quest.deposits {
+            self.grant(catalog, item.kind, &item.name, item.variant, item.count);
+        }
+    }
+
+    fn finish(&mut self, quest: &Quest, journey: &mut Journey, catalog: &Catalog) {
+        if !journey.triggers.insert(quest.completion()) {
+            return;
+        }
+        journey.objectives.reputation = journey
+            .objectives
+            .reputation
+            .saturating_add(quest.reputation);
+        for stage in quest.stages.iter().filter(|s| s.consume) {
+            if let Some(item) = stage.item(catalog) {
+                let removed = if matches!(stage.collect, Some(Collection::Weapon(_))) {
+                    u32::from(self.player.0.hand_over(catalog, &self.data, item))
+                } else {
+                    self.player.0.remove_up_to(item, stage.count)
+                };
+                self.focus.withdrawn(item, removed);
+            }
+        }
+        if let Some(trigger) = &quest.unlock {
+            journey.triggers.insert(trigger.clone());
+        }
+        for item in &quest.rewards {
+            self.grant(catalog, item.kind, &item.name, item.variant, item.count);
+        }
+        let granted = self
+            .player
+            .1
+            .progress
+            .grant_skill_points(quest.skill_points);
+        if granted > 0 {
+            let mut learned = Vec::new();
+            if self
+                .player
+                .1
+                .progress
+                .auto_allocate(&self.data.progression, &mut learned)
+            {
+                self.player.1.recalculate(&self.data);
+            }
+            if granted == 1 {
+                self.focus.notify("info/skillPoint");
+            } else {
+                self.focus
+                    .reward("info/skillPoints", String::new(), granted);
+            }
+            audible(&mut self.sound, "skill", 1.);
+            self.focus.report_growth(learned, &mut self.sound);
+        }
+        if quest.xp > 0 {
+            self.xp.write(Experience {
+                amount: quest.xp,
+                center: None,
+            });
+        }
+        self.focus.notify("info/doneTask").name = Some(quest.name_key());
+        audible(&mut self.sound, "quest_ok", 1.);
+    }
+}
+
+pub(super) fn resolve(
+    mut changes: MessageReader<Change>,
+    mut pickups: MessageReader<ItemTaken>,
+    mut journey: ResMut<Journey>,
+    data: Res<PipData>,
+    catalog: Res<Catalog>,
+    mut rewards: Rewards,
+) {
+    if changes.is_empty() && pickups.is_empty() && !rewards.player.0.is_added() {
+        return;
+    }
+    let mut counted = Vec::new();
+    for change in changes.read() {
+        let id = match change {
+            Change::Start(id) | Change::Stage(id, _) | Change::Show(id, _) => id,
+            Change::Bestiary(index) => {
+                let id = &data.bestiary[*index].id;
+                let count = journey.defeats.entry(id.clone()).or_default();
+                *count = count.saturating_add(1);
+                continue;
+            }
+            Change::Count(_) | Change::Defeat(_) => {
+                for quest in &data.quests {
+                    if !quest.active(&journey) || quest.done(&journey) {
+                        continue;
+                    }
+                    for stage in &quest.stages {
+                        let Some(Collection::Event(id)) = &stage.collect else {
+                            continue;
+                        };
+                        let matches = match change {
+                            Change::Count(event) => id == event,
+                            Change::Defeat(gear) => {
+                                id.strip_prefix("kill_") == Some(catalog.get(*gear).name.as_ref())
+                            }
+                            _ => false,
+                        };
+                        if matches {
+                            let key = stage.completion();
+                            let n = journey.objectives.counts.entry(key).or_default();
+                            *n = n.saturating_add(1).min(stage.count);
+                            counted.push((quest.id.as_str(), stage.id));
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(quest) = data.quests.iter().find(|q| q.id == *id) else {
+            eprintln!("Unknown quest {id}");
+            continue;
+        };
+        // Game.showQuest reveals a step even if the employer has not been
+        // met yet. It does not grant a deposit or complete the objective.
+        if let Change::Show(_, index) = change {
+            if !quest.done(&journey)
+                && let Some(stage) = quest.stages.iter().find(|s| s.id == *index)
+                && journey
+                    .triggers
+                    .insert(format!("{}/visible", stage.completion()))
+            {
+                rewards.focus.notify("info/addTask2").name = Some(stage.name_key());
+                audible(&mut rewards.sound, "quest", 1.);
+            }
+            continue;
+        }
+        // Game.closeQuest can record a stage before the player has met
+        // the employer. Only accepting the job grants its advance.
+        if quest.vendor.is_some()
+            && !quest.active(&journey)
+            && let Change::Stage(_, index @ 1..) = change
+        {
+            if let Some(stage) = quest.stages.iter().find(|s| s.id == *index) {
+                journey.triggers.insert(stage.completion());
+            }
+            continue;
+        }
+        rewards.start(quest, &mut journey, &catalog, true);
+        if let Change::Stage(_, index) = change {
+            if *index == 0 {
+                rewards.finish(quest, &mut journey, &catalog);
+            } else if !quest.done(&journey)
+                && let Some(stage) = quest.stages.iter().find(|s| s.id == *index)
+                && journey.triggers.insert(stage.completion())
+            {
+                rewards.focus.notify("info/doneStage").name = Some(stage.name_key());
+            }
+        }
+    }
+
+    // Invent.take runs the pickup trigger before Quest.check. A batch of
+    // identical drops shares its final count and a single collection notice.
+    let items: Vec<_> = pickups.read().map(|pickup| pickup.id).collect();
+    for quest in &data.quests {
+        if !quest.active(&journey) || quest.done(&journey) {
+            continue;
+        }
+        let mut collected = None;
+        for stage in &quest.stages {
+            let Some(mut count) = stage.refresh(&mut journey, &catalog, &rewards.player.0) else {
+                continue;
+            };
+            if let Some(item) = stage.item(&catalog) {
+                if !items.contains(&item) {
+                    continue;
+                }
+                // A pickup notice includes the current bag. Submission and
+                // payment only count what reached the merchant.
+                if stage.pay.is_some() {
+                    if count == stage.count {
+                        continue;
+                    }
+                    count = count
+                        .saturating_add(rewards.player.0.quantity(item))
+                        .min(stage.count);
+                }
+            } else if !counted.contains(&(quest.id.as_str(), stage.id)) {
+                continue;
+            }
+            collected = Some((stage, count));
+        }
+        quest.reveal_results(&mut journey);
+        if quest.objectives_met(&journey) {
+            rewards.finish(quest, &mut journey, &catalog);
+        }
+        if let Some((stage, count)) = collected {
+            let line = rewards.focus.notify("info/collect");
+            line.name = Some(stage.name_key());
+            line.value = Some(count);
+            line.total = Some(stage.count);
+        }
+    }
+}

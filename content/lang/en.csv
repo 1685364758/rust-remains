@@ -1,0 +1,111 @@
+kind,id,text
+info_armor,socks,"Enemies other than bosses won't attack you unless provoked."
+pip,drugDuration,Chem duration
+info_pip,drugDuration,Duration of chem effects relative to their base duration.
+pip,drugResistance,Addiction resistance
+info_pip,drugResistance,Reduction in addiction points per dose. Difficulty also affects the dose.
+pip,drugRank,Chem rank
+info_pip,drugRank,Effect rank applied to chems up to each chem's maximum.
+info,trapActivate,Trap triggered
+info,noOutLoc,You cannot leave this room during combat.
+console,invalid,Invalid command or argument. Type help.
+console,unavailable,Unavailable
+console,reset,Room reset
+console,no_enemy,No matching hostile target
+console,queued,Queued - close console to resume
+console,blocked,No valid destination
+console,moved,Teleported
+map,debug_quests,Trial gallery
+console,help,hp  mana  ap  rad   [N / +N / -N / max]|combat_mana         [N / +N / -N / max]|caps                [N / +N / -N]|perk skill level    [N / +N / -N] (no rewards)|xp                  N (gain experience)|refill              hp + mana + ap|recover             full recovery + clear effects|room                [info / reset]|rooms  enemies      [page]   rooms phoenix|kill                [nearest / all / ID]|tp                  cursor / spawn / checkpoint / X Y|tp room             X Y [Z]|tp                  debug_quests / camp|vision              [on / off]|clear               clear screen
+pip,nn,optional
+obj,reactor,Reactor
+pip,lvl,Skill level to use
+pip,islvl,Your skill
+pip,weapskill,proficiency
+pip,weapnouse,unusable
+pip,needskill,Crafting skill
+pip,crekol,Yield
+item,potion_swim,Diver's potion
+info_item,potion_swim,Breathe underwater and swim faster for five minutes.
+info_item,antidote,Clears poison and briefly increases poison resistance by #1.
+info_item,radx,A red and yellow capsule that temporarily increases radiation resistance by #1.
+info_item,potion_mage,Reduces magic costs by #1 and speeds recovery. Attack spells deal #2 more damage.
+info_item,impl_mrech,"Out of combat, magic health recovers by 9 points per second. This implant raises the recovery limit from 20% to 50%. Using magic always leaves at least 1 point."
+info_item,potion_might,Permanently increases melee damage by #1 per rank.
+info_item,potion_speed,Permanently increases running speed by #1 and reduces stamina use while running by #1 per rank.
+info_item,potion_prec,Permanently improves accuracy by #1 per rank.
+info_item,potion_elements,Permanently increases attack spell damage by #1 per rank.
+info_item,potion_dexter,Permanently increases evasion by #1 per rank.
+info_item,potion_crit,Permanently increases critical hit chance by #1 per rank.
+info_item,potHP,Permanently increases maximum health by #1 per rank.
+info_item,potMP,Permanently increases maximum magic by #1 per rank.
+info_item,potion_immun,"Permanently increases resistance to poison, bleeding and radiation by #1 per rank."
+info_item,potion_dskel,Permanently strengthens bones. Reduces damage to body parts by #1 per rank.
+info_eff,telethrow,Press @1 to fling a levitating object away from you. Heavy objects cost more magic. Low magic weakens the throw. Knock enemies back with a crate or hurl them against a wall. Rank two increases speed and reduces the cost.
+info,heal,Used @1
+info,noReturnBase,Reach your base before using a return rune.
+info,noReturnHere,You cannot use a return rune here.
+info,saveRecovery,Some saved data needed repair. See recovery.log for details.
+info,settingsWriteFailed,Cannot save settings. Check write access to the user folder.
+info,travelFailed,Could not enter the area. You remain in the current area.
+info,noRotate,Cannot rotate
+info,created2,Made @1. In inventory @2
+info,needSkill,Requires @1 @2
+info,zoom0,Native
+info,zoom1,Fill
+info,zoom2,Fit
+info,zoom3,Zoom
+txt,trZoom,Hold @1 and move the mouse to look around. Press @2 to change zoom.
+txt,rblDialBoss/0,You can fight bosses again here. Only locked doors require a key. Each boss matches your level.
+lesson,screwdriver,"A screwdriver! Try it on a chest with a simple mechanical lock. Hold the [action key] to pick the lock. If it sticks, release the key and try again."
+lesson,mont,"A crowbar makes a handy weapon. You can also use it to break through doors and fragile walls. If a lock defeats your screwdriver, try prying the container open. This wears down the crowbar and can damage the loot inside."
+lesson,rech,Lucky find! This magical energy pistol never needs a fresh battery. Give it a moment between shots and its charge will return on its own.
+lesson,r32,Different firearms take different ammunition. Equip the pistol in your inventory and press @1 to reload.
+pip,invupr1,"[Click] to equip or unequip@[Right-click] to hide or show@Press a [slot key] ([1],[2],...,[=]) to bind; use [Shift] for row 2"
+pip,invupr2,"[Click] to put on or take off@Press a [slot key] ([1],[2],...,[=]) to bind; use [Shift] for row 2"
+pip,invupr3,"[Click] to use@[Right-click] to drop (+[Shift] for all)@Press a [slot key] ([1],[2],...,[=]) to bind; use [Shift] for row 2"
+pip,invupr5,[Click] to reload
+txt,helpControl/title,Advanced controls (original)
+key,keyAction,Interact / Throw
+key,keyCrack,Use lock bypass item
+key,keyJump,Jump
+key,keySit,Crouch / Down
+key,keyBeUp,Climb / Up
+pip,infokeys,"[Left click] to rebind
+[Right click] to clear a binding"
+gui,setkeyinfo,"Press a key or side mouse button
+[Esc] or [Del] to clear
+[Tab] to cancel"
+controls,conflict,Key in use or unavailable
+controls,keyDash,"Tap to dash in the direction you are moving. When standing still, dash the way you face. You can still hold @1 and double tap @2 or @3."
+controls,keyHover,"Bind a separate key to keep holding @1 after a double jump without spending magic. Hold the new key in midair to hover. Release to stop."
+info_eff,selflevit,"Hold @1 in midair to hover. Move with @2, @3, @4 and @5. Rising costs extra magic. Rank two reduces the cost so you can fly farther."
+item,reboot,Electronic lockpick
+info,useRuna,Burglar rune used
+title,ok,OK
+title,license,Music license CC BY-NC 4.0
+info_eff,trauma_blood,"Damage taken increased by #1, weapon damage reduced by #2"
+info_eff,trauma_legs,"Running speed bonus reduced by #1, walking speed reduced by #2"
+info_pip,statHead3,"Diagnosis: a severe skull and brain injury. Sight and hearing are impaired. Possible memory loss, hallucinations and delayed reactions. Casting spells costs more magic. This injury is life-threatening. Seek medical attention immediately."
+info_pip,fullscreen,Use the [fullscreen key] ([Enter] by default). [Esc] returns to windowed mode. [F11] toggles both.
+info_pip,err_show,Show game warnings and engine errors. [Ctrl+Ins] copies details. [Ctrl+Del] closes the message.
+info_pip,paint,Paint sprays are used to paint on the walls. Hold [Shift] to use airbrush mode. Attention! All murals are temporary and disappear when you leave the room
+pip,returnTitle,Main menu
+pip,confirmTitle,Confirm
+info_pip,returnTitle,Unsaved progress will be lost.
+pip,zoom,View scale
+info_pip,zoom,"Native shows the room at 100%. Fill covers the screen. Fit shows the entire room. Zoom magnifies the Fit view by 1.5×. Press @1 to cycle views. Hold @2 and move the mouse to look around."
+info_pip,sys_cur,Use the system cursor. Takes effect immediately.
+trial_info,tower1,"Crates stay upright but slide off if more than half the base hangs over the edge. Stand still and hold @1 for precise positioning. Leave and re-enter to reset the crates."
+trial_info,tower2,"Crates here stay upright and cannot be rotated. Stack them on the platform, which starts and stops gently so the stack rides with it. Leave and re-enter to reset the crates and platform."
+pip,confirmOverwrite,This file already exists. Replace the saved game?
+pip,flashRead,Loading a Flash save leaves it unchanged. Progress may differ.
+pip,flashWrite,Exporting to .sav keeps only progress supported by Flash.
+pip,infotrade,[Left click] Add  [Right click] Remove@[Ctrl] 10  [Ctrl+Shift] 100@[Shift] All
+gui,loadwarn,Loading updates autosave.
+advice,100,"When moving something with telekinesis, stand still and hold [Shift] for finer control."
+advice,101,Hold [Q] or [E] to turn a crate you're holding with telekinesis. Sometimes it takes just the right angle to fit it through a gap.
+advice,102,"Running into the next room may not shake off your pursuers. If there's a door behind you, remember to close it."
+advice,103,"Landing on an enemy from high enough can hurt it. Press [F] in midair and you can trample neutral creatures, too."
+advice,104,"Out of combat, your magic slowly recovers up to 20% of its maximum. The Magic keeper implant raises that limit to 50%."
+advice,105,"When trading, hold [Ctrl] as you click to add or remove 10 items at a time. Hold [Ctrl] and [Shift] together for 100."
