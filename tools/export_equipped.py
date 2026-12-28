@@ -10,7 +10,7 @@ from .export_room import INPUT, ROOT, Movie, source, u16
 
 
 OUT = ROOT / ".build/reference/art/hud"
-STAGE = ROOT / ".build/temp/equipped-art"
+STAGE = ROOT / ".build/reference/work/equipped-art"
 
 
 def readout(movie, data):

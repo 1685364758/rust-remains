@@ -13,7 +13,7 @@ from .stage_story import LANGUAGES, STAGE
 
 
 OUT = ROOT / ".build/reference/art/story"
-WORK = ROOT / ".build/temp/story-work"
+WORK = ROOT / ".build/reference/work/story-work"
 
 
 def rasterize(kind, numbers, zoom):

@@ -21,7 +21,7 @@ from .terrain import compile_bank, recipe
 from .vector_shapes import Stream
 
 
-STAGE = ROOT / ".build/temp/room-art"
+STAGE = ROOT / ".build/reference/work/room-art"
 OUTPUT = ROOT / ".build/reference/art/room"
 TILE = 40
 ZOOM = 2

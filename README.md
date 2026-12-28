@@ -46,6 +46,8 @@ Rust Remains 支持载入和导出原作的 `.sav` 存档。原生 `.rrsav` 存�
 
 [房间调度器](src/play/journey/scheduler.rs)会让刚离开的房间继续模拟一段时间，所以留在身后的蹄雷仍会按时爆炸，已经触发的机关也能继续运转。距离玩家越近，房间保持活跃的时间越长。算上当前房间，最多可同时模拟 **20 间房**。
 
+用本机的 Steam 安装目录或 ZIP 构建游戏，见[构建与校验说明](tools/README.md)。
+
 ## 许可与致谢
 
 本项目的原创代码采用 [Unlicense](LICENSE)。原作资源、译文和第三方软件各有许可条件，详见[第三方声明](THIRD_PARTY_NOTICES.txt)。[制作与致谢](CREDITS.txt)列出了原作团队、译者和音乐作者。

@@ -17,7 +17,7 @@ from .export_room import INPUT, ROOT, Movie, source
 
 OUT = ROOT / ".build/reference/art/sats"
 REFERENCE = ROOT / ".build/reference/sats"
-WORK = ROOT / ".build/temp/sats-art"
+WORK = ROOT / ".build/reference/work/sats-art"
 ZOOM = 4
 HAIRLINES = ("satsCel", "satsUnCel")
 

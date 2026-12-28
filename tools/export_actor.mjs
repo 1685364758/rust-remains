@@ -7,12 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const scratch = join(root, '.build/temp/actor-work/stage');
+const scratch = join(root, '.build/reference/work/actor-work/stage');
 const input = readFileSync(join(root, '.build/import/pfeUI.swf'));
 const digest = createHash('sha256').update(input).digest('hex');
-const manifest = readFileSync(join(root, 'original/manifests/steam-26511491.csv'), 'utf8');
+const manifest = readFileSync(join(root, '.build/import/manifest.csv'), 'utf8');
 assert(manifest.split(/\r?\n/).some(row => row.includes('DLC/pfeUI.swf') && row.includes(digest)),
-  'Input must match the Steam 1.04 manifest.');
+  'pfeUI.swf changed after import.');
 assert.equal(input.toString('ascii', 0, 3), 'FWS');
 
 function u16(n) {

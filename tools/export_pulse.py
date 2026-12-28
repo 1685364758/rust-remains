@@ -15,7 +15,7 @@ from .export_room import Movie, lossless, placements, source, transform, u16
 from .stage_pip import direct_weapons, variants
 
 
-WORK = ROOT / ".build/temp/pulse"
+WORK = ROOT / ".build/reference/work/pulse"
 TABLES = ROOT / ".build/reference/pulse"
 OUT = ROOT / ".build/reference/art"
 BITMAPS = ("iskr_bul", "kap", "iskr", "expl", "react")

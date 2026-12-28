@@ -24,7 +24,7 @@ from . import export_details
 
 
 OUT = ROOT / ".build/reference/art/creatures"
-STAGE = ROOT / ".build/temp/vision-research/sprite"
+STAGE = ROOT / ".build/reference/work/vision-research/sprite"
 ZOOM = 2
 
 

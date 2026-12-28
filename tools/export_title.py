@@ -21,7 +21,7 @@ from .vector_shapes import Stream
 
 
 OUT = ROOT / ".build/reference/art/title"
-WORK = ROOT / ".build/temp/title-art"
+WORK = ROOT / ".build/reference/work/title-art"
 STAGE = (1280, 800)
 
 

@@ -19,7 +19,7 @@ from .export_hud import children, find_child, instance_name
 from .export_room import Movie, placements, rect, source, u16
 
 
-STAGE = ROOT / ".build/temp/detail-art"
+STAGE = ROOT / ".build/reference/work/detail-art"
 DEST = ROOT / ".build/reference/art/details"
 ZOOM = 3
 # An isolated stage around the detail area, with room for the outer glow.

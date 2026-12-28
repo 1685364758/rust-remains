@@ -10,7 +10,7 @@ from .export_room import Movie, placements, source, tags, u16
 from .export_pulse import pack_cells
 
 
-WORK = ROOT / ".build/temp/hazards"
+WORK = ROOT / ".build/reference/work/hazards"
 OUT = ROOT / ".build/reference/art"
 ANIMATED_STATE = {"vistrigcans": 2, "vistriglaser": 1}
 HEAL_FADE_START = 22

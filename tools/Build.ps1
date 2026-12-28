@@ -1,20 +1,33 @@
-#requires -Version 7.3
+#requires -Version 7.4
 [CmdletBinding(DefaultParameterSetName = 'Import')]
 param(
-    [Parameter(ParameterSetName = 'Import', Mandatory)]
-    [string] $Dlc,
+    [Parameter(ParameterSetName = 'Import', Mandatory, Position = 0)]
+    [Parameter(ParameterSetName = 'Check', Mandatory, Position = 0)]
+    [string] $Source,
+    [Parameter(ParameterSetName = 'Check', Mandatory)]
+    [switch] $CheckOnly,
     [Parameter(ParameterSetName = 'Import')]
     [switch] $ReuseArt,
     [Parameter(ParameterSetName = 'Staged', Mandatory)]
     [switch] $FromStage,
+    [Parameter(ParameterSetName = 'Import')]
+    [Parameter(ParameterSetName = 'Staged')]
     [switch] $Optimized,
-    [switch] $Verify
+    [Parameter(ParameterSetName = 'Import')]
+    [Parameter(ParameterSetName = 'Staged')]
+    [switch] $Verify,
+    [Parameter(ParameterSetName = 'Import')]
+    [Parameter(ParameterSetName = 'Staged')]
+    [switch] $Zip
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path -Parent $PSScriptRoot
 $languages = 'zh', 'en', 'ru'
+if (!$FromStage) {
+    $Source = (Resolve-Path -LiteralPath $Source).ProviderPath
+}
 
 # Use each exporter's own outputs as the cache markers. A partial import
 # must still build missing sheets before the vector and media compilers run.
@@ -75,8 +88,7 @@ function Update-Assets {
         'rooms_comm', 'rooms_art', 'stable_pi', 'rooms_pis', 'rooms_thunder', 'rooms_grave'
     )
     $rooms = @('all') + @($lands | ForEach-Object { '--land'; $_; 'all' })
-    python -B -X utf8 -m tools.import_sources (Join-Path $Dlc 'others.zip') (Join-Path $Dlc 'Music.zip')
-    python -B -X utf8 -m tools.audit_reference
+    python -B -X utf8 -m tools.import_sources $Source
     python -B -X utf8 -m tools.audit_inventory
     python -B -X utf8 -m tools.stage_room $region @rooms
     python -B -X utf8 -m tools.stage_story
@@ -209,16 +221,50 @@ function Install-GameFiles([string] $stage, [string] $destination, [string[]] $f
     }
 }
 
+function Write-GameArchive([string] $folder, [string[]] $files, [string] $output) {
+    # Only ship the verified file list. The installed folder may also contain saves.
+    $temporary = "$output.$([guid]::NewGuid()).tmp"
+    try {
+        $archive = [IO.Compression.ZipFile]::Open($temporary, 'Create')
+        try {
+            foreach ($name in $files) {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, (Join-Path $folder $name), "Rust-Remains/$name"
+                ) | Out-Null
+            }
+        } finally {
+            $archive.Dispose()
+        }
+        [IO.File]::Move($temporary, $output, $true)
+        Write-Host "Packed $output"
+    } finally {
+        [IO.File]::Delete($temporary)
+    }
+}
+
 $stage = $null
 Push-Location -LiteralPath $root
 try {
+    if ($CheckOnly) {
+        python -B -X utf8 -m tools.import_sources --check-only $Source
+        return
+    }
+    $archivePath = Join-Path $root '.build/Rust-Remains.zip'
+    if ($Zip -and $Source -eq $archivePath) {
+        throw 'The input ZIP would be overwritten. Move it outside .build before using -Zip.'
+    }
     if (!$FromStage) {
+        if (!(Test-Path -LiteralPath '.tool/ffdec/ffdec.jar' -PathType Leaf)) {
+            throw 'Missing .tool/ffdec/ffdec.jar. See tools/README.md for build dependencies.'
+        }
+        Get-Command python, java, node, ffmpeg, cargo | Out-Null
+        python -B -c 'from PIL import Image'
         Update-Assets
     } else {
         foreach ($lang in $languages) {
-            $source = Get-Item -LiteralPath "content/lang/$lang.csv"
+            $csv = Get-Item -LiteralPath "content/lang/$lang.csv"
             $table = Get-Item -LiteralPath ".build/reference/scene/$lang.csv"
-            if ($source.LastWriteTimeUtc -gt $table.LastWriteTimeUtc) {
+            if ($csv.LastWriteTimeUtc -gt $table.LastWriteTimeUtc) {
                 Write-Warning "$lang translations are newer than their staged table. Use -ReuseArt to refresh."
             }
         }
@@ -266,7 +312,7 @@ try {
     $files = @('rust-remains.exe', $manual) + $notices + @($packs | ForEach-Object { "data/$_" })
     $stage = (New-Item -ItemType Directory -Path (Join-Path $checks "staging-$([guid]::NewGuid())")).FullName
     $data = Join-Path $stage 'data'
-    $source = (Resolve-Path -LiteralPath '.build/play').Path
+    $play = (Resolve-Path -LiteralPath '.build/play').Path
     New-Item -ItemType Directory -Path (Join-Path $data 'lang') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $target 'release/rust-remains.exe') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $root $manual) -Destination $stage
@@ -275,13 +321,13 @@ try {
         $readme = @("Rust Remains  |  v$version", '') + (Get-Content -LiteralPath '.build/README.txt')
         Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Value $readme -Encoding utf8
     }
-    Copy-Item -LiteralPath (Join-Path $source 'debug.rrsav') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $play 'debug.rrsav') -Destination $stage
     foreach ($notice in $notices) {
         $file = if ($notice -eq 'LICENSE.txt') { 'LICENSE' } else { $notice }
         Copy-Item -LiteralPath (Join-Path $root $file) -Destination (Join-Path $stage $notice)
     }
     foreach ($name in $packs) {
-        Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $data $name)
+        Copy-Item -LiteralPath (Join-Path $play $name) -Destination (Join-Path $data $name)
     }
     # Exercise the executable next to the files that will actually ship.
     # Replace the installed files only after all three startup checks pass.
@@ -309,6 +355,7 @@ try {
     }
     Install-GameFiles $stage $destination $files
     Write-Host "Built $destination"
+    if ($Zip) { Write-GameArchive $destination $files $archivePath }
 } finally {
     Pop-Location
     if ($stage) {

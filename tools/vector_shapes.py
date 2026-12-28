@@ -13,7 +13,7 @@ import subprocess
 from .audit_inventory import tags
 from .audit_reference import ROOT
 
-STAGE = ROOT / ".build/temp/actor-work/stage"
+STAGE = ROOT / ".build/reference/work/actor-work/stage"
 IDENTITY = (1., 0., 0., 1., 0., 0.)
 IDENTITY_COLOR = ((1., 1., 1., 1.), (0., 0., 0., 0.))
 # SWF blend modes map to the child variants in vector::scene::Op.

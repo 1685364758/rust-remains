@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT = ROOT / ".build" / "import"
-MANIFEST = ROOT / "original" / "manifests" / "steam-26511491.csv"
+MANIFEST = INPUT / "manifest.csv"
 OUT = ROOT / ".build" / "reference"
 LANGUAGES = ("zh", "en", "ru")
 TEXT_FILES = {f"text_{lang}.xml" for lang in LANGUAGES}
@@ -30,7 +30,7 @@ def source(name):
 
 
 def read_checked(base, manifest):
-    """Use the committed Steam inventory, independently of previous converters."""
+    """Check staged inputs against the files accepted for this build."""
     files = {}
     with manifest.open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
@@ -56,6 +56,13 @@ def tables(swf):
     # Both tables contain disabled editor comments with invalid XML syntax.
     return (ET.fromstring(re.sub(rb"<!--.*?-->", b"", data, flags=re.S)),
             ET.fromstring(game.replace(b'<! act="control off"/>', b"")))
+
+
+def xml(name, data):
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError(f"{name}: {exc}") from exc
 
 
 def add(rows, scope, kind, owner, name):
@@ -91,7 +98,7 @@ def definitions(data, game):
 def audit(files):
     data, game = tables(files["pfeUI.swf"])
     rows = definitions(data, game)
-    maps = {Path(path).stem: ET.fromstring(blob) for path, blob in files.items()
+    maps = {Path(path).stem: xml(path, blob) for path, blob in files.items()
             if path.startswith("Rooms/")}
     used = {land.attrib["file"] for land in game.findall("land")}
     if missing := used - maps.keys():
@@ -130,25 +137,19 @@ def audit(files):
                     raise ValueError(f"{owner} unknown background {back.attrib['id']}")
                 counts["placed backgrounds"] += 1
     for lang in LANGUAGES:
-        native = ET.fromstring(files[f"text_{lang}.xml"])
+        name = f"text_{lang}.xml"
+        native = xml(name, files[name])
         # Multiple entries under one text key are valid.
         counts[f"{lang} top-level text entries"] = len(native)
     return rows, counts
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, default=INPUT)
-    parser.add_argument("--output", type=Path, default=OUT)
-    args = parser.parse_args()
-    files = read_checked(args.input, MANIFEST)
-    rows, counts = audit(files)
-    args.output.mkdir(parents=True, exist_ok=True)
-    with (args.output / "source.csv").open("w", encoding="utf-8-sig", newline="") as out:
+def write_report(output, rows, counts):
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / "source.csv").open("w", encoding="utf-8-sig", newline="") as out:
         writer = csv.writer(out)
         writer.writerow(("scope", "kind", "owner", "id"))
         writer.writerows(sorted(rows))
-    print(f"Checked {len(files)} source files. Source records only.")
     for (group, kind), count in sorted(Counter(row[:2] for row in rows).items()):
         print(group, kind, count)
     for name, count in sorted(counts.items()):
@@ -156,4 +157,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=INPUT)
+    parser.add_argument("--output", type=Path, default=OUT)
+    args = parser.parse_args()
+    write_report(args.output, *audit(read_checked(args.input, args.input / MANIFEST.name)))

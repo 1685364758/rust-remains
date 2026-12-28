@@ -20,7 +20,7 @@ from .vector_shapes import Stream
 
 
 OUT = ROOT / ".build/reference/art/pip"
-STAGE = ROOT / ".build/temp/pip-art/shape"
+STAGE = ROOT / ".build/reference/work/pip-art/shape"
 ZOOM = 2
 # Both panels use the same authored shield. Bake its subpixel strokes at
 # native scale so a fractional UI position can't sample past the centerline.

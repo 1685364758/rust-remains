@@ -16,7 +16,7 @@ from .export_room import INPUT, ROOT, Movie, placement_header, placements, sourc
 from .vector_shapes import Stream
 
 
-STAGE = ROOT / ".build/temp/hud-work/shape"
+STAGE = ROOT / ".build/reference/work/hud-work/shape"
 OUT = ROOT / ".build/reference/art/hud"
 RASTER = 3
 FRAME_SCALE = 2

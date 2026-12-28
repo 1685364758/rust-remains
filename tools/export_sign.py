@@ -8,7 +8,7 @@ from .audit_reference import INPUT, ROOT, tables
 from .export_room import Movie, source
 
 
-STAGE = ROOT / ".build/temp/actor-work/sign"
+STAGE = ROOT / ".build/reference/work/actor-work/sign"
 DEST = ROOT / ".build/reference/art/hud"
 
 
