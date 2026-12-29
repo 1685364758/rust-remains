@@ -359,12 +359,12 @@ impl Planner<'_, '_> {
 #[test]
 #[ignore = "requires the compiled equipment and perk tables"]
 fn pistol_range_and_sats_estimate_distinguish_proficiency_from_perks() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
     stats.progress.skills.insert("smallguns".into(), 20);
     stats.progress.perks.insert("pistol".into(), 1);
     stats.progress.perks.insert("mathlogic".into(), 2);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     let bonus = strike::WeaponStats::new(&stats, &data.entries[&GoodKind::Weapon]["r32"], None);
     let mut spec = data.sats["r32"][0];
     assert_eq!(
@@ -382,12 +382,12 @@ fn pistol_range_and_sats_estimate_distinguish_proficiency_from_perks() {
 #[test]
 #[ignore = "requires the compiled equipment and perk tables"]
 fn sats_previews_explosive_and_secondary_effect_radii_with_and_without_zona() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
     for (learned, scale) in [(false, 1.), (true, 1.25)] {
         if learned {
             stats.progress.perks.insert("zona".into(), 1);
-            stats.recalculate(&data);
+            stats.recalculate(data);
         }
         assert_eq!(area_radius(&stats, Some(&data.ranged["r32"][0]), None), 0.);
         for id in ["mlau", "incin", "fireball"] {

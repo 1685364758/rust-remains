@@ -3,6 +3,7 @@ use super::{
     Content, Hint, StoryState, Wait,
     data::{Line, Part, Texts},
 };
+use crate::vector::Artwork;
 use crate::{
     client::UiFont,
     input::{Action, Bindings, InputButton},
@@ -11,7 +12,6 @@ use crate::{
     room::Language,
 };
 use bevy::prelude::*;
-use std::collections::BTreeMap;
 
 mod dialog;
 pub(crate) mod lesson;
@@ -34,7 +34,7 @@ impl Plugin for StoryView {
 }
 
 #[derive(Resource)]
-struct Art(BTreeMap<String, Handle<Image>>);
+struct MouseFrames([Handle<Image>; 2]);
 
 // The curtain covers gameplay, including the HUD. Story text stays above it.
 const WORLD_CURTAIN: i32 = 24;
@@ -61,14 +61,10 @@ const HINT_INSET: f32 = 50.;
 #[derive(Component)]
 struct Continue;
 
-fn setup(mut commands: Commands, content: Res<Content>, server: Res<crate::vector::Artwork>) {
-    let mut art = BTreeMap::new();
-    for name in content.programs.layout.keys() {
-        if super::data::is_image(name) {
-            art.insert(name.clone(), server.load(format!("story/{name}")));
-        }
-    }
-    commands.insert_resource(Art(art));
+fn setup(mut commands: Commands, server: Res<Artwork>) {
+    commands.insert_resource(MouseFrames(
+        ["story/mouse0", "story/mouse1"].map(|key| server.load(key)),
+    ));
     commands.spawn((
         Blackout,
         GlobalZIndex(WORLD_CURTAIN),
@@ -338,7 +334,7 @@ fn a_saved_note_uses_the_current_language_filter() {
 struct Canvas<'w, 's> {
     window: Single<'w, 's, &'static Window, With<bevy::window::PrimaryWindow>>,
     data: Res<'w, Content>,
-    art: Res<'w, Art>,
+    art: Res<'w, Artwork>,
     font: Res<'w, UiFont>,
     keys: Res<'w, Bindings>,
     options: Res<'w, crate::options::GameOptions>,
@@ -350,7 +346,7 @@ impl Canvas<'_, '_> {
     fn picture(&self, key: &str) -> ImageNode {
         ImageNode {
             image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-            ..ImageNode::new(self.art.0[key].clone())
+            ..ImageNode::new(self.art.load(format!("story/{key}")))
         }
     }
 
@@ -595,7 +591,7 @@ fn animate(
         Res<crate::play::sats::Sats>,
         Res<lesson::Lessons>,
     ),
-    art: Res<Art>,
+    mouse: Res<MouseFrames>,
     mut black: Single<(&mut BackgroundColor, &mut GlobalZIndex), With<Blackout>>,
     mut captions: Query<&mut Visibility, With<Captions>>,
     mut hints: Query<&mut TextColor, With<HintSpan>>,
@@ -621,10 +617,10 @@ fn animate(
         .age()
         .or_else(|| state.caption.as_ref().map(|c| c.age));
     if let Some(age) = age {
-        let key = if age % 30 < 15 { "mouse0" } else { "mouse1" };
+        let frame = &mouse.0[usize::from(age % 30 >= 15)];
         for mut image in &mut cursor {
-            if image.image != art.0[key] {
-                image.image = art.0[key].clone();
+            if image.image != *frame {
+                image.image = frame.clone();
             }
         }
     }

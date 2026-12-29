@@ -15,7 +15,7 @@ console,no_enemy,No matching hostile target
 console,queued,Queued - close console to resume
 console,blocked,No valid destination
 console,moved,Teleported
-console,help,hp  mana  ap  rad   [N / +N / -N / max]|combat_mana         [N / +N / -N / max]|caps                [N / +N / -N]|perk skill level    [N / +N / -N] (no rewards)|xp                  N (gain experience)|refill              hp + mana + ap|recover             full recovery + clear effects|room                [info / reset]|rooms  enemies      [page]   rooms phoenix|kill                [nearest / all / ID]|tp                  cursor / spawn / checkpoint / X Y|tp room             X Y [Z]|tp                  debug_quests / camp|vision              [on / off]|clear               clear screen
+console,help,hp  mana  ap  rad   [N / +N / -N / max]|combat_mana         [N / +N / -N / max]|caps                [N / +N / -N]|perk skill level    [N / +N / -N] (no rewards)|xp                  N (gain experience)|refill              hp + mana + ap|recover             full recovery + clear effects|room                [info / reset]|rooms  enemies      [page]   rooms phoenix|kill                [nearest / all / ID]|tp                  cursor / spawn / checkpoint / X Y|tp room             X Y [Z]|tp                  debug_quests / camp|vision              [on / off]|debug               [on / off]   FPS / TPS overlay|clear               clear screen
 map,debug_quests,Галерея испытаний
 title,ok,ОК
 title,license,Музыка по лицензии CC BY-NC 4.0
@@ -27,6 +27,8 @@ info,saveRecovery,Часть данных сохранения восстано�
 info,settingsWriteFailed,Не удалось сохранить настройки. Проверьте права на запись в папку user.
 info,travelFailed,Не удалось перейти в другую локацию. Вы остались на месте.
 info,noRotate,Нельзя повернуть
+info,frameSync,VSync
+info,frameFree,Без лимита
 info,zoom0,Исходный
 info,zoom1,Заполнение
 info,zoom2,Вся комната
@@ -55,7 +57,9 @@ info_pip,err_show,Показывать предупреждения и ошиб�
 pip,returnTitle,Главное меню
 pip,confirmTitle,Подтвердить
 info_pip,returnTitle,Несохранённый прогресс будет потерян.
+pip,frameRate,Частота кадров
 pip,zoom,Масштаб
+info_pip,frameRate,"Вертикальная синхронизация предотвращает разрывы изображения. Выберите предел частоты кадров, чтобы снизить нагрузку на видеокарту, или «Без лимита» для максимальной частоты кадров."
 info_pip,zoom,"«Исходный» — 100%. «Заполнение» — на весь экран. «Вся комната» — комната видна целиком. «Увеличение» — в 1,5 раза крупнее вида всей комнаты. Нажимайте @1 для смены масштаба. Удерживайте @2 и двигайте мышью, чтобы осмотреться."
 info_pip,sys_cur,Использовать системный курсор. Настройка применяется сразу.
 trial_info,tower1,"Ящики не поворачиваются, но соскальзывают, если больше половины основания висит в воздухе. Для точного перемещения остановитесь и удерживайте @1. Выйдите и войдите снова, чтобы вернуть ящики на место."

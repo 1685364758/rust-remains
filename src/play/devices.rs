@@ -114,10 +114,8 @@ impl Object {
 #[test]
 #[ignore = "requires the compiled device and weapon tables"]
 fn linked_guns_use_real_bursts_and_only_return_unspent_rounds() {
-    let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["hql"]).unwrap();
-    let data: PipData = game.decode("pip").unwrap();
+    let region = crate::content::test_land("hql");
+    let data = &crate::content::PIP;
     let mut obj = region
         .rooms
         .values()
@@ -135,7 +133,7 @@ fn linked_guns_use_real_bursts_and_only_return_unspent_rounds() {
         ("fuel", 200, 20),
     ]) {
         obj.actor.as_mut().unwrap().equipped = Some(choice.item);
-        let gun = Gun::equipped(&obj, &data).unwrap();
+        let gun = Gun::equipped(&obj, data).unwrap();
         assert_eq!((gun.ammo, gun.capacity, gun.burst), (ammo, capacity, burst));
         let mut clock = Clock::default();
         let mut fired = 0;
@@ -149,14 +147,14 @@ fn linked_guns_use_real_bursts_and_only_return_unspent_rounds() {
             assert_eq!((fired, clock.cooldown), (round, gun.spec.rapid));
             clock.cooldown = 0.;
         }
-        let mut items = gun.salvage(&data, u32::from(burst));
+        let mut items = gun.salvage(data, u32::from(burst));
         assert_eq!(items.next().unwrap().id, "frag");
         let rounds = items.next().unwrap();
         assert_eq!(rounds.id, ammo);
         assert!(
             matches!(rounds.quantity, crate::room::Quantity::Fixed(n) if n == capacity - u32::from(burst))
         );
-        assert_eq!(gun.salvage(&data, capacity).count(), 1);
+        assert_eq!(gun.salvage(data, capacity).count(), 1);
     }
 }
 
@@ -164,9 +162,7 @@ fn linked_guns_use_real_bursts_and_only_return_unspent_rounds() {
 #[test]
 #[ignore = "requires the compiled Falls Springs traps and projectile data"]
 fn hitting_a_triggered_rack_detonates_only_the_grenades_still_mounted() {
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["raiders"]).unwrap();
+    let region = crate::content::test_land("raiders");
     let mut rack = region
         .rooms
         .values()
@@ -416,9 +412,7 @@ impl Device {
 fn wires_detect_intact_bodies_and_hacked_turrets_but_plates_require_weight_on_the_ground() {
     use bevy::ecs::system::SystemState;
     let game = crate::content::test_game();
-    let books: std::collections::BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let units = &books["random_plant"].encounters;
+    let units = &crate::content::LIBRARIES["random_plant"].encounters;
     let data: CreatureData = game.decode("creatures").unwrap();
     let mut room = crate::creature::tests::arena();
     room.objects = vec![units["raider1"].clone(), units["turret1"].clone()];
@@ -838,10 +832,8 @@ pub(super) fn step(
 #[test]
 #[ignore = "requires compiled charge placements"]
 fn placed_charge_is_removed_once_without_triggering_terrain() {
-    let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["hql"]).unwrap();
-    let data: PipData = game.decode("pip").unwrap();
+    let region = crate::content::test_land("hql");
+    let data = &crate::content::PIP;
     let mut obj = region
         .rooms
         .values()
@@ -856,7 +848,7 @@ fn placed_charge_is_removed_once_without_triggering_terrain() {
     obj.device.as_mut().unwrap().rank = 0;
     let mut focus = Focus::default();
     let stats = Vitals::new(default());
-    assert!(disarm(&mut obj, &stats, &mut focus, &data));
+    assert!(disarm(&mut obj, &stats, &mut focus, data));
     assert!(!obj.enabled && !obj.interactive && !obj.sign && obj.broken);
-    assert!(!disarm(&mut obj, &stats, &mut focus, &data));
+    assert!(!disarm(&mut obj, &stats, &mut focus, data));
 }

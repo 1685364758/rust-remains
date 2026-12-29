@@ -321,8 +321,7 @@ fn box_layers_keep_wooden_doors_behind_ammo_crates_for_drawing_and_picking() {
 fn camp_restock_is_reachable_behind_the_crate_and_shuts_off_in_place() {
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let mut camp: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let mut camp = crate::content::test_land("rbl");
     let room = camp.rooms.remove(&camp.start).unwrap();
     let (index, panel) = room
         .objects
@@ -1549,8 +1548,7 @@ pub(super) fn activate_trial_object(world: &mut World, index: usize) {
 #[ignore = "requires the compiled workshop"]
 fn searchable_prop_spends_its_action_without_losing_its_body() {
     let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let mut workshop: crate::room::Region = postcard::from_bytes(&lands["workshop"]).unwrap();
+    let mut workshop = crate::content::test_land("workshop");
     let room = workshop.rooms.remove(&[2, 2, 1]).unwrap();
     let index = room
         .objects

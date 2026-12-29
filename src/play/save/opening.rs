@@ -229,7 +229,7 @@ impl Session<'_, '_> {
         let campaign = setup.campaign()?;
         let slot = campaign.rules.hardcore.map(usize::from);
         if let Some(i) = slot
-            && storage.path(i).try_exists().map_err(|e| e.to_string())?
+            && file::exists(&storage.path(i)).map_err(|e| e.to_string())?
         {
             return Err("single-life slot no longer empty".into());
         }
@@ -337,38 +337,46 @@ impl Session<'_, '_> {
             // UnitPlayer.die saves a memorial in the only permitted slot.
             // Never overwrite another slot or perform a checkpoint revival.
             let index = usize::from(slot);
-            let result = self.snapshot(storage).and_then(|save| {
-                file::write(
-                    &storage.path(index),
-                    &save,
-                    Some((index, &mut storage.verified)),
-                    self.resources(),
-                )
-                .map_err(|err| err.to_string())
-            });
+            let result = self.save_life(storage, index).map(|_| ());
             menu.loaded();
-            opening.active = true;
-            opening.failure = result.err().map(|error| {
-                storage.report_failure("single-life", Some(index), &self.room, &error);
-                "info/noSaveGame"
-            });
-            let notice = if stats.emergency() {
-                "hardDie2"
-            } else {
-                "hardDie"
-            };
-            self.story.show_memorial(opening.failure.unwrap_or(notice));
-            if opening.failure.is_none()
-                && let Some(browser) = &mut menu.saves
-            {
-                browser.slots = storage.slots(&self.catalog, &self.data);
-                browser.hardcore = None;
-                browser.selected = Some(index);
-                browser.auto_requested = false;
+            #[cfg(target_arch = "wasm32")]
+            if result.is_ok() {
+                storage.pending = Some(web::Pending::Memorial(index));
+                return true;
             }
+            self.memorial(storage, menu, opening, index, result);
             return true;
         }
         false
+    }
+
+    pub(super) fn memorial(
+        &mut self,
+        storage: &Storage,
+        menu: &mut Menu,
+        opening: &mut Opening,
+        index: usize,
+        result: Result<(), String>,
+    ) {
+        opening.active = true;
+        opening.failure = result.err().map(|error| {
+            storage.report_failure("single-life", Some(index), &self.room, &error);
+            "info/noSaveGame"
+        });
+        let notice = if self.actor.2.emergency() {
+            "hardDie2"
+        } else {
+            "hardDie"
+        };
+        self.story.show_memorial(opening.failure.unwrap_or(notice));
+        if opening.failure.is_none()
+            && let Some(browser) = &mut menu.saves
+        {
+            browser.slots = storage.slots(&self.catalog, &self.data);
+            browser.hardcore = None;
+            browser.selected = Some(index);
+            browser.auto_requested = false;
+        }
     }
 }
 

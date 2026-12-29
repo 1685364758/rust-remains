@@ -1,12 +1,16 @@
 //! A slot records character progress against the installed region. Entity
 //! IDs, live input, battle timers and running scripts belong to one session.
+#[cfg(not(target_arch = "wasm32"))]
 mod debug;
+#[cfg(not(target_arch = "wasm32"))]
 pub use debug::write_debug_save;
 mod file;
 pub(crate) mod flash;
 mod native;
 mod opening;
 pub(crate) mod recovery;
+#[cfg(target_arch = "wasm32")]
+mod web;
 use opening::Campaign;
 pub(crate) use opening::{LoadSource, NewGame, Opening, Start};
 mod travel;
@@ -24,12 +28,8 @@ use crate::{
 };
 use bevy::ecs::system::{NonSendMarker, SystemParam};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    io,
-    path::PathBuf,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Message)]
 pub(crate) struct Loaded;
@@ -276,8 +276,36 @@ impl Browser {
     }
 }
 
+// Autosaves can finish after a crossing or another level-up in the browser.
+// Publish exactly the preview, position and save interval that went to disk.
+struct SlotUpdate {
+    index: usize,
+    preview: Slot,
+    manual: bool,
+    region: String,
+    checkpoint: Option<(crate::room::RoomKey, Vec2)>,
+    tick: Duration,
+}
+
+impl SlotUpdate {
+    fn commit(self, storage: &mut Storage, browser: &mut Browser) {
+        browser.slots[self.index] = self.preview;
+        if self.manual {
+            browser.selected = None;
+        }
+        if self.index == browser.hardcore.unwrap_or(0) {
+            storage.last_auto = self.tick;
+            storage.last_auto_error = None;
+            storage.region = self.region;
+            storage.checkpoint = self.checkpoint;
+        }
+    }
+}
+
 #[derive(Resource)]
 struct Storage {
+    #[cfg(target_arch = "wasm32")]
+    pending: Option<web::Pending>,
     folder: PathBuf,
     region: String,
     started: Duration,
@@ -292,6 +320,8 @@ struct Storage {
 impl Storage {
     fn new(folder: PathBuf, region: String) -> Self {
         Self {
+            #[cfg(target_arch = "wasm32")]
+            pending: None,
             folder,
             region,
             started: Duration::ZERO,
@@ -309,10 +339,20 @@ impl Storage {
     }
 
     // A native Save As dialog can also point back to a numbered slot.
+    #[cfg(not(target_arch = "wasm32"))]
     fn numbered_slot(&self, path: &std::path::Path) -> Option<usize> {
         let name = path.file_name()?.to_str()?;
         let index = (0..=10).find(|i| name.eq_ignore_ascii_case(&format!("slot-{i:02}.rrsav")))?;
         (path.parent()?.canonicalize().ok()? == self.folder.canonicalize().ok()?).then_some(index)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_backup(&self, path: &std::path::Path, slot: usize) -> io::Result<bool> {
+        let backup = self
+            .folder
+            .join("backup")
+            .join(format!("slot-{slot:02}.rrsav"));
+        Ok(backup.is_file() && path.canonicalize()? == backup.canonicalize()?)
     }
 
     // A single-life save will write back to its bound slot. Never let a
@@ -343,14 +383,9 @@ impl Storage {
                 Ok(current) => {
                     // Only our own backup may replace a structurally readable
                     // but unplayable primary. Never bypass a death record.
-                    let backup = self
-                        .folder
-                        .join("backup")
-                        .join(format!("slot-{bound:02}.rrsav"));
                     if !current.campaign.dead
                         && current.campaign.rules.hardcore == save.campaign.rules.hardcore
-                        && backup.is_file()
-                        && path.canonicalize()? == backup.canonicalize()?
+                        && self.is_backup(path, bound)?
                         && resources.prepare(current).is_err()
                     {
                         recovery::warn(format_args!(
@@ -380,6 +415,7 @@ impl Storage {
         let target = slot.map_or_else(|| "file".to_owned(), |i| format!("slot-{i:02}"));
         let message = format!("{action} {target} {} {}: {error}\n", room.region, room.name);
         warn!("{}", message.trim());
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = crate::profile::replace(&self.folder.join("last-error.txt"), &[message.as_bytes()]);
     }
 
@@ -754,6 +790,21 @@ impl Session<'_, '_> {
         Ok(record.preview(&self.catalog))
     }
 
+    fn autosave_failed(
+        &self,
+        storage: &mut Storage,
+        focus: &mut Focus,
+        slot: Option<usize>,
+        error: String,
+    ) {
+        storage.last_auto = self.fixed.elapsed();
+        if storage.last_auto_error.as_ref() != Some(&error) {
+            storage.report_failure("autosave", slot, &self.room, &error);
+            storage.last_auto_error = Some(error);
+            focus.notify("info/noSaveGame");
+        }
+    }
+
     fn snapshot(&self, storage: &Storage) -> Result<Save, String> {
         let (_, bag, stats, _) = &*self.actor;
         let mut character = Character::snapshot(stats);
@@ -999,6 +1050,18 @@ fn process(
     requests: Res<Messages<StoryRequest>>,
     screen: Option<Res<LoadScreen>>,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    let Some(saved_life) = session.resume(
+        &mut storage,
+        &mut menu,
+        &mut opening,
+        &mut focus,
+        &mut levels,
+    ) else {
+        return;
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let saved_life = false;
     let lost_focus = menu.unfocused && !storage.unfocused;
     storage.unfocused = menu.unfocused;
     let elapsed =
@@ -1033,21 +1096,44 @@ fn process(
     if browser.loading() && screen.is_some_and(|s| !s.ready) {
         return;
     }
+    // World.comLoad saves a single-life character before switching,
+    // including a request to reload its own slot.
+    if !saved_life
+        && let Some(slot) = browser.hardcore
+        && matches!(
+            browser.request,
+            Some(SaveRequest::ReturnToTitle | SaveRequest::Load(_))
+        )
+    {
+        if blocked {
+            browser.request = None;
+            menu.report("info/noAct", session.real.elapsed_secs_f64());
+            return;
+        }
+        match session.save_life(&mut storage, slot) {
+            Ok(preview) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    storage.pending = Some(web::Pending::Switch { slot, preview });
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    browser.slots[slot] = preview;
+                }
+            }
+            Err(error) => {
+                browser.request = None;
+                storage.report_failure("single-life", Some(slot), &session.room, &error);
+                menu.report("info/noSaveGame", session.real.elapsed_secs_f64());
+                return;
+            }
+        }
+    }
     let manual = browser.request.is_some();
     let (page, index, file_path) = if let Some(request) = browser.request.take() {
         match request {
             SaveRequest::ReturnToTitle => {
-                if let Some(slot) = browser.hardcore {
-                    if blocked {
-                        menu.report("info/noAct", session.real.elapsed_secs_f64());
-                        return;
-                    }
-                    if let Err(error) = session.save_life(&mut storage, slot) {
-                        storage.report_failure("single-life", Some(slot), &session.room, &error);
-                        menu.report("info/noSaveGame", session.real.elapsed_secs_f64());
-                        return;
-                    }
-                }
                 menu.loaded();
                 menu.install_saves(storage.scan(&session.catalog, &session.data));
                 menu.pause_title(&mut clock);
@@ -1104,14 +1190,10 @@ fn process(
         (Page::Save, Some(browser.hardcore.unwrap_or(0)), None)
     };
     let now = session.real.elapsed_secs_f64();
-    // Loading another slot also writes the current single-life character.
-    if blocked && (page == Page::Save || browser.hardcore.is_some())
-        || page == Page::Save && browser.hardcore.is_some_and(|slot| index != Some(slot))
-    {
+    if page == Page::Save && (blocked || browser.hardcore.is_some_and(|slot| index != Some(slot))) {
         menu.report("info/noAct", now);
         return;
     }
-    let active_life = browser.hardcore;
     let started = Instant::now();
     let mut target = index;
     let result = (|| -> Result<Option<&'static str>, String> {
@@ -1132,11 +1214,6 @@ fn process(
             path
         };
         if page == Page::Load {
-            // World.comLoad saves a single-life character before switching,
-            // including a request to reload its own slot.
-            if let Some(slot) = active_life {
-                menu.saves.as_mut().unwrap().slots[slot] = session.save_life(&mut storage, slot)?;
-            }
             let save = session.read_save(&storage, &path, target)?;
             let single_life = save.campaign.rules.hardcore.map(usize::from);
             session
@@ -1166,23 +1243,33 @@ fn process(
         }
         if let Some(i) = target {
             let browser = menu.saves.as_mut().unwrap();
-            browser.slots[i] = save.preview(&session.catalog);
-            if manual {
-                browser.selected = None;
-            }
+            let update = SlotUpdate {
+                index: i,
+                preview: save.preview(&session.catalog),
+                manual,
+                region: session.room.region.clone(),
+                checkpoint: session.journey.checkpoint,
+                tick: session.fixed.elapsed(),
+            };
+            #[cfg(target_arch = "wasm32")]
+            let requested = browser.auto_requested;
             if i == browser.hardcore.unwrap_or(0) {
-                // Retain a failed level-up request across the retry cooldown.
                 browser.auto_requested = false;
-                storage.last_auto = session.fixed.elapsed();
-                storage.last_auto_error = None;
-                storage.region.clone_from(&session.room.region);
-                storage.checkpoint = session.journey.checkpoint;
             }
+            #[cfg(target_arch = "wasm32")]
+            {
+                storage.pending = Some(web::Pending::Save { update, requested });
+                if manual {
+                    browser.request = Some(SaveRequest::Save(Some(i)));
+                }
+                return Ok(None);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            update.commit(&mut storage, browser);
         }
         Ok(manual.then_some("info/SaveGame"))
     })();
-    // The file picker is synchronous. Start the notice after it closes,
-    // including on failures where the previous slot remains available.
+    // Account for time spent in a synchronous file dialog.
     let now = now + started.elapsed().as_secs_f64();
     if menu.browsing_saves() {
         if index.is_none() || result.is_err() {
@@ -1193,32 +1280,14 @@ fn process(
     match result {
         Ok(Some(message)) => menu.report(message, now),
         Ok(None) => {}
+        Err(err) if !manual => session.autosave_failed(&mut storage, &mut focus, target, err),
         Err(err) => {
-            if !manual {
-                storage.last_auto = session.fixed.elapsed();
-                if storage.last_auto_error.as_ref() == Some(&err) {
-                    return;
-                }
-                storage.last_auto_error = Some(err.clone());
-            }
-            let action = if page == Page::Load {
-                "load"
-            } else if !manual {
-                "autosave"
-            } else {
-                "save"
+            let (action, key) = match page {
+                Page::Load => ("load", "info/noLoadGame"),
+                Page::Save => ("save", "info/noSaveGame"),
             };
             storage.report_failure(action, target, &session.room, &err);
-            let key = if page == Page::Load {
-                "info/noLoadGame"
-            } else {
-                "info/noSaveGame"
-            };
-            if manual {
-                menu.report(key, now);
-            } else {
-                focus.notify(key);
-            }
+            menu.report(key, now);
         }
     }
 }

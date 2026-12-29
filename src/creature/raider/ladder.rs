@@ -363,13 +363,7 @@ fn ant_grips_the_wall_immediately_and_can_rest_or_descend() {
     room.tiles[8 + 4].solid = true;
     room.tiles[16 + 4].solid = true;
     room.tiles[16 + 3].ladder = -1;
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3.45, 1.),
-        size: vec2(1., 19. / TILE),
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3.45, 1.), vec2(1., 19. / TILE));
     let mut brain = Brain {
         mode: Mode::Pursue,
         facing: 1.,
@@ -408,13 +402,7 @@ fn ant_crosses_an_intermediate_shelf_then_resumes_its_approach_heading() {
         tile.ladder = -1;
         tile.shelf = true;
     }
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.97),
-        size: vec2(1., 19. / TILE),
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3.5, 1.97), vec2(1., 19. / TILE));
     let mut brain = Brain {
         mode: Mode::Pursue,
         facing: 1.,
@@ -441,13 +429,7 @@ fn patrol_climbs_with_its_own_width_and_releases_at_the_lip() {
     room.tiles[8 + 3].ladder = -1;
     room.tiles[16 + 3].ladder = -1;
     room.tiles[16 + 3].shelf = true;
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.),
-        size: vec2(1.5, 1.75),
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3.5, 1.), vec2(1.5, 1.75));
     let mut brain = Brain {
         target: vec2(3., 4.5),
         facing: 1.,

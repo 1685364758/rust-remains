@@ -418,20 +418,20 @@ fn radiation_distance_and_gas_use_distinct_curves_and_clocks() {
 #[test]
 #[ignore = "requires the 1.04 item and effect definitions"]
 fn radiation_radx_protects_against_new_dose_and_antiradin_removes_old_dose() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let mut v = Vitals::new(data.physiology);
     let mut take = |v: &mut Vitals, key: &str| {
         let id = catalog.find(crate::catalog::Kind::Item, key, 0).unwrap();
-        bag.take(&catalog, id, Default::default()).unwrap();
-        v.consume(&mut bag, &catalog, &data, id, false).unwrap()
+        bag.take(catalog, id, Default::default()).unwrap();
+        v.consume(&mut bag, catalog, data, id, false).unwrap()
     };
     v.radiation = 6.;
     take(&mut v, "radx");
     v.exposure = 4.;
     v.irradiate(1., 1.);
     assert_eq!(v.radiation, 9.);
-    v.tick_effects(120., &data, None, |id, _| assert_eq!(id, "radx"));
+    v.tick_effects(120., data, None, |id, _| assert_eq!(id, "radx"));
     v.irradiate(1., 1.);
     assert_eq!(v.radiation, 13.);
     assert_eq!(take(&mut v, "antiradin").radiation, 13.);

@@ -2,10 +2,10 @@
 //! The simulation scheduler owns room activity independently.
 use super::*;
 use crate::{creature::view::Picture, play::Entering};
-use bevy::ecs::system::SystemParam;
+use bevy::{asset::LoadState, ecs::system::SystemParam};
 use std::collections::HashMap;
 
-type Root = (String, Handle<RoomImages>);
+type Root = (ArtKey, Handle<RoomImages>);
 type Sheets = HashMap<AssetId<Image>, Handle<Image>>;
 
 #[derive(Default)]
@@ -16,17 +16,31 @@ pub(super) struct Recent {
     attached: Vec<Handle<Image>>,
 }
 
-impl Recent {
-    pub(super) fn get(&self, key: &str) -> Option<&Handle<RoomImages>> {
-        self.previous
+impl RoomArt {
+    fn cached(&self, room: &Room) -> Option<&Handle<RoomImages>> {
+        if self.artwork.matches(room) {
+            return Some(&self.active);
+        }
+        self.recent
+            .previous
             .iter()
-            .chain(&self.ahead)
-            .find_map(|(name, handle)| (name == key).then_some(handle))
+            .chain(&self.recent.ahead)
+            .find_map(|(key, handle)| key.matches(room).then_some(handle))
     }
 
-    pub(super) fn warm(&mut self, key: &str, server: &AssetServer) {
-        self.ahead = Some((key.to_owned(), RoomImages::load(server, key)));
+    pub(super) fn prefetch(&mut self, room: &Room, server: &AssetServer) {
+        if self.cached(room).is_some() {
+            return;
+        }
+        let key = ArtKey::new(room);
+        let handle = key.load(server);
+        self.recent.ahead = Some((key, handle));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn prepare_land(room: Res<Room>, mut art: ResMut<RoomArt>, server: Res<AssetServer>) {
+    art.prefetch(&room, &server);
 }
 
 // Props and their children can disappear in FixedUpdate, before the
@@ -54,20 +68,40 @@ pub(super) fn remember_attachments(
     }
 }
 
-type RoomSprite = (
-    Without<Backdrop>,
-    Or<(With<View>, With<Picture>, With<camera::Sky>)>,
-);
+type RoomSprite = Or<(With<View>, With<Picture>, With<camera::Sky>)>;
 
 #[derive(SystemParam)]
 pub(super) struct Visit<'w, 's> {
     actor: Single<'w, 's, &'static Player>,
+    clock: Res<'w, Time<Virtual>>,
     entering: Query<'w, 's, &'static Prop, Changed<Entering>>,
     sprites: Query<'w, 's, (&'static Sprite, Option<&'static PropImages>), RoomSprite>,
     images: Res<'w, Assets<Image>>,
+    #[cfg(target_arch = "wasm32")]
+    media: Res<'w, crate::content::Media>,
 }
 
 impl Visit<'_, '_> {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn prefetch_sheets(&self, room: &Room, journey: &Journey) {
+        // Warm compressed pages only. Actor spawning still owns the GPU sheets.
+        let props = room.objects.iter().filter(|o| o.enabled).map(|o| {
+            if o.kind == Kind::Creature {
+                format!("creatures/{}.rgba", o.id)
+            } else {
+                format!("room/{}-closed.rgba", o.id)
+            }
+        });
+        let sky = journey
+            .region
+            .rooms
+            .iter()
+            .find(|(_, other)| other.name == room.name)
+            .and_then(|(at, _)| journey.region.skies.get(at))
+            .map(|sky| format!("skies/{}.rgba", sky.image));
+        self.media.graphics.prefetch(props.chain(sky));
+    }
+
     pub(super) fn enter(
         &self,
         art: &mut RoomArt,
@@ -75,16 +109,17 @@ impl Visit<'_, '_> {
         server: &AssetServer,
         replaced: bool,
     ) {
-        let key = room.artwork();
+        let key = ArtKey::new(room);
+        // A committed land can already have an in-flight root. Keep that
+        // handle across the reset, never any of the outgoing attachments.
+        let active = art
+            .cached(room)
+            .cloned()
+            .unwrap_or_else(|| key.load(server));
         let recent = &mut art.recent;
         if replaced {
             *recent = Recent::default();
-        }
-        let active = recent
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| RoomImages::load(server, key));
-        if !replaced && !art.artwork.is_empty() {
+        } else if !art.artwork.template.is_empty() {
             if active != art.active {
                 recent.previous = Some((
                     std::mem::take(&mut art.artwork),
@@ -94,8 +129,12 @@ impl Visit<'_, '_> {
             self.remember_sheets(recent, room);
         }
         recent.ahead = None;
-        key.clone_into(&mut art.artwork);
+        art.artwork = key;
         art.active = active;
+        #[cfg(target_arch = "wasm32")]
+        {
+            art.entering = true;
+        }
     }
 
     // At the end of the fixed loop these are still the outgoing views. Bevy
@@ -137,8 +176,20 @@ impl Visit<'_, '_> {
         }
     }
 
-    pub(super) fn approaching<'a>(&self, room: &Room, journey: &'a Journey) -> Option<&'a Room> {
-        if room.open_sky || room.trial.is_some() || self.actor.fetter.is_some() {
+    pub(super) fn approaching<'a>(
+        &self,
+        room: &Room,
+        journey: &'a Journey,
+        art: &RoomArt,
+        server: &AssetServer,
+    ) -> Option<&'a Room> {
+        if room.open_sky
+            || room.trial.is_some()
+            || self.actor.fetter.is_some()
+            || journey.travel.is_some()
+            || journey.room_locked()
+            || self.clock.is_paused()
+        {
             return None;
         }
         let [x, y, z] = journey.at;
@@ -149,14 +200,26 @@ impl Visit<'_, '_> {
         {
             return journey.region.rooms.get(&[x, y, 1 - z]);
         }
-        approaching_edge(room, journey, &self.actor)
+        if art.pending {
+            return None;
+        }
+        let next = approaching_edge(room, journey, &self.actor)?;
+        // Don't trade one running prediction for another on a change of
+        // direction. Explicit doors and committed destinations take priority.
+        if let Some((key, handle)) = &art.recent.ahead
+            && (key.matches(next) || matches!(server.load_state(handle.id()), LoadState::Loading))
+        {
+            return None;
+        }
+        Some(next)
     }
 }
 
 fn approaching_edge<'a>(room: &Room, journey: &'a Journey, actor: &Player) -> Option<&'a Room> {
-    // Two reference frames cover the measured layer-composition P95. Leave
-    // one more frame for upload. The simulation still owns the actual exit.
-    let step = actor.velocity * (3. / REFERENCE_HZ);
+    // Leave time for composition and GPU upload. The browser may spread
+    // composition over several turns. Only the simulation commits the exit.
+    let lead = if cfg!(target_arch = "wasm32") { 6. } else { 3. };
+    let step = actor.velocity * (lead / REFERENCE_HZ);
     let size = vec2(room.player.width - 4. / TILE, actor.height(room));
     let half = room.player.width * 0.5;
     let low = vec2(half, 0.);
@@ -187,7 +250,75 @@ fn approaching_edge<'a>(room: &Room, journey: &'a Journey, actor: &Player) -> Op
 }
 
 #[test]
-fn edge_warmup_requires_outward_motion_and_an_open_border() {
+fn preloaded_images_match_the_lit_template_orientation_and_carved_cells() {
+    let mut room = crate::creature::tests::arena();
+    room.template = Some("@power-on/plant/door".into());
+    room.apertures = vec![[0, 1], [1, 1]];
+    let mut art = RoomArt::default();
+    art.recent.ahead = Some((ArtKey::new(&room), Handle::default()));
+    room.name = "another instance".into();
+    room.tiles[0].broken = true;
+    assert!(art.cached(&room).is_some());
+    room.mirrored = !room.mirrored;
+    assert!(art.cached(&room).is_none());
+    room.mirrored = !room.mirrored;
+    room.apertures[1] = [0, 2];
+    assert!(art.cached(&room).is_none());
+    room.apertures[1] = [1, 1];
+    room.template = Some("@power-off/plant/door".into());
+    assert!(art.cached(&room).is_none());
+}
+
+#[test]
+fn committed_land_keeps_the_inflight_root_until_its_layers_arrive() {
+    use crate::play::save::Loaded;
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<RoomImages>()
+        .init_resource::<Journey>()
+        .add_message::<Loaded>()
+        .add_systems(Update, backdrop);
+    let world = app.world_mut();
+    let mut room = crate::creature::tests::arena();
+    room.name = "same room".into();
+    let rooms = world.resource::<Assets<RoomImages>>();
+    let incoming = rooms.reserve_handle();
+    let mut art = RoomArt {
+        name: room.name.clone(),
+        artwork: ArtKey::new(&room),
+        active: rooms.reserve_handle(),
+        ..default()
+    };
+    art.recent.attached.push(Handle::default());
+    room.apertures.push([0, 1]);
+    art.recent.ahead = Some((ArtKey::new(&room), incoming.clone()));
+    world.insert_resource(art);
+    world.insert_resource(room);
+    world.spawn(Player::new(vec2(4., 1.)));
+    world.write_message(Loaded);
+    world.run_schedule(Update);
+    let art = world.resource::<RoomArt>();
+    assert_eq!(art.active, incoming);
+    assert!(art.pending && art.recent.attached.is_empty() && art.recent.ahead.is_none());
+    world
+        .resource_mut::<Assets<RoomImages>>()
+        .insert(
+            incoming.id(),
+            RoomImages {
+                background: default(),
+                foreground: default(),
+                water: default(),
+                light: Vec::new(),
+            },
+        )
+        .unwrap();
+    world.run_schedule(Update);
+    assert!(!world.resource::<RoomArt>().pending);
+}
+
+#[test]
+fn edge_warmup_requires_outward_motion_and_an_open_path_at_arrival() {
     let mut room = crate::creature::tests::arena();
     let mut journey = Journey::default();
     let next = [1, 0, 0];
@@ -198,6 +329,14 @@ fn edge_warmup_requires_outward_motion_and_an_open_border() {
     assert!(approaching_edge(&room, &journey, &actor).is_none());
     actor.velocity.x = 6.;
     assert!(approaching_edge(&room, &journey, &actor).is_some());
+    let remaining = room.columns as f32 - room.player.width * 0.5 - actor.feet.x;
+    actor.velocity = vec2(remaining, 1.1) * REFERENCE_HZ / 2.;
+    room.tiles[15].solid = true;
+    assert!(approaching_edge(&room, &journey, &actor).is_some());
+    actor.velocity.y = 0.;
+    assert!(approaching_edge(&room, &journey, &actor).is_none());
+    room.tiles[15].solid = false;
+
     let wall = room.columns as usize;
     journey.region.rooms.get_mut(&next).unwrap().tiles[wall].solid = true;
     assert!(approaching_edge(&room, &journey, &actor).is_none());
@@ -207,20 +346,5 @@ fn edge_warmup_requires_outward_motion_and_an_open_border() {
     actor.velocity = vec2(0., -8.);
     assert!(approaching_edge(&room, &journey, &actor).is_some());
     room.tiles[4].solid = true;
-    assert!(approaching_edge(&room, &journey, &actor).is_none());
-}
-
-#[test]
-fn diagonal_warmup_uses_the_opening_at_arrival() {
-    let mut room = crate::creature::tests::arena();
-    let mut journey = Journey::default();
-    let next = [1, 0, 0];
-    journey.region.rooms.insert(next, room.clone());
-    let mut actor = Player::new(vec2(7., 1.));
-    let remaining = room.columns as f32 - room.player.width * 0.5 - actor.feet.x;
-    actor.velocity = vec2(remaining, 1.1) * REFERENCE_HZ / 2.;
-    room.tiles[15].solid = true;
-    assert!(approaching_edge(&room, &journey, &actor).is_some());
-    actor.velocity.y = 0.;
     assert!(approaching_edge(&room, &journey, &actor).is_none());
 }

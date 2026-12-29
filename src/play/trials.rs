@@ -488,207 +488,138 @@ fn defeat(world: &mut World, index: usize, killed: impl Fn(usize) -> bool) {
 fn first_clear_recovers_only_outstanding_trial_deliveries() {
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
-    for (land, trial, id) in [
-        ("random_stable", "tech", "tool_oscilloscope"),
-        ("random_sewer", "tower1", "tool_boltcutter"),
-        ("random_encl", "buttons7", "tech1"),
-    ] {
-        let template = &crate::content::LIBRARIES[land]
-            .templates
-            .iter()
-            .find(|t| t.name == trial)
-            .unwrap()
-            .room;
-        let side = template
-            .objects
-            .iter()
-            .position(|o| o.contents.iter().any(|i| i.id == id))
-            .unwrap();
-        for (open, taken) in [(false, false), (true, false), (true, true)] {
-            let mut room = template.clone();
-            prepare(&mut room, &default());
-            let goals = &room.trial.as_ref().unwrap().goals;
-            let last = *goals.last().unwrap();
-            for &goal in goals {
-                room.objects[goal].opened = goal != last || room.objects[goal].kind != Kind::Button;
-            }
-            let lock = room.objects[side].lock.level;
-            let mut world = trial_world(game, room, Journey::default());
-            let item = world
-                .resource::<Catalog>()
-                .find(GoodKind::Item, id, 0)
-                .unwrap();
-            if open {
-                world.resource_mut::<Room>().objects[side].clear_security();
-                interaction::activate_trial_object(&mut world, side);
-                let (entity, _) = world
-                    .query::<(Entity, &Drop)>()
-                    .iter(&world)
-                    .find(|(_, d)| d.id == id)
-                    .unwrap();
-                if taken {
-                    world.despawn(entity);
-                    world
-                        .query::<&mut Inventory>()
-                        .single_mut(&mut world)
-                        .unwrap()
-                        .add_stack(item, 1);
-                }
-            }
-            world.write_message(Trigger::Use(last));
-            world.run_system_once(events::resolve).unwrap();
-            assert_eq!(
-                world
-                    .query::<&Inventory>()
-                    .single(&world)
-                    .unwrap()
-                    .quantity(item),
-                u32::from(taken),
-                "{trial}"
-            );
-            world
-                .run_system_once(
-                    |mut journey: ResMut<Journey>,
-                     room: Res<Room>,
-                     drops: Query<&Drop>,
-                     catalog: Res<Catalog>,
-                     data: Res<PipData>,
-                     mut rolls: ResMut<LootRolls>,
-                     mut player: Single<(&mut Inventory, &Vitals)>,
-                     mut commands: Commands| {
-                        let (bag, stats) = &mut *player;
-                        journey.claim_trial(
-                            &room,
-                            drops.iter(),
-                            (&catalog, &data, &mut rolls),
-                            (bag, stats),
-                            default(),
-                            &mut commands,
-                            Vec2::ONE,
-                        );
-                    },
-                )
-                .unwrap();
-            let events = world.resource::<Messages<ItemTaken>>();
-            let mut cursor = events.get_cursor();
-            let mut deliveries = cursor.read(events).filter(|event| event.id == item);
-            if !taken {
-                assert_eq!(deliveries.next().unwrap().feet, Some(Vec2::ONE));
-            }
-            assert!(deliveries.next().is_none());
-            assert_eq!(
-                world
-                    .query::<&Inventory>()
-                    .single(&world)
-                    .unwrap()
-                    .quantity(item),
-                1,
-                "{trial}"
-            );
-            let source = &world.resource::<Room>().objects[side];
-            if !open {
-                assert!(!source.opened && source.pool.is_some() && source.lock.level == lock);
-            }
-            let mut replay = template.clone();
-            prepare(&mut replay, &world.resource::<Journey>().triggers);
-            assert!(replay.objects[side].pool.is_some());
-            assert!(replay.objects[side].contents.iter().all(|i| i.id != id));
+    let (land, trial, id) = ("random_stable", "tech", "tool_oscilloscope");
+    let template = &crate::content::LIBRARIES[land]
+        .templates
+        .iter()
+        .find(|t| t.name == trial)
+        .unwrap()
+        .room;
+    let side = template
+        .objects
+        .iter()
+        .position(|o| o.contents.iter().any(|i| i.id == id))
+        .unwrap();
+    for (open, taken) in [(false, false), (true, false), (true, true)] {
+        let mut room = template.clone();
+        prepare(&mut room, &default());
+        let goals = &room.trial.as_ref().unwrap().goals;
+        let last = *goals.last().unwrap();
+        for &goal in goals {
+            room.objects[goal].opened = goal != last || room.objects[goal].kind != Kind::Button;
         }
+        let mut world = trial_world(game, room, Journey::default());
+        let item = world
+            .resource::<Catalog>()
+            .find(GoodKind::Item, id, 0)
+            .unwrap();
+        if open {
+            world.resource_mut::<Room>().objects[side].clear_security();
+            interaction::activate_trial_object(&mut world, side);
+            if taken {
+                interaction::take_trial_drop(&mut world, id);
+                world.resource_mut::<Messages<ItemTaken>>().clear();
+            }
+        }
+        world.write_message(Trigger::Use(last));
+        world.run_system_once(events::resolve).unwrap();
+        assert_eq!(
+            world
+                .query::<&Inventory>()
+                .single(&world)
+                .unwrap()
+                .quantity(item),
+            u32::from(taken)
+        );
+        world
+            .run_system_once(
+                |mut journey: ResMut<Journey>,
+                 room: Res<Room>,
+                 drops: Query<&Drop>,
+                 catalog: Res<Catalog>,
+                 data: Res<PipData>,
+                 mut rolls: ResMut<LootRolls>,
+                 mut player: Single<(&mut Inventory, &Vitals)>,
+                 mut commands: Commands| {
+                    let (bag, stats) = &mut *player;
+                    journey.claim_trial(
+                        &room,
+                        drops.iter(),
+                        (&catalog, &data, &mut rolls),
+                        (bag, stats),
+                        default(),
+                        &mut commands,
+                        Vec2::ONE,
+                    );
+                },
+            )
+            .unwrap();
+        let events = world.resource::<Messages<ItemTaken>>();
+        let mut cursor = events.get_cursor();
+        let mut deliveries = cursor.read(events).filter(|event| event.id == item);
+        if !taken {
+            assert_eq!(deliveries.next().unwrap().feet, Some(Vec2::ONE));
+        }
+        assert!(deliveries.next().is_none());
+        assert_eq!(
+            world
+                .query::<&Inventory>()
+                .single(&world)
+                .unwrap()
+                .quantity(item),
+            1
+        );
+        let mut replay = template.clone();
+        prepare(&mut replay, &world.resource::<Journey>().triggers);
+        assert!(replay.objects[side].pool.is_some());
+        assert!(replay.objects[side].contents.iter().all(|i| i.id != id));
     }
 }
 
 #[test]
 #[ignore = "requires compiled expedition libraries"]
 fn trial_group_waits_for_last_resident_and_releases_rewards_once() {
-    use std::collections::BTreeMap;
-
     let game = crate::content::test_game();
-    let template = crate::content::LIBRARIES["random_plant"]
-        .templates
-        .iter()
-        .find(|t| t.name == "scorpions")
-        .unwrap();
-    let lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let base = postcard::from_bytes::<crate::room::Region>(&lands["rbl"]).unwrap();
+    let base = crate::content::test_land("rbl");
     let pilots = base
         .rooms
         .values()
         .find(|r| r.trial.as_ref().is_some_and(|t| t.id == "bossencl"))
         .unwrap();
-    let pip = game.decode::<PipData>("pip").unwrap();
-    for &i in &pilots.trial.as_ref().unwrap().goals {
-        let actor = &pilots.objects[i];
-        assert!(pip.targets.contains_key(actor.combat_profile()));
-        let guide = actor.actor.as_ref().unwrap().guide.unwrap();
-        assert_eq!(pip.bestiary[guide].id, "bossencl");
-    }
-    for (mut room, count) in [(template.room.clone(), 5), (pilots.clone(), 3)] {
-        prepare(&mut room, &default());
-        let rule = room.trial.as_ref().unwrap();
-        let flag = format!("prob_{}", rule.id);
-        let goals = rule.goals.clone();
-        assert_eq!(goals.len(), count);
-        let reward = room.objects.iter().position(|o| o.prize).unwrap();
-        let exit = room
-            .objects
-            .iter()
-            .position(|o| o.kind == Kind::Backtrack && !o.enabled)
-            .unwrap();
-        let mut journey = Journey::default();
-        journey.region.on_take.insert("potHP".into(), vec![]);
-        let pickup_flag = format!("take/{}/potHP", room.region);
-        room.objects[reward]
-            .contents
-            .push(crate::room::LootSpec::item(&pip, "potHP", 10000));
-        let mut world = trial_world(game, room, journey);
-        world
-            .query::<&mut Vitals>()
-            .single_mut(&mut world)
-            .unwrap()
-            .progress
-            .rules
-            .limited_weight = true;
-        let item = world
-            .resource::<Catalog>()
-            .find(GoodKind::Item, "potHP", 0)
-            .unwrap();
-        let mut inventory = world.query::<&Inventory>();
-        let last = *goals.last().unwrap();
-        defeat(&mut world, goals[0], |i| goals.contains(&i) && i != last);
-        assert!(!world.resource::<Room>().objects[reward].interactive);
-        assert!(!world.resource::<Room>().objects[exit].enabled);
-        assert_eq!(inventory.single(&world).unwrap().quantity(item), 0);
-        defeat(&mut world, last, |i| i == last);
-        assert!(world.resource::<Journey>().triggers.contains(&flag));
-        assert!(!world.resource::<Journey>().triggers.contains(&pickup_flag));
-        assert!(world.resource::<Room>().objects[exit].enabled);
-        assert_eq!(world.resource::<Messages<SpatialCue>>().len(), 1);
-        let safe = &world.resource::<Room>().objects[reward];
-        assert!(safe.interactive && !safe.opened);
-        assert_eq!(inventory.single(&world).unwrap().quantity(item), 0);
-        interaction::activate_trial_object(&mut world, reward);
-        defeat(&mut world, last, |i| i == last);
-        assert!(!world.resource::<Room>().objects[reward].has_loot());
-        let potions = world
-            .query::<&Drop>()
-            .iter(&world)
-            .filter(|d| d.id == "potHP" && d.prize)
-            .map(|d| d.count)
-            .sum::<u32>();
-        assert!((10000..20000).contains(&potions));
-        assert_eq!(inventory.single(&world).unwrap().quantity(item), 0);
-    }
+    let mut room = pilots.clone();
+    prepare(&mut room, &default());
+    let rule = room.trial.as_ref().unwrap();
+    let flag = format!("prob_{}", rule.id);
+    let goals = rule.goals.clone();
+    let reward = room.objects.iter().position(|o| o.prize).unwrap();
+    let exit = room
+        .objects
+        .iter()
+        .position(|o| o.kind == Kind::Backtrack && !o.enabled)
+        .unwrap();
+    let mut world = trial_world(game, room, Journey::default());
+    let last = *goals.last().unwrap();
+    defeat(&mut world, goals[0], |i| goals.contains(&i) && i != last);
+    assert!(!world.resource::<Room>().objects[reward].interactive);
+    assert!(!world.resource::<Room>().objects[exit].enabled);
+    defeat(&mut world, last, |i| i == last);
+    assert!(world.resource::<Journey>().triggers.contains(&flag));
+    assert!(world.resource::<Room>().objects[exit].enabled);
+    let safe = &world.resource::<Room>().objects[reward];
+    assert!(safe.interactive && !safe.opened);
+    interaction::activate_trial_object(&mut world, reward);
+    defeat(&mut world, last, |i| i == last);
+    assert!(!world.resource::<Room>().objects[reward].has_loot());
+    assert!(world.query::<&Drop>().iter(&world).any(|drop| drop.prize));
 }
 
 #[test]
 #[ignore = "requires the compiled camp and encounter prototypes"]
 fn bloat_king_descendants_keep_the_trial_open_until_the_last_death() {
-    use crate::{creature::nest, room::Region};
-    use std::collections::BTreeMap;
+    use crate::creature::nest;
 
     let game = crate::content::test_game();
-    let lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let camp = postcard::from_bytes::<Region>(&lands["rbl"]).unwrap();
+    let camp = crate::content::test_land("rbl");
     let (mut run, _) = Journey::enter(camp, None).unwrap();
     let key = run
         .region

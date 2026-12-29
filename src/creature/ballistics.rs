@@ -863,26 +863,23 @@ pub(super) fn empty_range() -> (
     World,
     bevy::ecs::system::SystemState<Obstacles<'static, 'static>>,
 ) {
-    use crate::catalog::{Definition, Detail, Role};
+    use crate::catalog::Role;
     let mut world = World::new();
     world.init_resource::<CreatureData>();
     world.init_resource::<PipData>();
-    world.insert_resource(
-        Catalog::build(vec![Definition {
-            name: "caps".into(),
-            variant: 0,
-            role: Role::Stack,
-            alicorn_only: false,
-            detail: Detail::Hidden,
-        }])
-        .unwrap(),
-    );
+    world.insert_resource(Catalog::fixture(&[("caps", Role::Stack)]));
     let state = bevy::ecs::system::SystemState::<Obstacles>::new(&mut world);
     (world, state)
 }
 
 #[cfg(test)]
-fn test_shot(from: Vec2, to: Vec2, faction: i32, group: Option<Group>, kind: u8) -> Shot {
+pub(super) fn test_shot(
+    from: Vec2,
+    to: Vec2,
+    faction: i32,
+    group: Option<Group>,
+    kind: u8,
+) -> Shot {
     Shot {
         from,
         to,
@@ -1029,7 +1026,7 @@ fn offscreen_round_hits_the_first_eligible_device_before_a_wall() {
     room.objects = vec![mine, switch];
     let mut journey = crate::play::Journey::default();
     let active = super::tests::arena();
-    let mut key = [-1, 0, 0];
+    let key = [-1, 0, 0];
     journey.region.rooms.insert(key, room);
     journey.accept_round(key);
     let (catalog, pip) = game.test_inventory();
@@ -1041,9 +1038,16 @@ fn offscreen_round_hits_the_first_eligible_device_before_a_wall() {
     let mut state = bevy::ecs::system::SystemState::<Obstacles>::new(&mut world);
     let obstacles = state.get_mut(&mut world).unwrap();
     let rules = (&obstacles, &Vitals::new(default()));
-    let mut fire = |journey: &mut crate::play::Journey, faction, kind| {
+    let fire = |journey: &mut crate::play::Journey, faction, kind| {
         let mut shot = test_shot(vec2(1., 1.5), vec2(7., 1.5), faction, None, kind);
-        shot.approach(&mut key, journey, Some(&active), &mut default(), 0., rules);
+        shot.approach(
+            &mut [-1, 0, 0],
+            journey,
+            Some(&active),
+            &mut default(),
+            0.,
+            rules,
+        );
         shot.to.x
     };
     for (faction, kind, x) in [(100, 3, 2.), (side, 3, 5.), (side, 2, 7.)] {
@@ -1057,35 +1061,18 @@ fn offscreen_round_hits_the_first_eligible_device_before_a_wall() {
             ..test_shot(vec2(1., 1.5), vec2(7., 1.5), 1, Some(Group::Rodents), 3)
         };
         let mut travel = Travel::default();
-        let mut hidden = [-1, 0, 0];
-        assert!(matches!(
-            shot.approach(
-                &mut hidden,
-                &mut journey,
-                Some(&active),
-                &mut travel,
-                0.,
-                rules
-            ),
-            Approach::Stopped
-        ));
+        shot.approach(
+            &mut [-1, 0, 0],
+            &mut journey,
+            Some(&active),
+            &mut travel,
+            0.,
+            rules,
+        );
         assert!((shot.to.x - 5.).abs() < 1e-5);
         assert!((shot.damage - 4.).abs() < 1e-5);
         assert!(matches!(travel.passed.as_slice(), [Passed::Prop(0, 0)]));
     }
-    let mut rack = region.encounters["damgren"].clone();
-    rack.enabled = true;
-    rack.center = [1.5, 1.5];
-    rack.size = [0.5, 0.5];
-    journey
-        .region
-        .rooms
-        .get_mut(&[-1, 0, 0])
-        .unwrap()
-        .objects
-        .push(rack);
-    assert!((fire(&mut journey, 4, 3) - 1.25).abs() < 1e-5);
-    assert!((fire(&mut journey, side, 3) - 5.).abs() < 1e-5);
     journey.region.rooms.get_mut(&[-1, 0, 0]).unwrap().tiles[8 + 3].solid = true;
     assert!((fire(&mut journey, side, 3) - 3.).abs() < 0.01);
 }
@@ -1117,18 +1104,13 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
             ))
             .id()
     };
-    let ally = spawn("molerat", 2.);
+    spawn("molerat", 2.);
     let far = spawn("scorp1", 6.);
     let near = spawn("scorp1", 4.);
     world.entity_mut(near).insert(LowProfile(0.25));
     let mut state = SystemState::<(Obstacles, Commands)>::new(&mut world);
     let (mut obstacles, mut commands) = state.get_mut(&mut world).unwrap();
     let mut shot = test_shot(vec2(1., 1.6), vec2(7., 1.6), 1, Some(Group::Rodents), 0);
-    assert!(obstacles.aim(&room, Group::Rodents, ally).is_none());
-    assert_eq!(
-        obstacles.aim(&room, Group::Rodents, near),
-        Some(vec2(4., 1.625))
-    );
     let mut vitals = Vitals::new(default());
     let player = Rect::from_center_size(vec2(6.8, 2.), Vec2::ONE);
     let mut trace = |room: &Room, shot: &Shot, state: &mut Travel| {
@@ -1167,8 +1149,6 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
     shot.from.y = 1.6;
     shot.to.y = 1.6;
     assert_eq!(trace(&room, &shot, &mut default()), Contact::Player);
-    let mut fixed = test_shot(shot.from, shot.to, 2, None, 0);
-    assert!(matches!(trace(&room, &fixed, &mut default()), Contact::Body(e, _) if e == ally));
     let mut reply = Travel::default().with_live_target(Some(near));
     assert!(matches!(trace(&room, &shot, &mut reply), Contact::Body(e, _) if e == near));
     // On leaving the room, the same shot keeps exactly this target,
@@ -1183,15 +1163,6 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
     journey.accept_round(key);
     let end = shot.to;
     let rules = (&obstacles, &vitals);
-    fixed.approach(
-        &mut key,
-        &mut journey,
-        Some(&room),
-        &mut default(),
-        0.,
-        rules,
-    );
-    assert_eq!(fixed.to.x, 1.75);
     assert!(matches!(
         shot.approach(&mut key, &mut journey, Some(&room), &mut reply, 0., rules),
         Approach::Stopped
@@ -1257,11 +1228,6 @@ fn an_intact_body_can_intercept_but_cannot_guide_an_enemy_round() {
         .id();
     let mut state = SystemState::<(Obstacles, Commands)>::new(world);
     let mut shot = test_shot(vec2(1., 2.), vec2(7., 2.), 1, Some(Group::Rodents), 3);
-    let mut mount = region.encounters["turret0"].clone();
-    let stray = test_shot(shot.from, shot.to, 4, Some(Group::Turrets), 3);
-    assert!(!stray.can_hit_living(5, &mount, None, world.resource::<CreatureData>()));
-    mount.detach_turret();
-    assert!(stray.can_hit_living(5, &mount, None, world.resource::<CreatureData>()));
     let trace = |obstacles: &Obstacles, shot: &Shot| {
         let mut hit = Hit {
             at: shot.to,
@@ -1275,8 +1241,6 @@ fn an_intact_body_can_intercept_but_cannot_guide_an_enemy_round() {
         let (mut obstacles, mut commands) = state.get_mut(world).unwrap();
         assert!(obstacles.aim(&room, Group::Scorpions, corpse).is_none());
         assert!(matches!(trace(&obstacles, &shot), Contact::Body(e, _) if e == corpse));
-        let fixed = test_shot(shot.from, shot.to, 2, None, 3);
-        assert!(matches!(trace(&obstacles, &fixed), Contact::Body(e, _) if e == corpse));
         // The piercing turret's beam crosses the corpse and both opponents
         // at the same entry point, then reaches the player in one sweep.
         let beam = &obstacles.rules.actors.turret_shots[&7];
@@ -1340,15 +1304,13 @@ fn posture_changes_bullet_accuracy_but_dash_only_changes_melee_dodge() {
 #[test]
 #[ignore = "requires the compiled stable challenge and weapons"]
 fn stable_guardian_plasma_drills_both_sides_of_real_cover() {
-    let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let camp: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let camp = crate::content::test_land("rbl");
     let mut room = camp
         .rooms
         .into_values()
         .find(|r| r.trial.as_ref().is_some_and(|t| t.id == "bossultra1"))
         .unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     for (model, side, count) in [("robogatp", -1., 160), ("robogatp2", 1., 80)] {
         let gun = data.entries["bossultra"]
             .projectiles

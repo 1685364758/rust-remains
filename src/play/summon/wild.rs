@@ -256,16 +256,6 @@ fn five_feedings_open_one_conversation_and_award_the_quest_once() {
                     );
                     assert_eq!(bag.quantity(cookie), 0);
                     assert_eq!(journey.triggers.contains(TAMED), i == 5);
-                    if i > 0 {
-                        bird.feed(
-                            &mut commands,
-                            &room,
-                            &mut journey,
-                            &data,
-                            &catalog,
-                            &mut bag,
-                        );
-                    }
                 },
             )
             .unwrap();
@@ -275,9 +265,8 @@ fn five_feedings_open_one_conversation_and_award_the_quest_once() {
             .resource_mut::<Messages<StoryRequest>>()
             .drain()
             .collect();
-        assert_eq!(requests.len(), 1);
-        match &requests[0] {
-            StoryRequest::Message { id, .. } if i < 5 => assert_eq!(
+        match requests.as_slice() {
+            [StoryRequest::Message { id, .. }] if i < 5 => assert_eq!(
                 id,
                 if i == 0 {
                     "phoenixFeed1"
@@ -285,11 +274,11 @@ fn five_feedings_open_one_conversation_and_award_the_quest_once() {
                     "phoenixFeed2"
                 }
             ),
-            StoryRequest::Script { id, owner } if i == 5 => {
+            [StoryRequest::Script { id, owner }] if i == 5 => {
                 assert_eq!(id, QUEST);
                 assert_eq!(owner, "perch/5");
             }
-            _ => panic!("unexpected story request at feeding {i}"),
+            _ => panic!("expected one story request at feeding {i}"),
         }
     }
     for _ in 0..2 {

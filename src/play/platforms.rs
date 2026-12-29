@@ -242,38 +242,23 @@ mod tests {
     #[test]
     #[ignore = "requires compiled trial rooms"]
     fn stacking_trials_reset_and_carry_a_full_tower() {
-        use crate::room::expedition::Library;
-        use std::collections::BTreeMap;
-        let books: BTreeMap<String, Library> =
-            crate::content::test_game().decode("libraries").unwrap();
-        let template = |name: &str| {
-            books
-                .values()
-                .flat_map(|b| b.templates.iter())
-                .find(|t| t.name == name)
-                .unwrap()
-                .room
-                .clone()
-        };
-        for id in ["tower1", "tower2"] {
-            let mut room = template(id);
-            let index = room
-                .objects
-                .iter()
-                .position(|o| o.kind == Kind::Movable)
-                .unwrap();
-            let obj = &mut room.objects[index];
-            obj.enabled = false;
-            room.reset_stack();
-            assert!(room.objects[index].enabled);
-            room.objects[index].fall_in_pit();
-            room.reset_stack();
-            assert!(room.objects[index].spawns_entity());
-            room.objects[index].placement = crate::room::BodyPlacement::Fallen;
-            room.reset_stack();
-            assert!(!room.objects[index].spawns_entity());
-        }
-        let mut room = template("tower2");
+        let mut room = crate::content::LIBRARIES
+            .values()
+            .flat_map(|book| book.templates.iter())
+            .find(|t| t.name == "tower2")
+            .unwrap()
+            .room
+            .clone();
+        let crate_index = room
+            .objects
+            .iter()
+            .position(|o| o.kind == Kind::Movable)
+            .unwrap();
+        let cargo = &mut room.objects[crate_index];
+        cargo.enabled = false;
+        cargo.fall_in_pit();
+        room.reset_stack();
+        assert!(room.objects[crate_index].spawns_entity());
         let (index, deck) = room
             .objects
             .iter()

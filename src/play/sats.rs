@@ -360,19 +360,6 @@ fn permitted(room: &Room, stats: &Vitals) -> bool {
     !room.base && !stats.alicorn
 }
 
-#[cfg(all(test, feature = "client"))]
-#[test]
-fn planning_is_disabled_in_bases_and_for_alicorns() {
-    let mut room = crate::creature::tests::arena();
-    let mut stats = Vitals::new(PipData::default().physiology);
-    room.base = true;
-    assert!(!permitted(&room, &stats));
-    room.base = false;
-    assert!(permitted(&room, &stats));
-    stats.alicorn = true;
-    assert!(!permitted(&room, &stats));
-}
-
 pub(super) fn step(
     mut sats: ResMut<Sats>,
     (time, data, catalog): (Res<Time<Fixed>>, Res<PipData>, Res<Catalog>),

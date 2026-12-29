@@ -2421,59 +2421,25 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires the compiled lift trial"]
-    fn trial_lift_preserves_speed_between_open_portals() {
-        use crate::room::expedition::Library;
-        use std::collections::BTreeMap;
-        let books: BTreeMap<String, Library> =
-            crate::content::test_game().decode("libraries").unwrap();
-        let room = &books["random_stable"]
-            .templates
-            .iter()
-            .find(|t| t.name == "lift")
-            .unwrap()
-            .room;
-        let mut player = Player::new(room.spawn_point().unwrap());
-        let portals: Vec<_> = room
-            .objects
-            .iter()
-            .filter_map(|o| o.area.as_ref()?.portal)
-            .collect();
-        assert_eq!(portals.len(), 3);
-        for exit in portals {
-            for _ in 0..128 {
-                player.apply_gravity(1., GRAVITY, room.player.terminal_speed, 1. / 128.);
-            }
-            assert!(room.clear(exit.into(), room.player.height));
-            let incoming = player.velocity.y;
-            player.teleport(exit.into());
-            assert_eq!(player.velocity.y, incoming);
-        }
-        assert_eq!(player.velocity.y, -50. * SOURCE_SPEED);
-        let field = room
-            .objects
-            .iter()
-            .find_map(|o| o.area.as_ref()?.gravity.filter(|g| *g < 0.))
-            .unwrap();
-        player.apply_gravity(field, GRAVITY, room.player.terminal_speed, 1. / 128.);
-        assert!(player.velocity.y > -50. * SOURCE_SPEED && player.velocity.y < -20. * SOURCE_SPEED);
-    }
-
     fn platform_room() -> Room {
         let mut room = Room::test_grid(6, 6);
         room.player.speed = 7. * SOURCE_SPEED;
         room
     }
 
-    #[test]
-    fn burden_caps_both_run_inputs_before_weapon_drag_and_crouch() {
-        use Action::*;
+    fn floor_room() -> Room {
         let mut room = platform_room();
-        room.player.acceleration = 2. * SOURCE_SPEED * REFERENCE_HZ;
         for tile in &mut room.tiles[..6] {
             tile.solid = true;
         }
+        room
+    }
+
+    #[test]
+    fn burden_caps_both_run_inputs_before_weapon_drag_and_crouch() {
+        use Action::*;
+        let mut room = floor_room();
+        room.player.acceleration = 2. * SOURCE_SPEED * REFERENCE_HZ;
         let dt = 1. / REFERENCE_HZ;
         for forced in [false, true] {
             let mut player = Player::new(vec2(2., 1.));
@@ -2650,10 +2616,7 @@ mod tests {
     #[test]
     fn forced_run_consumes_crouch_and_shares_shift_startup_across_lift() {
         use Action::*;
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
+        let mut room = floor_room();
         let mut player = Player::new(vec2(3., 1.));
         player.support = Some(Support::Ground);
         player.exertion.panic = true;
@@ -2713,11 +2676,8 @@ mod tests {
 
     #[test]
     fn forced_run_wades_without_swimming_at_fixed_tick_rates() {
-        let mut room = platform_room();
+        let mut room = floor_room();
         room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
         for tile in &mut room.tiles[6..12] {
             tile.water = true;
         }
@@ -2744,10 +2704,7 @@ mod tests {
 
     #[test]
     fn swimming_passes_through_shelves_without_standing_on_the_pool_floor() {
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
+        let mut room = floor_room();
         for tile in &mut room.tiles[6..12] {
             tile.shelf = true;
         }
@@ -2810,10 +2767,7 @@ mod tests {
     }
 
     fn cover_room() -> Room {
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
+        let mut room = floor_room();
         for tile in &mut room.tiles[6..12] {
             tile.cover = true;
         }
@@ -2976,10 +2930,7 @@ mod tests {
 
     #[test]
     fn strong_quake_drops_ladders_and_passes_beams_until_it_subsides() {
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
+        let mut room = floor_room();
         for tile in &mut room.tiles[6..12] {
             tile.ladder = 1;
             tile.shelf = true;
@@ -3189,10 +3140,7 @@ mod tests {
 
     #[test]
     fn thrown_impact_uses_incoming_speed_on_tiles_but_not_box_tops() {
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
+        let room = floor_room();
         let mut surfaces = Surfaces::default();
         surfaces.shelves.push(Shelf {
             id: Entity::PLACEHOLDER,
@@ -3517,31 +3465,26 @@ mod tests {
     }
 
     #[test]
-    fn crouch_allows_only_forward_strike() {
-        let mut player = Player::new(vec2(3., 3.));
-        player.support = Some(Support::Ground);
-        player.crouched = true;
-        player.start_strike(
-            &Controls::pressing(&[KeyCode::ShiftLeft, KeyCode::KeyF]),
-            false,
-        );
-        assert!(player.strike.is_none() && !player.punch_pending);
-        player.start_strike(&Controls::pressing(&[KeyCode::KeyF]), false);
-        assert_eq!(player.strike.unwrap().stroke, HoofStroke::Crouched);
-    }
-
-    #[test]
-    fn both_hoof_attacks_need_dry_support() {
-        for wet in [false, true] {
+    fn hoof_attacks_need_dry_support_and_crouching_limits_the_stroke() {
+        let forward = Controls::pressing(&[KeyCode::KeyF]);
+        let back = Controls::pressing(&[KeyCode::ShiftLeft, KeyCode::KeyF]);
+        for (grounded, swimming, crouched) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let mut player = Player::new(vec2(3., 3.));
-            player.swimming = wet;
-            if wet {
-                player.support = Some(Support::Ground);
-            }
-            for keys in [&[KeyCode::KeyF][..], &[KeyCode::ShiftLeft, KeyCode::KeyF]] {
-                player.start_strike(&Controls::pressing(keys), false);
-                assert!(player.strike.is_none() && !player.punch_pending);
-            }
+            player.support = grounded.then_some(Support::Ground);
+            player.swimming = swimming;
+            player.crouched = crouched;
+            player.start_strike(&back, false);
+            assert!(player.strike.is_none() && !player.punch_pending);
+            player.start_strike(&forward, false);
+            assert_eq!(
+                player.strike.map(|hit| hit.stroke),
+                crouched.then_some(HoofStroke::Crouched)
+            );
+            assert!(!player.punch_pending);
         }
     }
 
@@ -3616,10 +3559,7 @@ mod tests {
 
     #[test]
     fn forced_stomp_needs_a_fresh_air_press_and_includes_the_landing_step() {
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
+        let room = floor_room();
         let dt = 1. / 128.;
         let press = Controls::pressing(&[KeyCode::KeyF]);
         let idle = Controls::default();
@@ -3647,10 +3587,7 @@ mod tests {
 
     #[test]
     fn kick_samples_the_turn_at_contact_even_when_jump_takes_the_pose() {
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
+        let room = floor_room();
         let mut player = Player::new(vec2(3., 1.));
         player.support = Some(Support::Ground);
         let dt = 1. / 128.;

@@ -388,11 +388,8 @@ fn deployed_mine_settles_on_rotating_crates_and_falls_when_lifted() {
 #[ignore = "requires the compiled Canterlot rooms"]
 fn shelf_transmitter_rides_a_slow_crate_then_falls_when_it_is_lifted() {
     use bevy::ecs::system::SystemState;
-    let game = crate::content::test_game();
-    let books: BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let book = &books["random_canter"];
-    let data: CreatureData = game.decode("creatures").unwrap();
+    let book = &crate::content::LIBRARIES["random_canter"];
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["transmitter"].stats;
     let mut room = crate::creature::tests::arena();
     let mut shelf = book
@@ -453,16 +450,10 @@ fn shelf_transmitter_rides_a_slow_crate_then_falls_when_it_is_lifted() {
 #[ignore = "requires the compiled creature stats"]
 fn a_patrol_catches_a_rising_lift_and_can_drop_through_its_deck() {
     use bevy::ecs::system::SystemState;
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["rat"].stats;
     let room = super::tests::arena();
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3., 2.),
-        size: vec2(1., 0.5),
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3., 2.), vec2(1., 0.5));
     let mut brain = Brain::default();
     let dt = 1. / crate::SIMULATION_HZ as f32;
     let mut world = World::new();

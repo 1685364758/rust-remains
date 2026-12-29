@@ -1,6 +1,6 @@
 //! Exercise the real room exit, background step and re-entry around Avian.
 use super::*;
-use crate::room::{LootSpec, Quantity};
+use crate::room::LootSpec;
 use std::time::Duration;
 
 fn physics_pair(
@@ -90,51 +90,10 @@ fn physics_pair(
 }
 
 #[test]
-#[ignore = "requires compiled item and creature tables"]
-fn repeated_visits_keep_a_single_copy_of_every_pickup() {
-    use bevy::ecs::system::RunSystemOnce;
-
-    let (mut world, _, _, east) = adjoining_rooms();
-    let home = world.resource::<Journey>().at;
-    let feet = vec2(3., 1.);
-    let mut rng = fastrand::Rng::with_seed(42);
-    world.add_observer(loot::stack_drop);
-    for (count, settled) in [(1, true), (2, false), (3, true)] {
-        let spec = LootSpec::item(world.resource::<crate::pip_data::PipData>(), "apple", count);
-        let mut item = Drop::discarded(spec, feet, &mut rng);
-        if settled {
-            item.grounded = true;
-            item.velocity = Vec2::ZERO;
-            item.angular_velocity = 0.;
-        }
-        world.spawn(item);
-    }
-    world.flush();
-    for to in [east, home, east, home] {
-        world.resource_mut::<Journey>().passage = Some(Passage {
-            to,
-            feet,
-            arrival: Arrival::Crossing,
-        });
-        world.run_system_once(cross).unwrap();
-        assert_eq!(world.resource::<Journey>().at, to);
-        let mut stacks: Vec<_> = world
-            .query::<&Drop>()
-            .iter(&world)
-            .map(|d| d.count)
-            .collect();
-        stacks.sort_unstable();
-        let expected: &[u32] = if to == home { &[1, 2, 3] } else { &[] };
-        assert_eq!(stacks, expected);
-    }
-}
-
-#[test]
 #[ignore = "requires the compiled item tables"]
 fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
-    let game = crate::content::test_game();
     for impulse in [Vec2::ZERO, Vec2::X] {
-        let (catalog, pip) = game.test_inventory();
+        let (catalog, pip) = crate::content::test_game().test_inventory();
         let mut journey = Journey::default();
         let a = journey.at;
         let b = [a[0] + 1, a[1], a[2]];
@@ -163,7 +122,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
         app.add_systems(
             FixedPostUpdate,
             (move |journey: Res<Journey>, mut hits: MessageWriter<crate::breakable::WallHit>| {
-                if journey.passage.is_some() {
+                if journey.at == a && journey.passage.is_some() {
                     hits.write(crate::breakable::WallHit {
                         cell,
                         damage: 20.,
@@ -201,12 +160,26 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
             app.update();
         }
         assert!(app.world().resource::<Journey>().drops[&a][0].feet.y < height - 0.01);
+        // The moving pickup has one owner, including on an immediate second visit.
+        for to in [a, b, a] {
+            app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
+                to,
+                feet,
+                arrival: Arrival::Crossing,
+            });
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(world.resource::<Journey>().at, to);
+            assert_eq!(
+                world.query::<&Drop>().iter(world).count(),
+                usize::from(to == a)
+            );
+        }
     }
 }
 
 fn workshop_platform(shuttle: bool) -> Object {
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let workshop: Region = postcard::from_bytes(&lands["workshop"]).unwrap();
+    let workshop = crate::content::test_land("workshop");
     let mut deck = workshop
         .rooms
         .values()
@@ -352,8 +325,7 @@ fn offscreen_shuttle_waits_without_a_solver_and_lifts_on_its_first_step() {
 fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
     let game = crate::content::test_game();
     let (catalog, pip) = game.test_inventory();
-    let lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let artillery: Region = postcard::from_bytes(&lands["art"]).unwrap();
+    let artillery = crate::content::test_land("art");
     let data: crate::creature::CreatureData = game.decode("creatures").unwrap();
     let mut obj = artillery.rooms[&[7, 0, 0]]
         .objects
@@ -467,15 +439,7 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
         .flat_map(|room| &room.objects)
         .find(|obj| obj.kind == Kind::Container && obj.has_body() && !obj.broken)
         .unwrap();
-    let spec = LootSpec {
-        origin: Default::default(),
-        kind: GoodKind::Item,
-        id: "apple".into(),
-        variant: 0,
-        quantity: Quantity::Fixed(1),
-        size: [0.5, 0.25],
-        fall_sound: String::new(),
-    };
+    let spec = LootSpec::test_item("apple", [0.5, 0.25]);
     for (hidden, lower_room) in [(false, true), (true, false)] {
         let mut room = crate::creature::tests::arena();
         room.tiles[2..=6].fill(default());
@@ -492,6 +456,8 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
             vec2(5.5, 1.5),
             &mut fastrand::Rng::with_seed(0),
         );
+        // Pit recovery must also return a discarded stack over the carry limit.
+        drop.count = 10000;
         drop.velocity = Vec2::NEG_Y * 4.;
         drop.angular_velocity = 0.;
 
@@ -512,9 +478,16 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
         }
         journey.drops.insert(a, vec![drop]);
         let feet = vec2(1.25, 1.);
-        let (catalog, pip) = game.test_inventory();
+        let (catalog, pip) = crate::content::test_game().test_inventory();
         let id = catalog.find(spec.kind, &spec.id, spec.variant).unwrap();
         let mut app = physics_pair(journey, room, feet, pip, catalog);
+        let w = app.world_mut();
+        w.query::<&mut Vitals>()
+            .single_mut(w)
+            .unwrap()
+            .progress
+            .rules
+            .limited_weight = true;
         if hidden {
             app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
                 to: b,
@@ -548,7 +521,7 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
                 .single(world)
                 .unwrap()
                 .quantity(id),
-            2
+            10001
         );
     }
 }
@@ -616,42 +589,39 @@ fn tilted_furniture_pile_keeps_every_pose_across_rapid_room_returns() {
         .iter(app.world())
         .map(|(prop, position, rotation, _)| (prop.0, (position.0, *rotation)))
         .collect();
-    let awake = bodies.iter(app.world()).filter(|b| !b.3).count();
-    let tilted = reference
-        .values()
-        .filter(|(_, r)| (r.as_radians() * 2.).sin().abs() > 0.1)
-        .count();
     assert_eq!(reference.len(), 18);
-    let (mut displacement, mut sinking, mut rotation) = (0_f32, 0_f32, 0_f32);
-    let mut woke = 0;
-    for visit in 0..64 {
-        for to in [b, a] {
-            app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
-                to,
-                feet,
-                arrival: Arrival::Crossing,
-            });
-            app.update();
-            assert_eq!(app.world().resource::<Journey>().at, to);
-        }
+    assert!(bodies.iter(app.world()).all(|(_, _, _, asleep)| asleep));
+    assert!(
+        reference
+            .values()
+            .any(|(_, r)| (r.as_radians() * 2.).sin().abs() > 0.1)
+    );
+    let cross = |app: &mut App, to| {
+        app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
+            to,
+            feet,
+            arrival: Arrival::Crossing,
+        });
+        app.update();
+        assert_eq!(app.world().resource::<Journey>().at, to);
+    };
+    for visit in 0..8 {
+        cross(&mut app, b);
+        cross(&mut app, a);
         for _ in 0..=visit % 4 {
             app.update();
-            let room = app.world().resource::<Room>();
             assert_eq!(bodies.iter(app.world()).count(), reference.len());
             for (prop, p, r, asleep) in bodies.iter(app.world()) {
-                let (start, pose) = reference[&prop.0];
-                let obj = &room.objects[prop.0];
-                let bottom = |at: Vec2, rot| at.y + obj.body_bounds(rot).min.y;
-                displacement = displacement.max(p.0.distance(start));
-                sinking = sinking.max(bottom(start, pose) - bottom(p.0, *r));
-                rotation = rotation.max((r.as_radians() - pose.as_radians()).abs());
-                woke += usize::from(!asleep);
+                assert!(asleep, "body {} woke on return {visit}", prop.0);
+                assert_eq!(
+                    (p.0, *r),
+                    reference[&prop.0],
+                    "body {} moved on return {visit}",
+                    prop.0
+                );
             }
         }
     }
-    assert_eq!(awake, 0);
-    assert!(tilted > 0);
-    assert_eq!((displacement, sinking, rotation, woke), (0., 0., 0., 0));
 
     // A missing floor tile must wake a supported pile on return even
     // when another part of the same connected pile still has a floor.
@@ -659,20 +629,10 @@ fn tilted_furniture_pile_keeps_every_pose_across_rapid_room_returns() {
         .iter()
         .min_by(|a, b| a.1.0.y.total_cmp(&b.1.0.y))
         .unwrap();
-    app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
-        to: b,
-        feet,
-        arrival: Arrival::Crossing,
-    });
-    app.update();
+    cross(&mut app, b);
     let mut journey = app.world_mut().resource_mut::<Journey>();
     journey.region.rooms.get_mut(&a).unwrap().tiles[point.x.floor() as usize].solid = false;
-    journey.passage = Some(Passage {
-        to: a,
-        feet,
-        arrival: Arrival::Crossing,
-    });
-    app.update();
+    cross(&mut app, a);
     app.update();
     assert!(
         bodies
@@ -683,7 +643,7 @@ fn tilted_furniture_pile_keeps_every_pose_across_rapid_room_returns() {
 
 #[test]
 #[ignore = "requires compiled factory rooms and loot"]
-fn factory_returns_do_not_sink_the_stack_or_cancel_a_fall() {
+fn factory_crossing_keeps_a_falling_crate_in_motion() {
     let (catalog, pip) = crate::content::test_game().test_inventory();
     let book = &crate::content::LIBRARIES["random_plant"];
     fastrand::seed(17);
@@ -717,8 +677,8 @@ fn factory_returns_do_not_sink_the_stack_or_cancel_a_fall() {
     app.update();
     let world = app.world_mut();
     let mut bodies = world.query_filtered::<(&Prop, &Position), With<Falling>>();
-    let baseline: BTreeMap<_, _> = bodies.iter(world).map(|(p, x)| (p.0, x.0)).collect();
-    let ground = baseline[&target].y;
+    let mut height = |w: &World| bodies.iter(w).find(|(p, _)| p.0 == target).unwrap().1.y;
+    let ground = height(world);
     // An actual fall is still in progress at the seam. At 128 Hz the
     // predicted contact is in the last hidden step before our first return.
     for (prop, mut pos, mut velocity) in world
@@ -730,51 +690,30 @@ fn factory_returns_do_not_sink_the_stack_or_cancel_a_fall() {
             velocity.y = -26.;
         }
     }
-    let mut worst = 0_f32;
-    let mut sink = 0_f32;
-    for visit in 0..64 {
-        let (side, entry, to) = if visit % 2 == 0 {
-            (1., right, b)
-        } else {
-            (-1., half, a)
-        };
-        for tick in 0..4 {
-            if tick == 3 {
-                let w = app.world_mut();
-                let mut actor = w.query::<&mut Player>();
-                let mut player = actor.single_mut(w).unwrap();
-                player.feet = vec2(entry, y);
-                player.outward.x = side;
-            }
+    // Cross the real exit in both directions while the box is falling.
+    for (step, (side, entry, to)) in [(1., right, b), (-1., half, a)]
+        .into_iter()
+        .cycle()
+        .take(16)
+        .enumerate()
+    {
+        for _ in 0..3 {
             app.update();
-            let world = app.world();
-            let journey = world.resource::<Journey>();
-            if journey.at == a {
-                for (p, pos) in bodies.iter(world) {
-                    if p.0 != target {
-                        worst = worst.max(pos.0.distance(baseline[&p.0]) * TILE);
-                    } else {
-                        if visit == 0 && tick == 0 {
-                            assert!(pos.y > ground + 1.);
-                        }
-                        sink = sink.max((ground - pos.y) * TILE);
-                    }
-                }
-            } else {
-                let obj = &journey.region.rooms[&a].objects[target];
-                sink = sink.max((ground - obj.center[1]) * TILE);
-            }
         }
-        assert_eq!(app.world().resource::<Journey>().at, to);
+        let w = app.world_mut();
+        let mut actor = w.query::<&mut Player>();
+        let mut player = actor.single_mut(w).unwrap();
+        player.feet = vec2(entry, y);
+        player.outward.x = side;
+        app.update();
+        let journey = app.world().resource::<Journey>();
+        assert_eq!(journey.at, to);
+        if step == 0 {
+            assert!(journey.region.rooms[&a].objects[target].center[1] > ground);
+        }
     }
-    let final_y = bodies
-        .iter(app.world())
-        .find(|(p, _)| p.0 == target)
-        .unwrap()
-        .1
-        .y;
-    assert!(
-        worst < 1. && sink < 1. && (final_y - ground).abs() * TILE < 1.,
-        "drift {worst} px, sink {sink} px, final height {final_y}, expected {ground}"
-    );
+    for _ in 0..crate::SIMULATION_HZ / 2 {
+        app.update();
+    }
+    assert!((height(app.world()) - ground).abs() * TILE < 1.);
 }

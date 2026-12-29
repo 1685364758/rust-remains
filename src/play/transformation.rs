@@ -116,16 +116,13 @@ pub(super) fn update(
 #[test]
 #[ignore = "requires the compiled fort and effects"]
 fn narrow_passage_delays_return_until_the_standing_body_fits() {
-    use std::collections::BTreeMap;
-    let game = crate::content::test_game();
-    let data: PipData = game.decode("pip").unwrap();
-    let maps: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let fort: crate::room::Region = postcard::from_bytes(&maps["art"]).unwrap();
+    let data = &crate::content::PIP;
+    let fort = crate::content::test_land("art");
     let mut stats = Vitals::new(data.physiology);
     let dose = &data.consumables["potion_rat"];
     assert!(dose.reusable);
     assert_eq!(dose.contamination, 5.);
-    assert!(stats.add_effect(&data, dose.effect.as_deref().unwrap(), dose.seconds));
+    assert!(stats.add_effect(data, dose.effect.as_deref().unwrap(), dose.seconds));
     assert_eq!(stats.rat_remaining(), Some(30.));
     stats.defer_rat_end();
     assert_eq!(stats.rat_remaining(), Some(30.));

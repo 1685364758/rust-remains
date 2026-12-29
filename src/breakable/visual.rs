@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     client::RoomArt,
-    content::RoomImages,
+    content::{
+        RoomImages,
+        terrain::{SHADOW_OFFSET, SHADOW_RADIUS, shadow},
+    },
     play::{Journey, RoomVisit, clear_room_messages},
     room::{REFERENCE_HZ, TILE},
 };
@@ -80,7 +83,7 @@ impl Impact {
 /// Remember source pixel coordinates and the chosen frame across visits.
 #[derive(Clone, Copy, PartialEq)]
 struct Mark {
-    opening: bool,
+    clear_cell: bool,
     cell: IVec2,
     pixel: IVec2,
     stamp: Stamp,
@@ -153,7 +156,7 @@ fn mark(marks: &mut Vec<Mark>, cell: IVec2, impact: Vec2, tile: Tile, stamp: Sta
         return true;
     }
     marks.push(Mark {
-        opening: broken && !tile.fake && tile.mat == 7,
+        clear_cell: broken && !tile.fake && tile.mat == 7,
         cell,
         pixel,
         stamp,
@@ -266,18 +269,6 @@ pub(super) fn effects(
         }
         // A background breach supersedes any earlier surface hits above.
         let marks = view.marks.entry(room.name.clone()).or_default();
-        for &pos in &room.apertures {
-            let cell = IVec2::from(pos);
-            if !marks.iter().any(|m| m.cell == cell && m.opening) {
-                marks.push(Mark {
-                    cell,
-                    pixel: cell * CELL + IVec2::splat(CELL / 2),
-                    stamp: Stamp::opening(),
-                    broken: true,
-                    opening: true,
-                });
-            }
-        }
         for (i, tile) in room.tiles.iter().enumerate() {
             if tile.broken {
                 let cell = ivec2(i as i32 % room.columns, i as i32 / room.columns);
@@ -418,42 +409,6 @@ fn overlay(dst: &mut [u8], src: &[u8], hard_light: bool) {
     }
 }
 
-/// Three separable running box filters approximate the source's 16 x 16
-/// quality-three shadow. Work is proportional to the patch, not the map.
-fn blur(data: &mut [f32], size: IVec2) {
-    let w = size.x as usize;
-    let h = size.y as usize;
-    let mut scratch = vec![0.; data.len()];
-    for radius in SHADOW_RADII {
-        let gain = 1. / (2 * radius + 1) as f32;
-        for y in 0..h {
-            let row = &data[y * w..(y + 1) * w];
-            let mut sum = row[..radius].iter().sum::<f32>();
-            for x in 0..w {
-                if x + radius < w {
-                    sum += row[x + radius];
-                }
-                if x > radius {
-                    sum -= row[x - radius - 1];
-                }
-                scratch[y * w + x] = sum * gain;
-            }
-        }
-        for x in 0..w {
-            let mut sum = (0..radius).map(|y| scratch[y * w + x]).sum::<f32>();
-            for y in 0..h {
-                if y + radius < h {
-                    sum += scratch[(y + radius) * w + x];
-                }
-                if y > radius {
-                    sum -= scratch[(y - radius - 1) * w + x];
-                }
-                data[y * w + x] = sum * gain;
-            }
-        }
-    }
-}
-
 struct Art<'a> {
     bounds: &'a decal::Bounds,
     front: Pixels<'a>,
@@ -462,10 +417,7 @@ struct Art<'a> {
     masks: Pixels<'a>,
 }
 
-const SHADOW_OFFSET: i32 = 7;
-const SHADOW_RADII: [usize; 3] = [7, 8, 7];
-const BLUR_PAD: i32 = (SHADOW_RADII[0] + SHADOW_RADII[1] + SHADOW_RADII[2]) as i32;
-const SHADOW_PAD: i32 = SHADOW_OFFSET + BLUR_PAD;
+const SHADOW_PAD: i32 = SHADOW_OFFSET + SHADOW_RADIUS;
 
 impl Art<'_> {
     fn patch(&self, at: IVec2, size: IVec2, marks: &[Mark]) -> (Image, Option<Image>) {
@@ -500,7 +452,7 @@ impl Art<'_> {
                         continue;
                     }
                     if let Some(erase_mask) = erase_mask {
-                        let erase = if mark.opening {
+                        let erase = if mark.clear_cell {
                             255
                         } else {
                             u32::from(self.masks.pixel(erase_mask + p)[3])
@@ -512,7 +464,7 @@ impl Art<'_> {
                             last = last.max(ivec2(x + 1, y + 1));
                         }
                     }
-                    if !mark.opening {
+                    if !mark.clear_cell {
                         let src = self.masks.pixel(mask + p);
                         if src[3] > 0 {
                             overlay(dst, src, mark.stamp.hard_light);
@@ -534,39 +486,42 @@ impl Art<'_> {
         }
         // Only the lost coverage casts a different shadow. A pinhole
         // should not run six filter passes over the whole section.
-        let margin = IVec2::splat(BLUR_PAD);
-        let low = (first - margin).max(start);
-        let high = (last + margin).min(end);
+        let margin = IVec2::splat(SHADOW_RADIUS);
         let shift = ivec2(0, SHADOW_OFFSET);
+        let low = (first - margin).max(start);
+        // The shared filter writes the shifted shadow into the input
+        // rectangle. Leave space below the blur for its final rows.
+        let high = (last + margin + shift).min(end);
         let from = (low + shift).max(at);
-        let to = (high + shift).min(at + size);
+        let to = high.min(at + size);
         if from.cmpge(to).any() {
             return (changed, None);
         }
         let span = high - low;
-        let mut removed = vec![0.; (span.x * span.y) as usize];
+        let mut removed = vec![0; (span.x * span.y) as usize];
         for y in first.y..last.y {
             for x in first.x..last.x {
                 let p = ivec2(x, y);
                 let lost = self.front.pixel(p)[3] - front.pixel(p - start)[3];
-                removed[((y - low.y) * span.x + x - low.x) as usize] = f32::from(lost) / 255.;
+                removed[((y - low.y) * span.x + x - low.x) as usize] = lost;
             }
         }
-        blur(&mut removed, span);
+        let removed = shadow(removed, span.x as usize);
         let mut bg = self.back.crop(at, size);
         for y in from.y - at.y..to.y - at.y {
             for x in from.x - at.x..to.x - at.x {
                 let point = at + ivec2(x, y);
-                let sample = point - low - shift;
-                let opacity = 0.75 * removed[(sample.y * span.x + sample.x) as usize];
-                if opacity <= 0. {
+                let sample = point - low;
+                let opacity = removed[(sample.y * span.x + sample.x) as usize];
+                if opacity == 0 {
                     continue;
                 }
                 let gain = self.light[(point.y * self.back.size.x + point.x) as usize];
                 let index = ((y * size.x + x) * 4) as usize;
                 for c in 0..3 {
                     let value = &mut bg[index + c];
-                    *value = (f32::from(*value) + f32::from(gain[c]) * opacity).round() as u8;
+                    let restored = (u16::from(gain[c]) * u16::from(opacity) + 127) / 255;
+                    *value = value.saturating_add(restored as u8);
                 }
             }
         }
@@ -743,5 +698,5 @@ fn contact_marks_keep_distinct_positions_until_the_tile_breaks() {
         hit.stamp().unwrap(),
     );
     assert_eq!(marks[0].stamp.ink, decal::BURN);
-    assert!(!marks[0].opening);
+    assert!(!marks[0].clear_cell);
 }

@@ -56,13 +56,7 @@ impl Brain {
 #[test]
 fn ghoul_consumes_a_head_strike_and_keeps_its_turn_across_a_platform() {
     let room = crate::creature::tests::arena();
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.),
-        size: vec2(1., 2.),
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3.5, 1.), vec2(1., 2.));
     let mut brain = Brain {
         mode: Mode::Pursue,
         facing: 1.,
@@ -96,13 +90,7 @@ fn ghoul_consumes_a_head_strike_and_keeps_its_turn_across_a_platform() {
 fn ghoul_jump_preserves_stride_and_a_low_ceiling_forces_a_turn() {
     let mut room = crate::creature::tests::arena();
     room.tiles[3 * 8 + 2].solid = true;
-    let body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.),
-        size: vec2(1., 2.),
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3.5, 1.), vec2(1., 2.));
     let mut brain = Brain {
         mode: Mode::Pursue,
         decision: 3,

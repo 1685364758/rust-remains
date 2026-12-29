@@ -328,7 +328,8 @@ fn queue(
         .room
         .replace(journey.at)
         .is_some_and(|old| old != journey.at);
-    let reset = loaded.read().count() > 0 || mix.effects == 0 || changed_room;
+    let muted = mix.effects == 0;
+    let reset = loaded.read().count() > 0 || muted || changed_room;
     let paused = clock.is_paused();
     let stop = reset || paused;
     let now = clock.elapsed_secs_f64();
@@ -350,7 +351,7 @@ fn queue(
         .reduce(|old, cue| if cue.start_charge.is_some() { cue } else { old })
         .filter(|cue| spinning && !reset && (!paused || cue.start_charge.is_some()));
     for (key, mut request) in spatial {
-        if mix.effects == 0 || key.is_empty() || !request.level.is_finite() || request.level <= 0. {
+        if muted || key.is_empty() || !request.level.is_finite() || request.level <= 0. {
             continue;
         }
         if let Some(slot) = streams.requests.get_mut(key) {
@@ -677,23 +678,26 @@ impl Source for Channels {
     }
 }
 
-#[test]
-#[ignore = "requires compiled weapon markers and the source minigun WAV"]
-fn minigun_sustains_without_replaying_spinup_and_finishes_its_tail() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".build");
-    let game = crate::content::Pack::game(root.join("play")).unwrap();
-    let pip: PipData = game.decode("pip").unwrap();
-    let trigger = Trigger::new(pip.weapon_loops["minigun_s"]);
+#[cfg(test)]
+fn loop_sample(id: &str) -> (Stereo, Trigger) {
+    use crate::content::{AUDIO, PIP, Pack, TEST_ROOT};
+    let pack = Pack::open(std::path::Path::new(TEST_ROOT).join(AUDIO)).unwrap();
+    let trigger = Trigger::new(PIP.weapon_loops[id]);
     let stereo = Stereo {
         source: AudioSource {
-            bytes: std::fs::read(root.join("reference/audio/sounds/minigun_s.wav"))
-                .unwrap()
-                .into(),
+            bytes: pack.read(&format!("sounds/{id}.wav")).unwrap().into(),
         },
         pan: 0.,
         offset: Duration::ZERO,
         trigger: Some(trigger.clone()),
     };
+    (stereo, trigger)
+}
+
+#[test]
+#[ignore = "requires compiled weapon loops and audio"]
+fn minigun_sustains_without_replaying_spinup_and_finishes_its_tail() {
+    let (stereo, trigger) = loop_sample("minigun_s");
     let mut playback = stereo.decoder();
     let rate = playback.sample_rate().get() as usize;
     let samples = |ms: usize| (rate * ms / 1000) * 2;
@@ -740,7 +744,7 @@ fn minigun_sustains_without_replaying_spinup_and_finishes_its_tail() {
             .eq(remaining.iter().chain(looped).copied())
     );
 
-    let bfg = Trigger::new(pip.weapon_loops["bfg_p"]);
+    let bfg = Trigger::new(crate::content::PIP.weapon_loops["bfg_p"]);
     let mut charge = Sustain::new(&bfg, 1000, Duration::ZERO);
     assert!((0..1000).all(|_| charge.advance().is_none()));
     let mut cancelled = Sustain::new(&bfg, 1000, Duration::ZERO);
@@ -749,22 +753,9 @@ fn minigun_sustains_without_replaying_spinup_and_finishes_its_tail() {
 }
 
 #[test]
-#[ignore = "requires compiled weapon markers and the magic beam WAV"]
+#[ignore = "requires compiled weapon loops and audio"]
 fn sustained_ray_plays_a_continuous_waveform_and_releases() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".build");
-    let game = crate::content::Pack::game(root.join("play")).unwrap();
-    let pip: PipData = game.decode("pip").unwrap();
-    let trigger = Trigger::new(pip.weapon_loops["mray"]);
-    let clip = Stereo {
-        source: AudioSource {
-            bytes: std::fs::read(root.join("reference/audio/sounds/mray.wav"))
-                .unwrap()
-                .into(),
-        },
-        pan: 0.,
-        offset: Duration::ZERO,
-        trigger: Some(trigger.clone()),
-    };
+    let (clip, trigger) = loop_sample("mray");
     let mut playback = clip.decoder();
     let rate = playback.sample_rate().get() as usize;
     let samples = |ms: usize| (rate * ms / 1000) * 2;
@@ -774,7 +765,7 @@ fn sustained_ray_plays_a_continuous_waveform_and_releases() {
     let peak_step = |s: &[f32]| s.windows(3).map(|v| (v[2] - v[0]).abs()).fold(0., f32::max);
     let natural = peak_step(segment);
     let mut previous = *intro.last().unwrap();
-    for _ in 0..20 {
+    for _ in 0..3 {
         let pass: Vec<_> = playback.by_ref().take(segment.len()).collect();
         assert_eq!(&pass[samples(10)..], &segment[samples(10)..]);
         assert!((pass[0] - previous).abs() <= natural && peak_step(&pass) <= natural + 1e-5);

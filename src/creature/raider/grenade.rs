@@ -187,13 +187,7 @@ fn a_grenade_behind_cover_is_skipped_and_escape_outlasts_the_sighting() {
     for y in 1..5 {
         room.tiles[y * 8 + 4].solid = true;
     }
-    let body = Body {
-        room: &room,
-        feet: vec2(3., 1.),
-        size: vec2(1., 2.),
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3., 1.), vec2(1., 2.));
     let hidden = vec2(6., 2.);
     let visible = vec2(1., 2.);
     assert_eq!(body.visible_grenade(&[hidden, visible]), Some(visible));
@@ -213,15 +207,12 @@ fn a_grenade_behind_cover_is_skipped_and_escape_outlasts_the_sighting() {
 #[test]
 #[ignore = "requires compiled raider gear and throwable definitions"]
 fn death_throw_is_independent_of_the_equipped_weapon_and_its_cooldown() {
-    let game = crate::content::test_game();
-    let books: BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
-    let (catalog, pip) = game.test_inventory();
+    let data = &crate::content::CREATURES;
+    let (catalog, pip) = crate::content::inventory_tables();
     let species = &data.entries["zebra2"];
     assert_eq!(species.stats.death_throw.as_deref(), Some("bomb"));
     assert!(!species.stats.no_stroll && data.entries["zebra3"].stats.no_stroll);
-    let encounters = &books["random_mbase"].encounters;
+    let encounters = &crate::content::LIBRARIES["random_mbase"].encounters;
     let mut obj = encounters["zebra2"].clone();
     let gun = obj.actor.as_ref().unwrap().gear[0].item.clone();
     assert!(pip.ranged.contains_key(&gun.id));
@@ -233,17 +224,10 @@ fn death_throw_is_independent_of_the_equipped_weapon_and_its_cooldown() {
         let mut brain = Brain::default();
         brain.combat.recovery = recovery;
         let mut thrown = Vec::new();
-        brain.death_throws(
-            species,
-            &obj,
-            Vec2::ZERO,
-            &pip,
-            &catalog,
-            |item, _, sound| {
-                assert_eq!(sound, pip.toss[catalog.get(item.gear).name.as_ref()].sound);
-                thrown.push(item.gear);
-            },
-        );
+        brain.death_throws(species, &obj, Vec2::ZERO, pip, catalog, |item, _, sound| {
+            assert_eq!(sound, pip.toss[catalog.get(item.gear).name.as_ref()].sound);
+            thrown.push(item.gear);
+        });
         assert_eq!(thrown.len(), throws);
         assert_eq!(
             thrown.last().copied(),
@@ -255,18 +239,18 @@ fn death_throw_is_independent_of_the_equipped_weapon_and_its_cooldown() {
 #[test]
 #[ignore = "requires compiled raider gear and throwable definitions"]
 fn primary_grenades_share_one_cooldown_then_switch_to_body_attacks() {
-    let game = crate::content::test_game();
-    let books: BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
-    let (catalog, pip) = game.test_inventory();
+    let data = &crate::content::CREATURES;
+    let (catalog, pip) = crate::content::inventory_tables();
     for (id, weapon, rapid) in [
         ("raider8", "molotov", 25),
         ("raider9", "hgren", 15),
         ("raider9", "grenade", 15),
     ] {
         let stats = &data.entries[id].stats;
-        let mut actor = books["random_mbase"].encounters[id].actor.clone().unwrap();
+        let mut actor = crate::content::LIBRARIES["random_mbase"].encounters[id]
+            .actor
+            .clone()
+            .unwrap();
         actor.equipped = actor
             .gear
             .iter()
@@ -276,13 +260,13 @@ fn primary_grenades_share_one_cooldown_then_switch_to_body_attacks() {
         let mut world = World::new();
         for remaining in (0..4).rev() {
             assert!(brain.throw_visible());
-            let Weapon::Throw(throw) = brain.combat.weapon(stats, &actor, &pip) else {
+            let Weapon::Throw(throw) = brain.combat.weapon(stats, &actor, pip) else {
                 panic!("expected throwable {weapon}");
             };
             for _ in 0..3 {
                 throw.launch(
                     &mut brain,
-                    &catalog,
+                    catalog,
                     &mut world.commands(),
                     Vec2::ZERO,
                     Vec2::X,
@@ -295,7 +279,7 @@ fn primary_grenades_share_one_cooldown_then_switch_to_body_attacks() {
             brain.combat.recovery = 0;
         }
         assert!(matches!(
-            brain.combat.weapon(stats, &actor, &pip),
+            brain.combat.weapon(stats, &actor, pip),
             Weapon::Body
         ));
         assert!(!brain.throw_visible());

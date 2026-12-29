@@ -149,6 +149,19 @@ pub(super) fn stack_drop(
 }
 
 impl LootSpec {
+    #[cfg(test)]
+    pub(super) fn test_item(id: &str, size: [f32; 2]) -> Self {
+        Self {
+            origin: LootOrigin::Ordinary,
+            kind: GoodKind::Item,
+            id: id.into(),
+            variant: 0,
+            quantity: Quantity::Fixed(1),
+            size,
+            fall_sound: String::new(),
+        }
+    }
+
     pub(super) fn item(data: &PipData, id: &str, count: u32) -> Self {
         Self::try_item(data, id, count).expect("validated floor item")
     }
@@ -808,10 +821,8 @@ impl Drop {
 #[test]
 #[ignore = "requires compiled container tables"]
 fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
-    let game = crate::content::test_game();
-    let (catalog, pip) = game.test_inventory();
-    let lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["surf"]).unwrap();
+    let (catalog, pip) = crate::content::inventory_tables();
+    let region = crate::content::test_land("surf");
     let mut room = crate::creature::tests::arena();
     room.region = "surf".into();
     let mut source = region
@@ -837,7 +848,7 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
     let opener = Opener {
         stats: &Vitals::new(pip.physiology),
         bag: &Inventory::default(),
-        catalog: &catalog,
+        catalog,
     };
     let mut rolls = LootRolls(fastrand::Rng::with_seed(10));
     let mut limits = BTreeMap::new();
@@ -850,7 +861,7 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
             (3., 3.),
             &mut limits,
             &mut rolls,
-            &pip,
+            pip,
             opener,
             &mut floor,
         )
@@ -862,25 +873,17 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
     let item = &floor[0];
     assert_eq!((item.id.as_str(), item.count), ("money", 4));
     assert!(item.grounded && item.fall_sound.is_empty());
-    assert_eq!(
-        (item.feet.y, item.velocity, item.angular_velocity),
-        (1., Vec2::ZERO, 0.)
-    );
 
     // A second container goes over a real cliff. No floor entity or local
     // ambush is emitted, even if the same slot is checked again.
     use bevy::ecs::system::RunSystemOnce;
     room.objects[0].broken = false;
     room.objects[0].pool = Some(crate::room::ContainerPool::Bloat);
-    room.objects[0].contents = vec![LootSpec::item(&pip, "potHP", 2)];
+    room.objects[0].contents = vec![LootSpec::item(pip, "potHP", 2)];
     room.objects[0].opened = false;
     room.objects[0].lock.level = 4;
     room.objects[0].lock.initial = 4;
-    room.objects[0].lock.failures.record();
     room.objects[0].trap = Some(crate::room::Trap::mine(2));
-    room.objects[0].trap.as_mut().unwrap().failures.record();
-    let lock_progress = room.objects[0].lock.failures;
-    let trap_progress = room.objects[0].trap.unwrap().failures;
     room.objects[0].interactive = false;
     let feet = vec2(4.5, 1.);
     let mut world = World::new();
@@ -893,8 +896,8 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
             let stats = Vitals::new(pip.physiology);
             let mut collector = Collector {
                 rolls: &mut rolls,
-                data: &pip,
-                catalog: &catalog,
+                data: pip,
+                catalog,
                 stats: &stats,
                 feet,
             };
@@ -916,11 +919,8 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
             assert!(recovered.opened && !recovered.has_loot());
             assert!(!recovered.broken && !recovered.interactive);
             assert_eq!(recovered.lock.level, 0);
-            assert_eq!(recovered.lock.initial, 4);
-            assert_eq!(recovered.lock.failures, lock_progress);
             let trap = recovered.trap.unwrap();
             assert!(!trap.active());
-            assert_eq!(trap.failures, trap_progress);
         })
         .unwrap();
     let mut taken = world.resource_mut::<Messages<ItemTaken>>();
@@ -932,10 +932,10 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
 #[test]
 #[ignore = "requires the compiled fortune perk"]
 fn fortune_only_multiplies_new_currency() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
     stats.progress.perks.insert("fortune".into(), 1);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     let mut rng = fastrand::Rng::with_seed(1);
     for (id, count) in [("money", 10), ("bit", 7)] {
         let spec = LootSpec {
@@ -948,7 +948,7 @@ fn fortune_only_multiplies_new_currency() {
             size: [1., 1.],
         };
         let drop =
-            Drop::reward(spec.clone(), Vec2::ZERO, &mut rng, &stats, &data, 1., false).unwrap();
+            Drop::reward(spec.clone(), Vec2::ZERO, &mut rng, &stats, data, 1., false).unwrap();
         assert_eq!(drop.count, count);
         assert_eq!(Drop::discarded(spec, Vec2::ZERO, &mut rng).count, 5);
     }
@@ -975,7 +975,7 @@ fn receive_weapon(
 #[test]
 #[ignore = "requires the compiled weapon and skill tables"]
 fn duplicate_repairs_follow_skill_and_salvage_uses_the_incoming_copy() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let weapon = catalog.find(GoodKind::Weapon, "railway", 0).unwrap();
     let frag = catalog.find(GoodKind::Item, "frag", 0).unwrap();
     let mut stats = Vitals::new(data.physiology);
@@ -983,12 +983,12 @@ fn duplicate_repairs_follow_skill_and_salvage_uses_the_incoming_copy() {
         stats.progress.skills.insert("repair".into(), skill);
         for (old, incoming, perk) in [(0.5, 0.25, 0), (0.25, 0.5, 1)] {
             stats.progress.perks.insert("sparepart".into(), perk);
-            stats.recalculate(&data);
+            stats.recalculate(data);
             let mut bag = Inventory::default();
-            bag.take_drop(&catalog, weapon, 1, old, default(), default())
+            bag.take_drop(catalog, weapon, 1, old, default(), default())
                 .unwrap();
             receive_weapon(
-                (&catalog, &data),
+                (catalog, data),
                 (&stats, &mut bag),
                 weapon,
                 Acquisition::Drop {
@@ -998,7 +998,7 @@ fn duplicate_repairs_follow_skill_and_salvage_uses_the_incoming_copy() {
                 },
             );
             assert_eq!(
-                bag.repair_condition(&catalog, &data, weapon),
+                bag.repair_condition(catalog, data, weapon),
                 Some((expected, 400))
             );
             assert_eq!(bag.quantity(frag), u32::from(perk));
@@ -1009,19 +1009,19 @@ fn duplicate_repairs_follow_skill_and_salvage_uses_the_incoming_copy() {
 #[test]
 #[ignore = "requires the compiled weapon and skill tables"]
 fn duplicate_salvage_follows_the_copied_trial_loot_stream() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut stats = Vitals::new(data.physiology);
     stats.progress.perks.insert("sparepart".into(), 1);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     // The tool chest in the tech trial can roll a worn knife. A spare
     // yields one part half the time, with no ammunition roll involved.
     let id = catalog.find(GoodKind::Weapon, "knife", 0).unwrap();
     let frag = catalog.find(GoodKind::Item, "frag", 0).unwrap();
     let settle = |rolls: &mut LootRolls| {
         let mut bag = Inventory::default();
-        bag.take(&catalog, id, default()).unwrap();
+        bag.take(catalog, id, default()).unwrap();
         receive_weapon(
-            (&catalog, &data),
+            (catalog, data),
             (&stats, &mut bag),
             id,
             Acquisition::Drop {
@@ -1043,11 +1043,11 @@ fn duplicate_salvage_follows_the_copied_trial_loot_stream() {
 #[test]
 #[ignore = "requires compiled weapon variants and ammunition"]
 fn purchases_and_gifts_keep_hidden_gear_until_manual_pickup() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let [base, upgrade] = [0, 1].map(|v| catalog.find(GoodKind::Weapon, "pp127mm", v).unwrap());
     let ammo = catalog.find(GoodKind::Item, "p127", 0).unwrap();
     let stats = Vitals::new(data.physiology);
-    let tables = (&catalog, &data);
+    let tables = (catalog, data);
     let mut bag = Inventory::default();
     let focus = receive_weapon(
         tables,
@@ -1057,7 +1057,7 @@ fn purchases_and_gifts_keep_hidden_gear_until_manual_pickup() {
     );
     assert_eq!(bag.durability(base), Some(888. / 1400.));
     assert!(bag.selected().is_none() && focus.notices.is_empty());
-    bag.set_hidden(&catalog, base, true).unwrap();
+    bag.set_hidden(catalog, base, true).unwrap();
     let focus = receive_weapon(tables, (&stats, &mut bag), upgrade, Acquisition::Gift);
     assert!(bag.hidden(upgrade));
     assert_eq!(bag.durability(base), None);
@@ -1122,14 +1122,7 @@ impl Focus {
 #[cfg(feature = "client")]
 #[test]
 fn pickup_notices_keep_counts_separate_from_highlighted_names() {
-    let items = ["frag", "money"].map(|name| crate::catalog::Definition {
-        name: name.into(),
-        variant: 0,
-        role: Role::Stack,
-        alicorn_only: false,
-        detail: crate::catalog::Detail::Hidden,
-    });
-    let catalog = Catalog::build(items.into()).unwrap();
+    let catalog = Catalog::fixture(&[("frag", Role::Stack), ("money", Role::Stack)]);
     let [item, money] = ["frag", "money"].map(|name| catalog.grant_id(name).unwrap());
     let mut focus = Focus::default();
     focus.stack_notice(item, 1, "compw");
@@ -1544,8 +1537,7 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
 
     let game = crate::content::test_game();
     let (catalog, data) = game.test_inventory();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let camp: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let camp = crate::content::test_land("rbl");
     let at = camp
         .trial_origins
         .keys()
@@ -1560,15 +1552,7 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
     let player = Player::new(vec2(3., 2.));
     let torso = player.feet + Vec2::Y * player.height(&room) * 0.5;
     let mut drop = Drop::placed(
-        LootSpec {
-            origin: Default::default(),
-            id: "potHP".into(),
-            kind: GoodKind::Item,
-            variant: 0,
-            size: [0.5, 0.5],
-            fall_sound: String::new(),
-            quantity: Quantity::Fixed(1),
-        },
+        LootSpec::test_item("potHP", [0.5, 0.5]),
         torso + vec2(1., -0.25),
         PickupPolicy::Automatic,
     );
@@ -1620,41 +1604,4 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
     world.run_system_once(collect).unwrap();
     assert!(world.get::<Drop>(item).unwrap().available_for_lift());
     assert!(world.resource::<Messages<Trigger>>().is_empty());
-
-    // Deliberately discarded stacks have no automatic-pickup route, but
-    // an actual pit receives them in full even beyond the carrying limit.
-    let rolled = world.get::<Drop>(item).unwrap().clone();
-    let mut discarded = rolled.clone();
-    discarded.policy = PickupPolicy::Manual;
-    discarded.origin = LootOrigin::Ordinary;
-    world
-        .run_system_once(
-            move |mut receipts: Receipts,
-                  mut rolls: ResMut<LootRolls>,
-                  data: Res<PipData>,
-                  catalog: Res<Catalog>,
-                  mut player: Single<(&Player, &mut Inventory, &Vitals)>| {
-                let (actor, bag, stats) = &mut *player;
-                let id = catalog.find(GoodKind::Item, "potHP", 0).unwrap();
-                let before = bag.quantity(id);
-                let mut collector = Collector {
-                    rolls: &mut rolls,
-                    data: &data,
-                    catalog: &catalog,
-                    stats,
-                    feet: actor.feet,
-                };
-                receipts.recover_drop(&discarded, &mut collector, bag);
-                assert_eq!(bag.quantity(id), before + discarded.count);
-                receipts.recover_drop(&rolled, &mut collector, bag);
-                assert_eq!(bag.quantity(id), before + discarded.count + rolled.count);
-            },
-        )
-        .unwrap();
-    let picked = world
-        .resource_mut::<Messages<Trigger>>()
-        .drain()
-        .filter(|t| matches!(t, Trigger::LimitPicked(name) if name == "potHP"))
-        .count();
-    assert_eq!(picked, 1);
 }

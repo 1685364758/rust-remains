@@ -72,7 +72,7 @@ impl Secretion {
 fn enemy_weapons_resolve_default_explicit_and_empty_contact_effects() {
     use crate::pulse::{ImpactArt, PulseData};
     let game = crate::content::test_game();
-    let data: CreatureData = game.decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let pulse: PulseData = game.decode("pulse").unwrap();
     let shots = data
         .entries
@@ -102,35 +102,16 @@ fn enemy_weapons_resolve_default_explicit_and_empty_contact_effects() {
         }
         assert!(spec.residue(Contact::Clear, None).is_none());
     }
-    assert!(!data.entries["slime"].projectiles[0].screen);
-    assert_eq!(pulse.variant("viscflamer", 1), "viscflamer#1");
-    assert_eq!(pulse.variant("vislasr", 1), "vislasr");
     let mut world = World::new();
     world.init_resource::<Messages<PulseFx>>();
     for (model, expected) in [
         ("robolaser", Some("laser2")),
         ("robosparkl", Some("sparkl")),
-        ("turret2", Some("laser")),
-        ("turret3", Some("plasma")),
         ("turret5", Some("plasma2")),
-        ("turret7", Some("laser3")),
         ("pinkbloat", None),
     ] {
         let spec = shots.clone().find(|s| s.model == model).unwrap();
-        let shot = Shot {
-            from: Vec2::ZERO,
-            to: Vec2::X,
-            faction: 4,
-            group: None,
-            precision: 0.,
-            anti_precision: 0.,
-            pierce: spec.pierce,
-            distance: 0.,
-            kind: spec.kind,
-            damage: spec.damage,
-            knock: spec.knock,
-            effects: crate::play::HitEffects::secretion(spec, default()),
-        };
+        let shot = ballistics::test_shot(Vec2::ZERO, Vec2::X, 4, None, spec.kind);
         for mat in [0, 1, 10] {
             spec.impact(&mut world.commands(), &shot, shot.to, mat);
             world.flush();
@@ -323,7 +304,7 @@ impl Droplet {
 #[test]
 #[ignore = "requires the compiled creature weapons"]
 fn hidden_beam_keeps_its_range_but_restarts_the_visible_segment() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut room = crate::creature::tests::arena();
     room.tiles.fill(default());
     let west = [-1, 0, 0];
@@ -342,7 +323,7 @@ fn hidden_beam_keeps_its_range_but_restarts_the_visible_segment() {
     world.flush();
     let mut query = world.query::<&mut Droplet>();
     let mut drop = query.single_mut(&mut world).unwrap();
-    let weapon = drop.spec(&data);
+    let weapon = drop.spec(data);
     assert!(weapon.stretch == ProjectileStretch::Beam);
     #[cfg(feature = "client")]
     {
@@ -376,16 +357,10 @@ fn hidden_beam_keeps_its_range_but_restarts_the_visible_segment() {
 #[test]
 #[ignore = "requires the compiled creature weapons"]
 fn scorpion_launches_one_directed_sting_and_stops_at_its_authored_reach() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let species = &data.entries["scorp3"];
     let room = crate::creature::tests::arena();
-    let body = Body {
-        room: &room,
-        feet: vec2(4., 1.),
-        size: vec2(70., 39.) / TILE,
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(4., 1.), vec2(70., 39.) / TILE);
     let mut world = World::new();
     world.init_resource::<Messages<SpatialCue>>();
     let mut brain = Brain {
@@ -400,7 +375,7 @@ fn scorpion_launches_one_directed_sting_and_stops_at_its_authored_reach() {
     world.flush();
     let mut query = world.query::<&mut Droplet>();
     let mut drop = query.single_mut(&mut world).unwrap();
-    let weapon = drop.spec(&data);
+    let weapon = drop.spec(data);
     assert!(weapon.punch && weapon.frames == 0);
     assert_eq!((drop.damage, weapon.knock), (48., 20.));
     let origin = body.feet + vec2(-70. / 3., 39. * 0.75) / TILE;

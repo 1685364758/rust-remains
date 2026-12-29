@@ -173,7 +173,7 @@ impl Treatment {
 #[test]
 #[ignore = "requires compiled clinic currencies and player data"]
 fn velvet_obeys_clinic_restrictions_and_charges_only_kindness() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut menu = Menu {
         section: Section::Trade,
         ..default()
@@ -182,11 +182,11 @@ fn velvet_obeys_clinic_restrictions_and_charges_only_kindness() {
     let [x, y, width, height] = data.layout["row"];
     let hp = vec2(x + width / 2., y + height / 2.);
     menu.cursor = Some(hp);
-    menu.point(&data);
+    menu.point(data);
     assert!(menu.hover == Target::Clinic(Service::Charity, Health));
     assert!(menu.blocked_in_rat_form());
     menu.cursor = Some(hp + Vec2::Y * ROW_HEIGHT);
-    assert!(menu.hit(&data) == Target::Outside);
+    assert!(menu.hit(data) == Target::Outside);
     menu.section = Section::Status;
     menu.hover = Target::Row(Line::Stat(0));
     assert!(!menu.blocked_in_rat_form());
@@ -199,7 +199,7 @@ fn velvet_obeys_clinic_restrictions_and_charges_only_kindness() {
     let mut v = Vitals::new(data.physiology);
     v.health = v.max_health - 40.;
     assert_eq!(
-        Health.treat(Service::Charity, &catalog, &mut bag, &mut v),
+        Health.treat(Service::Charity, catalog, &mut bag, &mut v),
         10
     );
     assert_eq!(v.health, v.max_health - 20.);
@@ -207,7 +207,7 @@ fn velvet_obeys_clinic_restrictions_and_charges_only_kindness() {
     v.organs[0] = 120.;
     for _ in 0..2 {
         assert_eq!(
-            Organ(0).treat(Service::Charity, &catalog, &mut bag, &mut v),
+            Organ(0).treat(Service::Charity, catalog, &mut bag, &mut v),
             0
         );
     }

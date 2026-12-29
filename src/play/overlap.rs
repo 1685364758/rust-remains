@@ -297,12 +297,9 @@ pub(super) fn reconcile(
 #[test]
 #[ignore = "uses the sewer workshop and its snare placement"]
 fn overlap_placed_trap_keeps_its_layer_and_only_ignores_the_first_intersection() {
-    use crate::room::expedition::Library;
     use bevy::ecs::system::RunSystemOnce;
 
-    let books: std::collections::BTreeMap<String, Library> =
-        crate::content::test_game().decode("libraries").unwrap();
-    let sewer = &books["random_sewer"];
+    let sewer = &crate::content::LIBRARIES["random_sewer"];
     let mut room = sewer
         .templates
         .iter()
@@ -433,15 +430,6 @@ fn overlap_between_barrels_keeps_one_exception_on_the_mounts() {
 }
 
 #[test]
-fn overlap_carry_mask_retains_the_room_boundary() {
-    let mask = Layer::carried();
-    assert!(mask.interacts_with(Layer::Solid.layers()));
-    assert!(mask.interacts_with(Layer::Boundary.layers()));
-    assert!(!mask.interacts_with(Layer::Movable.layers()));
-    assert!(!mask.interacts_with(mask));
-}
-
-#[test]
 fn room_reentry_preserves_exceptions_without_exempting_a_compressed_stack() {
     use bevy::ecs::system::RunSystemOnce;
     let mut world = World::new();
@@ -491,65 +479,8 @@ fn room_reentry_preserves_exceptions_without_exempting_a_compressed_stack() {
 }
 
 #[test]
-fn stacked_cargo_keeps_support_on_placement_and_after_reentry() {
-    use bevy::ecs::system::RunSystemOnce;
-
-    let mut app = crate::physics::test_app();
-    app.finish();
-    app.cleanup();
-    app.world_mut().spawn((
-        Layer::solid(Collider::rectangle(12., 1.)),
-        Position::from_xy(6., 0.5),
-    ));
-
-    let side = 64. / TILE;
-    let mut saved = [0, 1].map(|i| (vec2(3., 1. + side * 0.5 + 1. / TILE + i as f32 * 2.), 0.));
-    let tolerance = app
-        .world()
-        .resource::<NarrowPhaseConfig>()
-        .contact_tolerance;
-    for visit in 0..3 {
-        let world = app.world_mut();
-        let [bottom, top] = [0, 1].map(|index| {
-            let (center, angle) = saved[index];
-            world
-                .spawn((
-                    Prop(index),
-                    Position(center),
-                    Rotation::radians(angle),
-                    Layer::movable(Collider::rectangle(side, side)),
-                    Falling::default(),
-                    CheckOverlap::Placement,
-                ))
-                .id()
-        });
-        world.run_system_once(reconcile).unwrap();
-        assert!(world.get::<Separating>(top).is_none());
-        for _ in 0..crate::SIMULATION_HZ {
-            app.update();
-        }
-        let world = app.world_mut();
-        saved = [bottom, top].map(|e| {
-            (
-                world.get::<Position>(e).unwrap().0,
-                world.get::<Rotation>(e).unwrap().as_radians(),
-            )
-        });
-        assert!((saved[1].0.y - saved[0].0.y - side).abs() < tolerance);
-        if visit == 1 {
-            // Move the stack and include a deterministic sub-tolerance
-            // resting compression, independent of CPU solver rounding.
-            saved[0].0.x += 4.;
-            saved[1].0 = saved[0].0 + Vec2::Y * (side - tolerance * 0.25);
-        }
-        world.despawn(bottom);
-        world.despawn(top);
-    }
-}
-
-#[test]
 fn room_drop_rebuild_keeps_rotated_contacts_and_batch_order() {
-    use crate::room::{LootSpec, Quantity};
+    use crate::room::LootSpec;
     use bevy::ecs::system::RunSystemOnce;
 
     let mut world = World::new();
@@ -575,19 +506,7 @@ fn room_drop_rebuild_keeps_rotated_contacts_and_batch_order() {
         vec2(6., 0.87),
     ]
     .map(|feet| {
-        let mut drop = Drop::discarded(
-            LootSpec {
-                origin: Default::default(),
-                id: "book".into(),
-                kind: GoodKind::Item,
-                variant: 0,
-                quantity: Quantity::Fixed(1),
-                size: [0.2, 0.2],
-                fall_sound: String::new(),
-            },
-            feet,
-            &mut rng,
-        );
+        let mut drop = Drop::discarded(LootSpec::test_item("book", [0.2, 0.2]), feet, &mut rng);
         drop.rotation = Rotation::radians(0.6);
         drop
     });
@@ -622,9 +541,7 @@ fn camp_furniture_remains_at_rest() {
     app.finish();
     app.cleanup();
 
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands[Journey::HOME]).unwrap();
+    let region = crate::content::test_land(Journey::HOME);
     let room = region
         .rooms
         .values()

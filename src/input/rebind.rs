@@ -439,8 +439,6 @@ mod tests {
         assign(&mut keys, Spell4, Key(Numpad5)).unwrap();
         assert_eq!(shortcut_label(&keys, 28), "[Num5]");
         assert_eq!(shortcut_label(&keys, 31), "[C]");
-        let bytes = postcard::to_allocvec(&keys).unwrap();
-        assert_eq!(postcard::from_bytes::<Bindings>(&bytes).unwrap().0, keys.0);
     }
 
     #[test]

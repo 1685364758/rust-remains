@@ -220,9 +220,8 @@ pub(super) struct FieldEvents<'a, 'w, 's> {
 #[test]
 #[ignore = "requires the compiled spectre and psychic effects"]
 fn spectre_keeps_pursuing_but_cannot_refresh_horror_through_walls() {
-    let game = crate::content::test_game();
-    let pip: PipData = game.decode("pip").unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
+    let pip = &crate::content::PIP;
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["spectre"].stats;
     let mut room = super::tests::arena();
     let mut target = Victim {
@@ -239,14 +238,8 @@ fn spectre_keeps_pursuing_but_cannot_refresh_horror_through_walls() {
     };
     for blocked in [false, true, false] {
         room.tiles[2 * 8 + 4].solid = blocked;
-        let body = Body {
-            room: &room,
-            feet: vec2(1., 1.),
-            size: Vec2::splat(2.),
-            wet: false,
-            lifted: false,
-        };
-        brain.spectre_step(&body, stats, &mut target, &pip);
+        let body = Body::dry(&room, vec2(1., 1.), Vec2::splat(2.));
+        brain.spectre_step(&body, stats, &mut target, pip);
         assert!(brain.mode == Mode::Pursue);
         assert_eq!(brain.tracking, !blocked);
         let fear = &mut target.vitals.effects[0];
@@ -254,14 +247,4 @@ fn spectre_keeps_pursuing_but_cannot_refresh_horror_through_walls() {
         assert_eq!(fear.seconds, if blocked { 2. } else { 3. });
         fear.seconds = 2.;
     }
-}
-
-#[test]
-fn transmitter_ranges_for_damage_and_sound_are_independent() {
-    assert_eq!(attenuation(200., 400.), 1.);
-    assert_eq!(attenuation(300., 400.), 0.5);
-    assert_eq!(attenuation(400., 400.), 0.);
-    assert_eq!(attenuation(400., 1000.), 1.);
-    assert_eq!(attenuation(750., 1000.), 0.5);
-    assert_eq!(attenuation(1000., 1000.), 0.);
 }

@@ -170,7 +170,7 @@ fn recovery_reaches_the_new_focus_once_even_with_the_debug_panel_disabled() {
         .init_resource::<Language>()
         .init_resource::<Assets<Font>>()
         .init_resource::<Focus>();
-    UiFont::install(&mut app);
+    UiFont::install(&mut app).unwrap();
     let _subscription =
         subscriber::set_default(Registry::default().with(capture(&mut app).unwrap()));
     let world = app.world_mut();

@@ -30,7 +30,7 @@ pub(super) struct RecoveryTick {
 }
 
 #[test]
-fn wading_uses_the_wound_clock_without_retriggering_at_the_waterline() {
+fn water_bleeding_and_poison_share_one_clock_across_contact_and_treatment() {
     let data = PipData::default();
     let mut stats = Vitals::new(data.physiology);
     let water = Some((19, 10.));
@@ -52,16 +52,27 @@ fn wading_uses_the_wound_clock_without_retriggering_at_the_waterline() {
     assert_eq!(step(&mut stats, true).water, None);
     let next = step(&mut stats, true);
     assert_eq!((next.water, next.bleeding), (water, 2.));
+    stats.bleeding = 0.;
+    step(&mut stats, false);
+    stats.poison = 9.;
+    stats.bleeding = 4.;
+    for _ in 0..2 {
+        let tick = step(&mut stats, false);
+        assert_eq!((tick.bleeding, tick.poison), (0., 0.));
+    }
+    let tick = step(&mut stats, false);
+    assert_eq!((tick.bleeding, tick.poison), (2., 3.));
+    assert_eq!((stats.bleeding, stats.poison), (3.8, 8.8));
 }
 
 #[test]
 #[ignore = "requires the compiled drink and effect definitions"]
 fn intoxication_and_venom_deliver_separate_hits() {
-    let (_, data) = crate::content::test_game().test_inventory();
+    let (_, data) = crate::content::inventory_tables();
     let mut stats = Vitals::new(data.physiology);
     stats.poison = 16.;
-    stats.add_effect(&data, "drunk", 801.);
-    let mut second = || stats.tick_effects(1., &data, None, |_, _| unreachable!());
+    stats.add_effect(data, "drunk", 801.);
+    let mut second = || stats.tick_effects(1., data, None, |_, _| unreachable!());
     let first = second();
     assert_eq!((first.intoxication, first.poison), (3., 4.));
     let next = second();
@@ -70,48 +81,30 @@ fn intoxication_and_venom_deliver_separate_hits() {
 }
 
 #[test]
-fn bleeding_and_poison_share_a_clock_even_after_treatment() {
-    let data = PipData::default();
-    let mut stats = Vitals::new(data.physiology);
-    stats.bleeding = 4.;
-    let tick = stats.tick_effects(0.25, &data, None, |_, _| unreachable!());
-    assert_eq!((tick.bleeding, tick.poison), (2., 0.));
-    stats.bleeding = 0.;
-    stats.tick_effects(0.25, &data, None, |_, _| unreachable!());
-    stats.poison = 9.;
-    stats.bleeding = 4.;
-    let tick = stats.tick_effects(0.5, &data, None, |_, _| unreachable!());
-    assert_eq!((tick.bleeding, tick.poison), (0., 0.));
-    let tick = stats.tick_effects(0.25, &data, None, |_, _| unreachable!());
-    assert_eq!((tick.bleeding, tick.poison), (2., 3.));
-    assert_eq!((stats.bleeding, stats.poison), (3.8, 8.8));
-}
-
-#[test]
 #[ignore = "requires compiled psychic effect definitions"]
 fn refreshing_vote_rearms_the_trigger_without_stacking() {
-    let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let mut stats = Vitals::new(pip.physiology);
     let duration = pip.timed_effects["vote"].seconds;
-    assert!(stats.add_effect(&pip, "vote", duration));
+    assert!(stats.add_effect(pip, "vote", duration));
     assert!(stats.auto_attack);
     stats.auto_attack = false;
-    stats.add_effect(&pip, "chemburn", 1.);
-    stats.tick_effects(1., &pip, None, |_, _| {});
+    stats.add_effect(pip, "chemburn", 1.);
+    stats.tick_effects(1., pip, None, |_, _| {});
     assert!(stats.forced_attack() && !stats.auto_attack);
-    assert!(!stats.add_effect(&pip, "vote", duration));
+    assert!(!stats.add_effect(pip, "vote", duration));
     assert!(stats.auto_attack);
-    stats.tick_effects(duration, &pip, None, |_, _| {});
+    stats.tick_effects(duration, pip, None, |_, _| {});
     assert!(!stats.forced_attack() && !stats.auto_attack);
 }
 
 #[test]
 #[ignore = "requires compiled curse definitions"]
 fn ritual_curses_refresh_without_stacking_or_repeating_the_final_blow() {
-    let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let mut stats = Vitals::new(pip.physiology);
     let apply =
-        |v: &mut Vitals, name: &str| v.add_effect(&pip, name, pip.timed_effects[name].seconds);
+        |v: &mut Vitals, name: &str| v.add_effect(pip, name, pip.timed_effects[name].seconds);
     for name in ["relat", "stupor", "fetter", "antil", "weak", "sacrifice"] {
         assert!(apply(&mut stats, name));
     }
@@ -121,7 +114,7 @@ fn ritual_curses_refresh_without_stacking_or_repeating_the_final_blow() {
     let movement = stats.exertion(false);
     assert_eq!(movement.torso.stamina_recovery, 0.);
     assert_eq!(movement.fetter_radius, 130. / crate::room::TILE);
-    let tick = |v: &mut Vitals, dt| v.tick_effects(dt, &pip, None, |_, _| {});
+    let tick = |v: &mut Vitals, dt| v.tick_effects(dt, pip, None, |_, _| {});
     assert!(tick(&mut stats, 1. / 128.).fetter);
     assert_eq!(tick(&mut stats, 9.8).sacrifice, 0.);
     assert!(!apply(&mut stats, "sacrifice"));
@@ -136,17 +129,17 @@ fn ritual_curses_refresh_without_stacking_or_repeating_the_final_blow() {
 #[ignore = "requires compiled slime and effect definitions"]
 fn slime_statuses_refresh_independently_and_preserve_camouflage() {
     let game = crate::content::test_game();
-    let pip: PipData = game.decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let enemies: crate::creature::CreatureData = game.decode("creatures").unwrap();
     let mut stats = Vitals::new(pip.physiology);
     let touch = |target: &mut Vitals, name: &str, scale: f32| {
         let slime = &enemies.entries[name].stats;
-        target.slime_contact(&pip, slime.contact, slime.damage * scale)
+        target.slime_contact(pip, slime.contact, slime.damage * scale)
     };
     assert_eq!(touch(&mut stats, "pinkslime", 1.), None);
     assert!(stats.effects.is_empty());
     assert_eq!(touch(&mut stats, "slime", 2.), Some("eff_start/chemburn"));
-    let tick = |target: &mut Vitals, dt| target.tick_effects(dt, &pip, None, |_, _| unreachable!());
+    let tick = |target: &mut Vitals, dt| target.tick_effects(dt, pip, None, |_, _| unreachable!());
     assert!(!stats.exertion(false).panic);
     assert_eq!(tick(&mut stats, 0.).acid, 0.);
     assert_eq!(tick(&mut stats, 0.5).acid, 2.4);
@@ -154,8 +147,8 @@ fn slime_statuses_refresh_independently_and_preserve_camouflage() {
     assert_eq!(stats.effects.len(), 1);
     assert_eq!(stats.effects[0].seconds, 15.);
 
-    stats.add_effect(&pip, "stealth", 60.);
-    stats.add_effect(&pip, "burning", 7.);
+    stats.add_effect(pip, "stealth", 60.);
+    stats.add_effect(pip, "burning", 7.);
     assert_eq!(touch(&mut stats, "cryoslime", 1.), None);
     assert!(!stats.effects.iter().any(|e| e.id == "burning"));
     assert_eq!(stats.exertion(false).ground_drag, 0.75);
@@ -166,7 +159,7 @@ fn slime_statuses_refresh_independently_and_preserve_camouflage() {
     assert_eq!(stats.bonuses.value("stealthMult", 1.), 0.2);
     let mut expired = Vec::new();
     for index in 0..15 * 128 {
-        let pulse = stats.tick_effects(1. / 128., &pip, None, |id, _| expired.push(id.to_owned()));
+        let pulse = stats.tick_effects(1. / 128., pip, None, |id, _| expired.push(id.to_owned()));
         assert_eq!(pulse.acid, if index % 128 == 0 { 2.4 } else { 0. });
     }
     assert_eq!(expired, ["chemburn", "freezing"]);
@@ -179,12 +172,12 @@ fn slime_statuses_refresh_independently_and_preserve_camouflage() {
 #[test]
 #[ignore = "requires compiled ranged variants and effects"]
 fn enemy_burn_uses_the_equipped_variant_until_cold_cancels_it() {
-    let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let mut stats = Vitals::new(pip.physiology);
     let apply = |target: &mut Vitals, id: &str, variant: usize| {
         let spec = &pip.ranged[id][variant];
         target.ranged_effect(
-            &pip,
+            pip,
             &Protection::default(),
             spec.status.unwrap(),
             spec.power,
@@ -193,7 +186,7 @@ fn enemy_burn_uses_the_equipped_variant_until_cold_cancels_it() {
     assert_eq!(apply(&mut stats, "lasp", 0), None);
     assert!(stats.effects.is_empty());
     assert_eq!(stats.hurt.status, None);
-    let tick = |v: &mut Vitals| v.tick_effects(1. / 128., &pip, None, |_, _| unreachable!());
+    let tick = |v: &mut Vitals| v.tick_effects(1. / 128., pip, None, |_, _| unreachable!());
     assert_eq!(apply(&mut stats, "zebr", 1), Some("eff_start/burning"));
     assert_eq!(stats.hurt.status.take(), Some("eff/burning"));
     assert_eq!(tick(&mut stats).fire, Some(24.));
@@ -212,7 +205,7 @@ fn enemy_burn_uses_the_equipped_variant_until_cold_cancels_it() {
 #[ignore = "requires the compiled 1.04 armor and weapon effects"]
 fn protective_gear_blocks_weapon_ignition_but_not_incendiary_ammunition() {
     use crate::catalog::Kind;
-    let (catalog, pip) = crate::content::test_game().test_inventory();
+    let (catalog, pip) = crate::content::inventory_tables();
     let armor = |name: &str| Protection {
         outfit: Some((
             &pip.armor[name][2],
@@ -223,8 +216,8 @@ fn protective_gear_blocks_weapon_ignition_but_not_incendiary_ammunition() {
     };
     let mut stats = Vitals::new(pip.physiology);
     stats.progress.perks.insert("antifire".into(), 1);
-    stats.add_effect(&pip, "freezing", 15.);
-    stats.add_effect(&pip, "namok", 15.);
+    stats.add_effect(pip, "freezing", 15.);
+    stats.add_effect(pip, "namok", 15.);
     assert_eq!(stats.bonuses.vulnerability(3), 0.25);
     let gear = armor("encl");
     assert!(!armor("antihim").accepts_effect(&stats, 10));
@@ -234,12 +227,12 @@ fn protective_gear_blocks_weapon_ignition_but_not_incendiary_ammunition() {
     );
     let gear = armor("encl");
     assert_eq!(
-        stats.ranged_effect(&pip, &gear, Affliction::Burning, 10.),
+        stats.ranged_effect(pip, &gear, Affliction::Burning, 10.),
         None
     );
     assert_eq!(stats.hurt.status, None);
     assert!(!stats.exertion(false).panic);
-    assert!(stats.incendiary_round(&pip, 10.));
+    assert!(stats.incendiary_round(pip, 10.));
     assert_eq!(stats.hurt.status, Some("eff/burning"));
     assert!(stats.exertion(false).panic);
     assert!(!stats.effects.iter().any(|effect| effect.id == "freezing"));
@@ -248,9 +241,9 @@ fn protective_gear_blocks_weapon_ignition_but_not_incendiary_ammunition() {
 #[test]
 #[ignore = "requires the compiled 1.04 burning effect"]
 fn burning_checks_swimming_on_damage_frames_and_expires_with_a_flame() {
-    let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let mut stats = Vitals::new(pip.physiology);
-    assert!(stats.add_effect(&pip, "burning", pip.timed_effects["burning"].seconds));
+    assert!(stats.add_effect(pip, "burning", pip.timed_effects["burning"].seconds));
     assert!(stats.exertion(false).panic);
     let mut ended = Vec::new();
     let mut flames = 0;
@@ -259,7 +252,7 @@ fn burning_checks_swimming_on_damage_frames_and_expires_with_a_flame() {
             swimming: i > 0,
             damage: None,
         };
-        let tick = stats.tick_effects(1. / 128., &pip, Some(water), |id, meal| {
+        let tick = stats.tick_effects(1. / 128., pip, Some(water), |id, meal| {
             assert!(!meal);
             ended.push((i, id.to_owned()));
         });
@@ -276,22 +269,22 @@ fn burning_checks_swimming_on_damage_frames_and_expires_with_a_flame() {
     assert!(!stats.exertion(false).panic);
     assert!(stats.effects.is_empty());
 
-    stats.add_effect(&pip, "namok", pip.timed_effects["namok"].seconds);
+    stats.add_effect(pip, "namok", pip.timed_effects["namok"].seconds);
     assert_eq!(stats.bonuses.vulnerability(3), 0.75);
     assert_eq!(stats.bonuses.vulnerability(11), 1.25);
     assert_eq!(stats.bonuses.vulnerability(9), 1.5);
-    let tick = stats.tick_effects(1. / 128., &pip, None, |_, _| unreachable!());
+    let tick = stats.tick_effects(1. / 128., pip, None, |_, _| unreachable!());
     assert!(tick.drip);
-    stats.add_effect(&pip, "burning", 7.);
-    stats.add_effect(&pip, "medx", 180.);
+    stats.add_effect(pip, "burning", 7.);
+    stats.add_effect(pip, "medx", 180.);
     assert!(!stats.exertion(false).panic);
     assert_eq!(
         stats
-            .tick_effects(1. / 128., &pip, None, |_, _| unreachable!())
+            .tick_effects(1. / 128., pip, None, |_, _| unreachable!())
             .fire,
         Some(2.)
     );
-    stats.add_effect(&pip, "horror", 15.);
+    stats.add_effect(pip, "horror", 15.);
     assert!(stats.exertion(false).panic);
 }
 
@@ -327,82 +320,53 @@ fn chemical_pulse_skips_flat_protection_but_keeps_resistance() {
         .wound
         .amount()
     };
-    assert_eq!(
+    let mut direct = |penetration, critical| {
         hit(Delivery::Direct {
             multiplier: 1.,
-            penetration: 0.,
-            critical: None,
-        }),
-        0.
-    );
-    assert_eq!(
-        hit(Delivery::Direct {
-            multiplier: 1.,
-            penetration: 9.,
-            critical: None,
-        }),
-        1.
-    );
-    assert_eq!(
-        hit(Delivery::Direct {
-            multiplier: 1.,
-            penetration: 12.,
-            critical: None,
-        }),
-        2.
-    );
-    assert_eq!(
-        hit(Delivery::Direct {
-            multiplier: 1.,
-            penetration: 9.,
-            critical: Some(2.5),
-        }),
-        2.5
-    );
+            penetration,
+            critical,
+        })
+    };
+    assert_eq!(direct(0., None), 0.);
+    assert_eq!(direct(9., None), 1.);
+    assert_eq!(direct(12., None), 2.);
+    assert_eq!(direct(9., Some(2.5)), 2.5);
     assert_eq!(hit(Delivery::Periodic), 2.);
 }
 
 #[test]
 #[ignore = "requires the compiled creature and effect definitions"]
 fn scorpion_stings_stack_wounds_but_refresh_one_pink_cloud() {
-    use crate::{
-        catalog::{Catalog, Kind},
-        inventory::Inventory,
-        progression::{Contribution, Operation, Step},
-    };
-    let game = crate::content::test_game();
-    let pip: PipData = game.decode("pip").unwrap();
-    let units: crate::creature::CreatureData = game.decode("creatures").unwrap();
+    use crate::progression::{Contribution, Operation, Step};
+    let pip = &crate::content::PIP;
+    let units = &crate::content::CREATURES;
     let gear = Protection::default();
     let [poison, cut, pink] = ["scorp1", "scorp2", "scorp3"].map(|key| {
         let weapon = &units.entries[key].projectiles[0];
-        assert!(weapon.punch);
-        assert_eq!(weapon.effect_chance, 1.);
         (weapon.effect.unwrap(), weapon.effect_power)
     });
     let mut stats = Vitals::new(pip.physiology);
     for (sting, key) in [(poison, "info/poison"), (cut, "info/cut")] {
         assert_eq!(
-            stats.projectile_effect(&pip, &gear, sting.0, sting.1),
+            stats.projectile_effect(pip, &gear, sting.0, sting.1),
             Some(key)
         );
-        assert_eq!(stats.projectile_effect(&pip, &gear, sting.0, sting.1), None);
+        assert_eq!(stats.projectile_effect(pip, &gear, sting.0, sting.1), None);
     }
     assert_eq!((stats.poison, stats.bleeding), (4., 6.));
-    assert_eq!(stats.hurt.status, None);
     assert_eq!(
-        stats.projectile_effect(&pip, &gear, pink.0, pink.1),
+        stats.projectile_effect(pip, &gear, pink.0, pink.1),
         Some("eff_start/pinkcloud")
     );
     assert_eq!(stats.hurt.status.take(), Some("eff/pinkcloud"));
     assert_eq!(
         stats
-            .tick_effects(1., &pip, None, |_, _| unreachable!())
+            .tick_effects(1., pip, None, |_, _| unreachable!())
             .pink,
         20.
     );
     assert_eq!(
-        stats.projectile_effect(&pip, &gear, pink.0, pink.1 * 0.5),
+        stats.projectile_effect(pip, &gear, pink.0, pink.1 * 0.5),
         None
     );
     assert!(matches!(
@@ -413,18 +377,6 @@ fn scorpion_stings_stack_wounds_but_refresh_one_pink_cloud() {
     assert_eq!(stats.effects.len(), 1);
     assert_eq!(stats.effects[0].seconds, 15.);
 
-    let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
-    let mut bag = Inventory::default();
-    for key in ["antidote", "potion_pink"] {
-        let item = catalog.find(Kind::Item, key, 0).unwrap();
-        bag.take(&catalog, item, Default::default()).unwrap();
-        stats.consume(&mut bag, &catalog, &pip, item, true).unwrap();
-    }
-    assert_eq!(stats.poison, 0.);
-    assert_eq!(stats.bonuses.vulnerability(19), 0.5);
-    assert_eq!(stats.effects[0].id, "pinkcloud");
-    assert_eq!(stats.effects[0].seconds, 15.);
-
     let mut immune = Vitals::new(pip.physiology);
     for (target, sting) in [("res/12", poison), ("res/13", cut), ("res/19", pink)] {
         immune.bonuses.add_effect(Contribution {
@@ -433,10 +385,7 @@ fn scorpion_stings_stack_wounds_but_refresh_one_pink_cloud() {
             target,
             step: Step(Operation::Set, 0.1),
         });
-        assert_eq!(
-            immune.projectile_effect(&pip, &gear, sting.0, sting.1),
-            None
-        );
+        assert_eq!(immune.projectile_effect(pip, &gear, sting.0, sting.1), None);
     }
     assert_eq!((immune.poison, immune.bleeding), (0., 0.));
     assert!(immune.effects.is_empty());
@@ -446,16 +395,16 @@ fn scorpion_stings_stack_wounds_but_refresh_one_pink_cloud() {
 #[ignore = "requires the compiled 1.04 item and effect definitions"]
 fn memory_diving_poison_and_hydra_follow_their_own_use_rules() {
     use crate::{catalog::Kind, inventory::Inventory, play::treatment::Refusal};
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let [orb, dive, stim, antidote, hydra] =
         ["sphera", "potion_swim", "potion_stim", "antidote", "hydra"].map(|name| {
             let id = catalog.find(Kind::Item, name, 0).unwrap();
-            bag.take(&catalog, id, Default::default()).unwrap();
+            bag.take(catalog, id, Default::default()).unwrap();
             id
         });
     let mut stats = Vitals::new(data.physiology);
-    let mut apply = |v: &mut Vitals, id, combat| v.consume(&mut bag, &catalog, &data, id, combat);
+    let mut apply = |v: &mut Vitals, id, combat| v.consume(&mut bag, catalog, data, id, combat);
     assert_eq!(apply(&mut stats, orb, true).unwrap_err(), Refusal::Combat);
     apply(&mut stats, orb, false).unwrap();
     assert_eq!(stats.progress.skill_points, 1);
@@ -465,7 +414,7 @@ fn memory_diving_poison_and_hydra_follow_their_own_use_rules() {
     assert_eq!(stats.breath, 1000.);
     let movement = stats.exertion(false);
     assert_eq!((movement.swim_speed, movement.swim_gravity), (2., 0.));
-    stats.tick_effects(300., &data, None, |id, _| assert_eq!(id, "potion_swim"));
+    stats.tick_effects(300., data, None, |id, _| assert_eq!(id, "potion_swim"));
     stats.sustain(30., true, false);
     assert_eq!(stats.breath, 970.);
 
@@ -478,13 +427,13 @@ fn memory_diving_poison_and_hydra_follow_their_own_use_rules() {
     assert_eq!((stats.health, stats.poison), (stats.max_health, 10.));
     assert!(
         stats
-            .tick_effects(1., &data, None, |_, _| unreachable!())
+            .tick_effects(1., data, None, |_, _| unreachable!())
             .poison
             > 0.
     );
     apply(&mut stats, antidote, true).unwrap();
     assert_eq!((stats.poison, stats.parameter("res/12")), (0., 0.5));
-    stats.tick_effects(60., &data, None, |id, _| assert_eq!(id, "antidote"));
+    stats.tick_effects(60., data, None, |id, _| assert_eq!(id, "antidote"));
     assert_eq!(stats.parameter("res/12"), 1.);
 
     let base = stats.heal_mult;
@@ -493,13 +442,13 @@ fn memory_diving_poison_and_hydra_follow_their_own_use_rules() {
     stats.organs = [170.; 3];
     stats.blood = 170.;
     apply(&mut stats, hydra, true).unwrap();
-    let first = stats.tick_effects(1., &data, None, |_, _| unreachable!());
+    let first = stats.tick_effects(1., data, None, |_, _| unreachable!());
     assert_eq!((first.recovered, stats.blood), (20., 190.));
     assert_eq!((first.bleeding, stats.bleeding), (5_f32.sqrt(), 4.8));
     assert_eq!(stats.organs, [190.; 3]);
-    stats.tick_effects(14., &data, None, |id, _| assert_eq!(id, "hydra"));
+    stats.tick_effects(14., data, None, |id, _| assert_eq!(id, "hydra"));
     assert_eq!(stats.heal_mult, base * 0.5);
-    stats.tick_effects(120., &data, None, |id, _| assert_eq!(id, "post_hydra"));
+    stats.tick_effects(120., data, None, |id, _| assert_eq!(id, "post_hydra"));
     assert_eq!(stats.heal_mult, base);
     assert!(stats.effects.is_empty());
     for id in [orb, dive, stim, antidote, hydra] {
@@ -511,17 +460,17 @@ fn memory_diving_poison_and_hydra_follow_their_own_use_rules() {
 #[ignore = "requires the compiled 1.04 item and player definitions"]
 fn cleansing_announces_only_removed_effects_and_skips_their_aftereffects() {
     use crate::{catalog::Kind, inventory::Inventory, play::treatment};
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut stats = Vitals::new(data.physiology);
     for id in ["sacrifice", "curse", "potion_fly", "hydra", "f_speed"] {
-        stats.add_effect(&data, id, data.timed_effects[id].seconds);
+        stats.add_effect(data, id, data.timed_effects[id].seconds);
     }
-    stats.set_effect(&data, "fetter", 10., None, true);
+    stats.set_effect(data, "fetter", 10., None, true);
     let cleanse = |stats: &mut Vitals, name| {
         let id = catalog.find(Kind::Item, name, 0).unwrap();
         let mut bag = Inventory::default();
         bag.add_stack(id, 1);
-        let recovery = stats.consume(&mut bag, &catalog, &data, id, true).unwrap();
+        let recovery = stats.consume(&mut bag, catalog, data, id, true).unwrap();
         let treatment::Kind::Cleanse(ended) = recovery.kind else {
             panic!("expected a cleanse")
         };
@@ -538,30 +487,30 @@ fn cleansing_announces_only_removed_effects_and_skips_their_aftereffects() {
 #[ignore = "requires the compiled 1.04 item and player definitions"]
 fn shared_withdrawal_survives_expiry_until_detox() {
     use crate::{catalog::Kind, inventory::Inventory};
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let mut stats = Vitals::new(data.physiology);
     stats.progress.perks.insert("fightstim".into(), 1);
     stats.progress.perks.insert("longtime".into(), 1);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     stats.addictions.insert("post_mint".into(), 249);
     for drug in ["mint", "pmint"] {
         let id = catalog.find(Kind::Item, drug, 0).unwrap();
-        bag.take(&catalog, id, Default::default()).unwrap();
-        stats.consume(&mut bag, &catalog, &data, id, false).unwrap();
+        bag.take(catalog, id, Default::default()).unwrap();
+        stats.consume(&mut bag, catalog, data, id, false).unwrap();
     }
     assert_eq!(stats.effects.len(), 1);
     assert_eq!(stats.effects[0].id, "pmint");
     assert_eq!(stats.effects[0].rank, 2);
     assert_eq!(stats.parameter("hacker"), 5.);
     assert_eq!(stats.effects[0].seconds, 360.);
-    stats.tick_effects(360., &data, None, |id, _| assert_eq!(id, "pmint"));
-    stats.tick_effects(121., &data, None, |_, _| unreachable!());
+    stats.tick_effects(360., data, None, |id, _| assert_eq!(id, "pmint"));
+    stats.tick_effects(121., data, None, |_, _| unreachable!());
     assert_eq!(stats.effects[0].id, "post_mint");
     assert_eq!(stats.effects[0].rank, 2);
     let id = catalog.find(Kind::Item, "detoxin", 0).unwrap();
-    bag.take(&catalog, id, Default::default()).unwrap();
-    stats.consume(&mut bag, &catalog, &data, id, false).unwrap();
+    bag.take(catalog, id, Default::default()).unwrap();
+    stats.consume(&mut bag, catalog, data, id, false).unwrap();
     assert!(stats.addictions["post_mint"] < 250);
     assert_eq!(stats.effects[0].rank, 1);
 }

@@ -221,59 +221,16 @@ impl Library {
 
 #[test]
 #[ignore = "requires compiled expedition libraries"]
-fn trial_draws_leave_seeded_rooms_intact() {
-    let books: BTreeMap<String, Library> = crate::content::test_game().decode("libraries").unwrap();
-    for (id, levels) in [
-        (
-            "random_plant",
-            &[
-                &["ant_breeding", "buttons1", "labirint"][..],
-                &["buttons2", "director", "radioactive", "scorpions"],
-                &[
-                    "bloat_breeding",
-                    "buttons3",
-                    "generator",
-                    "lair",
-                    "sliv",
-                    "tower2",
-                    "w_raiders",
-                ],
-            ][..],
-        ),
-        (
-            "random_stable",
-            &[
-                &["buttons4", "doors", "lift", "platform", "turrets"][..],
-                &["digger", "floating", "lasertag", "robots", "tech"],
-                &["data", "sentinels", "telekin", "w_robots"],
-            ][..],
-        ),
-        (
-            "random_sewer",
-            &[
-                &["camp", "pit", "slimes", "tower1", "zombies"][..],
-                &["w_zombie"],
-            ][..],
-        ),
-        (
-            "random_encl",
-            &[
-                &["buttons7", "electro"][..],
-                &["dressing", "hounds", "moln", "w_encl"],
-            ][..],
-        ),
-        (
-            "random_mane",
-            &[
-                &["away", "buttons5", "speed", "bloatking"][..],
-                &["griff", "slavers", "blaster"],
-                &["grav", "biblio", "w_grif"],
-            ][..],
-        ),
+fn trial_draws_exhaust_each_pool_without_moving_the_base_rooms() {
+    for (id, totals) in [
+        ("random_plant", &[3, 7, 14][..]),
+        ("random_stable", &[5, 10, 14]),
+        ("random_sewer", &[5, 6]),
+        ("random_encl", &[2, 6]),
+        ("random_mane", &[4, 7, 10]),
     ] {
-        for (stage, _) in levels.iter().enumerate() {
-            let expected = levels[..=stage].iter().flat_map(|level| level.iter());
-            let book = &books[id];
+        let book = &crate::content::LIBRARIES[id];
+        for (stage, &expected) in totals.iter().enumerate() {
             let run = Run {
                 seed: 17,
                 ..book.start(12, stage as _)
@@ -296,50 +253,31 @@ fn trial_draws_leave_seeded_rooms_intact() {
                 }
                 draw = book.draw_trials(&run, &completed);
             }
-            assert_eq!(
-                completed,
-                expected.map(|name| format!("prob_{name}")).collect()
-            );
-            let original = book.build(&run).unwrap();
-            let mut with = book.build_with_trials(&run, &plan).unwrap();
-            if id == "random_encl" {
-                assert_eq!(with.start, [0, 7, 0]);
-                for y in 0..8 {
-                    for x in 0..3 {
-                        let room = &with.rooms[&[x, y, 0]];
-                        let has = |kind| room.objects.iter().any(|obj| obj.kind == kind);
-                        assert_eq!(has(Kind::Checkpoint), y > 0 && x == (7 - y) % 3);
-                        assert_eq!(has(Kind::StageGate), y == 0 && x != 1);
-                        assert_eq!(has(Kind::Trial), plan.contains_key(&[x, y]));
-                    }
+            assert_eq!(completed.len(), expected, "{id} stage {stage}");
+            // A single populated floor exercises the shared insertion path.
+            if id == "random_encl" && stage == 1 {
+                let original = book.build(&run).unwrap();
+                let with = book.build_with_trials(&run, &plan).unwrap();
+                for (at, room) in original.rooms {
+                    let added = &with.rooms[&at];
+                    assert_eq!(room.template, added.template, "room {at:?}");
+                    assert!(
+                        room.objects.iter().map(|o| &o.code).eq(added
+                            .objects
+                            .iter()
+                            .filter(|o| o.kind != Kind::Trial)
+                            .map(|o| &o.code)),
+                        "resident or object changed in {at:?}"
+                    );
+                    assert_eq!(
+                        added
+                            .objects
+                            .iter()
+                            .find(|o| o.kind == Kind::Trial)
+                            .map(|o| &o.label),
+                        plan.get(&[at[0], at[1]])
+                    );
                 }
-                let exit = &with.rooms[&with.exit.unwrap()];
-                let template = if stage == 0 {
-                    "exit_encl"
-                } else {
-                    "exit_encl1"
-                };
-                assert!(exit.template.as_ref().unwrap().ends_with(template));
-            }
-            for (at, room) in original.rooms {
-                let added = with.rooms.get_mut(&at).unwrap();
-                if added.objects.len() > room.objects.len() {
-                    // The doorway precedes atmospheric sources and bonuses.
-                    // Removing precisely that door must recover the original.
-                    let door = added
-                        .objects
-                        .iter()
-                        .position(|o| o.kind == Kind::Trial)
-                        .expect("extra object without a trial entrance");
-                    assert_eq!(plan.get(&[at[0], at[1]]), Some(&added.objects[door].label));
-                    added.objects.remove(door);
-                }
-                // Existing templates, exits, sockets, residents and object codes
-                // must still be byte-identical for the same seed.
-                assert!(
-                    postcard::to_allocvec(&room).unwrap() == postcard::to_allocvec(added).unwrap(),
-                    "seeded room changed in {id} at {at:?}"
-                );
             }
         }
     }

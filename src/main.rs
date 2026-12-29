@@ -1,9 +1,53 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::prelude::AppExit;
 use rust_remains::client::Settings;
-use std::{env, error::Error};
+#[cfg(not(target_arch = "wasm32"))]
+use std::env;
+use std::{error::Error, path::Path};
 
+/// A startup check uses the same menu but never reads or writes user preferences.
+fn game(
+    directory: &Path,
+    profile: &Path,
+    language: Option<&str>,
+    probe: bool,
+) -> Result<bevy::prelude::App, Box<dyn Error>> {
+    let settings = if probe {
+        Settings::default()
+    } else {
+        Settings::load(profile)
+    };
+    let lang = language.unwrap_or(settings.language());
+    let mut app = rust_remains::client::application_at(directory, lang, !probe, None)?;
+    rust_remains::play::save::enable(&mut app, profile.join("saves"));
+    rust_remains::client::enable_title(&mut app, directory, lang)?;
+    if !probe {
+        settings.enable(&mut app, profile);
+    }
+    Ok(app)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = remainsError)]
+        fn report(message: &str);
+    }
+    std::panic::set_hook(Box::new(|info| report(&info.to_string())));
+    // wasm32-unknown-unknown has no OS entropy source for fastrand.
+    fastrand::seed(js_sys::Math::random().to_bits());
+    match game(Path::new("data"), Path::new("user"), None, false) {
+        Ok(mut app) => {
+            app.run();
+        }
+        Err(e) => report(&e.to_string()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<AppExit, Box<dyn Error>> {
     let started = std::time::Instant::now();
     let probe = env::args().any(|arg| arg == "--check-startup");
@@ -33,31 +77,22 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     }));
     let skip_training = env::args().any(|arg| arg == "--skip-training");
     let training = !probe && (skip_training || env::args().any(|arg| arg == "--training"));
-    let settings = if training || probe {
-        Settings::default()
-    } else {
-        Settings::load(&profile)
-    };
-    let lang = env::args()
-        .find_map(|s| rust_remains::content::language_code(s.strip_prefix("--")?))
-        .unwrap_or(settings.language());
+    let lang =
+        env::args().find_map(|s| rust_remains::content::language_code(s.strip_prefix("--")?));
     let local = exe.with_file_name("data");
     let directory = if local.is_dir() {
         local
     } else {
         env::current_dir()?.join(".build/play")
     };
-    let mut app =
-        rust_remains::client::application_at(&directory, lang, !probe, training.then_some([4, 1]))?;
+    let mut app = if training {
+        let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
+        rust_remains::client::application_at(&directory, code, true, Some([4, 1]))?
+    } else {
+        game(&directory, &profile, lang, probe)?
+    };
     if probe {
         eprintln!("application built at {:?}", started.elapsed());
-    }
-    if !training {
-        rust_remains::play::save::enable(&mut app, profile.join("saves"));
-        rust_remains::client::enable_title(&mut app, &directory, lang)?;
-        if !probe {
-            settings.enable(&mut app, &profile);
-        }
     }
     if skip_training {
         app.insert_resource(rust_remains::play::Loadout::SkipTraining);

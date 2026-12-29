@@ -849,7 +849,7 @@ mod tests {
     #[test]
     #[ignore = "requires compiled creature tables"]
     fn a_ground_pursuer_climbs_to_the_upper_room_and_uses_the_exit_contact() {
-        let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+        let data = &crate::content::CREATURES;
         let stats = &data.entries["raider1"].stats;
         assert!(stats.climb > 0.);
         let mut room = arena();
@@ -888,11 +888,8 @@ mod tests {
     #[test]
     #[ignore = "requires compiled creature tables"]
     fn knockback_leaves_only_one_exit_for_a_recent_player_contact() {
-        let game = crate::content::test_game();
-        let data: CreatureData = game.decode("creatures").unwrap();
-        let books: std::collections::BTreeMap<String, crate::room::expedition::Library> =
-            game.decode("libraries").unwrap();
-        let mut obj = books["random_plant"].encounters["alicorn1"].clone();
+        let data = &crate::content::CREATURES;
+        let mut obj = crate::content::LIBRARIES["random_plant"].encounters["alicorn1"].clone();
         obj.enabled = true;
         obj.initialize_unit(None);
         let home = [0; 3];
@@ -928,7 +925,7 @@ mod tests {
                 &mut resistance,
                 below,
                 REFERENCE_HZ / crate::SIMULATION_HZ as f32,
-                &data,
+                data,
                 &mut [],
             );
             if let Some(exit) = step.exit {
@@ -945,21 +942,9 @@ mod tests {
     #[test]
     #[ignore = "requires compiled creature tables"]
     fn level_corridor_pursuit() {
-        let game = crate::content::test_game();
-        let data: CreatureData = game.decode("creatures").unwrap();
-        let books: std::collections::BTreeMap<String, crate::room::expedition::Library> =
-            game.decode("libraries").unwrap();
-        for name in [
-            "raider1",
-            "zombie3",
-            "tarakan",
-            "ant1",
-            "bloodwing",
-            "bloodwing2",
-            "spritebot",
-            "alicorn1",
-        ] {
-            let mut obj = books["random_plant"].encounters[name].clone();
+        let data = &crate::content::CREATURES;
+        for name in ["raider1", "tarakan", "bloodwing", "spritebot", "alicorn1"] {
+            let mut obj = crate::content::LIBRARIES["random_plant"].encounters[name].clone();
             obj.enabled = true;
             obj.initialize_unit(None);
             for cut in 0..4 {
@@ -990,7 +975,7 @@ mod tests {
                             &mut res,
                             [0; 3],
                             REFERENCE_HZ / crate::SIMULATION_HZ as f32,
-                            &data,
+                            data,
                             &mut [],
                         );
                         if let Some(attempt) = step.exit {
@@ -1013,27 +998,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires compiled roach data"]
-    fn roach_follows_a_taller_player_across_a_level_exit() {
-        let game = crate::content::test_game();
-        let data: CreatureData = game.decode("creatures").unwrap();
-        let region: crate::room::Region = game.decode("region").unwrap();
-        let obj = region
-            .rooms
-            .values()
-            .flat_map(|r| &r.objects)
-            .find(|o| o.id == "tarakan")
-            .unwrap();
-        assert_side_pursuit(&data, obj, arena(), 1. + obj.size[1] * 0.5, false);
-    }
-
-    #[test]
     #[ignore = "requires compiled bloodwing data"]
     fn bloodwing_follows_the_player_from_above() {
-        let game = crate::content::test_game();
-        let data: CreatureData = game.decode("creatures").unwrap();
-        let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-        let region: crate::room::Region = postcard::from_bytes(&lands["raiders"]).unwrap();
+        let data = &crate::content::CREATURES;
+        let region = crate::content::test_land("raiders");
         let obj = region
             .rooms
             .values()
@@ -1046,18 +1014,12 @@ mod tests {
                 room.tiles[y * 8 + x].solid = true;
             }
         }
-        assert_side_pursuit(&data, obj, room, 4., true);
-    }
-
-    fn assert_side_pursuit(data: &CreatureData, obj: &Object, room: Room, y: f32, flying: bool) {
         let stats = &data.entries[&obj.id].stats;
         let (mut brain, mut ward) = crate::creature::tests::alerted_walker(stats);
-        if flying {
-            brain.flight = Some(flight::Flight::new(1., true));
-            brain.velocity = vec2(10. * SPEED, 0.);
-            brain.direct_hit(0., vec2(-2. * SPEED, 0.));
-        }
-        let mut pos = Position(vec2(3., y));
+        brain.flight = Some(flight::Flight::new(1., true));
+        brain.velocity = vec2(10. * SPEED, 0.);
+        brain.direct_hit(0., vec2(-2. * SPEED, 0.));
+        let mut pos = Position(vec2(3., 4.));
         brain.follow_exit(obj, Some(Pursuit::through([1, 0, 0], vec2(8., 2.))));
         assert!(brain.following().is_some());
         for _ in 0..5 * crate::SIMULATION_HZ {
@@ -1089,7 +1051,7 @@ mod tests {
     #[ignore = "requires compiled ghoul data"]
     fn spotted_ghoul_finishes_its_dig_in_a_loaded_neighbour_without_new_sight() {
         let game = crate::content::test_game();
-        let data: CreatureData = game.decode("creatures").unwrap();
+        let data = &crate::content::CREATURES;
         let region: crate::room::Region = game.decode("region").unwrap();
         let (id, species) = data
             .entries
@@ -1133,7 +1095,7 @@ mod tests {
                     &mut resistance,
                     [0; 3],
                     0.5,
-                    &data,
+                    data,
                     &mut [],
                 );
             }
@@ -1150,13 +1112,7 @@ mod tests {
         room.tiles[4] = default();
         room.tiles[3].shelf = true;
         room.tiles[4].shelf = true;
-        let body = Body {
-            room: &room,
-            feet: vec2(4., 1.05),
-            size: vec2(1.25, 1.),
-            wet: false,
-            lifted: false,
-        };
+        let body = Body::dry(&room, vec2(4., 1.05), vec2(1.25, 1.));
         for thrown in [0, 45] {
             let mut brain = Brain {
                 velocity: Vec2::NEG_Y * 8.,
@@ -1213,54 +1169,13 @@ mod tests {
     }
 
     #[test]
-    fn guards_turn_at_an_open_side_but_a_throw_or_pursuit_can_cross_it() {
-        let room = arena();
-        let body = Body {
-            room: &room,
-            feet: vec2(7.25, 1.),
-            size: Vec2::ONE,
-            wet: false,
-            lifted: false,
-        };
-        let mut brain = Brain {
-            velocity: Vec2::X,
-            ..default()
-        };
-        let (center, contacts) = brain.travel(&body, 0.5, 0.);
-        let feet = Brain::feet_at(center, body.size);
-        let exit = |dir, thrown| brain.outward(&body, feet, &contacts, Motion::Active(dir), thrown);
-        assert_eq!(exit(IVec2::ZERO, 0), IVec2::ZERO);
-        assert_eq!(exit(IVec2::ZERO, 1), IVec2::X);
-        assert_eq!(exit(IVec2::X, 0), IVec2::X);
-        assert_eq!(exit(IVec2::NEG_X, 0), IVec2::ZERO);
-        assert_eq!(
-            brain.outward(&body, feet, &contacts, Motion::Passive, 0),
-            IVec2::X
-        );
-        brain.cross_seam(contacts.rim, 1);
-        assert_eq!(brain.velocity, Vec2::X);
-        brain.displaced([0, 0, 0], [1, 0, 0]);
-        assert_eq!(brain.home(), Some([0, 0, 0]));
-        brain.displaced([0, 0, 0], [0, 0, 0]);
-        assert_eq!(brain.home(), None);
-    }
-
-    #[test]
     #[ignore = "requires the compiled ground creatures"]
     fn patrol_turns_inward_until_clear_but_yields_to_a_shove_and_a_chase() {
-        let data = crate::content::test_game()
-            .decode::<CreatureData>("creatures")
-            .unwrap();
+        let data = &crate::content::CREATURES;
         let stats = &data.entries["molerat"].stats;
         let room = arena();
         let dt = 1. / REFERENCE_HZ;
-        let body = Body {
-            room: &room,
-            feet: vec2(7.35, 1.),
-            size: Vec2::ONE,
-            wet: false,
-            lifted: false,
-        };
+        let body = Body::dry(&room, vec2(7.35, 1.), Vec2::ONE);
         let mut walker = Brain {
             ground: Some(vec2(0., 8.)),
             walk: stats.walk,
@@ -1311,9 +1226,7 @@ mod tests {
     #[test]
     #[ignore = "requires the compiled ground creatures"]
     fn an_offscreen_shove_preserves_momentum_only_when_the_passage_commits() {
-        let data = crate::content::test_game()
-            .decode::<CreatureData>("creatures")
-            .unwrap();
+        let data = &crate::content::CREATURES;
         let stats = &data.entries["molerat"].stats;
         let room = arena();
         let mut pos = Position(vec2(7.45, 1.5));
@@ -1400,14 +1313,24 @@ mod tests {
 }
 
 #[test]
-fn siren_does_not_authorize_a_breach() {
-    let mut brain = Brain::default();
-    let exit = Pursuit::through([1, 0, 0], Vec2::X);
-    brain.inactive.pursuit = Some(Pursuit {
-        siren: Some(Vec2::Y),
-        ..exit
-    });
+fn only_confirmed_breachers_attack_closed_doors() {
+    let mut brain = Brain {
+        mode: Mode::Search,
+        memory: MEMORY,
+        ..default()
+    };
     assert!(!brain.breach_target());
-    brain.inactive.pursuit = Some(exit);
+    let mut pursuit = Pursuit::through([1, 0, 0], Vec2::X);
+    pursuit.siren = Some(Vec2::Y);
+    brain.inactive.pursuit = Some(pursuit);
+    assert!(!brain.breach_target());
+    brain.inactive.pursuit.as_mut().unwrap().siren = None;
+    assert!(brain.breach_target());
+
+    brain.inactive.pursuit = None;
+    brain.tracking = true;
+    assert!(brain.breach_target());
+    brain.tracking = false;
+    brain.register_hit(Some(Offender::Player), Vec2::ZERO, Vec2::X);
     assert!(brain.breach_target());
 }

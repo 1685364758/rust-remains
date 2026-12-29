@@ -9,14 +9,15 @@ use bevy::{
             VecReader,
         },
     },
-    image::ImageLoaderSettings,
+    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     tasks::futures_lite::stream,
 };
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
+    fmt::Write,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -38,6 +39,25 @@ pub(crate) struct Media {
     terrain: Arc<Pack>,
     pub(crate) graphics: Arc<Pack>,
     audio: Arc<Pack>,
+}
+
+impl Pack {
+    // The writer shares a block only after comparing its bytes. Give Bevy
+    // a single asset path for all sprite names backed by that block.
+    pub(crate) fn bitmap_aliases(&self) -> HashMap<String, String> {
+        let mut blocks = HashMap::new();
+        let mut aliases = HashMap::new();
+        for (key, entry) in self.entries.iter() {
+            if let Some(name) = key.strip_suffix(".rgba") {
+                let block = (entry.offset, entry.stored, entry.decoded, entry.checksum);
+                let first = *blocks.entry(block).or_insert(name);
+                if first != name {
+                    aliases.insert(name.to_owned(), first.to_owned());
+                }
+            }
+        }
+        aliases
+    }
 }
 
 impl Media {
@@ -64,6 +84,7 @@ impl Media {
     }
 
     fn resolve<'a>(&self, path: &'a str) -> (&Pack, Cow<'a, str>) {
+        let (path, _, _) = room_variant(path);
         match themed_room(path) {
             Some((_, source)) => (&self.terrain, Cow::Owned(format!("rooms/{source}"))),
             None => (self.pack(path), Cow::Borrowed(path)),
@@ -76,8 +97,54 @@ impl Media {
     }
 }
 
-// The virtual asset key keeps Bevy's handles distinct. The pack contains
-// the source geometry only, even when two regions light it differently.
+// The pack has one recipe. Bevy caches generated images by path, so the
+// virtual path carries every input to composition, including the exact cells
+// carved by the generator after reflection. A plain room needs no prefix.
+const MIRROR: &str = "@mirror/";
+const OPEN: &str = "@open/";
+
+fn room_path(artwork: &str, mirrored: bool, apertures: &[[i32; 2]]) -> String {
+    let mut path = String::with_capacity(artwork.len() + 28 + apertures.len() * 6);
+    if mirrored {
+        path.push_str(MIRROR);
+    }
+    if let Some(([x, y], rest)) = apertures.split_first() {
+        write!(path, "{OPEN}{x},{y}").unwrap();
+        for [x, y] in rest {
+            write!(path, "_{x},{y}").unwrap();
+        }
+        path.push('/');
+    }
+    write!(path, "rooms/{artwork}.room").unwrap();
+    path
+}
+
+fn room_variant(path: &str) -> (&str, bool, Option<&str>) {
+    let reflected = path.strip_prefix(MIRROR);
+    let path = reflected.unwrap_or(path);
+    match path.strip_prefix(OPEN).and_then(|p| p.split_once('/')) {
+        Some((cells, source)) => (source, reflected.is_some(), Some(cells)),
+        None => (path, reflected.is_some(), None),
+    }
+}
+
+fn apertures(cells: Option<&str>) -> io::Result<Vec<[i32; 2]>> {
+    let Some(cells) = cells else {
+        return Ok(Vec::new());
+    };
+    cells
+        .split('_')
+        .map(|pair| {
+            let invalid = || super::invalid("invalid aperture coordinates");
+            let (x, y) = pair.split_once(',').ok_or_else(invalid)?;
+            Ok([
+                x.parse().map_err(|_| invalid())?,
+                y.parse().map_err(|_| invalid())?,
+            ])
+        })
+        .collect()
+}
+
 fn themed_room(path: &str) -> Option<(&str, &str)> {
     let (palette, source) = path.strip_prefix("rooms/@")?.split_once('/')?;
     (!palette.is_empty() && source.ends_with(".room")).then_some((palette, source))
@@ -96,6 +163,8 @@ impl AssetReader for Media {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<VecReader, AssetReaderError> {
         let name = asset_path(path);
         let (pack, key) = self.resolve(&name);
+        #[cfg(target_arch = "wasm32")]
+        let pack = pack.resident([key.as_ref()]).await?;
         pack.read(&key).map(VecReader::new).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 AssetReaderError::NotFound(path.to_owned())
@@ -158,14 +227,19 @@ pub(crate) struct RoomImages {
     #[dependency]
     pub foreground: Handle<Image>,
     #[dependency]
-    pub water: Option<Handle<Image>>,
+    pub water: Handle<Image>,
     // Only the CPU patch compositor needs this plane.
     pub light: Vec<[u8; 3]>,
 }
 
 impl RoomImages {
-    pub(crate) fn load(server: &AssetServer, artwork: &str) -> Handle<Self> {
-        server.load(format!("rooms/{artwork}.room"))
+    pub(crate) fn load(
+        server: &AssetServer,
+        artwork: &str,
+        mirrored: bool,
+        apertures: &[[i32; 2]],
+    ) -> Handle<Self> {
+        server.load(room_path(artwork, mirrored, apertures))
     }
 }
 
@@ -186,21 +260,31 @@ impl AssetLoader for RoomLoader {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
         let path = asset_path(context.path().path());
-        let theme = themed_room(&path).map(|(name, _)| name);
-        let layers = self.0.draw_themed(&bytes, theme)?;
+        let (source, mirrored, cells) = room_variant(&path);
+        let theme = themed_room(source).map(|(name, _)| name);
+        let layers = self
+            .0
+            .draw_room(&bytes, theme, mirrored, &apertures(cells)?)
+            .await?;
         let (w, h) = (layers.width, layers.height);
+        let cell = crate::room::TILE as u32;
+        let mut water = image(
+            cell,
+            2 * cell,
+            layers.water,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        water.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            ..ImageSamplerDescriptor::nearest()
+        });
         let mut layer = |name: &'static str, rgba| {
             context.add_labeled_asset(name, image(w, h, rgba, RenderAssetUsages::default()))
         };
         Ok(RoomImages {
             background: layer("background", layers.background),
             foreground: layer("foreground", layers.foreground),
-            // Flow only changes sprite crops. Unlike the breakable planes,
-            // water never needs a CPU pixel copy after GPU extraction.
-            water: layers.water.map(|rgba| {
-                context
-                    .add_labeled_asset("water", image(w, h, rgba, RenderAssetUsages::RENDER_WORLD))
-            }),
+            water: context.add_labeled_asset("water", water),
             light: layers.light,
         })
     }
@@ -238,18 +322,33 @@ impl AssetLoader for BitmapLoader {
 }
 
 #[test]
+fn room_paths_preserve_carved_cells_across_mirroring_and_power_changes() {
+    let art = "@power-on/random_plant/вход1";
+    let cells = [[0, 12], [1, 12], [11, 2]];
+    let path = room_path(art, true, &cells);
+    let (source, reflected, openings) = room_variant(&path);
+    assert!(reflected);
+    assert_eq!(apertures(openings).unwrap(), cells);
+    assert_eq!(
+        themed_room(source),
+        Some(("power-on", "random_plant/вход1.room"))
+    );
+    assert_eq!(room_path("camp", false, &[]), "rooms/camp.room");
+    for invalid in ["", "3", "2,4_", "1,x", "9999999999,0"] {
+        assert!(apertures(Some(invalid)).is_err());
+    }
+}
+
+#[test]
 #[ignore = "requires the compiled media and expedition libraries"]
 fn bunker_art_uses_one_source_with_distinct_illumination() {
-    use crate::room::expedition::{Library, link_templates};
-    use std::collections::BTreeMap;
     let path = Path::new(crate::content::TEST_ROOT);
-    let game = Pack::game(path).unwrap();
-    let mut books: BTreeMap<String, Library> = game.decode("libraries").unwrap();
-    link_templates(&mut books).unwrap();
-    let book = &books["bunker"];
+    let book = &crate::content::LIBRARIES["bunker"];
     let plan = book.build(&book.start(24, 0)).unwrap();
-    let key = format!("rooms/{}.room", plan.rooms[&plan.start].artwork());
-    let (tint, source) = themed_room(&key).unwrap();
+    let start = &plan.rooms[&plan.start];
+    let key = room_path(start.artwork(), true, &start.apertures);
+    let (path_key, _, _) = room_variant(&key);
+    let (tint, source) = themed_room(path_key).unwrap();
     let media = Media::open(path).unwrap();
     assert!(media.contains(&key) && !media.terrain.contains(&key));
     let original = media.terrain.read(&format!("rooms/{source}")).unwrap();
@@ -262,7 +361,9 @@ fn bunker_art_uses_one_source_with_distinct_illumination() {
     bevy::app::TaskPoolOptions::default().create_default_pools();
     let renderer = Renderer::new(media.terrain);
     let base = renderer.draw(&bytes).unwrap();
-    let bunker = renderer.draw_themed(&bytes, Some(tint)).unwrap();
+    let bunker = renderer
+        .draw_themed(&bytes, Some(tint), false, &[])
+        .unwrap();
     assert_eq!((base.width, base.height), (bunker.width, bunker.height));
     // Location.colorFilter applies to the ground and water too. Geometry
     // and opacity must stay identical even where the RGB components change.
@@ -270,10 +371,7 @@ fn bunker_art_uses_one_source_with_distinct_illumination() {
         |a: &[u8], b: &[u8]| a.iter().skip(3).step_by(4).eq(b.iter().skip(3).step_by(4));
     assert!(same_coverage(&base.background, &bunker.background));
     assert!(same_coverage(&base.foreground, &bunker.foreground));
-    assert!(same_coverage(
-        base.water.as_deref().unwrap_or_default(),
-        bunker.water.as_deref().unwrap_or_default()
-    ));
+    assert!(same_coverage(&base.water, &bunker.water));
     assert!(base.background != bunker.background);
     assert!(
         base.foreground

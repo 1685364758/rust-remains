@@ -53,11 +53,11 @@ pub(super) fn accepts(
 #[test]
 #[ignore = "requires compiled ammunition, equipment and carry categories"]
 fn auto_pickup_combines_categories_and_checks_ammo_against_carried_guns() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
-    let mut bag = Inventory::new_game(&catalog, true);
+    let (catalog, data) = crate::content::inventory_tables();
+    let mut bag = Inventory::new_game(catalog, true);
     let item = |options: &GameOptions, bag: &Inventory, id: &str| {
         let entry = &data.entries[&GoodKind::Item][id];
-        accepts(options, entry, false, bag, &catalog, &data)
+        accepts(options, entry, false, bag, catalog, data)
     };
     let mut options = GameOptions::default();
     options.toggle_auto_take(AmmoAll);
@@ -66,9 +66,9 @@ fn auto_pickup_combines_categories_and_checks_ammo_against_carried_guns() {
     let gun = catalog.find(GoodKind::Weapon, "r32", 0).unwrap();
     let weapon = data.entry(catalog.get(gun));
     options.toggle_auto_take(WeaponNew);
-    assert!(!accepts(&options, weapon, false, &bag, &catalog, &data));
-    assert!(accepts(&options, weapon, true, &bag, &catalog, &data));
-    bag.set_hidden(&catalog, gun, true).unwrap();
+    assert!(!accepts(&options, weapon, false, &bag, catalog, data));
+    assert!(accepts(&options, weapon, true, &bag, catalog, data));
+    bag.set_hidden(catalog, gun, true).unwrap();
     assert!(!item(&options, &bag, "p32_1"));
 
     options.toggle_auto_take(Comp);

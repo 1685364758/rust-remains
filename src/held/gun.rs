@@ -155,14 +155,8 @@ fn gun_body_spins_while_ready_and_reload_has_its_own_clock() {
 #[test]
 #[ignore = "requires the compiled gun drawings"]
 fn equipped_tracks_share_a_pivot_and_match_the_weapon_clock() {
-    let art = crate::vector::scene::Library::decode(
-        &crate::content::Pack::graphics(crate::content::TEST_ROOT)
-            .unwrap()
-            .read("vector")
-            .unwrap(),
-    )
-    .unwrap();
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let art = &crate::content::VECTOR;
+    let (catalog, data) = crate::content::inventory_tables();
     for (_, def) in catalog.entries() {
         let Some((spec, symbol)) = data.ranged_emitter(def) else {
             continue;
@@ -195,18 +189,12 @@ fn equipped_tracks_share_a_pivot_and_match_the_weapon_clock() {
 #[ignore = "requires compiled gun drawings"]
 fn first_reload_keeps_idle_until_canvas_registration_on_every_equip() {
     use bevy::render::RenderApp;
-    let library = crate::vector::scene::Library::decode(
-        &crate::content::Pack::graphics(crate::content::TEST_ROOT)
-            .unwrap()
-            .read("vector")
-            .unwrap(),
-    )
-    .unwrap();
+    let graphics = crate::content::Pack::graphics(crate::content::TEST_ROOT).unwrap();
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Image>();
     app.insert_sub_app(RenderApp, bevy::app::SubApp::new());
-    crate::vector::install(&mut app, library).unwrap();
+    crate::vector::install(&mut app, &graphics).unwrap();
     app.remove_sub_app(RenderApp);
     for _ in 0..2 {
         let art = app.world().resource::<Artwork>();

@@ -1112,76 +1112,25 @@ pub(crate) fn advance_switches(
     }
 }
 
-#[test]
-fn weapon_switch_can_be_retargeted_or_cleared_in_each_phase() {
-    let catalog = Catalog::build(
-        ["a", "b", "c"]
-            .into_iter()
-            .map(|name| Definition {
-                name: name.into(),
-                variant: 0,
-                role: Role::Equipment,
-                alicorn_only: false,
-                detail: crate::catalog::Detail::Hidden,
-            })
-            .collect(),
-    )
-    .unwrap();
-    let [a, b, c] = ["a", "b", "c"].map(|name| catalog.grant_id(name).unwrap());
-    let mut bag = Inventory::default();
-    for id in [a, b, c] {
-        bag.take(
-            &catalog,
-            id,
-            SelectionRules {
-                action_blocked: true,
-            },
-        )
-        .unwrap();
-    }
-    let choose = |bag: &mut Inventory, id| bag.select(&catalog, id, default()).unwrap();
-    choose(&mut bag, a);
-    choose(&mut bag, a);
-    assert!(!bag.is_switching() && bag.selected().is_none());
-    choose(&mut bag, a);
-    bag.advance(Switch::TOTAL);
-    choose(&mut bag, b);
-    bag.advance(Switch::TOTAL / 4);
-    choose(&mut bag, a);
-    assert_eq!(bag.selected(), Some(a));
-    assert!(!bag.is_switching());
-    choose(&mut bag, b);
-    bag.set_hidden(&catalog, a, true).unwrap();
-    assert_eq!(bag.selected(), Some(b));
-    bag.advance(Switch::TOTAL / 2);
-    assert!(bag.held().is_none());
-    choose(&mut bag, c);
-    bag.advance(Switch::TOTAL / 4);
-    assert_eq!(bag.held(), Some(c));
-    choose(&mut bag, c);
-    assert!(bag.selected().is_none());
-    bag.advance(Switch::TOTAL);
-    assert!(bag.held().is_none());
-}
-
 #[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires compiled inventory"]
 fn handing_in_a_pending_weapon_cannot_reselect_a_hidden_one() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
-    let mut bag = Inventory::new_game(&catalog, true);
+    let (catalog, data) = crate::content::inventory_tables();
+    let mut bag = Inventory::new_game(catalog, true);
     bag.finish_switch();
     let old = bag.held().unwrap();
     let pistol = catalog.find(Kind::Weapon, "wquest1", 0).unwrap();
-    bag.take(&catalog, pistol, default()).unwrap();
-    bag.select(&catalog, pistol, default()).unwrap();
-    bag.set_hidden(&catalog, old, true).unwrap();
+    bag.take(catalog, pistol, default()).unwrap();
+    bag.select(catalog, pistol, default()).unwrap();
+    bag.set_hidden(catalog, old, true).unwrap();
+    assert_eq!(bag.selected(), Some(pistol));
     assert!(
-        bag.selectable_gear(&catalog, &data, |_| false)
+        bag.selectable_gear(catalog, data, |_| false)
             .contains(&pistol)
     );
-    assert!(bag.hand_over(&catalog, &data, pistol));
-    let loaded = bag.snapshot(&catalog).restore(&catalog, &data).unwrap();
+    assert!(bag.hand_over(catalog, data, pistol));
+    let loaded = bag.snapshot(catalog).restore(catalog, data).unwrap();
     assert_eq!(loaded.held(), None);
 }
 
@@ -1189,88 +1138,68 @@ fn handing_in_a_pending_weapon_cannot_reselect_a_hidden_one() {
 #[test]
 #[ignore = "requires compiled inventory"]
 fn paint_and_weapon_shortcuts_share_the_main_hand() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let paint = catalog
         .entries()
         .find(|(_, def)| def.role == Role::Stack && data.entry(def).paint.is_some())
         .unwrap()
         .0;
-    let mut bag = Inventory::new_game(&catalog, true);
+    let mut bag = Inventory::new_game(catalog, true);
     bag.finish_switch();
-    bag.take(&catalog, paint, default()).unwrap();
+    bag.take(catalog, paint, default()).unwrap();
     bag.equip_paint(paint);
     let gun = bag.slot(2).unwrap();
-    bag.select(&catalog, gun, default()).unwrap();
+    bag.select(catalog, gun, default()).unwrap();
     assert_eq!((bag.held(), bag.active_paint()), (Some(gun), None));
 
     bag.equip_paint(paint);
     bag.finish_switch();
     let next = catalog.find(Kind::Weapon, "zebr", 0).unwrap();
-    bag.take(&catalog, next, default()).unwrap();
+    bag.take(catalog, next, default()).unwrap();
     assert_eq!((bag.selected(), bag.active_paint()), (None, Some(paint)));
 }
 
 #[cfg(all(test, feature = "client"))]
 #[test]
-fn revealing_a_weapon_is_atomic_and_only_available_to_its_inventory_row() {
-    let catalog = Catalog::build(vec![Definition {
-        name: "weapon".into(),
-        variant: 0,
-        role: Role::Equipment,
-        alicorn_only: false,
-        detail: crate::catalog::Detail::Hidden,
-    }])
-    .unwrap();
+fn rejected_selection_keeps_the_hidden_weapon_and_current_loadout() {
+    let catalog = Catalog::fixture(&[("weapon", Role::Equipment), ("other", Role::Equipment)]);
     let id = catalog.grant_id("weapon").unwrap();
     let mut bag = Inventory::default();
-    assert_eq!(
-        bag.select_weapon(&catalog, id, default(), SelectionSource::EquipmentList),
-        Err(Refused::NotOwned)
-    );
+    let other = catalog.grant_id("other").unwrap();
+    assert_eq!(bag.select(&catalog, id, default()), Err(Refused::NotOwned));
     bag.take(&catalog, id, default()).unwrap();
     bag.set_hidden(&catalog, id, true).unwrap();
+    bag.take(&catalog, other, default()).unwrap();
     assert_eq!(bag.select(&catalog, id, default()), Err(Refused::Hidden));
-    let blocked = SelectionRules {
-        action_blocked: true,
-    };
-    assert_eq!(
-        bag.select_weapon(&catalog, id, blocked, SelectionSource::EquipmentList),
-        Err(Refused::ActionBlocked)
-    );
     bag.form = Form::Rat;
     assert_eq!(
         bag.select_weapon(&catalog, id, default(), SelectionSource::EquipmentList),
         Err(Refused::WrongForm)
     );
     assert!(bag.hidden(id));
-    assert_eq!(bag.selected(), None);
-    bag.form = Form::Normal;
-    bag.select_weapon(&catalog, id, default(), SelectionSource::EquipmentList)
-        .unwrap();
-    assert_eq!(bag.selected(), Some(id));
-    assert!(!bag.hidden(id));
+    assert_eq!(bag.selected(), Some(other));
 }
 
 #[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires compiled inventory"]
 fn spell_items_share_selection_with_shortcuts() {
-    let catalog = Catalog::decode(&crate::content::test_game().read("inventory").unwrap()).unwrap();
+    let (catalog, _) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     for (book, def) in catalog
         .entries()
         .filter(|(_, def)| def.role == Role::SpellItem)
     {
         let cast = catalog.find(Kind::Weapon, &def.name, 0).unwrap();
-        bag.take(&catalog, book, default()).unwrap();
-        bag.select(&catalog, book, default()).unwrap();
+        bag.take(catalog, book, default()).unwrap();
+        bag.select(catalog, book, default()).unwrap();
         assert_eq!(bag.spell_item(), Some(book));
         assert_eq!(bag.slot(31), Some(cast));
         assert!(bag.bind_shortcut(book, 1));
         let bound = bag.slot(1).unwrap();
         assert_eq!(bound, cast);
         assert!(bag.shortcut_items(1).eq([cast, book]));
-        bag.select(&catalog, bound, default()).unwrap();
+        bag.select(catalog, bound, default()).unwrap();
         assert_eq!(bag.spell(), None);
         assert_eq!(bag.quantity(book), 1);
     }

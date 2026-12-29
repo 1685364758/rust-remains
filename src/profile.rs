@@ -11,11 +11,21 @@ use crate::{
 };
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
-    path::Path,
+    io::{Read, Write},
 };
+use std::{io, path::Path};
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = readSettings)]
+    fn read_settings() -> Result<Option<js_sys::Uint8Array>, wasm_bindgen::JsValue>;
+    #[wasm_bindgen(catch, js_name = writeSettings)]
+    fn write_settings(data: &[u8]) -> Result<(), wasm_bindgen::JsValue>;
+}
 
 const FILE: &str = "settings.pc";
 const VERSION: u8 = 1;
@@ -50,7 +60,10 @@ impl Settings {
         let (&VERSION, payload) = bytes.split_first()? else {
             return None;
         };
-        let (settings, rest) = postcard::take_from_bytes::<Self>(payload).ok()?;
+        let (mut settings, mut rest) = postcard::take_from_bytes::<Self>(payload).ok()?;
+        if !rest.is_empty() {
+            (settings.game.frame_rate, rest) = postcard::take_from_bytes(rest).ok()?;
+        }
         (rest.is_empty()
             && language_code(&settings.language).is_some()
             && settings.appearance.valid()
@@ -61,12 +74,22 @@ impl Settings {
 
     pub fn load(user: &Path) -> Self {
         let path = user.join(FILE);
-        let mut bytes = Vec::new();
         // Even two custom buttons on every control fit in 4 KiB.
-        const LIMIT: u64 = 4096;
-        match File::open(&path).and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes)) {
-            Ok(n) => {
-                if n as u64 <= LIMIT
+        const LIMIT: usize = 4096;
+        #[cfg(not(target_arch = "wasm32"))]
+        let data = File::open(&path).and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(Some(bytes))
+        });
+        #[cfg(target_arch = "wasm32")]
+        let data = read_settings()
+            .map(|bytes| bytes.map(|b| b.to_vec()))
+            .map_err(|e| io::Error::other(format!("{e:?}")));
+        match data {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                if bytes.len() <= LIMIT
                     && let Some(settings) = Self::decode(&bytes)
                 {
                     return settings;
@@ -79,9 +102,15 @@ impl Settings {
         default()
     }
 
-    fn write(&self, path: &Path) -> io::Result<()> {
-        let bytes = postcard::to_allocvec(&(VERSION, self)).map_err(io::Error::other)?;
-        replace(path, &[&bytes])
+    fn write(&self, _path: &Path) -> io::Result<()> {
+        let bytes = postcard::to_allocvec(&(VERSION, self, self.game.frame_rate))
+            .map_err(io::Error::other)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        return replace(_path, &[&bytes]);
+        #[cfg(target_arch = "wasm32")]
+        {
+            write_settings(&bytes).map_err(|e| io::Error::other(format!("{e:?}")))
+        }
     }
 
     pub fn enable(mut self, app: &mut App, user: &Path) {
@@ -152,6 +181,7 @@ fn report_write_failure(world: &mut World) {
 
 /// Publish only after the complete file has reached disk. Temporary files
 /// stay in the destination folder so a rename never crosses volumes.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn replace(path: &Path, chunks: &[&[u8]]) -> io::Result<()> {
     replace_with(path, |file| {
         for chunk in chunks {
@@ -161,6 +191,7 @@ pub(crate) fn replace(path: &Path, chunks: &[&[u8]]) -> io::Result<()> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn replace_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
@@ -185,9 +216,12 @@ pub(crate) fn replace_with(
 fn settings_reject_unknown_versions_incomplete_records_and_invalid_values() {
     let mut settings = Settings::default();
     let mut data = postcard::to_allocvec(&(VERSION, &settings)).unwrap();
-    assert!(Settings::decode(&data).is_some());
+    assert_eq!(
+        Settings::decode(&data).unwrap().game.frame_rate,
+        crate::options::FrameRate::VSync
+    );
     assert!(Settings::decode(&data[..data.len() - 1]).is_none());
-    data.push(0);
+    data.push(u8::MAX);
     assert!(Settings::decode(&data).is_none());
     data.pop();
     data[0] = VERSION + 1;

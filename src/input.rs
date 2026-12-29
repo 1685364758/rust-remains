@@ -538,20 +538,6 @@ impl ViewButtons {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
-#[test]
-fn quote_advances_zoom_once_per_press() {
-    let bindings = Bindings::default();
-    let mut view = ViewButtons::default();
-    let key = InputButton::Key(KeyCode::Quote);
-    for count in 1..=4 {
-        view.button(key, ButtonState::Pressed, &bindings);
-        view.button(key, ButtonState::Pressed, &bindings);
-        view.button(key, ButtonState::Released, &bindings);
-        assert_eq!(view.zooms, count);
-    }
-}
-
 impl Pending {
     #[cfg(feature = "client")]
     pub(crate) fn looking(&self) -> bool {

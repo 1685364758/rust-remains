@@ -27,14 +27,18 @@ pub(super) fn update(
                 || (journey.travel.is_some() && story.departed())
         }
     };
-    if requested {
+    #[cfg(target_arch = "wasm32")]
+    let arriving = room.entering && title.is_none() && (room.pending || shown.is_some());
+    #[cfg(not(target_arch = "wasm32"))]
+    let arriving = false;
+    if requested || arriving {
         let (_, since) = shown.get_or_insert_with(|| {
             (
                 draw(&mut commands, &data, &art, &font, &language),
                 time.elapsed(),
             )
         });
-        screen.ready = time.elapsed() - *since >= Duration::from_millis(100);
+        screen.ready = requested && time.elapsed() - *since >= Duration::from_millis(100);
     } else if let Some((root, _)) = *shown {
         screen.ready = false;
         if title.is_some() || !room.pending || server.load_state(room.active.id()).is_failed() {

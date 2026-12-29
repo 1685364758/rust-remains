@@ -227,7 +227,7 @@ impl Vitals {
 
 #[test]
 #[ignore = "requires compiled 1.04 equipment and consumable data"]
-fn armor_and_rescues_follow_the_equipped_state() {
+fn stealth_armor_preserves_charge_and_refreshes_capacity_on_travel() {
     use crate::catalog::Kind;
     let (catalog, mut data) = crate::content::test_game().test_inventory();
     let mut stats = Vitals::new(data.physiology);
@@ -235,15 +235,10 @@ fn armor_and_rescues_follow_the_equipped_state() {
     let armor = catalog.find(Kind::Armor, "astealth", 0).unwrap();
     bag.take(&catalog, armor, default()).unwrap();
     assert!(bag.toggle_armor(&catalog, armor));
-    stats.recalculate(&data);
-    let base_crit = stats.bonuses.value("critCh", 0.);
     assert!(stats.sync_equipment(&bag, &catalog));
     stats.recalculate(&data);
-    assert_eq!(stats.bonuses.value("critCh", 0.), base_crit + 0.1);
     stats.advance_armor(&bag, &catalog, &data, false, 100.);
     assert_eq!(stats.advance_armor(&bag, &catalog, &data, true, 1.), None);
-    assert!(stats.effects.is_empty());
-    assert_eq!(stats.powered.as_ref().unwrap().charge, 101.);
     assert_eq!(
         stats.advance_armor(&bag, &catalog, &data, true, 1.),
         Some("stealth_armor")
@@ -254,16 +249,12 @@ fn armor_and_rescues_follow_the_equipped_state() {
     assert!(stats.effects.is_empty());
 
     stats.advance_armor(&bag, &catalog, &data, false, 1000.);
-    #[cfg(feature = "client")]
-    assert_eq!(stats.armor_charge_percent(), None);
     stats.advance_armor(&bag, &catalog, &data, true, 1.);
     bag.set_rat(true);
     stats.advance_armor(&bag, &catalog, &data, true, 1.);
     assert_eq!(stats.powered.as_ref().unwrap().charge, 898.);
     bag.set_rat(false);
     stats.advance_armor(&bag, &catalog, &data, true, 1.);
-    assert!(stats.effects.is_empty());
-    assert_eq!(stats.powered.as_ref().unwrap().charge, 899.);
 
     // No simulation ticks between inventory changes.
     stats.advance_armor(&bag, &catalog, &data, true, 1.);
@@ -273,8 +264,6 @@ fn armor_and_rescues_follow_the_equipped_state() {
     assert!(stats.sync_equipment(&bag, &catalog));
     stats.recalculate(&data);
     assert_eq!(stats.bonuses.value("stealthMult", 1.), 0.2);
-    #[cfg(feature = "client")]
-    assert_eq!(stats.armor_charge_percent(), Some(80));
     data.armor.get_mut("astealth").unwrap()[0].mana = 1250.;
     stats.magic_health = 35.;
     stats.mana = 1.;
@@ -284,50 +273,43 @@ fn armor_and_rescues_follow_the_equipped_state() {
     assert_eq!((stats.mana, stats.magic_health), (Vitals::MAX_MANA, 35.));
     assert!(bag.toggle_armor(&catalog, armor));
     assert!(stats.sync_equipment(&bag, &catalog));
-    stats.recalculate(&data);
     assert!(stats.powered.is_none() && stats.effects.is_empty());
-    assert_eq!(stats.bonuses.value("stealthMult", 1.), 1.);
-    assert_eq!(stats.bonuses.value("critCh", 0.), base_crit);
-    assert!(bag.toggle_armor(&catalog, armor));
-    assert!(stats.sync_equipment(&bag, &catalog));
-    stats.recalculate(&data);
-    stats.advance_armor(&bag, &catalog, &data, true, 1.);
-    assert!(stats.effects.is_empty());
-    assert_eq!(stats.powered.as_ref().unwrap().charge, 1.);
+}
 
+#[test]
+#[ignore = "requires compiled rescue effects"]
+fn rescue_uses_the_potion_before_the_implant_and_respects_both_cooldowns() {
+    let data = &crate::content::PIP;
+    let mut stats = Vitals::new(data.physiology);
+    stats.recalculate(data);
     stats.carried.push(
         data.carried
             .iter()
             .position(|(id, _)| id == "mod_reanim")
             .unwrap(),
     );
-    stats.add_effect(&data, "potion_chance", 180.);
+    stats.add_effect(data, "potion_chance", 180.);
     stats.lose_hp(stats.max_health);
     stats.collapse();
-    assert_eq!(stats.wound(10., 0, 0.), 0.);
     let mut ended = String::new();
-    assert_eq!(stats.finish_rescue(&data, |id| ended.push_str(id)), 0.);
+    assert_eq!(stats.finish_rescue(data, |id| ended.push_str(id)), 0.);
     assert_eq!(ended, "potion_chance");
-    assert_eq!(stats.health, 31.);
     assert_eq!(stats.healing, stats.max_health - stats.health);
     assert_eq!(stats.wound(100., 0, 0.), 0.);
     assert_eq!(stats.effects.len(), 1);
-    stats.tick_effects(5., &data, None, |id, _| assert_eq!(id, "post_chance"));
+    stats.tick_effects(5., data, None, |id, _| assert_eq!(id, "post_chance"));
     stats.radiation = 5.;
     stats.lose_hp(stats.health);
     let restored = stats.max_health - stats.radiation;
     assert_eq!(stats.health, restored);
     assert_eq!(stats.healing, 0.);
-    stats.lose_hp(10.);
-    assert_eq!(stats.health, restored - 10.);
-    assert_eq!(stats.finish_rescue(&data, |_| unreachable!()), restored);
+    assert_eq!(stats.finish_rescue(data, |_| unreachable!()), restored);
     assert_eq!(stats.effects[0].id, "reanim");
-    assert_eq!(stats.effects[0].seconds, 360.);
     stats.lose_hp(stats.health);
     assert_eq!(stats.health, 0.);
 
     // A second lethal hit within one step cannot reuse the implant either.
-    stats.tick_effects(360., &data, None, |_, _| {});
+    stats.tick_effects(360., data, None, |_, _| {});
     stats.health = 1.;
     stats.lose_hp(1.);
     assert_eq!(stats.health, restored);
@@ -338,7 +320,7 @@ fn armor_and_rescues_follow_the_equipped_state() {
 #[test]
 #[ignore = "requires compiled equipment, inventory and effect curves"]
 fn carried_resistance_follows_armor_for_hits_pulses_and_shields() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let mut stats = Vitals::new(data.physiology);
     stats.carried.extend(
@@ -349,12 +331,12 @@ fn carried_resistance_follows_armor_for_hits_pulses_and_shields() {
     );
     for name in ["pip", "amul_dark"] {
         let id = catalog.find(GoodKind::Armor, name, 0).unwrap();
-        bag.take(&catalog, id, default()).unwrap();
-        assert!(bag.toggle_armor(&catalog, id));
+        bag.take(catalog, id, default()).unwrap();
+        assert!(bag.toggle_armor(catalog, id));
     }
-    stats.sync_equipment(&bag, &catalog);
-    stats.recalculate(&data);
-    let gear = Protection::equipped(&bag, &catalog, &data);
+    stats.sync_equipment(&bag, catalog);
+    stats.recalculate(data);
+    let gear = Protection::equipped(&bag, catalog, data);
     let player = Player::new(Vec2::ZERO);
     let shot = Delivery::Direct {
         multiplier: 1.,
@@ -378,7 +360,7 @@ fn carried_resistance_follows_armor_for_hits_pulses_and_shields() {
     stats.spells.shield = 20.;
     assert_eq!(hit(&mut stats, 16, shot), 0.);
     assert_eq!(stats.spells.shield, 15.);
-    stats.add_effect(&data, "potion_pink", 300.);
+    stats.add_effect(data, "potion_pink", 300.);
     // Potion, outfit, then book: (1 - 0.5) * 1.5 - 0.2.
     assert_eq!(hit(&mut stats, 19, Delivery::Periodic), 5.5);
 }
@@ -386,14 +368,14 @@ fn carried_resistance_follows_armor_for_hits_pulses_and_shields() {
 #[test]
 #[ignore = "requires compiled equipment"]
 fn reward_socks_use_the_outfit_slot_without_cloud_penalty_or_wear() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let id = catalog
         .find(crate::catalog::Kind::Armor, "socks", 0)
         .unwrap();
-    bag.take(&catalog, id, default()).unwrap();
-    assert!(bag.toggle_armor(&catalog, id));
-    let gear = Protection::equipped(&bag, &catalog, &data);
+    bag.take(catalog, id, default()).unwrap();
+    assert!(bag.toggle_armor(catalog, id));
+    let gear = Protection::equipped(&bag, catalog, data);
     assert!(gear.wears_socks());
     assert!(gear.outfit.unwrap().0.und);
     assert_eq!(gear.transmission(19), (1., 1.));

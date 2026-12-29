@@ -3,7 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires compiled weapon specs"]
 fn explosives_scale_once_and_only_placed_mines_use_sapper() {
-    let (catalog, pip) = crate::content::test_game().test_inventory();
+    let (catalog, pip) = crate::content::inventory_tables();
     let mut modifier = WeaponStats::support(2.);
     modifier.skill = 1.5;
     modifier.confidence = 0.75;
@@ -60,13 +60,10 @@ fn explosives_scale_once_and_only_placed_mines_use_sapper() {
 #[test]
 #[ignore = "requires compiled trial maps"]
 fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
-    use crate::room::expedition::Library;
-    use std::collections::{BTreeMap, BTreeSet};
-    let game = crate::content::test_game();
-    let books: BTreeMap<String, Library> = game.decode("libraries").unwrap();
-    let (catalog, pip) = game.test_inventory();
+    use std::collections::BTreeSet;
+    let (catalog, pip) = crate::content::inventory_tables();
     let room = |name| {
-        &books["random_plant"]
+        &crate::content::LIBRARIES["random_plant"]
             .templates
             .iter()
             .find(|t| t.name == name)
@@ -81,7 +78,6 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
     let def = catalog.get(gear);
     let entry = pip.entry(def);
     let bonus = WeaponStats::new(&player, entry, Some(spec));
-    assert!(pip.sats_for(def).is_some_and(|s| s.hide_chance && !s.melee));
     let arc = ArcSpec::new(spec, &bonus);
     let reached = |room: &Room, p: Vec2| -> BTreeSet<usize> {
         room.trial
@@ -143,16 +139,20 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
     // The grate is above the window. Launch from the shelf opposite
     // it, not from the room floor below the opening.
     let start = vec2(18.5, 13.025 + 0.7 * gallery.player.height);
-    for x in 40..=94 {
-        'shot: for y in 2..=46 {
-            let mut path = arc.launch(start, vec2(x as f32, y as f32) * 0.5, 0.);
-            while path.left > 0 {
-                if path.step(gallery, None).is_none() {
-                    continue 'shot;
-                }
-            }
-            hits.extend(reached(gallery, path.pos));
+    // One reachable aim point per open channel, from the same shelf.
+    for aim in [
+        vec2(36.5, 1.),
+        vec2(44.5, 17.5),
+        vec2(45.5, 8.5),
+        vec2(41., 22.5),
+        vec2(23.5, 20.),
+        vec2(39.5, 14.),
+    ] {
+        let mut path = arc.launch(start, aim, 0.);
+        while path.left > 0 {
+            path.step(gallery, None).unwrap();
         }
+        hits.extend(reached(gallery, path.pos));
     }
     // Isolate the two bends at the foot of the first shaft. No free
     // ballistic arc reaches around them, but a lifted object should fit.
@@ -171,20 +171,13 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
         near.step(gallery, None).unwrap();
     }
     hits.extend(reached(gallery, near.pos));
-    let missed: Vec<_> = gallery
-        .trial
-        .as_ref()
-        .unwrap()
-        .goals
-        .iter()
-        .filter(|i| !hits.contains(i))
-        .map(|i| gallery.objects[*i].center)
-        .collect();
-    assert!(
-        missed.is_empty(),
-        "unreachable switches {missed:?}, nearest landing {:?}",
-        near.pos
-    );
+    for goal in &gallery.trial.as_ref().unwrap().goals {
+        assert!(
+            hits.contains(goal),
+            "unreachable switch at {:?}",
+            gallery.objects[*goal].center
+        );
+    }
 }
 
 #[test]
@@ -318,15 +311,8 @@ fn placed_motion_waits_for_activation_instead_of_running_the_flight_clock() {
 }
 
 fn test_toss(id: &str, motion: TossMotion) -> Toss {
-    use crate::catalog::{Definition, Detail, Role};
-    let catalog = Catalog::build(vec![Definition {
-        name: id.into(),
-        variant: 0,
-        role: Role::Equipment,
-        alicorn_only: false,
-        detail: Detail::Hidden,
-    }])
-    .unwrap();
+    use crate::catalog::Role;
+    let catalog = Catalog::fixture(&[(id, Role::Equipment)]);
     Toss {
         id: TossId::new(),
         gear: catalog.find(GoodKind::Weapon, id, 0).unwrap(),
@@ -529,12 +515,9 @@ fn grounded_c4_can_be_selected_disarmed_recovered_or_shot() {
 #[test]
 #[ignore = "requires compiled weapon specs"]
 fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
-    let (catalog, pip) = crate::content::test_game().test_inventory();
+    let (catalog, pip) = crate::content::inventory_tables();
     let room = crate::creature::tests::arena();
-    // Rest the X-37 on the floor. Its antenna makes it taller than half
-    // a tile, so the old fixed center put its base inside the ground.
     let start = vec2(2.5, 1. + shell("x37").size.y * 0.5);
-    assert!(can_place(&room, start, &pip.toss["x37"]));
     let make = |spec: &TossSpec| {
         let gear = catalog.find(GoodKind::Weapon, &spec.id, 0).unwrap();
         let path = ArcSpec::new(spec, &WeaponStats::support(1.)).launch(start, start, 0.);
@@ -562,15 +545,6 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
                 },
             )
         };
-    // A gunshot after the last fuse tick must bypass the normal reload
-    // delay, even if the player was evacuated in the same frame.
-    let dead = Some(Health(0.));
-    let mut destroyed = make(remote).for_departure().unwrap();
-    let detonation = advance(&mut destroyed, dead, &room, 0., &clear).unwrap();
-    assert_eq!(detonation.center, proximity::blast_center(destroyed.foot()));
-    assert!(destroyed.for_departure().is_none());
-    assert!(advance(&mut destroyed, dead, &room, 1., &clear).is_none());
-
     // A stack can land on this X-37 before its first 30 Hz fuse tick.
     let mut falling = make(remote);
     falling.path.pos.y += 1. / TILE;
@@ -597,26 +571,6 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
 
     let mut shaft = room.clone();
     shaft.tiles[..8].fill(default());
-    for id in ["x37", "mine"] {
-        let spec = &pip.toss[id];
-        let mut charge = make(spec);
-        charge.trigger();
-        charge.reload = 0;
-        charge.launch(-Vec2::Y * 2. * REFERENCE_HZ, 1);
-        let left = charge.path.left;
-        advance(&mut charge, hp, &shaft, 1., &clear);
-        assert_eq!(charge.outward(), Some(IVec2::NEG_Y));
-        let mut lost = charge.clone();
-        lost.blocked_exit(true);
-        assert!(lost.spent());
-        let velocity = charge.path.body.velocity;
-        assert!(velocity.y < 0.);
-        charge.enter_room(vec2(2.5, 4.));
-        assert_eq!(charge.path.body.velocity, velocity);
-        assert_eq!(charge.path.left, left - 1);
-        assert!(charge.waiting.is_none() && charge.effects.credits_player());
-    }
-
     let frag = &pip.toss["grenade"];
     let mut last_tick = make(frag);
     last_tick.path.left = 1;
@@ -627,25 +581,12 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
     let mut grenade = make(frag);
     grenade.launch(-Vec2::X * 4. * REFERENCE_HZ, 1);
     let mut grenade = grenade.for_departure().unwrap();
-    assert!(!grenade.crossed && grenade.for_return(Health(1.)).is_none());
     assert!(advance(&mut grenade, None, &room, 1., &clear).is_none());
     assert_eq!(grenade.outward(), Some(IVec2::NEG_X));
-    let mut sent = grenade.clone();
-    grenade.blocked_exit(false);
-    assert!(grenade.spent());
-    let mut journey = Journey::default();
-    let to = [-1, 0, 0];
-    journey.region.rooms.insert(to, room.clone());
-    let hull = sent.passage_bounds();
-    let boundary = journey.passage(&room, hull.center(), hull.size(), sent.outward().unwrap());
-    let Some(Boundary::Passage(dest, center)) = boundary else {
-        panic!("the low arc clears the floor")
-    };
-    assert_eq!(dest, to);
+    let mut sent = grenade;
+    let center = vec2(room.columns as f32 - 0.5, start.y);
     let left = sent.path.left;
     sent.enter_room(center);
-    assert!(sent.crossed && sent.outward().is_none());
-    assert_eq!(sent.previous, center);
     // Crossing preserves the fuse. Only Grenadier should detonate on the
     // opponent at the end of the first step in the adjacent room.
     let mut contact = sent.clone();

@@ -376,7 +376,7 @@ pub(super) fn reactor(unit: &mut CreatureItem, _commands: &mut Commands, pulse: 
 #[test]
 #[ignore = "requires compiled creature data"]
 fn deck_guns_track_at_weapon_speed_and_reload_beyond_the_edge() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let guns = &data.entries["ttur"].projectiles;
     let mut gun = Gun {
         socket: &SOCKETS[0],

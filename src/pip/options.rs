@@ -1,6 +1,6 @@
 //! Track geometry is shared between drawing and the ordered input stream.
 use super::*;
-use crate::options::{DamageDisplay, GameOptions, PickupRule};
+use crate::options::{DamageDisplay, FrameRate, GameOptions, PickupRule, Step};
 use crate::{
     client::UiFont,
     sound::{Channel, Mix},
@@ -74,21 +74,41 @@ impl Toggle {
 pub(super) enum Item {
     Volume(Channel),
     Check(Toggle),
-    Zoom,
+    Selector(Selector),
     Fullscreen,
     AutoTake,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ZoomPart {
-    Previous,
-    Label,
-    Next,
+pub(super) enum Selector {
+    FrameRate,
+    Zoom,
+}
+
+impl Selector {
+    pub(super) fn change(self, prefs: &mut GameOptions, step: Step) {
+        match self {
+            Self::FrameRate => prefs.frame_rate = prefs.frame_rate.step(step),
+            Self::Zoom => prefs.zoom = prefs.zoom.step(step),
+        }
+    }
+
+    pub(super) fn label(self, prefs: &GameOptions, c: &Content) -> String {
+        match self {
+            Self::FrameRate => match prefs.frame_rate {
+                FrameRate::VSync => c.text("info/frameSync").into(),
+                FrameRate::Unlimited => c.text("info/frameFree").into(),
+                rate => rate.limit().unwrap().to_string(),
+            },
+            Self::Zoom => c.text(&format!("info/{}", prefs.zoom.key())).into(),
+        }
+    }
 }
 
 const GENERAL: &[(Item, &str)] = &[
     (Item::Fullscreen, "fullscreen"),
-    (Item::Zoom, "zoom"),
+    (Item::Selector(Selector::FrameRate), "frameRate"),
+    (Item::Selector(Selector::Zoom), "zoom"),
     (Item::Check(Toggle::CameraShake), "quake"),
     (Item::Volume(Channel::Effects), "opt1_1"),
     (Item::Volume(Channel::Music), "opt1_2"),
@@ -120,16 +140,16 @@ impl Row {
         )
     }
 
-    pub fn zoom_arrows(&self) -> [(ZoomPart, Rect); 2] {
+    pub fn arrows(&self) -> [(Step, Rect); 2] {
         let button = self.square(self.area.height());
         let offset = Vec2::X * 60.;
         [
             (
-                ZoomPart::Previous,
+                Step::Previous,
                 Rect::from_center_size(button.center() - offset, button.size()),
             ),
             (
-                ZoomPart::Next,
+                Step::Next,
                 Rect::from_center_size(button.center() + offset, button.size()),
             ),
         ]
@@ -139,7 +159,7 @@ impl Row {
         match self.item {
             Item::Volume(channel) => target == Target::Volume(channel),
             Item::Check(option) => matches!(target, Target::Preference(t, _) if t == option),
-            Item::Zoom => matches!(target, Target::Zoom(_)),
+            Item::Selector(key) => matches!(target, Target::Selector(item, _) if key == item),
             Item::Fullscreen => target == Target::Fullscreen,
             Item::AutoTake => target == Target::Section(Section::AutoTake),
         }
@@ -196,11 +216,11 @@ pub(super) fn hit(data: &PipData, pos: Vec2, auto_take: bool) -> Target {
         Item::Check(option) => {
             Target::Preference(option, row.square(row.area.height()).contains(pos))
         }
-        Item::Zoom => Target::Zoom(
-            row.zoom_arrows()
+        Item::Selector(key) => Target::Selector(
+            key,
+            row.arrows()
                 .into_iter()
-                .find_map(|(part, rect)| rect.contains(pos).then_some(part))
-                .unwrap_or(ZoomPart::Label),
+                .find_map(|(part, rect)| rect.contains(pos).then_some(part)),
         ),
         Item::Fullscreen => Target::Fullscreen,
         Item::AutoTake => Target::Section(Section::AutoTake),
@@ -340,40 +360,34 @@ pub(super) fn sync(
 }
 
 #[test]
-fn zoom_arrows_are_distinct_and_the_label_only_offers_help() {
-    let mut data = PipData::default();
-    data.layout
-        .insert("save_row".into(), [195., 172., 561., 25.]);
-    let row = rows(&data, false)
-        .find(|r| matches!(r.item, Item::Zoom))
-        .unwrap();
-    let [(_, left), (_, right)] = row.zoom_arrows();
-    let center = row.square(14.).center();
-    assert_eq!((left.center() + right.center()) * 0.5, center);
-    for (pos, part) in [
-        (left.center(), ZoomPart::Previous),
-        (center, ZoomPart::Label),
-        (right.center(), ZoomPart::Next),
-    ] {
-        let target = hit(&data, pos, false);
-        assert!(target == Target::Zoom(part) && row.inspected(target));
-    }
-}
-
-#[test]
 #[ignore = "requires the authored Pip-Buck layout"]
-fn auto_take_rows_share_the_drawn_boxes_and_skip_the_volume_tracks() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+fn options_use_the_drawn_controls_in_both_menus() {
+    let data = &crate::content::PIP;
     let mut menu = Menu::default();
     menu.open_title_options();
-    let link = rows(&data, false)
+    let mut prefs = GameOptions::default();
+    let mut general = rows(data, false);
+    for selector in [Selector::FrameRate, Selector::Zoom] {
+        let row = general
+            .find(|r| matches!(r.item, Item::Selector(s) if s == selector))
+            .unwrap();
+        menu.cursor = Some(row.square(14.).center());
+        assert!(menu.hit(data) == Target::Selector(selector, None));
+        for (step, arrow) in row.arrows() {
+            menu.cursor = Some(arrow.center());
+            let hit = menu.hit(data);
+            assert!(hit == Target::Selector(selector, Some(step)) && row.inspected(hit));
+            selector.change(&mut prefs, step);
+        }
+    }
+    assert_eq!(prefs, GameOptions::default());
+    let link = rows(data, false)
         .find(|r| matches!(r.item, Item::AutoTake))
         .unwrap();
     menu.cursor = Some(link.area.center());
-    assert!(menu.hit(&data) == Target::Section(Section::AutoTake));
+    assert!(menu.hit(data) == Target::Section(Section::AutoTake));
     menu.section = Section::AutoTake;
     assert!(menu.confirmation().is_none());
-    let mut prefs = GameOptions::default();
     assert!(Toggle::GroupDamage.checked(&prefs));
     for (choice, expected) in [
         (Toggle::ShowDamage, DamageDisplay::Hidden),
@@ -384,14 +398,14 @@ fn auto_take_rows_share_the_drawn_boxes_and_skip_the_volume_tracks() {
         choice.toggle(&mut prefs);
         assert_eq!(prefs.damage, expected);
     }
-    for (i, row) in rows(&data, true).enumerate() {
+    for (i, row) in rows(data, true).enumerate() {
         let rule = PickupRule::ALL[i];
         let toggle = Toggle::Pickup(rule);
         assert_eq!(row.key, rule.key());
         menu.cursor = Some(row.area.center());
-        assert!(menu.hit(&data) == Target::Preference(toggle, false));
+        assert!(menu.hit(data) == Target::Preference(toggle, false));
         menu.cursor = Some(row.square(data.fields["save_date"].size).center());
-        assert!(menu.hit(&data) == Target::Preference(toggle, true));
+        assert!(menu.hit(data) == Target::Preference(toggle, true));
         toggle.toggle(&mut prefs);
         assert!(!prefs.auto_take(rule));
     }

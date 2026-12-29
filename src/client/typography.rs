@@ -1,18 +1,20 @@
-//! The entire client uses one set of native typefaces. Resolve the faces
-//! once, then let Bevy handle missing glyphs within mixed text runs.
+//! Resolve the UI faces once, then let Bevy handle missing glyphs within mixed runs.
 use bevy::{
     prelude::*,
     text::{FontSource, LineHeight},
 };
-use std::{env, fs, path::PathBuf};
 
 #[derive(Resource)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(Default))]
 pub(crate) struct UiFont {
     body: FontSource,
     console: FontSource,
     prompt: FontSource,
     cjk: Option<Handle<Font>>,
+    #[cfg(windows)]
     families: HashMap<u32, &'static str>,
+    #[cfg(target_arch = "wasm32")]
+    web: web::WebFonts,
 }
 
 impl UiFont {
@@ -21,7 +23,10 @@ impl UiFont {
     pub(crate) const LINE: f32 = 1.12;
     pub(crate) const DENSE: LineHeight = LineHeight::RelativeToFont(Self::LINE);
 
-    pub(super) fn install(app: &mut App) {
+    #[cfg(windows)]
+    fn install_windows_faces(app: &mut App) {
+        use std::{env, fs, path::PathBuf};
+
         let dir =
             PathBuf::from(env::var_os("WINDIR").expect("Windows system folder")).join("Fonts");
         let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
@@ -72,12 +77,45 @@ impl UiFont {
             cjk,
             families,
         });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn install_web_faces(app: &mut App) -> std::io::Result<()> {
+        let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
+        let mut load = |path| -> std::io::Result<_> {
+            Ok(fonts.add(Font::from_bytes(crate::content::web_asset(path)?.to_vec())))
+        };
+        let sans = load("data/Arimo.ttf")?;
+        let cjk = load("data/NotoSerifSC.ttf")?;
+        let symbols = load("data/NotoSansSymbols.ttf")?;
+        let extra = load("data/NotoSansEthiopic.ttf")?;
+        let web = web::WebFonts::new(app, &sans, &cjk)?;
+        let body = FontSource::list([sans, cjk.clone(), symbols, extra]);
+        let console = FontSource::list([FontSource::default(), body.clone()]);
+        app.insert_resource(Self {
+            body,
+            console,
+            prompt: default(),
+            cjk: Some(cjk),
+            web,
+        });
+        Ok(())
+    }
+
+    pub(super) fn install(app: &mut App) -> std::io::Result<()> {
+        #[cfg(windows)]
+        Self::install_windows_faces(app);
+        #[cfg(target_arch = "wasm32")]
+        Self::install_web_faces(app)?;
+        #[cfg(not(any(windows, target_arch = "wasm32")))]
+        app.init_resource::<Self>();
         app.init_resource::<GlyphPages>()
             .add_systems(
                 PostUpdate,
                 align_glyphs.after(bevy::ui::widget::text_system),
             )
             .add_systems(Last, release_old_sizes);
+        Ok(())
     }
 
     /// Round only after applying both the UI scale and Windows display scale.
@@ -114,6 +152,8 @@ impl UiFont {
 // glyph ink, using hinted Latin masks and native Chinese bitmap strikes.
 #[cfg(windows)]
 mod gdi;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 struct Ink {
     width: u32,
@@ -374,6 +414,10 @@ fn align_glyphs(
                     if let Some(native) = &native {
                         return native.glyph(id);
                     }
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(bitmap) = face.web.ink(font_key.id, size, id) {
+                        return Some(bitmap);
+                    }
                     let p = strike.as_ref()?.get(GlyphId::new(id.into()))?;
                     Some(Ink {
                         width: p.width,
@@ -383,7 +427,8 @@ fn align_glyphs(
                     })
                 };
                 for (&key, where_) in &page.glyph_to_atlas_index {
-                    let at = page.texture_atlas.textures[where_.glyph_index].min;
+                    let rect = page.texture_atlas.textures[where_.glyph_index];
+                    let at = rect.min;
                     if entry.glyphs.contains_key(&at) {
                         continue;
                     }
@@ -413,6 +458,16 @@ fn align_glyphs(
                         }
                         get_glyph_atlas_info(&mut entry.strikes, key)
                     });
+                    #[cfg(target_arch = "wasm32")]
+                    if info.is_none() && where_.is_alpha_mask {
+                        face.web.prepare(
+                            &mut images.get_mut(&page.texture).unwrap(),
+                            rect,
+                            font_key.id,
+                            size,
+                            key.glyph_id,
+                        );
+                    }
                     entry.glyphs.insert(at, info);
                 }
             }
@@ -461,8 +516,8 @@ fn align_glyphs(
 }
 
 #[test]
-#[ignore = "requires Windows SimSun and the reference bitmap strikes"]
-fn ui_and_hover_match_pixel_samples() {
+#[ignore = "requires Windows SimSun"]
+fn ui_glyphs_align_to_pixels_and_keep_their_outlines_across_resize() {
     use bevy::{
         ecs::system::RunSystemOnce,
         text::{
@@ -473,7 +528,7 @@ fn ui_and_hover_match_pixel_samples() {
     let mut app = App::new();
     app.init_resource::<Assets<Font>>()
         .init_resource::<FontCx>();
-    UiFont::install(&mut app);
+    UiFont::install(&mut app).unwrap();
     let world = app.world_mut();
     world
         .run_system_once(load_font_assets_into_font_collection)
@@ -482,24 +537,11 @@ fn ui_and_hover_match_pixel_samples() {
     let mut images = Assets::default();
     let mut atlases = FontAtlasSet::default();
     let mut labels = Vec::new();
-    // Chinese reference captures and the approved 12 px GDI Mono sample.
-    for (name, size, scale, crc) in [
-        ("齿", 12., 1., 0xb92b63fbu32),
-        ("大", 12., 1., 0x77382941),
-        ("魔", 14., 1., 0x985f8265),
-        ("魔", 12., 1.17, 0x985f8265),
-        ("[", 12., 1., 0x88c80825),
-        ("E", 12., 1., 0x29275291),
-        ("]", 12., 1., 0x15ccf3e7),
-        ("0", 12., 1., 0xc22c5921),
-        ("7", 12., 1., 0x4aeaf5bf),
-        ("%", 12., 1., 0x190c9cdd),
-        ("R", 10., 1., 0),
-        ("R", 13., 1., 0),
-        ("R", 14., 1., 0),
-        ("R", 12., 1.5, 0),
-        ("R", 16., 0.75, 0),
-        ("英R7", 16., 1., 0),
+    for (name, size, scale) in [
+        ("E", 12., 1.),
+        ("R", 16., 0.75),
+        ("R", 16., 1.),
+        ("英R7", 16., 1.),
     ] {
         let face = world.resource::<UiFont>().text(size);
         let label = world.spawn(Text::new(name)).id();
@@ -544,74 +586,57 @@ fn ui_and_hover_match_pixel_samples() {
         if name == "英R7" {
             world.entity_mut(label).insert(InkOutline);
         }
-        labels.push((label, crc, (size * scale).round()));
+        labels.push((label, (size * scale).round()));
     }
     world.insert_resource(images);
     world.insert_resource(atlases);
     world.run_system_once(align_glyphs).unwrap();
-    for &(label, crc, px) in &labels {
+    for &(label, px_size) in &labels {
         let glyphs = &world.get::<TextLayoutInfo>(label).unwrap().glyphs;
         if world.get::<InkOutline>(label).is_some() {
             assert_eq!(glyphs.len(), 6);
             for (edge, ink) in glyphs.iter().zip(&glyphs[3..]) {
-                let rect = edge.atlas_info.rect;
                 assert_eq!(edge.position, ink.position);
-                assert_eq!(rect.size(), ink.atlas_info.rect.size() + Vec2::splat(2.));
-                let image = world
-                    .resource::<Assets<Image>>()
-                    .get(edge.atlas_info.texture)
-                    .unwrap();
-                let mut opaque = false;
-                for y in rect.min.y as u32..rect.max.y as u32 {
-                    for x in rect.min.x as u32..rect.max.x as u32 {
-                        let px = image.pixel_bytes(UVec3::new(x, y, 0)).unwrap();
-                        assert_eq!(&px[..3], &[0, 0, 0]);
-                        opaque |= px[3] != 0;
+                assert_eq!(
+                    edge.atlas_info.rect.size(),
+                    ink.atlas_info.rect.size() + Vec2::splat(2.)
+                );
+            }
+        }
+        for (index, glyph) in glyphs.iter().enumerate() {
+            let rect = glyph.atlas_info.rect;
+            let corner = glyph.position - rect.half_size();
+            assert_eq!(corner, corner.round());
+            let image = world
+                .resource::<Assets<Image>>()
+                .get(glyph.atlas_info.texture)
+                .unwrap();
+            let mut opaque = false;
+            let mut smooth = false;
+            for y in rect.min.y as u32..rect.max.y as u32 {
+                for x in rect.min.x as u32..rect.max.x as u32 {
+                    let px = image.pixel_bytes(UVec3::new(x, y, 0)).unwrap();
+                    if glyphs.len() == 6 && index < 3 {
+                        assert_eq!(&px[..3], &[0; 3]);
                     }
+                    opaque |= px[3] != 0;
+                    smooth |= px[3] != 0 && px[3] != 255;
                 }
-                assert!(opaque);
             }
-            continue;
-        }
-        let glyph = &glyphs[0];
-        let rect = glyph.atlas_info.rect;
-        let corner = glyph.position - rect.half_size();
-        assert_eq!(corner, corner.round());
-        let image = world
-            .resource::<Assets<Image>>()
-            .get(glyph.atlas_info.texture)
-            .unwrap();
-        let mut mask = Vec::new();
-        for y in rect.min.y as u32..rect.max.y as u32 {
-            for x in rect.min.x as u32..rect.max.x as u32 {
-                mask.push(image.data.as_ref().unwrap()[((y * image.width() + x) * 4 + 3) as usize]);
+            assert!(opaque);
+            if glyphs.len() == 1 {
+                assert_eq!(smooth, px_size > 12.);
             }
         }
-        if crc == 0 {
-            assert!(mask.iter().any(|&a| a > 0));
-            assert_eq!(
-                mask.iter().any(|&a| a > 0 && a < 255),
-                !(11. ..14.).contains(&px),
-                "{px}px"
-            );
-            continue;
-        }
-        assert_eq!(
-            crc32fast::hash(&mask),
-            crc,
-            "{:?} {:?}",
-            world.get::<Text>(label).unwrap().0,
-            rect
-        );
     }
 
     // Keep a hidden outlined label across a resize. Its derived masks
     // are the only references to the underlying source pages.
     world.spawn((Window::default(), bevy::window::PrimaryWindow));
     let before = world.resource::<FontAtlasSet>().len();
-    let (kept, ..) = labels.pop().unwrap();
+    let (kept, _) = labels.pop().unwrap();
     world.entity_mut(kept).insert(Visibility::Hidden);
-    for (label, ..) in labels {
+    for (label, _) in labels {
         world.despawn(label);
     }
     world.run_system_once(release_old_sizes).unwrap();

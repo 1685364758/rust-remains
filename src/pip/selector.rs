@@ -155,24 +155,24 @@ impl Selector {
 #[test]
 #[ignore = "requires compiled inventory and Pip-Buck"]
 fn selector_pauses_only_for_real_choices_and_restarts_its_deadline() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut selector = Selector::default();
     let mut menu = Menu::default();
     let mut clock = Time::<Virtual>::default();
     let mut stats = Vitals::new(data.physiology);
     let empty = Inventory::default();
-    selector.scroll(&catalog, &data, (&empty, &stats), true, false, 0.);
+    selector.scroll(catalog, data, (&empty, &stats), true, false, 0.);
     menu.pause(&mut clock, selector.active());
     assert!(!clock.is_paused());
 
-    let mut bag = Inventory::new_game(&catalog, true);
+    let mut bag = Inventory::new_game(catalog, true);
     bag.finish_switch();
     let dynamite = catalog.find(Kind::Item, "dinamit", 0).unwrap();
-    bag.take(&catalog, dynamite, default()).unwrap();
+    bag.take(catalog, dynamite, default()).unwrap();
     assert!(bag.consume_one(dynamite));
     let mine = catalog.find(Kind::Item, "mine", 0).unwrap();
-    bag.take(&catalog, mine, default()).unwrap();
-    selector.scroll(&catalog, &data, (&bag, &stats), true, false, 0.);
+    bag.take(catalog, mine, default()).unwrap();
+    selector.scroll(catalog, data, (&bag, &stats), true, false, 0.);
     assert_eq!(Some(selector.rows[selector.index]), bag.held());
     for name in ["dinamit", "mine"] {
         let weapon = catalog.find(Kind::Weapon, name, 0).unwrap();
@@ -181,20 +181,20 @@ fn selector_pauses_only_for_real_choices_and_restarts_its_deadline() {
     menu.pause(&mut clock, selector.active());
     assert!(clock.is_paused());
     let first = selector.rows[selector.index];
-    selector.scroll(&catalog, &data, (&bag, &stats), true, false, 1.);
+    selector.scroll(catalog, data, (&bag, &stats), true, false, 1.);
     let next = selector.rows[selector.index];
     assert_ne!(first, next);
     assert!(!selector.expired(2.));
     assert!(selector.expired(1. + 59. / f64::from(REFERENCE_HZ)));
-    stats.add_effect(&data, "vote", data.timed_effects["vote"].seconds);
+    stats.add_effect(data, "vote", data.timed_effects["vote"].seconds);
     let original = bag.selected();
-    selector.confirm(&catalog, &data, &mut bag, weapon_rules(&stats));
+    selector.confirm(catalog, data, &mut bag, weapon_rules(&stats));
     assert_eq!(bag.selected(), original);
     assert!(!selector.active());
-    stats.remove_effect(&data, "vote");
-    selector.scroll(&catalog, &data, (&bag, &stats), true, false, 2.);
-    selector.scroll(&catalog, &data, (&bag, &stats), true, false, 3.);
-    selector.confirm(&catalog, &data, &mut bag, weapon_rules(&stats));
+    stats.remove_effect(data, "vote");
+    selector.scroll(catalog, data, (&bag, &stats), true, false, 2.);
+    selector.scroll(catalog, data, (&bag, &stats), true, false, 3.);
+    selector.confirm(catalog, data, &mut bag, weapon_rules(&stats));
     assert_eq!(bag.selected(), Some(next));
     menu.open = true;
     menu.pause(&mut clock, selector.active());

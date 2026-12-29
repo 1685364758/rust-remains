@@ -377,10 +377,8 @@ impl Brain {
 #[test]
 #[ignore = "requires compiled research and core regions"]
 fn revisiting_bosses_resets_the_phase_without_restarting_the_encounter() {
-    use crate::room::Region;
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
     for (land, id) in [("nio", "bossraider"), ("core", "bossultra")] {
-        let region: Region = postcard::from_bytes(&lands[land]).unwrap();
+        let region = crate::content::test_land(land);
         let obj = region
             .rooms
             .values()
@@ -424,8 +422,7 @@ fn revisiting_bosses_resets_the_phase_without_restarting_the_encounter() {
 #[test]
 #[ignore = "requires the compiled guardian"]
 fn difficulty_change_keeps_the_active_shield_fraction_and_phase() {
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["core"]).unwrap();
+    let region = crate::content::test_land("core");
     let mut obj = region
         .rooms
         .into_values()

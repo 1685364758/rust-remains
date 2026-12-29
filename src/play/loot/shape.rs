@@ -189,15 +189,7 @@ fn restoring_floor_bundles_keeps_the_profile_and_inserts_each_collider_once() {
     let outline = [[-0.5, -0.4], [0.5, -0.4], [0.2, 0.5], [-0.2, 0.5]];
     let shape = Arc::new(Profile::new(&outline, size).unwrap());
     let mut drop = Drop::placed(
-        LootSpec {
-            origin: Default::default(),
-            kind: GoodKind::Item,
-            id: "book".into(),
-            variant: 0,
-            quantity: Quantity::Fixed(1),
-            size: size.into(),
-            fall_sound: String::new(),
-        },
+        LootSpec::test_item("book", size.into()),
         vec2(2., 1.),
         PickupPolicy::Automatic,
     );
@@ -271,7 +263,7 @@ fn pickup_outline_rotates_about_the_drawing_origin() {
 #[test]
 #[ignore = "requires the compiled pickup drawings"]
 fn pickup_outline_uses_the_bottle_without_the_screen_glow() {
-    let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     for id in ["potHP", "potMP"] {
         let size = Vec2::from(pip.floor[id]);
         let profile = Profile::new(&pip.loot_shapes[id], size).unwrap();

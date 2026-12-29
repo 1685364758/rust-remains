@@ -102,7 +102,7 @@ impl Journey {
 #[ignore = "requires compiled expedition libraries"]
 fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     let factory = &crate::content::LIBRARIES["random_plant"];
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let stats = Vitals::new(data.physiology);
     let kindness = catalog.find(GoodKind::Item, "good", 0).unwrap();
     let mut bag = Inventory::default();
@@ -115,15 +115,15 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     room.objects = vec![enemy; 10];
     room.objects[0].hp = 0.;
     journey.triggers.insert("pending=wait".into());
-    assert!(!journey.restock(&room, &catalog, &data, &mut bag, &stats));
+    assert!(!journey.restock(&room, catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 0);
     room.objects[1].hp = 0.;
-    assert!(journey.restock(&room, &catalog, &data, &mut bag, &stats));
+    assert!(journey.restock(&room, catalog, data, &mut bag, &stats));
     assert_eq!(bag.remove_up_to(kindness, 400), 400);
-    assert!(!journey.restock(&room, &catalog, &data, &mut bag, &stats));
+    assert!(!journey.restock(&room, catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 600);
     assert!(journey.triggers.contains("pending"));
     journey.reset_floor_stock(&room.region);
-    assert!(journey.restock(&room, &catalog, &data, &mut bag, &stats));
+    assert!(journey.restock(&room, catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 1000);
 }

@@ -168,10 +168,8 @@ pub(super) fn scan_areas(
 #[ignore = "requires the compiled graveyard and camp"]
 fn hidden_checkpoint_keeps_spawn_contact_without_manual_reactivation() {
     use bevy::ecs::system::RunSystemOnce;
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
     let start = |id: &str| {
-        let mut region: crate::room::Region = postcard::from_bytes(&lands[id]).unwrap();
+        let mut region = crate::content::test_land(id);
         region.rooms.remove(&region.start).unwrap()
     };
     let room = start("grave");
@@ -216,9 +214,7 @@ fn hidden_checkpoint_keeps_spawn_contact_without_manual_reactivation() {
 #[test]
 #[ignore = "requires compiled covert rooms"]
 fn village_terminal_registers_the_return_room_without_replaying_activation_rewards() {
-    let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region = || postcard::from_bytes::<crate::room::Region>(&lands["covert"]).unwrap();
+    let region = || crate::content::test_land("covert");
     let (mut journey, mut room) = Journey::enter(region(), None).unwrap();
     let (&key, _) = journey
         .region
@@ -246,10 +242,8 @@ fn village_terminal_registers_the_return_room_without_replaying_activation_rewar
             &vision::Vision::default(),
         )
         .unwrap();
-        let catalog = crate::catalog::Catalog::decode(&game.read("inventory").unwrap()).unwrap();
-        let (again, _, _, _) = save
-            .restore(region(), &catalog, &game.decode("pip").unwrap())
-            .unwrap();
+        let (catalog, data) = crate::content::inventory_tables();
+        let (again, _, _, _) = save.restore(region(), catalog, data).unwrap();
         assert_eq!(again.at, key);
         assert_eq!(again.checkpoint, journey.checkpoint);
     }
@@ -263,8 +257,7 @@ fn a_queued_conversation_can_only_offer_its_reward_once() {
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
     let lang = Pack::language(TEST_ROOT, "zh").unwrap();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let base: crate::room::Region = postcard::from_bytes(&lands["src"]).unwrap();
+    let base = crate::content::test_land("src");
     let (mut journey, room) = Journey::enter(base, None).unwrap();
     let npc = |id: &str| room.objects.iter().position(|o| o.id == id).unwrap();
     let vendor = npc("vendor_sr");
@@ -329,7 +322,7 @@ fn portal_world(room: Room, entry: Vec2) -> (World, Entity, Schedule) {
 #[test]
 #[ignore = "requires the compiled lift trial and inventory"]
 fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
-    let game = crate::content::test_game();
+    let (catalog, _) = crate::content::inventory_tables();
     let room = &crate::content::LIBRARIES["random_stable"]
         .templates
         .iter()
@@ -342,10 +335,9 @@ fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
         .find_map(|o| Some((Vec2::from(o.center), Vec2::from(o.area.as_ref()?.portal?))))
         .unwrap();
     let (mut world, player, mut step) = portal_world(room.clone(), entry);
-    let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
     let gun = catalog.find(GoodKind::Weapon, "minigun", 0).unwrap();
     let mut bag = world.get_mut::<Inventory>(player).unwrap();
-    bag.take(&catalog, gun, default()).unwrap();
+    bag.take(catalog, gun, default()).unwrap();
     bag.finish_switch();
     assert_eq!(bag.held(), Some(gun));
     world.get_mut::<Player>(player).unwrap().velocity = -Vec2::Y;
@@ -374,10 +366,8 @@ fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
 #[test]
 #[ignore = "requires the compiled Ministry and camp"]
 fn necromancer_portals_ignore_the_player_and_rearm_only_after_exit() {
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
     for land in ["minst", "rbl"] {
-        let region: crate::room::Region = postcard::from_bytes(&lands[land]).unwrap();
+        let region = crate::content::test_land(land);
         let room = region
             .rooms
             .into_values()
@@ -1654,8 +1644,7 @@ pub(super) fn commands(
 fn scripted_unlock_and_checkpoint_rewards_belong_to_the_active_room() {
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let mut grave: crate::room::Region = postcard::from_bytes(&lands["grave"]).unwrap();
+    let mut grave = crate::content::test_land("grave");
     let mut here = grave.rooms.remove(&grave.start).unwrap();
     here.objects.retain(|o| o.kind == Kind::Checkpoint);
     let point = &mut here.objects[0];

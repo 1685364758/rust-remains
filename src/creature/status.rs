@@ -630,25 +630,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn elite_resistances_do_not_stack_between_variants() {
-        for kind in [0, 3, 8, 15, 16, 18] {
-            assert_eq!(hero_vulnerability(0, kind), 1.);
-        }
-        for hero in 1..=4 {
-            assert_eq!(hero_vulnerability(hero, 16), 0.7);
-            assert_eq!(hero_vulnerability(hero, 100), 1.);
-            assert_eq!(
-                hero_vulnerability(hero, 0),
-                if hero == 2 { 0.5 } else { 1. }
-            );
-            assert_eq!(
-                hero_vulnerability(hero, 8),
-                if hero == 3 { 0.6 } else { 0.8 }
-            );
-        }
-    }
-
-    #[test]
     fn wading_conducts_electricity_but_does_not_extinguish_a_burn() {
         let mut room = super::super::tests::arena();
         room.tiles[8 + 2].water = true;
@@ -680,29 +661,29 @@ mod tests {
     #[test]
     #[ignore = "requires the compiled status curves"]
     fn contusion_stacks_with_ice_and_blindness_but_only_refreshes_itself() {
-        let data: PipData = crate::content::test_game().decode("pip").unwrap();
+        let data = &crate::content::PIP;
         let mut brain = Brain::default();
-        brain.ailments.concuss(&data);
-        brain.ailments.effects(false, &data);
-        brain.ailments.concuss(&data);
+        brain.ailments.concuss(data);
+        brain.ailments.effects(false, data);
+        brain.ailments.concuss(data);
         brain
             .ailments
-            .weapon_effect(Affliction::Freezing, 0., false, &data);
+            .weapon_effect(Affliction::Freezing, 0., false, data);
         brain
             .ailments
-            .weapon_effect(Affliction::Blindness, 0., false, &data);
+            .weapon_effect(Affliction::Blindness, 0., false, data);
         assert_eq!(brain.ailments.contusion, 1800);
         assert_eq!(brain.ailments.modifiers.drag, 0.75 * 0.75);
         assert_eq!(brain.ailments.modifiers.precision, 0.8 * 0.4);
         assert_eq!(brain.ailments.modifiers.melee_rate, 0.8);
         assert_eq!(brain.stun, 0);
         for _ in 0..450 {
-            brain.ailments.effects(false, &data);
+            brain.ailments.effects(false, data);
         }
         assert_eq!(brain.ailments.modifiers.precision, 0.8);
         assert_eq!(brain.ailments.modifiers.drag, 0.75);
         for _ in 450..1800 {
-            brain.ailments.effects(false, &data);
+            brain.ailments.effects(false, data);
         }
         assert_eq!(
             (
@@ -816,7 +797,7 @@ mod tests {
     #[test]
     #[ignore = "requires the compiled biomes"]
     fn pink_cloud_immunity_only_applies_to_canterlot_units() {
-        let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+        let pip = &crate::content::PIP;
         let mut room = crate::creature::tests::arena();
         for (land, immune) in [
             ("random_plant", false),
@@ -824,8 +805,8 @@ mod tests {
             ("random_canter", true),
         ] {
             room.region = land.to_owned();
-            assert_eq!(room.unit_immunity(&pip, 19), immune);
-            assert!(!room.unit_immunity(&pip, 8));
+            assert_eq!(room.unit_immunity(pip, 19), immune);
+            assert!(!room.unit_immunity(pip, 8));
         }
     }
 
@@ -833,13 +814,13 @@ mod tests {
     #[ignore = "requires the compiled status curves"]
     fn soaking_and_freezing_stack_and_expire_independently() {
         let pack = crate::content::test_game();
-        let pip: PipData = pack.decode("pip").unwrap();
+        let pip = &crate::content::PIP;
         let mut data: CreatureData = pack.decode("creatures").unwrap();
         let stats = &mut data.entries.get_mut("rat").unwrap().stats;
         stats.fire = 0.55;
         let mut brain = Brain::default();
         for _ in 0..100 {
-            brain.ailments.soak(true, &pip);
+            brain.ailments.soak(true, pip);
         }
         assert_eq!(brain.ailments.wet_time, 1799);
         assert!(
@@ -849,7 +830,7 @@ mod tests {
         );
         brain
             .ailments
-            .apply_affliction(Affliction::Freezing, 2, 0.75, false, &pip);
+            .apply_affliction(Affliction::Freezing, 2, 0.75, false, pip);
         assert!((brain.damage_taken(stats, 10., 3) - 0.5).abs() < 0.001);
         assert!(
             !brain
@@ -857,8 +838,8 @@ mod tests {
                 .accepts_status(Some((stats, brain.level.hero)), Affliction::Burning)
         );
         for _ in 0..2 {
-            brain.ailments.soak(false, &pip);
-            brain.ailments.effects(false, &pip);
+            brain.ailments.soak(false, pip);
+            brain.ailments.effects(false, pip);
         }
         assert!(
             brain

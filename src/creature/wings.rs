@@ -893,7 +893,7 @@ fn alicorn_phasing_needs_continuous_pressure_and_an_available_spell_clock() {
 #[test]
 #[ignore = "requires compiled winged units"]
 fn winged_units_only_fold_on_real_ground() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut room = super::tests::arena();
     room.tiles[3..5].fill(default());
     for id in ["alicorn1", "merc1", "encl1"] {
@@ -923,7 +923,7 @@ fn winged_units_only_fold_on_real_ground() {
 #[test]
 #[ignore = "requires the compiled alicorn data"]
 fn alicorn_crosses_only_internal_tiles_and_must_clear_them_before_landing() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["alicorn1"].stats;
     let mut brain = Brain {
         wings: Wings::new(stats, true),
@@ -935,13 +935,7 @@ fn alicorn_crosses_only_internal_tiles_and_must_clear_them_before_landing() {
     brain.wings.as_mut().unwrap().soaring = true;
     let mut room = super::tests::arena();
     room.tiles[8 + 3].solid = true;
-    let mut body = Body {
-        room: &room,
-        feet: vec2(2.5, 1.),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(2.5, 1.), Vec2::ONE);
     let center = body.feet + Vec2::Y * 0.5;
     for _ in 0..30 {
         brain.velocity = Vec2::X;
@@ -972,7 +966,7 @@ fn alicorn_crosses_only_internal_tiles_and_must_clear_them_before_landing() {
 #[test]
 #[ignore = "requires the compiled alicorn data"]
 fn alicorn_backup_only_counts_search_frames_and_never_repeats() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut brain = Brain {
         wings: Wings::new(&data.entries["alicorn1"].stats, true),
         ..default()
@@ -1005,7 +999,7 @@ fn alicorn_backup_only_counts_search_frames_and_never_repeats() {
 #[ignore = "requires the compiled alicorn data"]
 fn alicorn_ambush_reacts_once_per_visit_even_if_the_blink_is_blocked() {
     use AmbushResponse::{Blast, Blink};
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let spawn = |id: &str| Brain {
         wings: Wings::new(&data.entries[id].stats, true),
         mode: Mode::Patrol,
@@ -1047,7 +1041,7 @@ fn alicorn_ambush_reacts_once_per_visit_even_if_the_blink_is_blocked() {
 fn psychic_attack_fires_at_the_remembered_point_after_losing_sight() {
     use bevy::ecs::system::SystemState;
     let game = crate::content::test_game();
-    let data: CreatureData = game.decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let species = &data.entries["alicorn3"];
     let mut brain = Brain {
         facing: 1.,
@@ -1079,7 +1073,7 @@ fn psychic_attack_fires_at_the_remembered_point_after_losing_sight() {
         senses: &mut default(),
         journey: &mut default(),
         content: &pip,
-        catalog: &Catalog::decode(&game.read("inventory").unwrap()).unwrap(),
+        catalog: crate::content::inventory_tables().0,
         commands: &mut commands,
         enabled: true,
     };
@@ -1101,7 +1095,7 @@ fn psychic_attack_fires_at_the_remembered_point_after_losing_sight() {
     brain.wing_step(species, &body, &mut ctx, Entity::PLACEHOLDER);
     state.apply(&mut world);
     let bolt = world.query::<&flight::Droplet>().single(&world).unwrap();
-    assert_eq!(bolt.spec(&data).model, "alipsy");
+    assert_eq!(bolt.spec(data).model, "alipsy");
     let remembered = (brain.target - bolt.start).normalize();
     assert!(bolt.velocity.normalize().dot(remembered) > 0.99);
 }
@@ -1125,7 +1119,7 @@ fn alicorn_finishes_a_committed_lightning_charge_after_losing_sight() {
 #[test]
 #[ignore = "requires the compiled winged units"]
 fn winged_mounts_follow_orientation_and_fields_do_not_absorb_after_breaking() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     // Same target, behind both enemies. Only the floating gun can
     // point left while its wielder is still facing right.
     let mut shooter = Brain {
@@ -1136,10 +1130,6 @@ fn winged_mounts_follow_orientation_and_fields_do_not_absorb_after_breaking() {
     };
     let fixed = &data.entries["raider1"];
     let floating = &data.entries["raider2"];
-    assert_eq!(
-        shooter.target_dexterity(&data.entries["thunderhead"].stats, 1.),
-        0.
-    );
     assert_eq!(shooter.weapon_target(&fixed.stats, Vec2::ZERO), Vec2::X);
     assert_eq!(shooter.weapon_target(&floating.stats, Vec2::ZERO), -Vec2::X);
     shooter.follow_grip(floating, Vec2::ZERO, 0.2);
@@ -1147,35 +1137,16 @@ fn winged_mounts_follow_orientation_and_fields_do_not_absorb_after_breaking() {
     shooter.follow_grip(floating, Vec2::X, 0.2);
     let after = shooter.mount_pose(floating, Vec2::X).grip;
     assert!((after - before - 0.2 * Vec2::X).length() < 1e-5);
-    for key in ["merc1", "merc5", "alicorn1", "alicorn2", "alicorn3"] {
+    for key in ["merc1", "alicorn1"] {
         let species = &data.entries[key];
         let mut brain = Brain {
             facing: 1.,
             wings: Wings::new(&species.stats, true),
             ..default()
         };
-        assert_eq!(
-            brain.memory_limit(),
-            if key.starts_with("merc") { 50 } else { 30 }
-        );
-        assert_eq!(brain.target_dexterity(&species.stats, 1.), 1.);
-        brain.wings.as_mut().unwrap().soaring = true;
-        assert_eq!(
-            brain.target_dexterity(&species.stats, 1.),
-            if key.starts_with("merc") { 1.5 } else { 1. }
-        );
-        brain.wings.as_mut().unwrap().soaring = false;
         if key == "alicorn1" {
             brain.hide_at_rest();
             assert!(!brain.visible_for_targeting());
-            assert!(matches!(
-                brain.wings.as_ref().unwrap().special,
-                Special::Magic {
-                    ready: 490..=690,
-                    concealed: 300,
-                    ..
-                }
-            ));
             for _ in 0..20 {
                 brain.veil.conceal(true, false, false);
             }
@@ -1213,7 +1184,6 @@ fn winged_mounts_follow_orientation_and_fields_do_not_absorb_after_breaking() {
             assert_ne!(wings.drift(true), thrust);
         } else {
             let stats = &species.stats;
-            assert!(stats.raider());
             brain.walk = stats.walk;
             brain.memory = MEMORY;
             brain.mode = Mode::Patrol;

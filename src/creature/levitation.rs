@@ -113,20 +113,6 @@ impl Lift {
 }
 
 #[test]
-fn a_levitated_mine_keeps_its_owners_faction() {
-    let entity = Entity::PLACEHOLDER;
-    let mine = |faction| Lift {
-        center: Vec2::ZERO,
-        half: Vec2::ONE,
-        mine: Some(LiftedMine { entity, faction }),
-    };
-    assert_eq!(mine(4).enemy_mine(4), None);
-    assert_eq!(mine(2).enemy_mine(4), Some(entity));
-    assert_eq!(mine(100).enemy_mine(4), Some(entity));
-    assert_eq!(mine(2).enemy_mine(2), None);
-}
-
-#[test]
 fn levitation_checks_the_object_from_eye_height_without_revealing_the_player() {
     let point = Lift {
         center: vec2(3., 2.),

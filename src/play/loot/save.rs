@@ -23,8 +23,7 @@ fn encounter_gear_restores_in_an_empty_room_and_throwables_replenish_stacks() {
     let game = crate::content::test_game();
     let mut data: PipData = game.decode("pip").unwrap();
     let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
-    let lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["raiders"]).unwrap();
+    let region = crate::content::test_land("raiders");
     let mut room = region.rooms[&region.start].clone();
     room.objects.clear();
     let mut rng = fastrand::Rng::with_seed(7);

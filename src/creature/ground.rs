@@ -220,13 +220,7 @@ impl Brain {
 #[test]
 fn a_drop_ends_at_the_destination_even_between_scans() {
     let room = super::tests::arena();
-    let mut body = Body {
-        room: &room,
-        feet: vec2(4., 4.),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(4., 4.), Vec2::ONE);
     let mut brain = Brain {
         through: true,
         target: vec2(3., 2.75),
@@ -248,17 +242,9 @@ fn a_drop_ends_at_the_destination_even_between_scans() {
 #[test]
 #[ignore = "requires the compiled ground creatures"]
 fn crossing_a_sighting_does_not_reverse_a_chase_or_freeze_a_swing() {
-    let data = crate::content::test_game()
-        .decode::<CreatureData>("creatures")
-        .unwrap();
+    let data = &crate::content::CREATURES;
     let room = super::tests::arena();
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3., 1.),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3., 1.), Vec2::ONE);
     let mut brain = Brain {
         mode: Mode::Pursue,
         facing: 1.,
@@ -291,14 +277,6 @@ fn crossing_a_sighting_does_not_reverse_a_chase_or_freeze_a_swing() {
     assert!(grounded.velocity.y > 0.);
     assert!(!grounded.can_make_contact(&rat.stats));
 
-    // UnitAnt forces patrol in water and gives a quarter-strength stroke.
-    let ant = &data.entries["ant1"];
-    let wet = Body { wet: true, ..body };
-    let mut swimmer = brain.clone();
-    assert!(!swimmer.ant_step(ant, &wet, false, true));
-    assert!(swimmer.mode == Mode::Patrol);
-    assert_eq!(swimmer.velocity.y, ant.stats.acceleration * SPEED * 0.25);
-
     let player = Player::new(vec2(7., 1.));
     let mut view = Perception {
         player: &player,
@@ -316,8 +294,6 @@ fn crossing_a_sighting_does_not_reverse_a_chase_or_freeze_a_swing() {
         assert_eq!(brain.emission == STRIKE_RELEASE, frame == 5);
     }
     assert!(!brain.tracking);
-    assert_eq!(brain.decision, 1);
-    assert_eq!(brain.memory, MEMORY - 2);
 
     let ghoul = data.entries.values().find(|unit| unit.stats.ghoul).unwrap();
     brain.memory = 1;

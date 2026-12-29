@@ -369,10 +369,8 @@ pub(super) fn call_reserve(
 #[test]
 #[ignore = "requires the compiled factory"]
 fn reports_and_alicorn_calls_share_the_reserve_but_only_calls_start_a_timer() {
-    use crate::room::expedition::{Library, Run};
-    let books: std::collections::BTreeMap<String, Library> =
-        crate::content::test_game().decode("libraries").unwrap();
-    let book = &books["random_plant"];
+    use crate::room::expedition::Run;
+    let book = &crate::content::LIBRARIES["random_plant"];
     let run = Run {
         seed: 17,
         ..book.start(1, 0)

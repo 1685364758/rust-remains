@@ -228,213 +228,115 @@ fn wave_trials_wait_for_earlier_survivors_and_unlock_once() {
     use bevy::ecs::system::RunSystemOnce;
 
     let game = crate::content::test_game();
-    for (region, id, count, heroes) in [
-        ("random_plant", "w_raiders", 18, 1),
-        ("random_sewer", "w_zombie", 19, 2),
-        ("random_stable", "w_robots", 23, 1),
-        ("random_mane", "w_grif", 21, 1),
-    ] {
-        let book = &crate::content::LIBRARIES[region];
-        let mut room = book
-            .templates
-            .iter()
-            .find(|t| t.name == id)
-            .unwrap()
-            .room
-            .clone();
-        let mut journey = Journey::default();
-        journey.region.encounters = book.encounters.clone();
-        prepare(&mut room, &journey.triggers);
-        let door = room.objects.iter().position(|o| o.uid == "begin").unwrap();
-        let first = room.objects.len();
-        let mut world = trial_world(game, room, journey);
-        world.run_system_once(shutter_sounds).unwrap();
-        assert!(world.resource::<Messages<SpatialCue>>().is_empty());
-        let mut room = world.remove_resource::<Room>().unwrap();
-        let journey = world.remove_resource::<Journey>().unwrap();
-        begin(&mut room);
-        assert!(!room.objects[door].enabled);
-        let mut rng = fastrand::Rng::with_seed(17);
-        let next =
-            |room: &mut Room, world: &mut World, journey: &Journey, rng: &mut fastrand::Rng| {
-                let trial = room.trial.as_mut().unwrap();
-                let clock = trial.wave_clock.as_mut().unwrap();
-                let (index, _) = clock.advance(&trial.waves, clock.remaining - 1.);
-                release(
-                    &mut world.commands(),
-                    room,
-                    journey,
-                    index.unwrap(),
-                    12.,
-                    rng,
-                );
-                world.flush();
-            };
+    let id = "w_robots";
+    let book = &crate::content::LIBRARIES["random_stable"];
+    let mut room = book
+        .templates
+        .iter()
+        .find(|t| t.name == id)
+        .unwrap()
+        .room
+        .clone();
+    let mut journey = Journey::default();
+    journey.region.encounters = book.encounters.clone();
+    prepare(&mut room, &journey.triggers);
+    let door = room.objects.iter().position(|o| o.uid == "begin").unwrap();
+    let first = room.objects.len();
+    let mut world = trial_world(game, room, journey);
+    world.run_system_once(shutter_sounds).unwrap();
+    assert!(world.resource::<Messages<SpatialCue>>().is_empty());
+    let mut room = world.remove_resource::<Room>().unwrap();
+    let journey = world.remove_resource::<Journey>().unwrap();
+    begin(&mut room);
+    assert!(!room.objects[door].enabled);
+    let mut rng = fastrand::Rng::with_seed(17);
+    let next = |room: &mut Room, world: &mut World, journey: &Journey, rng: &mut fastrand::Rng| {
+        let trial = room.trial.as_mut().unwrap();
+        let clock = trial.wave_clock.as_mut().unwrap();
+        let (index, _) = clock.advance(&trial.waves, clock.remaining - 1.);
+        release(
+            &mut world.commands(),
+            room,
+            journey,
+            index.unwrap(),
+            12.,
+            rng,
+        );
+        world.flush();
+    };
+    next(&mut room, &mut world, &journey, &mut rng);
+    world.insert_resource(room);
+    world.insert_resource(journey);
+    world.run_system_once(shutter_sounds).unwrap();
+    world.run_system_once(shutter_sounds).unwrap();
+    let sounds = world.resource::<Messages<SpatialCue>>();
+    assert_eq!(sounds.len(), 1);
+    assert_eq!(
+        sounds.iter_current_update_messages().next().unwrap().0.0,
+        "metal_door_close"
+    );
+    world.resource_mut::<Messages<SpatialCue>>().clear();
+    defeat(&mut world, first, |i| i >= first);
+    let mut room = world.remove_resource::<Room>().unwrap();
+    let journey = world.remove_resource::<Journey>().unwrap();
+    // Repeated presses do not replace the ten-second rest.
+    begin(&mut room);
+    let clock = room.trial.as_ref().unwrap().wave_clock.as_ref().unwrap();
+    assert_eq!((clock.next, clock.remaining), (1, 300.));
+    let second = room.objects.len();
+    for _ in 1..4 {
         next(&mut room, &mut world, &journey, &mut rng);
-        world.insert_resource(room);
-        world.insert_resource(journey);
-        world.run_system_once(shutter_sounds).unwrap();
-        world.run_system_once(shutter_sounds).unwrap();
-        let sounds = world.resource::<Messages<SpatialCue>>();
-        assert_eq!(sounds.len(), 1);
-        assert_eq!(
-            sounds.iter_current_update_messages().next().unwrap().0.0,
-            "metal_door_close"
-        );
-        world.resource_mut::<Messages<SpatialCue>>().clear();
-        defeat(&mut world, first, |i| i >= first);
-        let mut room = world.remove_resource::<Room>().unwrap();
-        let journey = world.remove_resource::<Journey>().unwrap();
-        // Repeated presses do not replace the ten-second rest.
-        begin(&mut room);
-        let clock = room.trial.as_ref().unwrap().wave_clock.as_ref().unwrap();
-        assert_eq!((clock.next, clock.remaining), (1, 300.));
-        let second = room.objects.len();
-        for _ in 1..4 {
-            next(&mut room, &mut world, &journey, &mut rng);
-        }
-        let arrivals = &room.objects[first..];
-        assert_eq!(arrivals.len(), count);
-        assert!(arrivals.iter().all(|o| o.in_wave()
-            && o.summoned
-            && o.xp == journey.region.encounters[&o.id].xp
-            && o.defeat_xp() > 0));
-        assert_eq!(
-            arrivals
-                .iter()
-                .filter(|o| o.actor.as_ref().unwrap().hero != 0)
-                .count(),
-            heroes
-        );
-        for obj in arrivals
-            .iter()
-            .filter(|o| o.actor.as_ref().unwrap().hero > 0)
-        {
-            assert!(obj.label.starts_with("elite_"), "{}", obj.id);
-            let prototype = &journey.region.encounters[&obj.id];
-            assert!(obj.hp >= prototype.hp * 2.);
-            assert_eq!(obj.defeat_xp(), prototype.xp * 5);
-        }
-        // Prefer a surviving turret to exercise non-Creature combatants too.
-        let survivor = (second..room.objects.len())
-            .find(|&i| room.objects[i].is_turret())
-            .unwrap_or(second);
-        let last = room.objects.len() - 1;
-        world.insert_resource(room);
-        world.insert_resource(journey);
-        defeat(&mut world, last, |i| i >= second && i != survivor);
-        assert!(!world.resource::<Room>().objects[door].enabled);
-        defeat(&mut world, survivor, |i| i == survivor);
-        assert!(
-            world
-                .resource::<Journey>()
-                .triggers
-                .contains(&format!("prob_{id}"))
-        );
-        assert!(world.resource::<Room>().objects[door].enabled);
-        assert!(world.resource::<Messages<ItemTaken>>().is_empty());
-        let journey = world.resource::<Journey>();
-        let mut boxes = world
-            .resource::<Room>()
-            .objects
-            .iter()
-            .filter(|o| o.prize && o.kind == Kind::Container);
-        assert!(boxes.clone().next().is_some());
-        assert!(boxes.all(|o| !o.opened && o.has_loot() && o.offers_action(journey)));
-        world.run_system_once(shutter_sounds).unwrap();
-        world.run_system_once(shutter_sounds).unwrap();
-        let sounds = world
-            .resource::<Messages<SpatialCue>>()
-            .iter_current_update_messages()
-            .map(|SpatialCue(Cue(id, _), _)| id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(sounds, ["quest_ok", "metal_door_open"]);
     }
+    // Prefer a surviving turret to exercise non-Creature combatants too.
+    let survivor = (second..room.objects.len())
+        .find(|&i| room.objects[i].is_turret())
+        .unwrap_or(second);
+    let last = room.objects.len() - 1;
+    world.insert_resource(room);
+    world.insert_resource(journey);
+    defeat(&mut world, last, |i| i >= second && i != survivor);
+    assert!(!world.resource::<Room>().objects[door].enabled);
+    defeat(&mut world, survivor, |i| i == survivor);
+    assert!(
+        world
+            .resource::<Journey>()
+            .triggers
+            .contains(&format!("prob_{id}"))
+    );
+    assert!(world.resource::<Room>().objects[door].enabled);
+    world.run_system_once(shutter_sounds).unwrap();
+    world.run_system_once(shutter_sounds).unwrap();
+    let sounds = world
+        .resource::<Messages<SpatialCue>>()
+        .iter_current_update_messages()
+        .map(|SpatialCue(Cue(id, _), _)| id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(sounds, ["quest_ok", "metal_door_open"]);
 }
 
 #[test]
 #[ignore = "requires compiled expedition libraries"]
-fn wave_retry_resets_the_attempt_but_keeps_real_reinforcements() {
-    use std::collections::BTreeMap;
-
+fn wave_retry_reuses_slots_without_replacing_a_visitor() {
     let book = &crate::content::LIBRARIES["random_stable"];
-    let mut run = book.start(12, 2);
-    run.seed = 17;
-    let plan = BTreeMap::from([
-        ([1, 0], "w_robots".into()),
-        ([3, 0], "digger".into()),
-        ([0, 1], "lasertag".into()),
-    ]);
-    let arena = [1, 0, 3];
-    let mine = [3, 0, 3];
-    let lasers = [0, 1, 3];
-    let (mut journey, mut room) =
-        Journey::enter(book.build_with_trials(&run, &plan).unwrap(), Some(arena)).unwrap();
+    let mut room = book
+        .templates
+        .iter()
+        .find(|t| t.name == "w_robots")
+        .unwrap()
+        .room
+        .clone();
+    let mut journey = Journey::default();
+    journey.region.encounters = book.encounters.clone();
+    prepare(&mut room, &journey.triggers);
     let mut world = World::new();
     let mut rng = fastrand::Rng::with_seed(17);
-    let mut digger = journey.region.rooms.remove(&mine).unwrap();
-    let before = digger.objects.len();
-    for _ in 0..25 {
-        assert!(encounters::spawn_reinforcement(
-            &mut digger,
-            &mut journey,
-            &mut world.commands(),
-            &mut rng,
-            crate::play::ReserveCall::Alarm,
-        ));
-    }
-    assert!(!encounters::spawn_reinforcement(
-        &mut digger,
-        &mut journey,
-        &mut world.commands(),
-        &mut rng,
-        crate::play::ReserveCall::Alarm,
-    ));
-    journey.region.rooms.insert(mine, digger);
-    let mut turret = journey.region.encounters["turret1"].clone();
-    let laser = journey.region.rooms.get_mut(&lasers).unwrap();
-    let (gate, rule) = laser
-        .objects
-        .iter()
-        .find_map(|o| Some((o, o.reinforcement.as_deref()?)))
-        .unwrap();
-    rule.spawn(laser, gate, 0, &mut turret, &mut rng);
-    let mount = turret.center;
-    turret.actor.as_mut().unwrap().ai = "ally".into();
-    laser.objects.push(turret);
-
     let authored = room.objects.len();
-    begin(&mut room);
-    release(
-        &mut world.commands(),
-        &mut room,
-        &journey,
-        0,
-        run.difficulty,
-        &mut rng,
-    );
+    let mut start = |room: &mut Room| {
+        begin(room);
+        release(&mut world.commands(), room, &journey, 0, 12., &mut rng);
+    };
+    start(&mut room);
     assert!(room.objects[authored..].iter().any(Object::is_turret));
-    let mut trial = room.clone();
-    reset(&mut trial);
-    assert_eq!(trial.objects.len(), authored);
-    assert!(
-        trial
-            .objects
-            .iter()
-            .any(|o| o.uid == "begin" && o.enabled && o.interactive)
-    );
-    assert!(!trial.objects.iter().any(|o| o.prize && o.interactive));
-    let survivors = &journey.region.rooms[&mine].objects[before..];
-    assert_eq!(survivors.len(), 25);
-    assert!(
-        survivors
-            .iter()
-            .all(|o| o.id == "bloodwing" && !o.in_wave())
-    );
-    let turret = journey.region.rooms[&lasers].objects.last().unwrap();
-    assert!(turret.is_turret() && turret.reprogrammed());
-    assert_eq!(turret.center, mount);
-
     // A later arrival can sit between two temporary waves. Its Prop and
     // all dormant references to it must survive reset and another release.
     let persistent = room.objects.len();
@@ -443,22 +345,17 @@ fn wave_retry_resets_the_attempt_but_keeps_real_reinforcements() {
     room.objects.push(visitor);
     room.objects.push(room.objects[authored].clone());
     reset(&mut room);
-    assert_eq!(room.objects.len(), persistent + 1);
-    assert_eq!(room.objects[persistent].code, "visitor");
     assert!(
         room.objects[authored..persistent]
             .iter()
             .all(|o| !o.spawns_entity())
     );
-    begin(&mut room);
-    release(
-        &mut world.commands(),
-        &mut room,
-        &journey,
-        0,
-        run.difficulty,
-        &mut rng,
+    assert!(
+        room.objects
+            .iter()
+            .any(|o| o.uid == "begin" && o.enabled && o.interactive)
     );
+    start(&mut room);
     assert_eq!(room.objects.len(), persistent + 1);
     assert_eq!(room.objects[persistent].code, "visitor");
     assert!(

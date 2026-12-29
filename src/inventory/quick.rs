@@ -89,8 +89,8 @@ impl QuickSlot {
 #[test]
 #[ignore = "requires compiled inventory"]
 fn quick_use_reveals_an_item_withdrawn_into_an_empty_bag() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
-    let items = QuickItems::resolve(&catalog, &data).unwrap();
+    let (catalog, data) = crate::content::inventory_tables();
+    let items = QuickItems::resolve(catalog, data).unwrap();
     let id = items.0[0];
     let mut bag = Inventory::default();
     let mut quick = QuickSlot::default();

@@ -1,9 +1,9 @@
 //! Keep device discovery and WASAPI stream creation off the frame thread.
 //! Bevy's stock audio output opens only once, even when startup has no device.
 use super::*;
-use bevy::audio::{AudioLoader, Decodable, PlaybackMode, Source};
+use bevy::audio::PlaybackMode;
 use rodio::{
-    DeviceSinkBuilder, Player,
+    DeviceSinkBuilder,
     cpal::{
         self,
         traits::{DeviceTrait, HostTrait},
@@ -18,7 +18,25 @@ use std::sync::{
 use std::time::Duration;
 
 #[derive(Resource, Default)]
-struct Output(Option<Mixer>);
+pub(super) struct Output(Option<Mixer>);
+
+impl Output {
+    pub(super) fn mixer(&self) -> Option<&Mixer> {
+        self.0.as_ref()
+    }
+}
+
+pub(super) type Playing = With<AudioSink>;
+
+pub(super) fn song(server: &AssetServer, id: &str) -> impl Component {
+    AudioPlayer::<music_stream::Song>(server.load(format!("music/{id}.opus")))
+}
+
+impl mixer::Playback for music_stream::Song {
+    fn stream_for(&self, track: Option<&Track>) -> Self::Decoder {
+        self.stream(track.and_then(|t| t.plays))
+    }
+}
 
 #[derive(Resource)]
 struct Devices {
@@ -82,23 +100,10 @@ pub(super) fn install(app: &mut App) {
         _lifetime: stop,
     })
     .init_resource::<Output>()
-    .init_resource::<GlobalVolume>()
-    .init_asset::<AudioSource>()
-    .init_asset_loader::<AudioLoader>()
     .init_asset::<music_stream::Song>()
     .init_asset_loader::<music_stream::Loader>()
-    .init_asset::<pan::Stereo>()
     .add_systems(First, reconnect)
-    .add_systems(
-        PostUpdate,
-        (
-            start::<AudioSource>,
-            start::<pan::Stereo>,
-            start::<music_stream::Song>,
-        )
-            .after(levels),
-    )
-    .add_systems(Last, finished);
+    .add_systems(PostUpdate, mixer::start::<music_stream::Song>.after(levels));
 }
 
 fn reconnect(
@@ -121,65 +126,12 @@ fn reconnect(
     }
 }
 
-trait Playback: Asset + Decodable {
-    fn stream_for(&self, _track: Option<&Track>) -> Self::Decoder {
-        self.decoder()
-    }
-}
-
-impl Playback for AudioSource {}
-impl Playback for pan::Stereo {}
-impl Playback for music_stream::Song {
-    fn stream_for(&self, track: Option<&Track>) -> Self::Decoder {
-        self.stream(track.and_then(|t| t.plays))
-    }
-}
-
-fn start<A: Playback>(
-    mut commands: Commands,
-    output: Res<Output>,
-    sources: Res<Assets<A>>,
-    volume: Res<GlobalVolume>,
-    pending: Query<
-        (Entity, &AudioPlayer<A>, &PlaybackSettings, Option<&Track>),
-        Without<AudioSink>,
-    >,
-) {
-    let Some(mixer) = &output.0 else { return };
-    for (entity, audio, settings, track) in &pending {
-        let Some(source) = sources.get(&audio.0) else {
-            continue;
-        };
-        let player = Player::connect_new(mixer);
-        player.set_volume((settings.volume * volume.volume).to_linear());
-        let decoder = source.stream_for(track);
-        // Infinite streams loop at packet boundaries. Rodio repeat_infinite
-        // buffers the whole decoded source, so reserve it for finite clips.
-        if matches!(settings.mode, PlaybackMode::Loop) && decoder.total_duration().is_some() {
-            player.append(decoder.repeat_infinite());
-        } else {
-            player.append(decoder);
-        }
-        commands.entity(entity).insert(AudioSink::new(player));
-    }
-}
-
-fn finished(mut commands: Commands, voices: Query<(Entity, &AudioSink, &PlaybackSettings)>) {
-    for (entity, sink, settings) in &voices {
-        if matches!(settings.mode, PlaybackMode::Despawn) && sink.empty() {
-            commands.entity(entity).despawn();
-        }
-    }
-}
-
 #[test]
 #[ignore = "requires compiled gameplay.rrpack"]
 fn exhausted_music_keeps_its_channel_across_pause_and_resume() {
     use bevy::audio::{ChannelCount, SampleRate};
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let (journey, room) =
-        Journey::enter(postcard::from_bytes(&lands["surf"]).unwrap(), None).unwrap();
+    use rodio::Player;
+    let (journey, room) = Journey::enter(crate::content::test_land("surf"), None).unwrap();
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .insert_resource(journey)
@@ -191,7 +143,7 @@ fn exhausted_music_keeps_its_channel_across_pause_and_resume() {
         .add_message::<Loaded>()
         .add_message::<StoryCommand>()
         .add_systems(Update, music)
-        .add_systems(Last, finished);
+        .add_systems(Last, mixer::finished);
     // An exhausted player on a private mixer needs no hardware or audio file.
     let (mixer, _output) = rodio::mixer::mixer(
         ChannelCount::new(2).unwrap(),

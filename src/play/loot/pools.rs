@@ -682,7 +682,7 @@ impl Search<'_, '_, '_> {
 #[test]
 #[ignore = "requires compiled loot tables"]
 fn metal_finds_start_at_rest_on_the_actual_surface() {
-    let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let stats = Vitals::new(pip.physiology);
     let mut room = crate::creature::tests::arena();
     room.region = "random_plant".into();
@@ -691,7 +691,7 @@ fn metal_finds_start_at_rest_on_the_actual_surface() {
     }
     let mut rng = fastrand::Rng::with_seed(1);
     let find = (0..16)
-        .find_map(|_| detected_metal(&room, 3., &pip, &stats, &mut rng))
+        .find_map(|_| detected_metal(&room, 3., pip, &stats, &mut rng))
         .unwrap();
     assert_eq!(find.feet.y, 0.75);
     assert!(find.grounded && !find.ejected);
@@ -704,7 +704,7 @@ fn metal_finds_start_at_rest_on_the_actual_surface() {
 #[test]
 #[ignore = "requires compiled container tables"]
 fn special_weapon_cache_gives_pristine_upgrades_until_the_set_is_complete() {
-    let (catalog, pip) = crate::content::test_game().test_inventory();
+    let (catalog, pip) = crate::content::inventory_tables();
     let pools = &pip.loot_pools["bunker"];
     let stats = Vitals::new(pip.physiology);
     let mut bag = Inventory::default();
@@ -717,7 +717,7 @@ fn special_weapon_cache_gives_pristine_upgrades_until_the_set_is_complete() {
                 (index, Vec2::ZERO),
                 (pools.difficulty, 3.),
                 &mut BTreeMap::new(),
-                &pip,
+                pip,
                 &stats,
                 Destination::Previous(&mut drops, &mut None),
             )
@@ -728,7 +728,7 @@ fn special_weapon_cache_gives_pristine_upgrades_until_the_set_is_complete() {
                 Opener {
                     stats: &stats,
                     bag: &bag,
-                    catalog: &catalog,
+                    catalog,
                 },
             );
         let drop = drops.pop().unwrap();
@@ -739,7 +739,7 @@ fn special_weapon_cache_gives_pristine_upgrades_until_the_set_is_complete() {
             let id = catalog.find(drop.kind, &drop.id, drop.variant).unwrap();
             assert_eq!(bag.owned_variant(id), None);
             assert_eq!(drop.condition, 1.);
-            bag.take(&catalog, id, Default::default()).unwrap();
+            bag.take(catalog, id, Default::default()).unwrap();
         }
     }
 }
@@ -796,10 +796,8 @@ fn loot_limits_restore_only_collected_stacks_and_surviving_rolls() {
 #[test]
 #[ignore = "requires compiled container tables"]
 fn books_share_one_limit_and_restore_without_becoming_discardable() {
-    let game = crate::content::test_game();
-    let (catalog, pip) = game.test_inventory();
-    let lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["surf"]).unwrap();
+    let (catalog, pip) = crate::content::inventory_tables();
+    let region = crate::content::test_land("surf");
     let room = &region.rooms[&[2, 1, 0]];
     let pools = &pip.loot_pools[room.loot_region()];
     let stats = Vitals::new(pip.physiology);
@@ -812,7 +810,7 @@ fn books_share_one_limit_and_restore_without_becoming_discardable() {
             (0, Vec2::splat(5.)),
             (pools.difficulty, 3.),
             &mut counts,
-            &pip,
+            pip,
             &stats,
             Destination::Current(&mut commands),
         );
@@ -829,7 +827,7 @@ fn books_share_one_limit_and_restore_without_becoming_discardable() {
     for book in items.iter(&world) {
         assert!(!pip.floor.contains_key(&book.id));
         let restored = DropSave::snapshot(book)
-            .restore(room, &catalog, &pip)
+            .restore(room, catalog, pip)
             .unwrap();
         assert_eq!(restored.size, book.size);
         assert_eq!(restored.fall_sound, book.fall_sound);
@@ -837,7 +835,7 @@ fn books_share_one_limit_and_restore_without_becoming_discardable() {
         floor.push(restored);
     }
     let mut loaded = Journey::default();
-    loaded.restore_loot_limits(&pip, &mut floor);
+    loaded.restore_loot_limits(pip, &mut floor);
     assert_eq!(loaded.book_drops["book"], 5);
     assert_eq!(loaded.trigger_value("book"), 0);
 }

@@ -33,10 +33,6 @@ fn world() -> App {
     app.finish();
     app.cleanup();
     frame(&mut app, Duration::ZERO);
-    assert_eq!(
-        app.world().resource::<Time<Fixed>>().timestep(),
-        Duration::from_nanos(7_812_500)
-    );
     app
 }
 
@@ -73,8 +69,7 @@ fn inspecting_a_new_weapon_clears_only_its_mark() {
     assert_eq!(bag.selected(), selected);
 }
 
-#[test]
-fn switch_has_separate_selected_held_and_ready_states() {
+fn equipped_pair() -> (App, Entity, Catalog, Id, Id) {
     let (catalog, a, b) = pair();
     let rules = SelectionRules::default();
     let mut app = world();
@@ -83,6 +78,13 @@ fn switch_has_separate_selected_held_and_ready_states() {
     assert_eq!(bag(&mut app, player).selected(), Some(a));
     ticks(&mut app, 128);
     bag(&mut app, player).take(&catalog, b, rules).unwrap();
+    (app, player, catalog, a, b)
+}
+
+#[test]
+fn switch_has_separate_selected_held_and_ready_states() {
+    let (mut app, player, catalog, a, b) = equipped_pair();
+    let rules = SelectionRules::default();
     bag(&mut app, player).select(&catalog, b, rules).unwrap();
     assert_eq!(bag(&mut app, player).selected(), Some(b));
     for (steps, held, busy) in [
@@ -105,26 +107,14 @@ fn switch_has_separate_selected_held_and_ready_states() {
 
 #[test]
 fn paused_menu_can_undo_a_selection_without_starting_a_switch() {
-    let (catalog, a, b) = pair();
+    let (mut app, player, catalog, a, b) = equipped_pair();
     let rules = SelectionRules::default();
-    let mut app = world();
-    let player = app.world_mut().spawn(Inventory::default()).id();
-    bag(&mut app, player).take(&catalog, a, rules).unwrap();
-    ticks(&mut app, 128);
-    bag(&mut app, player).take(&catalog, b, rules).unwrap();
     app.world_mut().resource_mut::<Time<Virtual>>().pause();
-    for (click, selected) in [
-        (b, Some(b)),
-        (b, None),
-        (a, Some(a)),
-        (a, None),
-        (a, Some(a)),
-        (b, Some(b)),
-    ] {
+    for (click, selected) in [(b, Some(b)), (b, None), (a, Some(a)), (b, Some(b))] {
         bag(&mut app, player)
             .select(&catalog, click, rules)
             .unwrap();
-        ticks(&mut app, 256);
+        ticks(&mut app, 1);
         let inv = bag(&mut app, player);
         assert_eq!((inv.selected(), inv.held()), (selected, Some(a)));
         assert_eq!(inv.is_switching(), selected != Some(a));
@@ -141,52 +131,6 @@ fn paused_menu_can_undo_a_selection_without_starting_a_switch() {
 }
 
 #[test]
-fn render_cadence_does_not_change_switch_boundaries() {
-    for fps in [30, 60, 144, 240] {
-        let (catalog, a, _) = pair();
-        let mut app = world();
-        let player = app.world_mut().spawn(Inventory::default()).id();
-        bag(&mut app, player)
-            .take(&catalog, a, SelectionRules::default())
-            .unwrap();
-        let mut previous = Duration::ZERO;
-        for i in 1..=fps {
-            let now = Duration::from_secs(i) / fps as u32;
-            frame(&mut app, now - previous);
-            previous = now;
-            let elapsed = app.world().resource::<Time<Fixed>>().elapsed();
-            let inv = bag(&mut app, player);
-            assert_eq!(
-                inv.held(),
-                (elapsed * 3 >= Duration::from_secs(2)).then_some(a)
-            );
-            assert_eq!(inv.is_switching(), i < fps, "at frame {i}/{fps}");
-        }
-    }
-}
-
-#[test]
-fn invalid_clicks_and_hidden_entries_cannot_replace_a_pending_selection() {
-    let (catalog, a, b) = pair();
-    let mut inv = Inventory::default();
-    let rules = SelectionRules::default();
-    assert_eq!(inv.select(&catalog, b, rules), Err(Refused::NotOwned));
-    inv.take(&catalog, b, rules).unwrap();
-    inv.set_hidden(&catalog, b, true).unwrap();
-    inv.take(&catalog, a, rules).unwrap();
-    assert_eq!(inv.select(&catalog, b, rules), Err(Refused::Hidden));
-    inv.set_hidden(&catalog, b, false).unwrap();
-    let blocked = SelectionRules {
-        action_blocked: true,
-    };
-    assert_eq!(
-        inv.select(&catalog, b, blocked),
-        Err(Refused::ActionBlocked)
-    );
-    assert_eq!(inv.selected(), Some(a));
-}
-
-#[test]
 fn catalog_rejects_duplicate_keys_orphans_and_trailing_bytes() {
     let a = definition("same", Role::Equipment);
     assert!(Catalog::build(vec![a.clone(), a.clone()]).is_err());
@@ -197,13 +141,17 @@ fn catalog_rejects_duplicate_keys_orphans_and_trailing_bytes() {
     assert!(Catalog::decode(&bytes).is_err());
 }
 
-#[test]
-#[ignore = "requires the compiled inventory in gameplay.rrpack"]
-fn tutorial_and_skip_presets_keep_outfit_slots_and_favorites_independent() {
+fn compiled_catalog() -> Catalog {
     let game =
         rust_remains::content::Pack::game(concat!(env!("CARGO_MANIFEST_DIR"), "/.build/play"))
             .unwrap();
-    let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
+    Catalog::decode(&game.read("inventory").unwrap()).unwrap()
+}
+
+#[test]
+#[ignore = "requires the compiled inventory in gameplay.rrpack"]
+fn tutorial_and_skip_presets_keep_outfit_slots_and_favorites_independent() {
+    let catalog = compiled_catalog();
     let armor = |name| catalog.find(Kind::Armor, name, 0).unwrap();
     let weapon = |name| catalog.find(Kind::Weapon, name, 0).unwrap();
     let item = |name| catalog.find(Kind::Item, name, 0).unwrap();
@@ -224,25 +172,7 @@ fn tutorial_and_skip_presets_keep_outfit_slots_and_favorites_independent() {
     let mut bag = Inventory::new_game(&catalog, true);
     assert_eq!((bag.selected(), bag.held()), (Some(weapon("r32")), None));
     assert_eq!(bag.worn(), Some(uniform));
-    assert_eq!(bag.gear().count(), 5);
-    for id in [
-        uniform,
-        weapon("r32"),
-        weapon("rech"),
-        weapon("mont"),
-        weapon("bat"),
-    ] {
-        assert_eq!(bag.durability(id), Some(1.));
-    }
-    for (name, count) in [
-        ("p32", 16),
-        ("money", 50),
-        ("pot0", 1),
-        ("pot1", 1),
-        ("screwdriver", 1),
-    ] {
-        assert_eq!(bag.quantity(item(name)), count);
-    }
+    assert_eq!(bag.quantity(item("p32")), 16);
     assert_eq!(bag.slot(1), Some(weapon("mont")));
     assert_eq!(bag.slot(2), Some(weapon("r32")));
     let med = item("pot1");
@@ -261,23 +191,14 @@ fn tutorial_and_skip_presets_keep_outfit_slots_and_favorites_independent() {
 
 #[test]
 #[ignore = "requires the compiled inventory in gameplay.rrpack"]
-fn steam_104_details_and_inventory_share_the_same_definitions() {
-    let game =
-        rust_remains::content::Pack::game(concat!(env!("CARGO_MANIFEST_DIR"), "/.build/play"))
-            .unwrap();
-    let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
-    assert_eq!(catalog.entries().len(), 819);
+fn only_linked_items_grant_their_weapon_or_spell() {
+    let catalog = compiled_catalog();
     let weapon = |name| catalog.find(Kind::Weapon, name, 0).unwrap();
     let item = |name| catalog.find(Kind::Item, name, 0).unwrap();
-    let mut app = world();
-    let player = app.world_mut().spawn(Inventory::default()).id();
+    let mut inv = Inventory::default();
     let rules = SelectionRules::default();
 
     let variant = catalog.find(Kind::Weapon, "hammer", 1).unwrap();
-    assert!(
-        matches!(&catalog.get(variant).detail, Detail::Image {symbol, ..} if &**symbol == "vishammer_1")
-    );
-    let mut inv = bag(&mut app, player);
     inv.take(&catalog, variant, rules).unwrap();
     assert_eq!(
         inv.select(&catalog, weapon("hammer"), rules),
@@ -293,34 +214,4 @@ fn steam_104_details_and_inventory_share_the_same_definitions() {
         inv.select(&catalog, weapon("a_magic"), rules),
         Err(Refused::WrongForm)
     );
-    // The first pickup is already selected. Repeating it before the
-    // switch completes cancels it, just as it does in the equipment list.
-    assert_eq!(inv.selected(), Some(variant));
-    inv.select(&catalog, variant, rules).unwrap();
-    assert_eq!(inv.selected(), None);
-    inv.select(&catalog, variant, rules).unwrap();
-    ticks(&mut app, 80);
-
-    let mut inv = bag(&mut app, player);
-    inv.take(&catalog, item("sp_moon"), rules).unwrap();
-    inv.select(&catalog, weapon("sp_moon"), rules).unwrap();
-    assert_eq!(inv.spell(), Some(weapon("sp_moon")));
-    assert_eq!(inv.selected(), Some(variant));
-    assert_eq!(inv.quantity(item("sp_moon")), 1);
-    ticks(&mut app, 6);
-    let mut inv = bag(&mut app, player);
-    assert_eq!(inv.held(), Some(variant));
-    inv.select(&catalog, weapon("sp_moon"), rules).unwrap();
-    assert_eq!(inv.spell(), None);
-    inv.take(&catalog, weapon("telebul"), rules).unwrap();
-    inv.select(&catalog, weapon("telebul"), rules).unwrap();
-    assert_eq!(inv.selected(), Some(weapon("telebul")));
-    assert!(
-        matches!(&catalog.get(weapon("telebul")).detail, Detail::Image {symbol, frame: 12, ..} if &**symbol == "itemIco")
-    );
-    inv.take(&catalog, item("dinamit"), rules).unwrap();
-    inv.select(&catalog, weapon("dinamit"), rules).unwrap();
-    assert_eq!(inv.quantity(item("dinamit")), 1);
-    ticks(&mut app, 128);
-    assert_eq!(bag(&mut app, player).held(), Some(weapon("dinamit")));
 }

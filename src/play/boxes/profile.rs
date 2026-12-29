@@ -298,9 +298,7 @@ impl Object {
 #[test]
 #[ignore = "requires compiled turret encounters"]
 fn wall_turret_rotates_its_offset_disk_independently_of_the_bore() {
-    let books: std::collections::BTreeMap<String, crate::room::expedition::Library> =
-        crate::content::test_game().decode("libraries").unwrap();
-    let mut wall = books["random_plant"].encounters["turret0"].clone();
+    let mut wall = crate::content::LIBRARIES["random_plant"].encounters["turret0"].clone();
     wall.id = "turret2".into();
     wall.size = [38. / TILE, 28. / TILE];
     wall.actor.as_mut().unwrap().mount.as_mut().unwrap().variant = Some(7);
@@ -323,9 +321,7 @@ fn wall_turret_rotates_its_offset_disk_independently_of_the_bore() {
 #[test]
 #[ignore = "requires the compiled workshop"]
 fn overturned_couch_rests_on_its_back_without_moving_the_pivot() {
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let workshop: crate::room::Region = postcard::from_bytes(&lands["workshop"]).unwrap();
+    let workshop = crate::content::test_land("workshop");
     let couch = workshop
         .rooms
         .values()
@@ -362,9 +358,7 @@ fn overturned_couch_rests_on_its_back_without_moving_the_pivot() {
 #[test]
 #[ignore = "requires a freshly compiled workshop"]
 fn lab_glassware_does_not_extend_the_tabletop() {
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let workshop: crate::room::Region = postcard::from_bytes(&lands["workshop"]).unwrap();
+    let workshop = crate::content::test_land("workshop");
     let station = |action: &str| {
         workshop
             .rooms

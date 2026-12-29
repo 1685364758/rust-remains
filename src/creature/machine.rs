@@ -432,13 +432,7 @@ impl Brain {
 fn flight_turn_consumes_only_real_vertical_impacts_once_after_steering() {
     let mut room = super::tests::arena();
     room.tiles[3 * 8 + 3].solid = true;
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.01),
-        size: Vec2::splat(0.5),
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3.5, 1.01), Vec2::splat(0.5));
     let mut brain = Brain {
         flight: Some(flight::Flight::new(1., false)),
         velocity: Vec2::NEG_Y * (12. * SPEED),
@@ -503,7 +497,7 @@ fn spritebot_drifts_until_its_course_expires_even_at_a_wall() {
 #[test]
 #[ignore = "requires compiled creature data"]
 fn spritebot_keeps_alert_vision_after_losing_sight() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let sprite = &data.entries["spritebot"];
     let mut room = super::tests::arena();
     room.sight.range = 0.08;
@@ -570,15 +564,9 @@ fn rotor_keeps_course_until_replanning_after_losing_sight() {
 #[test]
 #[ignore = "requires compiled creature data"]
 fn roller_remembers_the_scan_until_it_can_start_rolling() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let room = super::tests::arena();
-    let body = Body {
-        room: &room,
-        feet: Vec2::ONE,
-        size: Vec2::splat(30. / TILE),
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, Vec2::ONE, Vec2::splat(30. / TILE));
     let mut brain = Brain {
         facing: 1.,
         decision: 2,
@@ -608,13 +596,7 @@ fn roller_remembers_the_scan_until_it_can_start_rolling() {
 #[test]
 fn roller_rebounds_at_the_room_edge_but_settles_after_a_short_drop() {
     let room = super::tests::arena();
-    let body = Body {
-        room: &room,
-        feet: vec2(7.5, 1.125),
-        size: Vec2::splat(30. / TILE),
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(7.5, 1.125), Vec2::splat(30. / TILE));
     let mut brain = Brain::default();
     let incoming = vec2(8., -10.) * SPEED;
     brain.velocity = incoming;

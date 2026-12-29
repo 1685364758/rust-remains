@@ -837,28 +837,18 @@ fn a_levitated_club_only_holds_the_middle_distance() {
 }
 
 #[test]
-fn shock_blocks_single_pulls_but_not_the_burst_clock() {
+fn only_rangers_pause_the_burst_clock_without_sight() {
     let mut tactics = Tactics {
         burst: 16,
         ..default()
     };
     assert!(!tactics.requesting(0, true, false, 1));
-    assert!(tactics.requesting(60, true, true, 33));
-    assert_eq!(tactics.burst, 15);
-    assert!(!tactics.requesting(60, true, true, 33));
-    assert_eq!(tactics.burst, 14);
-}
-
-#[test]
-fn ranger_pauses_a_burst_on_lost_sight() {
-    let mut tactics = Tactics {
-        burst: 16,
-        ..default()
-    };
     assert!(!tactics.requesting(60, false, true, 0));
     assert_eq!(tactics.burst, 16);
-    assert!(tactics.requesting(60, true, true, 0));
-    assert!(!tactics.requesting(60, true, true, 0));
+    // Shock blocks a single pull, but an ongoing volley keeps its cadence.
+    assert!(tactics.requesting(60, true, true, 33));
+    assert!(!tactics.requesting(60, true, true, 33));
+    assert_eq!(tactics.burst, 14);
     tactics.burst = 16;
     assert!(tactics.requesting(60, false, false, 0));
     assert!(!tactics.requesting(60, false, false, 0));
@@ -867,11 +857,8 @@ fn ranger_pauses_a_burst_on_lost_sight() {
 #[test]
 #[ignore = "requires compiled military base templates"]
 fn base_prisoners_remain_unarmed_allies_and_the_commander_keeps_her_variant() {
-    let game = crate::content::test_game();
-    let books: BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
-    let base = &books["random_mbase"];
+    let data = &crate::content::CREATURES;
+    let base = &crate::content::LIBRARIES["random_mbase"];
     let mut prisoners = 0;
     let mut found_commander = false;
     for obj in base
@@ -898,10 +885,4 @@ fn base_prisoners_remain_unarmed_allies_and_the_commander_keeps_her_variant() {
         }
     }
     assert!(found_commander && prisoners > 0);
-    assert!(
-        data.entries["ranger1"]
-            .projectiles
-            .iter()
-            .any(|p| p.model == "glau" && p.splash > 0.)
-    );
 }

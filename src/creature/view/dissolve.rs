@@ -306,7 +306,7 @@ fn dissolve_keeps_its_tint_as_coverage_falls() {
 #[test]
 #[ignore = "requires compiled creature data"]
 fn scorpion_dissolve_stops_at_a_wall_after_combined_impulses() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["scorp1"].stats;
     let mut room = crate::creature::tests::arena();
     for row in 1..5 {

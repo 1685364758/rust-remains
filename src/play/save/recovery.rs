@@ -1,6 +1,6 @@
 //! A dry run must notice any repair without publishing it as a live event.
 use super::*;
-use std::{cell::Cell, fmt, io::Write};
+use std::{cell::Cell, fmt};
 
 pub(crate) const REPAIR: &str = "rust_remains::save::repair";
 pub(crate) const TRAVEL: &str = "rust_remains::save::travel_failed";
@@ -33,7 +33,13 @@ pub(crate) fn travel_failed(message: fmt::Arguments<'_>) {
     bevy::log::warn!(target: TRAVEL, "{message}");
 }
 
+// Browser warnings already go to the developer console.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn log(_: &World, _: &str) {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn log(world: &World, details: &str) {
+    use std::io::Write;
     let Some(storage) = world.get_resource::<Storage>() else {
         return;
     };

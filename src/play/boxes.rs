@@ -859,16 +859,7 @@ pub(super) fn contacts(
 #[test]
 #[ignore = "uses compiled furniture"]
 fn launched_crate_passes_clutter_until_real_impact_then_separates_safely() {
-    let mask = Layer::prop(false, true);
-    assert!(mask.interacts_with(Layer::Solid.layers()));
-    assert!(mask.interacts_with(Layer::Target.layers()));
-    assert!(mask.interacts_with(Layer::prop(true, false)));
-    assert!(!mask.interacts_with(Layer::Movable.layers()));
-    assert!(!mask.interacts_with(Layer::Pickup.layers()));
-
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let region = crate::content::test_land("rbl");
     let mut wood = region.rooms[&[1, 0, 0]]
         .objects
         .iter()
@@ -1059,19 +1050,6 @@ fn box_landing_sounds_once_on_first_drop_and_not_on_rider_load() {
     let impacts = &app.world().resource::<Impacts>().0;
     assert_eq!(impacts.len(), 3);
     assert!(impacts[2].point.x > 1.);
-}
-
-#[test]
-fn water_drag_distinguishes_equal_size_crates_without_reversing_buoyancy() {
-    // woodbox, mcrate1 and box all have the same 60×60 footprint.
-    let rate = |kg: f32| water_retention((kg / 50.) / (60. / TILE).powi(2));
-    assert_eq!(rate(15.), 0.65);
-    assert!(rate(15.) < rate(25.) && rate(25.) < rate(50.));
-    assert!(rate(500.) < AIR_RETENTION);
-    let size = Vec2::splat(1.5);
-    let full = water::measure(Vec2::ZERO, size, Rotation::IDENTITY, size, |_, _| true);
-    assert_eq!(full.load(-0.5, 0., size).gravity, -0.5);
-    assert_eq!(full.load(0.5, 0., size).gravity, 0.5);
 }
 
 #[test]

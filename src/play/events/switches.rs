@@ -324,9 +324,7 @@ pub(super) fn power_on(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::room::expedition::Library;
     use bevy::ecs::system::RunSystemOnce;
-    use std::collections::BTreeMap;
 
     pub(in crate::play) fn switch_world(
         game: &crate::content::Pack,
@@ -405,10 +403,9 @@ pub(super) mod tests {
     fn core_processor_pickup_opens_the_field_once_even_with_a_granted_copy() {
         use crate::story::data::{Action, Programs};
         let game = crate::content::test_game();
-        let lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
         // The core chamber is reached from inside the vault and has no
         // player start of its own. Load it as an interior room.
-        let mut core: crate::room::Region = postcard::from_bytes(&lands["core"]).unwrap();
+        let mut core = crate::content::test_land("core");
         let at = core
             .rooms
             .iter()
@@ -468,9 +465,8 @@ pub(super) mod tests {
     #[ignore = "requires compiled expedition libraries"]
     fn expedition_groups_relay_safe_platform_and_timed_switch_commands() {
         let game = crate::content::test_game();
-        let books: BTreeMap<String, Library> = game.decode("libraries").unwrap();
         let setup = |area: &str, name: &str| {
-            let room = &books[area]
+            let room = &crate::content::LIBRARIES[area]
                 .templates
                 .iter()
                 .find(|t| t.name == name)
@@ -551,8 +547,7 @@ pub(super) mod tests {
     #[ignore = "requires the compiled talisman trial"]
     fn alicorn_fields_release_only_their_own_doors_even_on_a_lethal_hit() {
         let game = crate::content::test_game();
-        let books: BTreeMap<String, Library> = game.decode("libraries").unwrap();
-        let room = &books["random_canter"]
+        let room = &crate::content::LIBRARIES["random_canter"]
             .templates
             .iter()
             .find(|t| t.name == "talisman")
@@ -596,8 +591,7 @@ pub(super) mod tests {
     #[ignore = "requires compiled expedition templates"]
     fn dark_spheres_rebind_the_same_chain_on_open_and_close() {
         let game = crate::content::test_game();
-        let books: BTreeMap<String, Library> = game.decode("libraries").unwrap();
-        let room = &books["random_canter"]
+        let room = &crate::content::LIBRARIES["random_canter"]
             .templates
             .iter()
             .find(|t| t.name == "sphera")
@@ -654,9 +648,7 @@ pub(super) mod tests {
     #[ignore = "requires the compiled workshop and headquarters"]
     fn workshop_power_and_authored_switches_react_to_commands_once() {
         let game = crate::content::test_game();
-        let mut lands: BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-        let mut region: crate::room::Region =
-            postcard::from_bytes(&lands.remove("workshop").unwrap()).unwrap();
+        let mut region = crate::content::test_land("workshop");
         let here = region.rooms.remove(&[0, 0, 0]).unwrap();
         let panel = here
             .objects
@@ -730,8 +722,7 @@ pub(super) mod tests {
                 .all(|t| !t.solid)
         );
 
-        let mut hq: crate::room::Region =
-            postcard::from_bytes(&lands.remove("hql").unwrap()).unwrap();
+        let mut hq = crate::content::test_land("hql");
         let room = hq.rooms.remove(&[0, 0, 0]).unwrap();
         let entrance = room
             .objects
@@ -747,9 +738,7 @@ pub(super) mod tests {
     }
 
     fn trial(world: &mut World, name: &str) {
-        let mut books: BTreeMap<String, Library> =
-            crate::content::test_game().decode("libraries").unwrap();
-        let library = books.remove("random_plant").unwrap();
+        let library = &crate::content::LIBRARIES["random_plant"];
         let mut room = library
             .templates
             .iter()
@@ -759,7 +748,7 @@ pub(super) mod tests {
             .clone();
         trials::prepare(&mut room, &default());
         let mut journey = Journey::default();
-        journey.region.encounters = library.encounters;
+        journey.region.encounters = library.encounters.clone();
         world.insert_resource(journey);
         world.insert_resource(room);
     }

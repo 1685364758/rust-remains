@@ -1,77 +1,111 @@
-//! Room display lists. A page holds unlit material quadrants shared by rooms.
-//! Only the current room and Bevy's neighbours need composited images.
+//! One terrain pipeline for native and web. Geometry is resolved before
+//! lighting. Later damage only changes the affected display sections.
+pub(crate) mod alpha;
+mod cache;
+mod filter;
+pub mod format;
+mod layout;
 mod material;
 mod paint;
-pub use material::Compiler;
+mod work;
+#[cfg(feature = "client")]
+pub(crate) use filter::{SHADOW_OFFSET, SHADOW_RADIUS, shadow};
 
 use super::{Pack, invalid};
 use crate::room::GridPower;
 use bevy::tasks::AsyncComputeTaskPool;
+use format::{Kind, Object, Recipe, Stamp};
 use paint::{Color, Palette, over};
-use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, HashSet},
     io,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
+use work::Budget;
 
-const PATCH: usize = 20;
-const CELL: usize = 2 * PATCH;
-const PATCH_BYTES: usize = PATCH * PATCH * 4;
+const CELL: usize = crate::room::TILE as usize;
 
-#[derive(Deserialize, Serialize)]
-struct Stamp {
-    index: u32,
+#[derive(Clone, Copy)]
+struct Band {
     width: usize,
+    top: usize,
     height: usize,
+    mirrored: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Object {
-    kind: Kind,
-    // Bit 0 is the authored frame, bits 1 and 2 select allon and alloff.
-    states: u8,
-    stamp: Stamp,
-    x: i32,
-    y: i32,
+impl Band {
+    fn overlaps(self, y: i32, height: usize) -> bool {
+        y < (self.top + self.height) as i32
+            && y.saturating_add_unsigned(height as u32) > self.top as i32
+    }
+
+    // Empty strips have no backing pixels until the first overlapping span.
+    fn buffer(self, pixels: &mut Vec<Color>) -> &mut [Color] {
+        if pixels.is_empty() {
+            pixels.resize(self.width * self.height, [0; 4]);
+        }
+        pixels
+    }
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
-enum Kind {
-    Back,
-    Erase,
-    Light,
-    Near,
-    Cutout,
-    Lamp,
-    CutoutOverlay,
-    BackMultiply,
-    Haze,
-}
+impl Recipe {
+    fn canvas(&self, mirrored: bool) -> Band {
+        Band {
+            width: self.width,
+            top: 0,
+            height: self.height,
+            mirrored,
+        }
+    }
 
-#[derive(Deserialize)]
-struct Batch<'a> {
-    page: u32,
-    patches: &'a [u8],
-}
-
-type Room<'a> = Recipe<Batch<'a>>;
-
-#[derive(Deserialize, Serialize)]
-struct Recipe<T> {
-    width: usize,
-    height: usize,
-    wallpaper: Stamp,
-    darkness: u8,
-    transparent: bool,
-    tint: Vec<u8>,
-    near_tint: Vec<u8>,
-    walls: Vec<T>,
-    rear: Vec<T>,
-    ground: Vec<T>,
-    water: Vec<T>,
-    shadow: Vec<T>,
-    objects: Vec<Object>,
+    fn prepare(
+        &mut self,
+        theme: Option<&str>,
+        mirrored: bool,
+        apertures: &[[i32; 2]],
+    ) -> io::Result<()> {
+        let (w, h) = (self.width, self.height);
+        let valid = |id: u8| usize::from(id) <= self.materials.len();
+        if w == 0
+            || h == 0
+            || !w.is_multiple_of(CELL)
+            || !h.is_multiple_of(CELL)
+            || w.checked_mul(h).is_none_or(|n| n > super::MAX_ENTRY / 4)
+            || self.cells.len() != w / CELL * (h / CELL)
+            || self.form > 3
+            || self.cells.iter().any(|c| {
+                !valid(c.front)
+                    || !valid(c.back)
+                    || !valid(c.lining)
+                    || !valid(c.beam)
+                    || c.flags > 15
+                    || !matches!(c.cut, 0 | 10 | 20 | 30)
+            })
+            || self.details.iter().any(|d| d.index >= self.cells.len())
+            || (self.water.width, self.water.height) != (CELL, 2 * CELL)
+        {
+            return Err(invalid("invalid terrain grid"));
+        }
+        layout::carve(&mut self.cells, w / CELL, mirrored, apertures)?;
+        self.details.retain(|d| !self.cells[d.index].framed());
+        let power = theme.and_then(GridPower::from_tag);
+        let state = match power {
+            None => 1,
+            Some(GridPower::On) => {
+                self.darkness = 150;
+                2
+            }
+            Some(GridPower::Off) => {
+                self.darkness = 190;
+                4
+            }
+        };
+        self.objects.retain(|obj| obj.states & state != 0);
+        if let Some(name) = theme {
+            self.tint = crate::room::tint_rgb(power.map_or(name, |p| p.color())).map(f64::from);
+        }
+        Ok(())
+    }
 }
 
 pub struct Layers {
@@ -79,308 +113,194 @@ pub struct Layers {
     pub height: u32,
     pub background: Vec<u8>,
     pub foreground: Vec<u8>,
-    pub water: Option<Vec<u8>>,
+    /// Two 40 px frames, deep water followed by the surface.
+    pub water: Vec<u8>,
     pub light: Vec<[u8; 3]>,
-}
-
-#[derive(Default)]
-struct Cache {
-    pages: HashMap<u32, (u64, Arc<Vec<u8>>)>,
-    // Eviction must not scan every page while holding the loader lock.
-    recency: BTreeMap<u64, u32>,
-    size: usize,
-    clock: u64,
 }
 
 pub struct Renderer {
     pack: Arc<Pack>,
-    cache: Mutex<Cache>,
-    masks: std::sync::OnceLock<Vec<u8>>,
+    cache: cache::Cache,
 }
 
 impl Renderer {
     pub fn new(pack: Arc<Pack>) -> Self {
         Self {
             pack,
-            cache: Mutex::default(),
-            masks: Default::default(),
+            cache: cache::Cache::default(),
         }
-    }
-
-    fn page(&self, index: u32, kind: material::Kind) -> io::Result<Arc<Vec<u8>>> {
-        self.cached(index, || {
-            let mut page = self.pack.read(&format!("terrain/{index}"))?;
-            match kind {
-                material::Kind::Shadow => Ok(page),
-                material::Kind::Stamp => Ok(super::bitmap::decode(&page)?.2),
-                material::Kind::Tiles => material::decode(&mut page, self.masks.get().unwrap()),
-            }
-        })
-    }
-
-    fn cached(
-        &self,
-        index: u32,
-        load: impl FnOnce() -> io::Result<Vec<u8>>,
-    ) -> io::Result<Arc<Vec<u8>>> {
-        // Keep recently used materials between rooms. Never block another
-        // loading task on decompression or retain every region's pages.
-        const LIMIT: usize = 48 * 1024 * 1024;
-        let mut cache = self.cache.lock().unwrap();
-        cache.clock += 1;
-        let now = cache.clock;
-        if let Some((last, data)) = cache.pages.get_mut(&index) {
-            let old = std::mem::replace(last, now);
-            let data = data.clone();
-            cache.recency.remove(&old);
-            cache.recency.insert(now, index);
-            return Ok(data);
-        }
-        drop(cache);
-        let bytes = Arc::new(load()?);
-        let mut cache = self.cache.lock().unwrap();
-        if let Some((_, data)) = cache.pages.get(&index) {
-            return Ok(data.clone());
-        }
-        if bytes.len() <= LIMIT {
-            while cache.size + bytes.len() > LIMIT {
-                let (_, oldest) = cache.recency.pop_first().unwrap();
-                cache.size -= cache.pages.remove(&oldest).unwrap().1.len();
-            }
-            cache.size += bytes.len();
-            cache.recency.insert(now, index);
-            cache.pages.insert(index, (now, bytes.clone()));
-        }
-        Ok(bytes)
     }
 
     pub fn draw(&self, bytes: &[u8]) -> io::Result<Layers> {
-        self.draw_themed(bytes, None)
+        self.draw_themed(bytes, None, false, &[])
     }
 
-    pub(crate) fn draw_themed(&self, bytes: &[u8], theme: Option<&str>) -> io::Result<Layers> {
-        let mut room: Room = postcard::from_bytes(bytes).map_err(|e| invalid(e.to_string()))?;
-        let (w, h) = (room.width, room.height);
-        if w == 0
-            || h == 0
-            || !w.is_multiple_of(CELL)
-            || !h.is_multiple_of(CELL)
-            || w.checked_mul(h)
-                .is_none_or(|len| len > super::MAX_ENTRY / 4)
-        {
-            return Err(invalid("invalid room dimensions"));
+    pub(crate) fn draw_themed(
+        &self,
+        bytes: &[u8],
+        theme: Option<&str>,
+        mirrored: bool,
+        apertures: &[[i32; 2]],
+    ) -> io::Result<Layers> {
+        bevy::tasks::block_on(self.render(bytes, theme, mirrored, apertures, Budget::default()))
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) async fn draw_room(
+        &self,
+        bytes: &[u8],
+        theme: Option<&str>,
+        mirrored: bool,
+        apertures: &[[i32; 2]],
+    ) -> io::Result<Layers> {
+        self.render(bytes, theme, mirrored, apertures, Budget::interactive())
+            .await
+    }
+
+    async fn render(
+        &self,
+        bytes: &[u8],
+        theme: Option<&str>,
+        mirrored: bool,
+        apertures: &[[i32; 2]],
+        mut budget: Budget,
+    ) -> io::Result<Layers> {
+        let mut room: Recipe = postcard::from_bytes(bytes).map_err(|e| invalid(e.to_string()))?;
+        room.prepare(theme, mirrored, apertures)?;
+        let plan = material::plan(&mut room, mirrored);
+        let mut masks = HashMap::new();
+        let mut stamps = HashSet::from([room.water]);
+        if room.wallpaper.index != 0 {
+            stamps.insert(room.wallpaper);
         }
-        let power = theme.and_then(GridPower::from_tag);
-        let state = match power {
-            None => 1,
-            Some(GridPower::On) => {
-                room.darkness = 170 - 20;
-                2
+        stamps.extend(room.objects.iter().map(|obj| obj.stamp));
+        stamps.extend(room.details.iter().map(|detail| detail.stamp));
+        for layer in plan.materials.iter().flat_map(|m| &m.layers) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = masks.entry(layer.mask) {
+                entry.insert(self.cache.mask(&self.pack, layer.mask)?);
             }
-            Some(GridPower::Off) => {
-                room.darkness = 170 + 20;
-                4
-            }
+            stamps.insert(layer.texture);
+        }
+        let pages = self.cache.images(&self.pack, stamps, &mut budget).await?;
+        let bank = Materials {
+            canvas: room.canvas(mirrored),
+            pages,
+            masks,
         };
-        room.objects.retain(|obj| obj.states & state != 0);
-        if let Some(palette) = theme {
-            let rgb = crate::room::tint_rgb(match power {
-                Some(power) => power.color(),
-                None => palette,
-            });
-            // Match terrain.recipe. Rebuild the two tiny lookup tables before
-            // composing, never recolor a full resolution image after lighting.
-            let gain = (1. + (170. - f32::from(room.darkness)) / 33.).max(1.);
-            for (table, factor) in [(&mut room.tint, 1.), (&mut room.near_tint, gain)] {
-                for (i, channel) in table.iter_mut().take(3 * 256).enumerate() {
-                    *channel = ((i % 256) as f32 * rgb[i / 256] * factor).round_ties_even() as u8;
-                }
-            }
-        }
-        if self.masks.get().is_none() {
-            let _ = self.masks.set(self.pack.read("terrain/coverage")?);
-        }
-        self.load_materials(&room)?.compose(room)
-    }
-
-    // Keep one reference per page for the whole composition. Workers can
-    // then share stamps without revisiting the global LRU for every object.
-    fn load_materials(&self, room: &Room) -> io::Result<Materials> {
-        use material::Kind as Page;
-        let mut pages = HashMap::new();
-        let stamps = room.objects.iter().map(|obj| &obj.stamp);
-        for stamp in std::iter::once(&room.wallpaper).chain(stamps) {
-            if stamp.index != 0 {
-                pages.insert(
-                    stamp.index,
-                    (Page::Stamp, stamp.width.saturating_mul(stamp.height)),
-                );
-            }
-        }
-        for batch in [&room.walls, &room.ground, &room.rear, &room.water]
-            .into_iter()
-            .flatten()
-        {
-            pages.insert(batch.page, (Page::Tiles, 0));
-        }
-        for batch in &room.shadow {
-            pages.insert(batch.page, (Page::Shadow, 0));
-        }
-        // Each room references hundreds of pages. Keep one task per worker
-        // and let the first one to finish pick up the next page.
-        let mut jobs: Vec<_> = pages.into_iter().collect();
-        jobs.sort_unstable_by_key(|&(_, (_, area))| std::cmp::Reverse(area));
-        let pool = AsyncComputeTaskPool::get();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let loaded = pool.scope(|scope| {
-            for _ in 0..pool.thread_num().min(jobs.len()) {
-                scope.spawn(async {
-                    let mut pages = Vec::new();
-                    while let Some(&(id, (kind, _))) =
-                        jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    {
-                        pages.push((id, self.page(id, kind)?));
-                    }
-                    Ok::<_, io::Error>(pages)
-                });
-            }
-        });
-        let mut pages = HashMap::with_capacity(jobs.len());
-        for batch in loaded {
-            pages.extend(batch?);
-        }
-        Ok(Materials { pages })
+        bank.compose(&room, &plan, &self.cache, &mut budget).await
     }
 }
 
 struct Materials {
-    pages: HashMap<u32, Arc<Vec<u8>>>,
+    canvas: Band,
+    pages: HashMap<Stamp, Arc<Vec<u8>>>,
+    masks: HashMap<u8, Arc<material::Mask>>,
 }
 
 impl Materials {
-    fn stamp(&self, image: &Stamp) -> io::Result<&[u8]> {
-        let data = self
-            .pages
-            .get(&image.index)
-            .ok_or_else(|| invalid("missing terrain image"))?;
-        if image.width == 0
-            || image.height == 0
-            || image
-                .width
-                .checked_mul(image.height)
-                .and_then(|n| n.checked_mul(4))
-                != Some(data.len())
-        {
-            return Err(invalid("invalid terrain image"));
-        }
-        Ok(data)
-    }
-
-    fn patches<const SIDE: usize>(
+    fn details(
         &self,
-        room: &Room,
-        batches: &[Batch],
-        mut paint: impl FnMut(usize, &[u8; PATCH_BYTES], bool),
-    ) -> io::Result<()> {
-        let columns = room.width / SIDE;
-        let count = columns * (room.height / SIDE);
-        for batch in batches {
-            let data = &self.pages[&batch.page];
-            let tiles = data.as_chunks::<PATCH_BYTES>().0;
-            let mut cells = batch.patches;
-            let mut cell = 0usize;
-            while let Some((&code, rest)) = cells.split_first() {
-                cells = rest;
-                cell += match code >> 6 {
-                    0 => {
-                        let (delta, rest) = postcard::take_from_bytes::<u32>(rest)
-                            .map_err(|_| invalid("truncated terrain run"))?;
-                        cells = rest;
-                        delta as usize
-                    }
-                    step => usize::from(step),
-                };
-                let slot = code & 31;
-                let opaque = code & 32 != 0;
-                let Some(tile) = tiles.get(slot as usize).filter(|_| cell < count) else {
-                    return Err(invalid("invalid terrain patch"));
-                };
-                let start = (cell / columns * room.width + cell % columns) * SIDE;
-                paint(start, tile, opaque);
-            }
-        }
-        Ok(())
-    }
-
-    fn blit(target: &mut [Color], width: usize, tile: &[u8; PATCH_BYTES], opaque: bool) {
-        let (pixels, _) = tile.as_chunks::<4>();
-        for (dst, src) in target.chunks_mut(width).zip(pixels.as_chunks::<PATCH>().0) {
-            if opaque {
-                dst[..PATCH].copy_from_slice(src);
-            } else {
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    over(d, s);
-                }
-            }
+        room: &Recipe,
+        band: Band,
+        rear: bool,
+        mut blit: impl FnMut(usize, &[Color]),
+    ) {
+        let cols = room.width / CELL;
+        for detail in room.details.iter().filter(|d| d.rear == rear) {
+            let x = (detail.index % cols * CELL) as i32 + detail.dx;
+            let y = (detail.index / cols * CELL) as i32 + detail.dy;
+            self.paint_stamp(band, &detail.stamp, x, y, false, &mut blit);
         }
     }
 
-    fn tiles(&self, room: &Room, batches: &[Batch], target: &mut [Color]) -> io::Result<()> {
-        self.patches::<PATCH>(room, batches, |at, tile, opaque| {
-            Self::blit(&mut target[at..], room.width, tile, opaque);
-        })
-    }
-
-    fn backdrop(&self, room: &Room) -> io::Result<Vec<Color>> {
-        let mut back = vec![[0; 4]; room.width * room.height];
+    fn backdrop(&self, room: &Recipe, area: Band, back: &mut [Color]) {
         if room.wallpaper.index != 0 {
-            let data = self.stamp(&room.wallpaper)?;
-            let wallpaper = data.as_chunks::<4>().0;
+            let wallpaper = self.pages[&room.wallpaper].as_chunks::<4>().0;
             let width = room.wallpaper.width;
-            for (dst, src) in back
-                .chunks_exact_mut(room.width)
-                .zip(wallpaper.chunks_exact(width).cycle())
-            {
+            for (dst, src) in back.chunks_exact_mut(room.width).zip(
+                wallpaper
+                    .chunks_exact(width)
+                    .cycle()
+                    .skip(area.top % room.wallpaper.height),
+            ) {
                 for band in dst.chunks_mut(width) {
                     band.copy_from_slice(&src[..band.len()]);
                 }
+                if self.canvas.mirrored {
+                    dst.reverse();
+                }
             }
         }
-        self.tiles(room, &room.walls, &mut back)?;
-        Ok(back)
+        // The suspended bridge has a gap in the wallpaper, not a second texture.
+        match room.form {
+            1 => {
+                let side = (11 * CELL - 10).min(room.width / 2);
+                for row in back.chunks_exact_mut(room.width) {
+                    row[side..room.width - side].fill([0; 4]);
+                }
+            }
+            2 | 3 => {
+                let y = if room.form == 2 { 16 } else { 24 };
+                back[..(y * CELL + 10).saturating_sub(area.top).min(area.height) * room.width]
+                    .fill([0; 4]);
+            }
+            _ => {}
+        }
     }
 
-    fn paint_object(
+    fn paint_object(&self, band: Band, obj: &Object, paint: impl FnMut(usize, &[Color])) {
+        let x = obj.mirror_x.filter(|_| band.mirrored);
+        self.paint_stamp(
+            band,
+            &obj.stamp,
+            x.unwrap_or(obj.x),
+            obj.y,
+            x.is_some(),
+            paint,
+        )
+    }
+
+    fn paint_stamp(
         &self,
-        room: &Room,
-        obj: &Object,
+        band: Band,
+        stamp: &Stamp,
+        origin: i32,
+        y: i32,
+        reverse: bool,
         mut paint: impl FnMut(usize, &[Color]),
-    ) -> io::Result<()> {
-        let (w, h) = (room.width, room.height);
-        let data = self.stamp(&obj.stamp)?;
-        let src = data.as_chunks::<4>().0;
-        let sx = obj.x.min(0).unsigned_abs() as usize;
-        let x = obj.x.max(0) as usize;
-        let width = obj.stamp.width.saturating_sub(sx).min(w.saturating_sub(x));
-        if width == 0 {
-            return Ok(());
+    ) {
+        let (w, h) = (band.width, band.height);
+        let y = y.saturating_sub(band.top as i32);
+        let sx = origin.min(0).unsigned_abs() as usize;
+        let x = origin.max(0) as usize;
+        let width = stamp.width.saturating_sub(sx).min(w.saturating_sub(x));
+        let sy = y.min(0).unsigned_abs() as usize;
+        let y = y.max(0) as usize;
+        if width == 0 || y >= h || sy >= stamp.height {
+            return;
         }
-        let sy = obj.y.min(0).unsigned_abs() as usize;
-        let y = obj.y.max(0) as usize;
+        let src = self.pages[stamp].as_chunks::<4>().0;
+        let mut flipped = Vec::new();
         for (dy, row) in src
-            .chunks_exact(obj.stamp.width)
+            .chunks_exact(stamp.width)
             .skip(sy)
             .take(h.saturating_sub(y))
             .enumerate()
         {
             let at = (y + dy) * w + x;
-            paint(at, &row[sx..sx + width]);
+            if reverse {
+                let end = row.len() - sx;
+                flipped.clear();
+                flipped.extend(row[end - width..end].iter().rev().copied());
+                paint(at, &flipped);
+            } else {
+                paint(at, &row[sx..sx + width]);
+            }
         }
-        Ok(())
     }
 
-    fn composite(&self, room: &Room, obj: &Object, target: &mut [Color]) -> io::Result<()> {
-        self.paint_object(room, obj, |at, span| {
+    fn composite(&self, band: Band, obj: &Object, target: &mut [Color]) {
+        self.paint_object(band, obj, |at, span| {
             for (d, &s) in target[at..].iter_mut().zip(span) {
                 match obj.kind {
                     Kind::CutoutOverlay => paint::blend(d, s, paint::overlay),
@@ -391,26 +311,28 @@ impl Materials {
         })
     }
 
-    fn backdrop_objects(&self, room: &Room) -> io::Result<Vec<Color>> {
-        let mut back = self.backdrop(room)?;
+    fn backdrop_objects(&self, room: &Recipe, band: Band, back: &mut [Color]) {
         // Grafon keeps the original wall coverage separate until every
         // window and hole has painted its frame and erased its opening.
         let mut cutouts = room
             .objects
             .iter()
-            .filter(|o| matches!(o.kind, Kind::Cutout | Kind::CutoutOverlay | Kind::Erase))
+            .filter(|o| {
+                matches!(o.kind, Kind::Cutout | Kind::CutoutOverlay | Kind::Erase)
+                    && band.overlaps(o.y, o.stamp.height)
+            })
             .peekable();
         if cutouts.peek().is_some() {
-            let mut mask: Vec<_> = back.iter().map(|p| p[3]).collect();
+            let mut mask = filter::coverage(back);
             for obj in cutouts {
                 if obj.kind == Kind::Erase {
-                    self.paint_object(room, obj, |at, span| {
+                    self.paint_object(band, obj, |at, span| {
                         for (a, p) in mask[at..].iter_mut().zip(span) {
                             *a = paint::mix(*a, 0, p[3]);
                         }
-                    })?;
+                    });
                 } else {
-                    self.composite(room, obj, &mut back)?;
+                    self.composite(band, obj, back);
                 }
             }
             for (p, a) in back.iter_mut().zip(mask) {
@@ -422,22 +344,71 @@ impl Materials {
             .iter()
             .filter(|o| matches!(o.kind, Kind::Back | Kind::BackMultiply))
         {
-            self.composite(room, obj, &mut back)?;
+            self.composite(band, obj, back);
         }
-        Ok(back)
     }
 
-    // Grafon uses independent colorBmp and backBmp2 surfaces. Each needs
-    // only its own stamps in display-list order until the final composite.
-    fn overlay_plane(&self, room: &Room, kind: Kind) -> io::Result<Vec<Color>> {
-        if !room.objects.iter().any(|obj| {
-            obj.kind == kind || kind == Kind::Near && matches!(obj.kind, Kind::Lamp | Kind::Haze)
-        }) {
-            return Ok(Vec::new());
+    fn overlay_plane(
+        &self,
+        room: &Recipe,
+        band: Band,
+        kind: Kind,
+        layer: &mut Vec<Color>,
+        normal: &[u8; 256],
+        lamp: &[u8; 256],
+    ) {
+        layer.clear();
+        for obj in &room.objects {
+            let tint = match (&kind, &obj.kind) {
+                (Kind::Near, Kind::Near) => Some(normal),
+                (Kind::Near, Kind::Lamp) => Some(lamp),
+                (Kind::Light, Kind::Light) => None,
+                _ => continue,
+            };
+            self.paint_object(band, obj, |at, span| {
+                for (d, &s) in band.buffer(layer)[at..].iter_mut().zip(span) {
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    if let Some(lut) = tint {
+                        let [r, g, b, a] = s;
+                        over(d, [lut[r as usize], lut[g as usize], lut[b as usize], a]);
+                    } else {
+                        if d[3] == 0 {
+                            *d = [0, 0, 0, room.darkness];
+                        }
+                        over(d, s);
+                    }
+                }
+            });
         }
-        let mut layer = vec![[0; 4]; room.width * room.height];
-        // Grafon draws the near timeline with its own brightness before
-        // blending. A lamp's visible housing also has a separate light mask.
+    }
+
+    async fn compose(
+        &self,
+        room: &Recipe,
+        plan: &material::Plan,
+        cache: &cache::Cache,
+        budget: &mut Budget,
+    ) -> io::Result<Layers> {
+        let (w, h) = (room.width, room.height);
+        let palette = Palette::new(room.tint, 1.);
+        let near_palette = Palette::new(
+            room.tint,
+            (1. + (170. - room.darkness as f64) / 33.).max(1.),
+        );
+        let mut water = self.pages[&room.water].to_vec();
+        palette.apply(water.as_chunks_mut::<4>().0);
+        let material::Surfaces {
+            background: mut back,
+            foreground: ground,
+            alpha,
+            rear,
+        } = plan.paint(room, self, &palette, cache, budget).await?;
+        let shadow = filter::room_shadow(alpha, w, budget).await;
+        budget.checkpoint().await;
+        // The near timeline has its own brightness. Lamp housings and
+        // their light masks are independent objects in the display list.
         let brightness = 1. - (255. - f64::from(room.darkness)) / 150.;
         let table = |gain: f64| {
             std::array::from_fn::<u8, 256, _>(|i| (i as f64 * gain).round_ties_even() as u8)
@@ -448,140 +419,110 @@ impl Materials {
         } else {
             brightness + 0.55
         });
-        for obj in &room.objects {
-            let tint = match (&kind, &obj.kind) {
-                (Kind::Near, Kind::Near) => Some(&normal),
-                (Kind::Near, Kind::Lamp) => Some(&lamp),
-                (Kind::Light, Kind::Light) => None,
-                _ => continue,
-            };
-            self.paint_object(room, obj, |at, span| {
-                for (d, &s) in layer[at..].iter_mut().zip(span) {
-                    if s[3] == 0 {
-                        continue;
-                    }
-                    if let Some(lut) = tint {
-                        let [r, g, b, a] = s;
-                        over(d, [lut[r as usize], lut[g as usize], lut[b as usize], a]);
-                    } else {
-                        // Untouched lighting pixels receive ambient at composite.
-                        if d[3] == 0 {
-                            *d = [0, 0, 0, room.darkness];
-                        }
-                        over(d, s);
-                    }
-                }
-            })?;
-        }
-        Ok(layer)
-    }
-
-    fn surface(&self, room: &Room, batches: &[Batch]) -> io::Result<Vec<Color>> {
-        let mut pixels = vec![[0; 4]; room.width * room.height];
-        self.tiles(room, batches, &mut pixels)?;
-        Ok(pixels)
-    }
-
-    fn compose(&self, room: Room) -> io::Result<Layers> {
-        let (w, h) = (room.width, room.height);
-        let palette = Palette::new(&room.tint)?;
-        let near_palette = Palette::new(&room.near_tint)?;
-        let pool = AsyncComputeTaskPool::get();
-        // Each plane can now be drawn independently.
-        // Use Bevy's background workers, leaving the simulation pool alone.
-        let (mut back, mut light, mut near) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut rear, mut ground, mut water) = (BTreeMap::new(), Vec::new(), None);
-        let mut shadow = Vec::new();
-        let tasks = pool.scope(|scope| {
-            scope.spawn(async {
-                back = self.backdrop_objects(&room)?;
-                Ok(())
-            });
-            scope.spawn(async {
-                near = self.overlay_plane(&room, Kind::Near)?;
-                near_palette.apply(&mut near);
-                for obj in room.objects.iter().filter(|o| o.kind == Kind::Haze) {
-                    self.composite(&room, obj, &mut near)?;
-                }
-                Ok(())
-            });
-            scope.spawn(async {
-                light = self.overlay_plane(&room, Kind::Light)?;
-                Ok(())
-            });
-            scope.spawn(async {
-                ground = self.surface(&room, &room.ground)?;
-                palette.apply(&mut ground);
-                Ok(())
-            });
-            scope.spawn(async {
-                // Steps and rails cover a small fraction of the room. Blend
-                // overlapping patches before applying the room palette once.
-                self.patches::<PATCH>(&room, &room.rear, |at, tile, opaque| {
-                    let block = rear
-                        .entry(at)
-                        .or_insert_with(|| Box::new([[0; 4]; PATCH * PATCH]));
-                    Self::blit(&mut block[..], PATCH, tile, opaque);
-                })?;
-                for block in rear.values_mut() {
-                    palette.apply(&mut block[..]);
-                }
-                if !room.water.is_empty() {
-                    let mut pixels = self.surface(&room, &room.water)?;
-                    palette.apply(&mut pixels);
-                    water = Some(pixels.into_flattened());
-                }
-                Ok(())
-            });
-            scope.spawn(async {
-                if room.shadow.is_empty() {
-                    return Ok(());
-                }
-                shadow.resize(w * h, 0);
-                self.patches::<CELL>(&room, &room.shadow, |at, tile, _| {
-                    for (dst, src) in shadow[at..].chunks_mut(w).zip(tile.as_chunks::<CELL>().0) {
-                        dst[..CELL].copy_from_slice(src);
-                    }
-                })
-            });
-        });
-        for task in tasks {
-            task?;
-        }
-        // Keep complete rear patches on one worker, including the final band.
-        let band = h.div_ceil(pool.thread_num() * PATCH) * PATCH * w;
         let mut gain = vec![[0; 3]; w * h];
-        let tint = &palette;
-        let sky = room.transparent;
-        pool.scope(|scope| {
-            for (i, (dst, recovery)) in back.chunks_mut(band).zip(gain.chunks_mut(band)).enumerate()
-            {
-                let range = i * band..i * band + dst.len();
-                let near = near.get(range.clone()).unwrap_or_default();
-                let light = light.get(range.clone()).unwrap_or_default();
-                let steps = rear.range(range.clone());
-                let shadow = shadow.get(range).unwrap_or_default();
-                scope.spawn(async move {
-                    tint.illuminate(dst, light, room.darkness, sky);
-                    paint::cast_shadow(dst, shadow, sky, recovery);
-                    paint::cover(dst, near, recovery);
-                    for (&at, block) in steps {
-                        for (dy, row) in block.as_chunks::<PATCH>().0.iter().enumerate() {
-                            let p = at - i * band + dy * w;
-                            paint::cover(&mut dst[p..], row, &mut recovery[p..]);
-                        }
-                    }
+        // Composite disjoint rows in display order. A worker reuses the
+        // same scratch for light, near objects and rear terrain.
+        let band = 32 * w;
+        let bands = back.chunks_mut(band).zip(gain.chunks_mut(band)).enumerate();
+        budget
+            .map(bands, |(i, (dst, recovery))| {
+                let offset = i * band;
+                let area = Band {
+                    top: offset / w,
+                    height: dst.len() / w,
+                    ..self.canvas
+                };
+                let mut scratch = Vec::new();
+                self.overlay_plane(room, area, Kind::Light, &mut scratch, &normal, &lamp);
+                palette.illuminate(
+                    dst,
+                    &scratch,
+                    room.darkness,
+                    &shadow[offset..offset + dst.len()],
+                    room.transparent,
+                    recovery,
+                );
+                self.overlay_plane(room, area, Kind::Near, &mut scratch, &normal, &lamp);
+                near_palette.apply(&mut scratch);
+                for obj in room
+                    .objects
+                    .iter()
+                    .filter(|o| o.kind == Kind::Haze && area.overlaps(o.y, o.stamp.height))
+                {
+                    self.composite(area, obj, area.buffer(&mut scratch));
+                }
+                paint::cover(dst, &scratch, recovery);
+                scratch.clear();
+                for decal in &rear {
+                    decal.blit(&mut scratch, area);
+                }
+                self.details(room, area, true, |at, src| {
+                    paint::over_span(&mut area.buffer(&mut scratch)[at..], src)
                 });
-            }
-        });
+                palette.apply(&mut scratch);
+                paint::cover(dst, &scratch, recovery);
+                Ok(())
+            })
+            .await?;
         Ok(Layers {
             width: w as u32,
             height: h as u32,
             background: back.into_flattened(),
-            light: gain,
             foreground: ground.into_flattened(),
+            light: gain,
             water,
         })
+    }
+}
+
+#[test]
+#[ignore = "requires compiled terrain"]
+fn chipped_concrete_reveals_brick_at_the_rim_and_lining_only_after_damage() {
+    bevy::app::TaskPoolOptions::default().create_default_pools();
+    let pack = Arc::new(Pack::terrain(crate::content::TEST_ROOT).unwrap());
+    let bytes = pack.read("rooms/room_1_0.room").unwrap();
+    let mut recipe: Recipe = postcard::from_bytes(&bytes).unwrap();
+    let renderer = Renderer::new(pack);
+    let original = renderer.draw(&bytes).unwrap();
+    // Compare against the same room without the material exposed on breakage.
+    for cell in &mut recipe.cells {
+        cell.lining = 0;
+    }
+    let bare = renderer
+        .draw(&postcard::to_allocvec(&recipe).unwrap())
+        .unwrap();
+    let mut under_wall = false;
+    for ((face, wall), brick) in original
+        .foreground
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(original.background.as_chunks::<4>().0)
+        .zip(bare.background.as_chunks::<4>().0)
+    {
+        if wall != brick {
+            assert_eq!(face[3], 255);
+            under_wall = true;
+        }
+    }
+    assert!(under_wall);
+}
+
+#[test]
+#[ignore = "requires compiled terrain"]
+fn earth_lining_meets_concrete_without_exposing_sky() {
+    bevy::app::TaskPoolOptions::default().create_default_pools();
+    let pack = Arc::new(Pack::terrain(crate::content::TEST_ROOT).unwrap());
+    let bytes = pack.read("rooms/post/room_1_0.room").unwrap();
+    let layers = Renderer::new(pack).draw(&bytes).unwrap();
+    let alpha = |x: usize, y: usize| layers.background[(y * layers.width as usize + x) * 4 + 3];
+    // A four-tile concrete inset joins earth on both sides.
+    for edge in [4 * CELL, 8 * CELL] {
+        for y in 23 * CELL..24 * CELL {
+            for x in edge - 4..edge + 4 {
+                assert_eq!(alpha(x, y), 255, "gap at ({x}, {y})");
+            }
+        }
     }
 }
 
@@ -608,7 +549,7 @@ fn generator_switches_lamps_without_changing_the_floor() {
     let path = crate::content::TEST_ROOT;
     let pack = Arc::new(Pack::terrain(path).unwrap());
     let bytes = pack.read("rooms/random_plant/generator.room").unwrap();
-    let room: Room = postcard::from_bytes(&bytes).unwrap();
+    let room: Recipe = postcard::from_bytes(&bytes).unwrap();
     let lamps = |state: u8| {
         room.objects
             .iter()
@@ -621,10 +562,10 @@ fn generator_switches_lamps_without_changing_the_floor() {
     bevy::app::TaskPoolOptions::default().create_default_pools();
     let renderer = Renderer::new(pack);
     let on = renderer
-        .draw_themed(&bytes, Some(GridPower::On.tag()))
+        .draw_themed(&bytes, Some(GridPower::On.tag()), false, &[])
         .unwrap();
     let off = renderer
-        .draw_themed(&bytes, Some(GridPower::Off.tag()))
+        .draw_themed(&bytes, Some(GridPower::Off.tag()), false, &[])
         .unwrap();
     assert!(on.light != off.light);
     assert!(on.background != off.background);
@@ -635,4 +576,30 @@ fn generator_switches_lamps_without_changing_the_floor() {
             .step_by(4)
             .eq(off.foreground.iter().skip(3).step_by(4))
     );
+}
+
+#[test]
+#[ignore = "requires compiled terrain"]
+fn factory_exit_repaints_both_rims_without_mutating_the_template() {
+    bevy::app::TaskPoolOptions::default().create_default_pools();
+    let pack = Arc::new(Pack::terrain(crate::content::TEST_ROOT).unwrap());
+    let bytes = pack.read("rooms/random_plant/вход1.room").unwrap();
+    let renderer = Renderer::new(pack);
+    let sealed = renderer.draw(&bytes).unwrap();
+    let open = renderer
+        .draw_themed(&bytes, None, false, &[[47, 9], [47, 10], [47, 11]])
+        .unwrap();
+    let row = sealed.width as usize * 4;
+    assert_ne!(
+        sealed.foreground[520 * row..640 * row],
+        open.foreground[520 * row..640 * row]
+    );
+    for y in [480, 640] {
+        // Removing the three middle squares alone leaves these rows unchanged.
+        assert_ne!(
+            sealed.foreground[y * row..(y + CELL) * row],
+            open.foreground[y * row..(y + CELL) * row]
+        );
+    }
+    assert_eq!(renderer.draw(&bytes).unwrap().foreground, sealed.foreground);
 }

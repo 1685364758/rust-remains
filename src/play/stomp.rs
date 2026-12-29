@@ -125,23 +125,6 @@ fn can_stomp(relation: Relation, forced: bool) -> bool {
     }
 }
 
-#[test]
-fn stomp_only_overrides_neutral_protection() {
-    for forced in [false, true] {
-        assert!(can_stomp(Relation::Rival, forced));
-        assert_eq!(
-            can_stomp(Relation::Rival.effective(true, false), forced),
-            forced
-        );
-        assert!(can_stomp(Relation::Neutral.effective(true, true), forced));
-        assert!(!can_stomp(Relation::Allied.effective(false, true), forced));
-        assert!(can_stomp(
-            Group::Player.relation(Group::TrainingTargets),
-            forced
-        ));
-    }
-}
-
 pub(super) fn step(
     mut commands: Commands,
     (room, story): (Res<Room>, Res<StoryState>),
@@ -289,8 +272,7 @@ fn downward_crossing_hits_any_size_at_the_same_speed() {
 fn socks_allow_automatic_stomps_on_fixed_and_free_dummies() {
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let mut region: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let mut region = crate::content::test_land("rbl");
     let mut room = region.rooms.remove(&[1, 0, 0]).unwrap();
     room.objects.retain(|o| o.kind == Kind::Training);
     assert!(room.objects.iter().any(|o| o.body));

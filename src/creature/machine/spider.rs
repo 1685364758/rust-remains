@@ -93,16 +93,10 @@ impl Brain {
 #[test]
 #[ignore = "requires compiled spider stats"]
 fn spider_detonates_near_its_attacker_without_spotting_a_neutral_player() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["msp"].stats;
     let room = crate::creature::tests::arena();
-    let body = Body {
-        room: &room,
-        feet: vec2(2., 1.),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(2., 1.), Vec2::ONE);
     let player = Player::new(body.feet);
     let pet = World::new().spawn_empty().id();
     let mut senses = Senses::with_socks();
@@ -137,11 +131,8 @@ fn spider_detonates_near_its_attacker_without_spotting_a_neutral_player() {
 #[test]
 #[ignore = "requires compiled spider stats"]
 fn spider_drops_when_its_own_support_breaks_without_acquiring_a_target() {
-    let game = crate::content::test_game();
-    let data: CreatureData = game.decode("creatures").unwrap();
-    let books: std::collections::BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let mut obj = books["random_plant"].encounters["msp"].clone();
+    let data = &crate::content::CREATURES;
+    let mut obj = crate::content::LIBRARIES["random_plant"].encounters["msp"].clone();
     obj.enabled = true;
     obj.initialize_unit(None);
     for support in [ivec2(2, 3), ivec2(4, 3), ivec2(3, 4)] {
@@ -168,7 +159,7 @@ fn spider_drops_when_its_own_support_breaks_without_acquiring_a_target() {
             &mut resistance,
             [0; 3],
             1.,
-            &data,
+            data,
             &mut [],
         );
         assert!(pos.0.y < start.y && pos.0.x == start.x);

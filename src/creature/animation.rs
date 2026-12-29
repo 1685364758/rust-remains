@@ -194,9 +194,7 @@ impl Brain {
 #[test]
 #[ignore = "requires the packed creature data"]
 fn ladder_reverses_on_descent_without_jumping_to_the_other_end_of_the_strip() {
-    let data = crate::content::test_game()
-        .decode::<CreatureData>("creatures")
-        .unwrap();
+    let data = &crate::content::CREATURES;
     let species = &data.entries["raider1"];
     let mut brain = Brain {
         velocity: Vec2::Y,
@@ -214,9 +212,7 @@ fn ladder_reverses_on_descent_without_jumping_to_the_other_end_of_the_strip() {
 #[test]
 #[ignore = "requires the packed creature data"]
 fn bloat_uses_three_continuous_wing_frames() {
-    let data = crate::content::test_game()
-        .decode::<CreatureData>("creatures")
-        .unwrap();
+    let data = &crate::content::CREATURES;
     for n in 0..=10 {
         let id = format!("bloat{n}");
         assert!(bloat_wing_loop(&id));

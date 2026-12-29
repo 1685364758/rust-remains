@@ -49,6 +49,17 @@ impl Title {
         })
     }
 
+    fn open_file(&mut self, selection: std::io::Result<Option<LoadSource>>) {
+        match selection {
+            Ok(Some(source)) => self.queue(Start::Load(source)),
+            Ok(None) => {}
+            Err(error) => {
+                warn!("Open save dialog: {error}");
+                self.report("info/noLoadGame");
+            }
+        }
+    }
+
     pub(super) fn choose(&mut self, target: Target, right: bool, menu: &mut Menu, lang: &Language) {
         use Target::*;
         if right && target != Advice {
@@ -101,14 +112,7 @@ impl Title {
                     self.begin();
                 }
             }
-            File if self.page == Page::Load => match LoadSource::choose(lang) {
-                Ok(Some(source)) => self.queue(Start::Load(source)),
-                Ok(None) => {}
-                Err(error) => {
-                    warn!("Open save dialog: {error}");
-                    self.error = Some("info/noLoadGame");
-                }
-            },
+            File if self.page == Page::Load => self.open_file(LoadSource::choose(lang)),
             Slot(i) => {
                 let Some(slot) = menu.saves.as_ref().and_then(|s| s.slots.get(i)) else {
                     return;
@@ -175,30 +179,39 @@ fn switch_language(
     Ok(())
 }
 
-#[cfg(windows)]
 fn visit(url: &str) {
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url.chars().any(char::is_control)
     {
         return;
     }
-    let path: Vec<u16> = url.encode_utf16().chain([0]).collect();
-    // Only an explicit click can open an HTTP(S) URL. The string remains
-    // live and terminated for the duration of the Windows API call.
-    unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
+    #[cfg(target_arch = "wasm32")]
+    {
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        extern "C" {
+            #[wasm_bindgen(js_namespace = window, js_name = open)]
+            fn open(url: &str, target: &str, options: &str);
+        }
+        open(url, "_blank", "noopener,noreferrer");
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let path: Vec<u16> = url.encode_utf16().chain([0]).collect();
+        // Only an explicit click can open an HTTP(S) URL. The string remains
+        // live and terminated for the duration of the Windows API call.
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
 }
-#[cfg(not(windows))]
-fn visit(_: &str) {}
 
 pub(super) fn read(
     _: bevy::ecs::system::NonSendMarker,
@@ -257,6 +270,10 @@ pub(super) fn read(
         }
         events.clear();
         return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if t.page == Page::Load && t.pending.is_none() {
+        t.open_file(LoadSource::selected());
     }
     if let Some((_, wait)) = &mut t.pending {
         *wait -= time.delta_secs();

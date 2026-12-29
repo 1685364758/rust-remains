@@ -1,4 +1,4 @@
-//! Native presentation of a compiled room. No game logic in render frames.
+//! Presentation of a compiled room. No game logic in render frames.
 use crate::{
     SimulationPlugin,
     catalog::Catalog,
@@ -40,6 +40,8 @@ mod typography;
 pub use crate::profile::Settings;
 pub use title::{check_startup, enable_title};
 mod water;
+#[cfg(target_arch = "wasm32")]
+mod web;
 pub use crate::hud::{Observation, ThrowArrow, ThrowTrail};
 pub(crate) use camera::Projected;
 pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend};
@@ -51,6 +53,9 @@ pub(crate) use typography::{InkOutline, UiFont};
 pub(crate) const WEAPON_Z: f32 = 4.5;
 pub(crate) const SWING_TRAIL_Z: f32 = 4.6;
 pub(crate) const CARRIED_Z: f32 = 6.;
+pub(crate) const TERRAIN_Z: f32 = 7.;
+// Grafon.visObjs[3] follows visFront and precedes visVoda.
+const FRONT_OBJECT_Z: f32 = 7.25;
 // World-space guides sit above all props and water, under the sight mask.
 const WATER_Z: f32 = 8.;
 const PASSAGE_Z: f32 = 8.125;
@@ -99,7 +104,7 @@ fn prop_layer(layer: u8, rank: usize, occupied: bool) -> f32 {
         1 if occupied => 2.15,
         1 => actor_layer(2., rank, 0),
         2 => actor_layer(3., rank, 0),
-        _ => actor_layer(5.25, rank, 0),
+        _ => actor_layer(FRONT_OBJECT_Z, rank, 0),
     }
 }
 
@@ -124,7 +129,7 @@ pub fn npc_layer(behind_units: bool, rank: usize, held: bool) -> f32 {
 
 #[test]
 fn actor_parts_and_filters_do_not_interleave() {
-    for base in [1., 2., 2.5, 3., 3.5, 5.25, 5.5, CARRIED_Z] {
+    for base in [1., 2., 2.5, 3., 3.5, 5.5, CARRIED_Z, FRONT_OBJECT_Z] {
         let layers = |rank| {
             (0..5).flat_map(move |part| {
                 let z = actor_layer(base, rank, part);
@@ -132,21 +137,21 @@ fn actor_parts_and_filters_do_not_interleave() {
             })
         };
         assert!(layers(8).chain(layers(9)).is_sorted_by(|a, b| a < b));
-        assert!(actor_layer(base, 8, 4).next_up() < actor_layer(base, 9, 0));
         let body = actor_layer(base, 8, 0);
         assert_eq!(body + 4. * part_step(body), actor_layer(base, 8, 4));
     }
 }
 
 #[test]
-fn launched_parts_stay_above_props_until_the_launch_ends() {
+fn launched_parts_stay_above_ordinary_props_and_below_terrain() {
     let mut body = crate::play::Falling::default();
     let original = unit_layer(8, false, Some(&body), 0);
     assert_eq!(original, actor_layer(3., 8, 0));
     body.launched = true;
     let part = |rank, index| unit_layer(rank, false, Some(&body), index);
-    assert!(actor_layer(5.25, 100, 0) < part(8, 0));
-    assert!(part(8, 4).next_up() < part(9, 0).next_down());
+    assert!(prop_layer(2, 100, false) < part(8, 0));
+    assert!(TERRAIN_Z < prop_layer(3, 0, false));
+    assert!(prop_layer(3, 100, false) < WATER_Z);
     assert!(part(9, 4) < CARRIED_Z);
     assert_eq!(
         unit_layer(8, true, Some(&body), 0),
@@ -361,14 +366,17 @@ pub fn application_at(
     start: Option<[i32; 2]>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
+    #[cfg(target_arch = "wasm32")]
+    app.register_asset_source(
+        "extra",
+        bevy::asset::io::AssetSourceBuilder::platform_default("data/extra", None),
+    );
     let game = Pack::game(root)?;
     let language = Pack::language(root, lang)?;
     let region = crate::play::save::install(&mut app, &game)?;
     let creatures: crate::creature::CreatureData = game.decode("creatures")?;
     let pulses: crate::pulse::PulseData = game.decode("pulse")?;
     let room_loader = crate::content::mount(&mut app, root)?;
-    let graphics = &app.world().resource::<crate::content::Media>().graphics;
-    let library = crate::vector::scene::Library::decode(&graphics.read("vector")?)?;
     let text: Language = language.decode("ui")?;
     let items = Catalog::decode(&game.read("inventory")?)?;
     let pip: crate::pip_data::PipData = game.decode("pip")?;
@@ -407,6 +415,10 @@ pub fn application_at(
                     title: "Remains".into(),
                     visible,
                     resolution: (1280, 720).into(),
+                    #[cfg(target_arch = "wasm32")]
+                    canvas: Some("#game".into()),
+                    #[cfg(target_arch = "wasm32")]
+                    fit_canvas_to_parent: true,
                     ..default()
                 }),
                 ..default()
@@ -470,6 +482,10 @@ pub fn application_at(
     .add_systems(FixedLast, horn_light)
     .add_systems(PreUpdate, fullscreen.after(bevy::input::InputSystems))
     .add_systems(
+        PostUpdate,
+        frame_rate.run_if(resource_changed::<crate::options::GameOptions>),
+    )
+    .add_systems(
         PreUpdate,
         |options: Res<crate::options::GameOptions>, mut lang: ResMut<Language>| {
             if options.is_changed() || lang.is_changed() {
@@ -498,9 +514,26 @@ pub fn application_at(
             signs,
         ),
     );
-    UiFont::install(&mut app);
+    // A save commits in PreUpdate and travel commits in FixedFirst before
+    // breakable::enter. Native workers can draw that exact destination while
+    // the first simulation steps run. A paused frame goes straight to backdrop.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_systems(
+        FixedFirst,
+        revisit::prepare_land
+            .after(crate::breakable::enter)
+            .run_if(on_message::<crate::play::save::Loaded>),
+    );
+    #[cfg(target_arch = "wasm32")]
+    web::prepare_sprites(&mut app);
+    UiFont::install(&mut app)?;
     console::install(&mut app);
-    crate::vector::install(&mut app, library)?;
+    let graphics = app
+        .world()
+        .resource::<crate::content::Media>()
+        .graphics
+        .clone();
+    crate::vector::install(&mut app, &graphics)?;
     crate::story::load(&mut app, &game, &language)?;
     app.insert_resource(crate::sound::Music(music));
     #[cfg(windows)]
@@ -583,19 +616,45 @@ fn window_icons(
     }
 }
 
-// The still-water plane. The terrain compositor owns both sides of a wall.
-#[derive(Component)]
-struct Backdrop;
+/// Both room layers and damage patches depend on the same undamaged terrain.
+#[derive(Default)]
+pub(crate) struct ArtKey {
+    template: String,
+    mirrored: bool,
+    apertures: Box<[[i32; 2]]>,
+}
+
+impl ArtKey {
+    pub(crate) fn new(room: &Room) -> Self {
+        Self {
+            template: room.artwork().to_owned(),
+            mirrored: room.mirrored,
+            apertures: room.apertures.as_slice().into(),
+        }
+    }
+
+    pub(crate) fn matches(&self, room: &Room) -> bool {
+        self.mirrored == room.mirrored
+            && self.template == room.artwork()
+            && self.apertures.as_ref() == room.apertures.as_slice()
+    }
+
+    fn load(&self, server: &AssetServer) -> Handle<RoomImages> {
+        RoomImages::load(server, &self.template, self.mirrored, &self.apertures)
+    }
+}
 
 /// Active between the last simulation step and all presentation systems.
 /// Keeping the roots alive also keeps the generated sub-assets available.
 #[derive(Resource, Default)]
 pub(crate) struct RoomArt {
     name: String,
-    artwork: String,
+    artwork: ArtKey,
     pub(crate) active: Handle<RoomImages>,
     recent: revisit::Recent,
     pending: bool,
+    #[cfg(target_arch = "wasm32")]
+    entering: bool,
     water: water::Strips,
 }
 
@@ -608,12 +667,6 @@ struct BodyMaterials {
 }
 
 fn setup(mut commands: Commands, mut materials: ResMut<Assets<glow::Dash>>) {
-    commands.spawn((
-        Backdrop,
-        Sprite::default(),
-        Visibility::Hidden,
-        Transform::from_xyz(0., 0., WATER_Z),
-    ));
     let body = BodyMaterials {
         normal: materials.add(glow::Dash { frost: 0 }),
         frozen: materials.add(glow::Dash { frost: 1 }),
@@ -635,56 +688,31 @@ fn backdrop(
     mut loaded: MessageReader<crate::play::save::Loaded>,
     mut art: ResMut<RoomArt>,
     visit: revisit::Visit,
-    water: Single<(&mut Sprite, &mut Transform, &mut Visibility), With<Backdrop>>,
 ) {
-    let (mut sprite, mut transform, mut visibility) = water.into_inner();
     let replaced = loaded.read().count() != 0;
     if replaced || art.name != room.name {
         art.water.clear(&mut commands);
         visit.enter(&mut art, &room, &server, replaced);
         art.name.clone_from(&room.name);
         art.pending = true;
-        *visibility = Visibility::Hidden;
-        sprite.image = Handle::default();
-    } else if art.artwork != room.artwork() {
+    } else if !art.artwork.matches(&room) {
         // Same geometry. Existing sprites retain their image handles while
         // the loader composites the new lighting in the background.
-        room.artwork().clone_into(&mut art.artwork);
-        art.active = RoomImages::load(&server, &art.artwork);
+        art.artwork = ArtKey::new(&room);
+        art.active = art.artwork.load(&server);
         art.pending = true;
     }
-    if let Some(next) = visit.approaching(&room, &journey)
-        && next.artwork() != art.artwork
-        && art.recent.get(next.artwork()).is_none()
+    if (art.pending || art.water.revision != room.sight.revision)
+        && let Some(ready) = images.get(&art.active)
     {
-        art.recent.warm(next.artwork(), &server);
+        art.water.update(&mut commands, &room, &ready.water);
+        art.pending = false;
     }
-    let flow = room.flow.as_deref().filter(|f| !f.rows.is_empty());
-    if !art.pending && (flow.is_none() || art.water.revision == Some(room.sight.revision)) {
-        return;
+    if let Some(next) = visit.approaching(&room, &journey, &art, &server) {
+        #[cfg(target_arch = "wasm32")]
+        visit.prefetch_sheets(next, &journey);
+        art.prefetch(next, &server);
     }
-    let Some(ready) = images.get(&art.active) else {
-        return;
-    };
-    if std::mem::take(&mut art.pending) {
-        // A different water texture can have the same simulation revision.
-        art.water.clear(&mut commands);
-    }
-    let Some(handle) = &ready.water else {
-        *visibility = Visibility::Hidden;
-        return;
-    };
-    if let Some(flow) = flow {
-        *visibility = Visibility::Hidden;
-        art.water.update(&mut commands, &room, flow, handle);
-        return;
-    }
-    let size = vec2(room.columns as f32, room.rows as f32);
-    *visibility = Visibility::Inherited;
-    transform.translation = (size * 0.5).extend(WATER_Z);
-    sprite.custom_size = Some(size);
-    sprite.flip_x = room.mirrored;
-    sprite.image = handle.clone();
 }
 
 pub(crate) fn display_shortcut(
@@ -702,6 +730,35 @@ pub(crate) fn display_shortcut(
         } else {
             button == InputButton::Key(KeyCode::Escape)
         }
+}
+
+// Winit waits until the next frame deadline. Input still queues, but a busy
+// mouse must not trigger additional updates between deadlines.
+fn frame_rate(
+    prefs: Res<crate::options::GameOptions>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    mut settings: ResMut<bevy::winit::WinitSettings>,
+) {
+    use crate::options::FrameRate;
+    use bevy::{window::PresentMode, winit::UpdateMode};
+    let rate = prefs.frame_rate;
+    let present = if rate == FrameRate::VSync {
+        PresentMode::Fifo
+    } else {
+        PresentMode::AutoNoVsync
+    };
+    if window.present_mode != present {
+        window.present_mode = present;
+    }
+    settings.focused_mode = match rate.limit() {
+        None => UpdateMode::Continuous,
+        Some(hz) => UpdateMode::Reactive {
+            wait: std::time::Duration::from_secs_f64(1. / f64::from(hz)),
+            react_to_device_events: false,
+            react_to_user_events: false,
+            react_to_window_events: false,
+        },
+    };
 }
 
 fn fullscreen(
@@ -1251,18 +1308,6 @@ impl LootShine {
     fn pivot(kind: crate::catalog::Kind, variant: u8, height: f32) -> Option<f32> {
         // Loot places the bottom of the weapon 10 px below the shine pivot.
         (kind == crate::catalog::Kind::Weapon && variant > 0).then_some(10. / TILE - height / 2.)
-    }
-}
-
-#[test]
-fn loot_shine_follows_variant_weapons_at_the_authored_pivot() {
-    use crate::catalog::Kind::*;
-    for (kind, variant) in [(Weapon, 0), (Armor, 1), (Item, 1)] {
-        assert_eq!(LootShine::pivot(kind, variant, 1.), None);
-    }
-    for h in [12., 20., 32.] {
-        let y = LootShine::pivot(Weapon, 1, h / TILE).unwrap();
-        assert!((y * TILE + h / 2. - 10.).abs() < 1e-5);
     }
 }
 

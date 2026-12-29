@@ -69,14 +69,7 @@ impl Inventory {
 
 #[test]
 fn vault_and_carried_items_share_one_limit_even_on_withdrawal() {
-    let c = Catalog::build(vec![Definition {
-        name: "caps".into(),
-        variant: 0,
-        role: Role::Stack,
-        alicorn_only: false,
-        detail: crate::catalog::Detail::Hidden,
-    }])
-    .unwrap();
+    let c = Catalog::fixture(&[("caps", Role::Stack)]);
     let id = c.grant_id("caps").unwrap();
     let mut bag = Inventory::default();
     bag.add_stack(id, u32::MAX);

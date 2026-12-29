@@ -599,16 +599,11 @@ mod tests {
     #[cfg(feature = "client")]
     #[ignore = "requires the compiled surface and player assets"]
     fn a_hatch_resets_partial_damage_and_preserves_the_ladder() {
-        use crate::{
-            play::{Journey, JourneySave},
-            room::Region,
-        };
-        let game = crate::content::test_game();
-        let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-        let base: Region = postcard::from_bytes(&lands["surf"]).unwrap();
-        let (catalog, pip) = game.test_inventory();
+        use crate::play::{Journey, JourneySave};
+        let base = crate::content::test_land("surf");
+        let (catalog, pip) = crate::content::inventory_tables();
         let (mut journey, current) =
-            Journey::enter(postcard::from_bytes(&lands["surf"]).unwrap(), None).unwrap();
+            Journey::enter(crate::content::test_land("surf"), None).unwrap();
         let (&at, room) = journey
             .region
             .rooms
@@ -635,7 +630,7 @@ mod tests {
         }
         room.set_door(hatch, true);
         let saved = JourneySave::snapshot_on_entry(&base, &journey, &current, &default()).unwrap();
-        let (mut loaded, _, _, _) = saved.restore(base, &catalog, &pip).unwrap();
+        let (mut loaded, _, _, _) = saved.restore(base, catalog, pip).unwrap();
         let room = loaded.region.rooms.get_mut(&at).unwrap();
         assert!(room.objects[hatch].opened);
         room.set_door(hatch, false);

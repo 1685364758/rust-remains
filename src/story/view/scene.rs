@@ -214,7 +214,7 @@ pub(super) fn display(
                     height: px(scaled(32.)),
                     ..default()
                 },
-                ImageNode::new(canvas.art.0["mouse0"].clone()),
+                canvas.picture("mouse0"),
             ));
         }
     });

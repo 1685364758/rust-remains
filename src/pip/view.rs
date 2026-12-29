@@ -610,9 +610,8 @@ impl Canvas<'_, '_, '_, '_> {
                                 1.,
                             );
                         }
-                        options::Item::Zoom => {
-                            let label = c.text(&format!("info/{}", preferences.zoom.key()));
-                            self.zoom_selector(&row, label);
+                        options::Item::Selector(choice) => {
+                            self.selector(&row, &choice.label(&preferences, c));
                         }
                         options::Item::AutoTake | options::Item::Fullscreen => {}
                     }
@@ -704,8 +703,8 @@ impl Canvas<'_, '_, '_, '_> {
             ));
     }
 
-    fn zoom_selector(&mut self, row: &options::Row, label: &str) {
-        let [(_, left), (_, right)] = row.zoom_arrows();
+    fn selector(&mut self, row: &options::Row, label: &str) {
+        let [(_, left), (_, right)] = row.arrows();
         for (side, button) in [(1, left), (2, right)] {
             let center = button.center();
             self.image(

@@ -316,18 +316,18 @@ impl Vitals {
 #[test]
 #[ignore = "requires the compiled 1.04 item and player definitions"]
 fn radcookie_heals_the_named_phoenix_only_after_the_food_and_wound_checks() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let cookie = catalog
         .find(crate::catalog::Kind::Item, "radcookie", 0)
         .unwrap();
     let mut bag = Inventory::default();
-    bag.take(&catalog, cookie, Default::default()).unwrap();
+    bag.take(catalog, cookie, Default::default()).unwrap();
     let mut stats = Vitals::new(data.physiology);
     stats.progress.level = 70;
-    stats.recalculate(&data);
+    stats.recalculate(data);
     stats.health = 10.;
     let feed = |stats: &mut Vitals, bag: &mut Inventory, combat| {
-        stats.consume(bag, &catalog, &data, cookie, combat)
+        stats.consume(bag, catalog, data, cookie, combat)
     };
     assert_eq!(
         feed(&mut stats, &mut bag, false).unwrap_err(),
@@ -349,7 +349,7 @@ fn radcookie_heals_the_named_phoenix_only_after_the_food_and_wound_checks() {
 #[test]
 #[ignore = "requires compiled gameplay.rrpack"]
 fn quick_heal_can_treat_a_wound_before_gradual_recovery_finishes() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let [small, medium, large] = ["pot1", "pot2", "pot3"].map(|name| {
         let id = catalog.find(crate::catalog::Kind::Item, name, 0).unwrap();
@@ -363,8 +363,8 @@ fn quick_heal_can_treat_a_wound_before_gradual_recovery_finishes() {
     stats.heal_mult = 1.;
     let select = |v: &Vitals, bag: &Inventory| {
         bag.healing_item(
-            &catalog,
-            &data,
+            catalog,
+            data,
             "hp",
             v.max_health - v.radiation - v.health,
             v.healing,
@@ -373,14 +373,12 @@ fn quick_heal_can_treat_a_wound_before_gradual_recovery_finishes() {
         .unwrap()
     };
     assert_eq!(select(&stats, &bag), small);
-    let first = stats
-        .consume(&mut bag, &catalog, &data, small, true)
-        .unwrap();
+    let first = stats.consume(&mut bag, catalog, data, small, true).unwrap();
     assert_eq!(first.hp, 100.);
     assert_eq!((stats.health, stats.healing), (120., 60.));
     assert_eq!(select(&stats, &bag), medium);
     let second = stats
-        .consume(&mut bag, &catalog, &data, medium, true)
+        .consume(&mut bag, catalog, data, medium, true)
         .unwrap();
     assert_eq!(second.hp, 60.);
     assert_eq!((stats.health, stats.healing), (180., 0.));
@@ -389,9 +387,7 @@ fn quick_heal_can_treat_a_wound_before_gradual_recovery_finishes() {
     // Only the unclaimed part of the missing health counts as new gradual healing.
     stats.health = 100.;
     stats.healing = 20.;
-    let top_up = stats
-        .consume(&mut bag, &catalog, &data, small, true)
-        .unwrap();
+    let top_up = stats.consume(&mut bag, catalog, data, small, true).unwrap();
     assert_eq!(top_up.hp, 60.);
     assert_eq!((stats.health, stats.healing), (140., 40.));
     stats.recover_health(30.);
@@ -404,7 +400,7 @@ fn quick_heal_can_treat_a_wound_before_gradual_recovery_finishes() {
 #[test]
 #[ignore = "requires the compiled 1.04 item and player definitions"]
 fn a_near_full_magic_bar_reports_only_the_missing_points() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut stats = Vitals::new(data.physiology);
     let potion = catalog
         .find(crate::catalog::Kind::Item, "potm1", 0)
@@ -416,7 +412,7 @@ fn a_near_full_magic_bar_reports_only_the_missing_points() {
     assert_eq!(stats.recover_magic(50.), 0.);
     stats.magic_health -= 3.;
     let recovery = stats
-        .consume(&mut bag, &catalog, &data, potion, false)
+        .consume(&mut bag, catalog, data, potion, false)
         .unwrap();
     assert_eq!(recovery.magic, 3.);
 }
@@ -424,16 +420,16 @@ fn a_near_full_magic_bar_reports_only_the_missing_points() {
 #[test]
 #[ignore = "requires the compiled 1.04 item and player definitions"]
 fn first_aid_checks_the_wound_then_the_skill_and_treats_one_organ() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let kit = catalog
         .find(crate::catalog::Kind::Item, "firstaid", 0)
         .unwrap();
     let mut bag = Inventory::default();
-    bag.take(&catalog, kit, Default::default()).unwrap();
+    bag.take(catalog, kit, Default::default()).unwrap();
     let mut stats = Vitals::new(data.physiology);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     let treat =
-        |stats: &mut Vitals, bag: &mut Inventory| stats.consume(bag, &catalog, &data, kit, false);
+        |stats: &mut Vitals, bag: &mut Inventory| stats.consume(bag, catalog, data, kit, false);
     assert_eq!(treat(&mut stats, &mut bag).unwrap_err(), Refusal::NoInjury);
     stats.organs = [100.; 3];
     stats.update_trauma();
@@ -443,7 +439,7 @@ fn first_aid_checks_the_wound_then_the_skill_and_treats_one_organ() {
     );
     assert_eq!(bag.quantity(kit), 1);
     stats.progress.skills.insert("medic".into(), 5);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     treat(&mut stats, &mut bag).unwrap();
     assert_eq!(stats.organs, [100., stats.organ_hp, 100.]);
     assert_eq!(bag.quantity(kit), 0);
@@ -452,35 +448,35 @@ fn first_aid_checks_the_wound_then_the_skill_and_treats_one_organ() {
 #[test]
 #[ignore = "requires the compiled 1.04 item and player definitions"]
 fn targeted_medicine_selects_a_usable_kit_for_the_clicked_wound() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let [small, medium, large] = ["firstaid", "doctor", "surgeon"].map(|name| {
         let kit = catalog.find(crate::catalog::Kind::Item, name, 0).unwrap();
-        bag.take(&catalog, kit, Default::default()).unwrap();
+        bag.take(catalog, kit, Default::default()).unwrap();
         kit
     });
     let mut stats = Vitals::new(data.physiology);
     stats.progress.level = 21;
     stats.progress.skills.insert("medic".into(), 5);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     stats.organs = [100., 690., 600.];
     stats.update_trauma();
-    let pick = |site: Organ, stats: &Vitals| site.kit(stats, &bag, &catalog, &data).unwrap();
+    let pick = |site: Organ, stats: &Vitals| site.kit(stats, &bag, catalog, data).unwrap();
     assert_eq!(pick(Organ::Head, &stats), small);
     stats.progress.skills.insert("medic".into(), 14);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     assert_eq!(pick(Organ::Head, &stats), large);
     // The original 114-point bias keeps the 310-point wound on first aid.
     assert_eq!(pick(Organ::Torso, &stats), small);
     assert_eq!(pick(Organ::Legs, &stats), medium);
     let legs = Some(Organ::Legs);
     stats
-        .consume_at(&mut bag, &catalog, &data, medium, true, legs)
+        .consume_at(&mut bag, catalog, data, medium, true, legs)
         .unwrap();
     assert_eq!(stats.organs, [100., 690., 1000.]);
     assert_eq!(
         stats
-            .consume_at(&mut bag, &catalog, &data, small, true, legs)
+            .consume_at(&mut bag, catalog, data, small, true, legs)
             .unwrap_err(),
         Refusal::NoInjury
     );

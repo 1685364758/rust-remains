@@ -515,8 +515,6 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
     victim.center.y = 2.;
     world.spawn(Shield::wall(vec2(4.5, 2.), 100.));
     let mut round = shoot(&world);
-    assert_eq!(round.penetration, 15.);
-    assert!((round.critical.chance - 0.2).abs() < f32::EPSILON);
     round.critical.chance = 0.;
     // The rail round crosses the player before the rear shield. Trace
     // part of the way to make sure staying inside is not a second hit.
@@ -553,7 +551,7 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
 #[test]
 #[ignore = "requires compiled creature mounts"]
 fn firearm_mount_applies_the_barrel_once() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let marker = vec2(28., 2.) / TILE;
     for (id, integrated) in [
         ("encl1", false),

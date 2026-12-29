@@ -162,28 +162,10 @@ impl DoorContact {
 }
 
 #[test]
-fn only_confirmed_breachers_attack_closed_doors() {
-    let mut brain = Brain {
-        mode: Mode::Search,
-        memory: MEMORY,
-        ..default()
-    };
-    assert!(!brain.breach_target());
-    brain.tracking = true;
-    assert!(brain.breach_target());
-    brain.tracking = false;
-    brain.register_hit(Some(Offender::Player), Vec2::ZERO, Vec2::X);
-    assert!(brain.breach_target());
-}
-
-#[test]
 #[ignore = "requires the compiled Enclave doors and creatures"]
 fn hellhound_door_hits_only_sound_while_the_door_survives() {
-    let game = crate::content::test_game();
-    let data: CreatureData = game.decode("creatures").unwrap();
-    let books: BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let base = &books["random_encl"];
+    let data = &crate::content::CREATURES;
+    let base = &crate::content::LIBRARIES["random_encl"];
     let hound = &base.encounters["hellhound1"];
     let stats = &data.entries[&hound.id].stats;
     let mut room = super::tests::arena();
@@ -205,13 +187,7 @@ fn hellhound_door_hits_only_sound_while_the_door_survives() {
         ..default()
     };
     let force = brain.door_force(stats, hound);
-    let body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.),
-        size: vec2(1., 2.),
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3.5, 1.), vec2(1., 2.));
     let contacts = Contacts {
         side: Some(ivec2(4, 1)),
         ..default()

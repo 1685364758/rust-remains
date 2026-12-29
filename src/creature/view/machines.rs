@@ -355,20 +355,14 @@ pub(super) fn finish(
 #[test]
 #[ignore = "requires compiled vector tracks and creature poses"]
 fn boss_poses_stop_at_their_script_cues_and_bursts_keep_individual_frames() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let clips = &data.entries["bossnecr"].clips;
     assert_eq!(clips[&Clip::Stay].frames.len(), 1);
     assert_eq!(clips[&Clip::Stay].repeat, -1);
     assert_eq!(clips[&Clip::Trot].repeat, 1);
     assert_eq!(clips[&Clip::Die].frames.len(), 20);
 
-    let art = crate::vector::scene::Library::decode(
-        &crate::content::Pack::graphics(crate::content::TEST_ROOT)
-            .unwrap()
-            .read("vector")
-            .unwrap(),
-    )
-    .unwrap();
+    let art = &crate::content::VECTOR;
     for (effect, length) in [
         ("bloodblast", 30),
         ("bloodblast2", 120),

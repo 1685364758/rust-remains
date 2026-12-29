@@ -89,6 +89,23 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    #[cfg(all(test, feature = "physics"))]
+    pub(crate) fn fixture(items: &[(&str, Role)]) -> Self {
+        Self::build(
+            items
+                .iter()
+                .map(|&(name, role)| Definition {
+                    name: name.into(),
+                    variant: 0,
+                    role,
+                    alicorn_only: false,
+                    detail: Detail::Hidden,
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
     pub fn build(mut entries: Vec<Definition>) -> Result<Self, String> {
         if entries.is_empty() {
             return Err("empty inventory table".into());

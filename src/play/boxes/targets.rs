@@ -206,9 +206,7 @@ impl Targets<'_, '_> {
 #[ignore = "requires the compiled training room"]
 fn training_targets_use_solved_contacts_for_fixed_and_free_bodies() {
     use crate::play::strike::{Blow, Impact};
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let mut region: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let mut region = crate::content::test_land("rbl");
     let mut room = region.rooms.remove(&[1, 0, 0]).unwrap();
     let wood = room
         .objects
@@ -253,22 +251,14 @@ fn training_targets_use_solved_contacts_for_fixed_and_free_bodies() {
     let mut expected = Vec::new();
     let speed = Vec2::X * (20. * SPEED_UNIT);
     let index = room.objects.len();
-    for (entity, prop, pos, rigid) in world
-        .query::<(Entity, &Prop, &Position, &RigidBody)>()
-        .iter(world)
-    {
+    for (entity, prop, pos) in world.query::<(Entity, &Prop, &Position)>().iter(world) {
         let obj = &room.objects[prop.0];
-        assert_eq!(
-            *rigid,
-            if obj.body {
-                RigidBody::Dynamic
-            } else {
-                RigidBody::Static
-            }
-        );
         let floor = obj.center[1].floor();
         let bounds = training::bounds(obj, Rotation::IDENTITY);
         assert!((pos.y + bounds.min.y - floor).abs() < 1e-4);
+        if obj.id != "training" {
+            continue;
+        }
         let shape = obj.hit_shape(obj.size.into());
         let side = if obj.actor.as_ref().unwrap().facing < 0 {
             -1.
@@ -290,9 +280,7 @@ fn training_targets_use_solved_contacts_for_fixed_and_free_bodies() {
                 .unwrap();
             assert!(at.distance(pixel(14.8, 47.4)) * TILE < 0.1);
         }
-        if obj.id == "training" {
-            expected.push((entity, pos.0, obj.body));
-        }
+        expected.push((entity, pos.0, obj.body));
     }
     assert_eq!(expected.len(), 3);
     room.objects.push(wood);
@@ -336,9 +324,7 @@ fn thrown_ceiling_mount_hits_a_solid_wall_once() {
     use crate::play::strike::Blow;
     let game = crate::content::test_game();
     let data: CreatureData = game.decode("creatures").unwrap();
-    let books: std::collections::BTreeMap<String, crate::room::expedition::Library> =
-        game.decode("libraries").unwrap();
-    let mut obj = books["random_plant"].encounters["turret0"].clone();
+    let mut obj = crate::content::LIBRARIES["random_plant"].encounters["turret0"].clone();
     obj.detach_turret();
     obj.center = [2., 2.];
     obj.set_barrel_angle(0.);

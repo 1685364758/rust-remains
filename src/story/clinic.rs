@@ -82,7 +82,7 @@ impl Journey {
 #[ignore = "requires compiled patient dialogue and vaccine"]
 fn patient_waits_for_restock_without_requesting_a_second_dose() {
     let game = crate::content::test_game();
-    let (catalog, _) = game.test_inventory();
+    let (catalog, _) = crate::content::inventory_tables();
     let story = Content {
         programs: game.decode("story").unwrap(),
         texts: default(),
@@ -91,7 +91,7 @@ fn patient_waits_for_restock_without_requesting_a_second_dose() {
     let mut bag = Inventory::default();
     let mut progress = Progress::default();
     let line = |j: &Journey, p: &Progress, b: &Inventory| {
-        story.conversation("patient", j, p, b, &catalog).unwrap()
+        story.conversation("patient", j, p, b, catalog).unwrap()
     };
     progress.skills.insert("medic".into(), 14);
     assert_eq!(line(&journey, &progress, &bag), "clinic/patient/3");
@@ -116,14 +116,14 @@ fn patient_waits_for_restock_without_requesting_a_second_dose() {
 #[test]
 #[ignore = "requires compiled repair materials"]
 fn autodoc_checks_parts_after_diagnosis_and_leaves_payment_to_the_script() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut bag = Inventory::default();
     let mut journey = Journey::default();
     let parts = &data.clinic_parts["autodoc"];
     let repair = |j: &Journey, points, b: &Inventory| {
         let mut progress = Progress::default();
         progress.skills.insert("repair".into(), points);
-        j.autodoc_script("autodoc", &progress, parts, b, &catalog)
+        j.autodoc_script("autodoc", &progress, parts, b, catalog)
     };
     assert_eq!(
         journey.clinic_work("adoc"),

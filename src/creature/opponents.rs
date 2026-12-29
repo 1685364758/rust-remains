@@ -934,7 +934,7 @@ impl Brain {
 #[test]
 #[ignore = "requires the compiled creature definitions"]
 fn slime_surface_reaches_neutral_animals_without_targeting_or_stacking_hits() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let rat = &data.entries["rat"].stats;
     assert_eq!(rat.group().relation(Group::Slimes), Relation::Neutral);
     let mut brain = Brain::default();
@@ -980,7 +980,7 @@ fn slime_surface_reaches_neutral_animals_without_targeting_or_stacking_hits() {
 #[test]
 #[ignore = "requires the compiled creature definitions"]
 fn rat_ignores_a_nearer_roach_and_targets_a_visible_scorpion() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let rat = &data.entries["rat"].stats;
     let mut room = super::tests::arena();
     let wall = |room: &mut Room, x: usize| {
@@ -989,14 +989,7 @@ fn rat_ignores_a_nearer_roach_and_targets_a_visible_scorpion() {
         }
     };
     wall(&mut room, 2);
-    let observer = Body {
-        room: &room,
-        feet: vec2(3.25, 1.),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    }
-    .observer(rat, 1., default(), 0);
+    let observer = Body::dry(&room, vec2(3.25, 1.), Vec2::ONE).observer(rat, 1., default(), 0);
     let mut world = World::new();
     let mut senses = Senses::default();
     let mut add = |slot, group, x| {

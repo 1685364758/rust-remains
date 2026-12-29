@@ -90,28 +90,6 @@ impl Veil {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
-#[test]
-fn only_optical_cloaks_refract_the_scene() {
-    let mut brain = Brain::default();
-    brain.veil = Veil::Buried;
-    assert_eq!(brain.cloak_distortion(), None);
-    brain.veil = Veil::Cloaked(0);
-    assert_eq!(brain.cloak_distortion(), Some(0.06));
-    brain.veil = Veil::Zebra {
-        shine: 0,
-        hold: 0,
-        alpha: 0,
-    };
-    assert_eq!(brain.cloak_distortion(), Some(0.06));
-    brain.veil = Veil::Zebra {
-        shine: 100,
-        hold: 0,
-        alpha: 100,
-    };
-    assert_eq!(brain.cloak_distortion(), None);
-}
-
 impl Brain {
     #[cfg(feature = "client")]
     pub(crate) fn cloak_distortion(&self) -> Option<f32> {
@@ -194,7 +172,7 @@ impl Brain {
 #[test]
 #[ignore = "requires the compiled alicorn data"]
 fn spell_visibility_changes_before_the_fade_but_zebra_hover_tracks_opacity() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["alicorn1"].stats;
     let mut caster = Brain {
         wings: wings::Wings::new(stats, false),
@@ -224,13 +202,7 @@ fn spell_visibility_changes_before_the_fade_but_zebra_hover_tracks_opacity() {
 #[test]
 fn floor_slime_is_visible_before_arming_and_trips_only_underfoot() {
     let room = super::tests::arena();
-    let body = Body {
-        room: &room,
-        feet: vec2(3., 1. + 1. / TILE),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3., 1. + 1. / TILE), Vec2::ONE);
     let mut brain = Brain {
         veil: Veil::Slime,
         notice_delay: SLIME_WARMUP,

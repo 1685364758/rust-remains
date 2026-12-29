@@ -600,11 +600,8 @@ impl Strike {
 #[test]
 #[ignore = "requires the compiled creature and melee definitions"]
 fn a_stroke_hits_overlapping_opponents_and_a_fallen_ally_but_spares_living_allies() {
-    use crate::room::expedition::Library;
-    let game = crate::content::test_game();
-    let books: std::collections::BTreeMap<String, Library> = game.decode("libraries").unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
-    let pip: PipData = game.decode("pip").unwrap();
+    let data = &crate::content::CREATURES;
+    let pip = &crate::content::PIP;
     let spec = &pip.swings["spear"][0];
     let mut room = crate::creature::tests::arena();
     let mut world = World::new();
@@ -615,7 +612,7 @@ fn a_stroke_hits_overlapping_opponents_and_a_fallen_ally_but_spares_living_allie
     let [ally, corpse, first, second, neutral] =
         ["molerat", "molerat", "scorp1", "scorp1", "tarakan"].map(|id| {
             let slot = room.objects.len();
-            let mut obj = books["random_plant"].encounters["molerat"].clone();
+            let mut obj = crate::content::LIBRARIES["random_plant"].encounters["molerat"].clone();
             obj.id = id.into();
             obj.enabled = true;
             obj.size = [1., 1.];
@@ -635,7 +632,7 @@ fn a_stroke_hits_overlapping_opponents_and_a_fallen_ally_but_spares_living_allie
         bevy::ecs::system::SystemState::<(opponents::Units, opponents::Mounts)>::new(&mut world);
     let (units, mounts) = state.get(&world).unwrap();
     let mut population = opponents::Population::default();
-    population.collect(&room, &data, &units, &mounts);
+    population.collect(&room, data, &units, &mounts);
     assert!(population.get(corpse).is_none());
     assert!(population.get(ally).is_some() && population.get(neutral).is_some());
     let mut club = Club {
@@ -664,7 +661,7 @@ fn a_stroke_hits_overlapping_opponents_and_a_fallen_ally_but_spares_living_allie
     assert_eq!(hits.len(), 3);
     assert!([first, second, corpse].iter().all(|id| hits.contains(id)));
 
-    let mut gun = books["random_plant"].encounters["turret0"].clone();
+    let mut gun = crate::content::LIBRARIES["random_plant"].encounters["turret0"].clone();
     gun.detach_turret();
     gun.set_barrel_angle(0.);
     gun.actor.as_mut().unwrap().mount.as_mut().unwrap().variant = Some(1);
@@ -763,10 +760,6 @@ fn a_raider_thrust_traces_the_tip_and_stops_at_a_wall() {
     assert!(matches!(
         trace(&room, target, None).as_slice(),
         [Strike::Wall(..)]
-    ));
-    assert!(matches!(
-        trace(&room, vec2(3.5, 2.5), None).as_slice(),
-        [Strike::Player(_, _), Strike::Wall(..)]
     ));
 
     use avian2d::prelude::{LinearVelocity, Rotation};

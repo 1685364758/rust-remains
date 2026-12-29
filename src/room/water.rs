@@ -11,11 +11,6 @@ pub struct WaterFlow {
     next: Vec<usize>,
     #[cfg(feature = "physics")]
     elapsed: f32,
-    #[cfg(feature = "client")]
-    pub(crate) rows: Vec<u32>,
-    /// A newly flooded cell can reuse the original patch of the supplying tile.
-    #[cfg(feature = "client")]
-    pub(crate) samples: std::collections::BTreeMap<usize, usize>,
 }
 
 #[cfg(feature = "physics")]
@@ -83,17 +78,9 @@ impl WaterFlow {
                 .into_iter()
                 .all(|n| n.is_some_and(|j| tiles[j].solid || tiles[j].water));
             if contained {
-                if let Some(source) = sources.into_iter().flatten().find(|&j| tiles[j].water) {
+                if sources.into_iter().flatten().any(|j| tiles[j].water) {
                     tiles[i].water = true;
                     changed = true;
-                    #[cfg(feature = "client")]
-                    {
-                        let original = self.samples.get(&source).copied().unwrap_or(source);
-                        self.samples.insert(i, original);
-                        mark(&mut self.rows, i, width, tiles.len());
-                    }
-                    #[cfg(not(feature = "client"))]
-                    let _ = source;
                 }
             } else {
                 for j in sources.into_iter().flatten() {
@@ -101,11 +88,6 @@ impl WaterFlow {
                         tiles[j].water = false;
                         changed = true;
                         self.next.push(j);
-                        #[cfg(feature = "client")]
-                        {
-                            self.samples.remove(&j);
-                            mark(&mut self.rows, j, width, tiles.len());
-                        }
                     }
                 }
             }
@@ -113,12 +95,4 @@ impl WaterFlow {
         std::mem::swap(&mut self.frontier, &mut self.next);
         changed
     }
-}
-
-#[cfg(feature = "client")]
-fn mark(rows: &mut Vec<u32>, i: usize, width: usize, len: usize) {
-    if rows.is_empty() {
-        rows.resize(len / width, 0);
-    }
-    rows[i / width] = rows[i / width].wrapping_add(1);
 }

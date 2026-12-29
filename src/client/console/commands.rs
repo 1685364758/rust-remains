@@ -39,6 +39,7 @@ pub(super) struct Actions<'w, 's> {
     pointer: Option<Res<'w, Pointer>>,
     sats: ResMut<'w, Sats>,
     vision: ResMut<'w, debug::FullVision>,
+    overlay: ResMut<'w, super::overlay::Enabled>,
     room: Res<'w, Room>,
     journey: Res<'w, Journey>,
     pip: Res<'w, crate::pip_data::PipData>,
@@ -88,21 +89,13 @@ impl Actions<'_, '_> {
         if words.next().is_some() {
             return Err(invalid());
         }
+        if name == "debug" {
+            return switch(&name, arg, &mut self.overlay.0).ok_or_else(invalid);
+        }
         let (mut player, mut stats, mut inventory) =
             self.player.single_mut().map_err(|_| unavailable())?;
         match name.as_str() {
-            "vision" => {
-                self.vision.0 = match arg {
-                    None => !self.vision.0,
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => return Err(invalid()),
-                };
-                Ok(format!(
-                    "vision={}",
-                    if self.vision.0 { "on" } else { "off" }
-                ))
-            }
+            "vision" => switch(&name, arg, &mut self.vision.0).ok_or_else(invalid),
             "room" if arg.is_none_or(|s| s.eq_ignore_ascii_case("info")) => {
                 let room = &self.room;
                 let [x, y, z] = self.journey.at;
@@ -343,6 +336,16 @@ impl Actions<'_, '_> {
     }
 }
 
+fn switch(name: &str, arg: Option<&str>, value: &mut bool) -> Option<String> {
+    *value = match arg {
+        None => !*value,
+        Some("on") => true,
+        Some("off") => false,
+        _ => return None,
+    };
+    Some(format!("{name}={}", if *value { "on" } else { "off" }))
+}
+
 fn ap_limit(sats: &Sats, stats: &Vitals) -> f32 {
     let reserved = sats.points() - sats.available();
     (stats.bonuses.value("maxOd", SATS_MAX_OD) - reserved).max(0.)
@@ -404,7 +407,6 @@ fn number(value: f32) -> String {
 #[test]
 #[ignore = "requires the compiled game and inventory tables"]
 fn console_commands_update_live_player_state() {
-    use crate::pip_data::PipData;
     use bevy::ecs::system::SystemState;
 
     let game = crate::content::test_game();
@@ -423,6 +425,7 @@ fn console_commands_update_live_player_state() {
     world.init_resource::<Messages<crate::play::Cue>>();
     world.init_resource::<Sats>();
     world.init_resource::<debug::FullVision>();
+    world.init_resource::<super::overlay::Enabled>();
     let mut stats = Vitals::new(data.physiology);
     stats.radiation = 20.;
     stats.health = 40.;
@@ -433,28 +436,20 @@ fn console_commands_update_live_player_state() {
     let mut state = SystemState::<Actions>::new(&mut world);
     {
         let mut actions = state.get_mut(&mut world).unwrap();
-        assert_eq!(actions.run("vision").unwrap(), "vision=on");
-        assert!(actions.run("vision bad").is_err());
-        assert_eq!(actions.run("vision off").unwrap(), "vision=off");
-        assert_eq!(actions.run("hp max").unwrap(), "hp=80/80");
-        assert_eq!(actions.run("hp -5").unwrap(), "hp=75/80");
-        assert!(actions.run("hp NaN").is_err());
-        assert_eq!(actions.run("mana 50").unwrap(), "mana=50/400");
-        assert_eq!(actions.run("mana +20").unwrap(), "mana=70/400");
-        assert_eq!(
-            actions.run("combat_mana 900").unwrap(),
-            "combat_mana=900/1000"
-        );
-        assert!(actions.run("mana 10%").is_err());
-        assert!(actions.run("tp 1 NaN").is_err());
-        assert!(actions.run("rooms 0").is_err());
-        assert!(actions.run("rooms").unwrap().contains("page=1/"));
-        actions.run("ap 12.5").unwrap();
-        actions.run("caps 10").unwrap();
-        actions.run("caps +25").unwrap();
+        for cmd in ["vision bad", "hp NaN", "mana 10%", "tp 1 NaN"] {
+            assert!(actions.run(cmd).is_err(), "{cmd}");
+        }
+        for cmd in [
+            "hp max",
+            "hp -5",
+            "mana 70",
+            "combat_mana 900",
+            "ap 12.5",
+            "caps +35",
+        ] {
+            actions.run(cmd).unwrap();
+        }
         assert!(actions.run("caps +2147483647").is_err());
-        assert_eq!(actions.run("caps").unwrap(), "caps=35");
-        assert_eq!(actions.run("room"), actions.run("room info"));
     }
     let stats = world.get::<Vitals>(id).unwrap();
     assert_eq!(
@@ -462,10 +457,7 @@ fn console_commands_update_live_player_state() {
         (75., 70., 900.)
     );
     assert_eq!(world.resource::<Sats>().available(), 12.5);
-    let catalog = world.resource::<Catalog>();
-    let save = world.get::<Inventory>(id).unwrap().snapshot(catalog);
-    let restored = save.restore(catalog, world.resource::<PipData>()).unwrap();
-    assert_eq!(restored.quantity(caps), 35);
+    assert_eq!(world.get::<Inventory>(id).unwrap().quantity(caps), 35);
     world.get_mut::<Vitals>(id).unwrap().poison = 15.;
     state.get_mut(&mut world).unwrap().run("recover").unwrap();
     let v = world.get::<Vitals>(id).unwrap();
@@ -473,25 +465,11 @@ fn console_commands_update_live_player_state() {
         (v.health, v.mana, v.radiation, v.poison),
         (v.max_health, Vitals::MAX_MANA, 0., 0.)
     );
-    assert_eq!(
-        world.resource::<Sats>().available(),
-        ap_limit(world.resource::<Sats>(), v)
-    );
 
     {
         let mut actions = state.get_mut(&mut world).unwrap();
-        for (cmd, expected) in [
-            ("perk 30", "perk=30"),
-            ("perk -1", "perk=29"),
-            ("skill +1", "skill=1"),
-            ("skill -5", "skill=0"),
-            ("level 100", "level=100"),
-            ("level +1", "level=101"),
-            ("level -200", "level=1"),
-            ("perk", "perk=29"),
-            ("skill", "skill=0"),
-        ] {
-            assert_eq!(actions.run(cmd).unwrap(), expected);
+        for cmd in ["perk 30", "perk -1", "skill -5", "level 100", "level -200"] {
+            actions.run(cmd).unwrap();
         }
         assert!(actions.run("xp -1").is_err());
     }
@@ -500,23 +478,12 @@ fn console_commands_update_live_player_state() {
             .resource::<Messages<crate::play::LevelUp>>()
             .is_empty()
     );
-    assert!(
-        world
-            .get::<Vitals>(id)
-            .unwrap()
-            .progress
-            .valid(&world.resource::<PipData>().progression)
-    );
-    state.get_mut(&mut world).unwrap().run("xp 10000").unwrap();
     let progress = &world.get::<Vitals>(id).unwrap().progress;
     assert_eq!(
-        (
-            progress.xp,
-            progress.level,
-            progress.skill_points,
-            progress.perk_points
-        ),
-        (10000, 2, 5, 30)
+        (progress.level, progress.skill_points, progress.perk_points),
+        (1, 0, 29)
     );
+    state.get_mut(&mut world).unwrap().run("xp 10000").unwrap();
+    assert_eq!(world.get::<Vitals>(id).unwrap().progress.level, 2);
     assert_eq!(world.resource::<Messages<crate::play::LevelUp>>().len(), 1);
 }

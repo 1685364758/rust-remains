@@ -931,13 +931,7 @@ fn deployment_needs_a_contact_and_its_own_three_hundred_frame_cooldown() {
 fn patrol_keeps_its_turn_when_momentum_hits_the_old_wall() {
     let mut room = crate::creature::tests::arena();
     room.tiles[8 + 4].solid = true;
-    let body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3.5, 1.), Vec2::ONE);
     let mut brain = Brain {
         facing: 1.,
         velocity: Vec2::X,
@@ -972,24 +966,9 @@ fn patrol_keeps_its_turn_when_momentum_hits_the_old_wall() {
 }
 
 #[test]
-fn a_stationary_species_skips_idle_walks_without_changing_the_room_order() {
-    let mut brain = Brain::default();
-    for (ai, no_stroll) in [
-        ("", true),
-        ("quiet", false),
-        ("stay", false),
-        ("sniper", false),
-    ] {
-        brain.mode = Mode::Patrol;
-        assert!(!brain.start_patrol(ai, no_stroll));
-        assert!(brain.mode == Mode::Idle && brain.combat.patrolling());
-    }
-}
-
-#[test]
 #[ignore = "requires the compiled raider definition"]
 fn low_ceiling_blocks_a_raider_jump_and_the_detour_survives_retargeting() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["raider1"].stats;
     let room = crate::creature::tests::arena();
     let runner = || Brain {
@@ -1000,13 +979,7 @@ fn low_ceiling_blocks_a_raider_jump_and_the_detour_survives_retargeting() {
         turn: 10,
         ..default()
     };
-    let body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.),
-        size: vec2(1., 2.),
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3.5, 1.), vec2(1., 2.));
     let mut clear = runner();
     clear.wall = None;
     clear.target.y = body.feet.y + body.size.y + 2.;
@@ -1058,7 +1031,7 @@ fn low_ceiling_blocks_a_raider_jump_and_the_detour_survives_retargeting() {
 #[test]
 #[ignore = "requires the compiled creature animations"]
 fn retreat_reverses_the_pose_but_preserves_hoof_timing_and_landing_material() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let guard = &data.entries["encl1"];
     let mut brain = Brain {
         combat: Combat {

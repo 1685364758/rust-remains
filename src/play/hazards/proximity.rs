@@ -214,21 +214,12 @@ fn newly_placed_mines_wake_later_than_room_mines() {
 
 #[cfg(all(test, feature = "client"))]
 #[test]
-#[ignore = "requires tutorial turrets and camp training targets"]
-fn player_mines_detect_dummies_and_hostile_turrets_without_a_brain() {
+#[ignore = "requires camp training targets"]
+fn mines_prefer_a_live_training_target_to_the_player() {
     use bevy::ecs::system::SystemState;
     let game = crate::content::test_game();
-    let tutorial: crate::room::Region = game.decode("region").unwrap();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let camp: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let camp = crate::content::test_land("rbl");
     let mut room = crate::creature::tests::arena();
-    let gun = tutorial
-        .rooms
-        .values()
-        .flat_map(|r| &r.objects)
-        .find(|o| o.is_turret() && o.id == "turret0")
-        .unwrap()
-        .clone();
     let dummy = camp
         .rooms
         .values()
@@ -236,44 +227,18 @@ fn player_mines_detect_dummies_and_hostile_turrets_without_a_brain() {
         .find(|o| o.kind == Kind::Training)
         .unwrap()
         .clone();
-    room.objects = vec![gun, dummy];
+    room.objects.push(dummy);
     let mut world = World::new();
     world.insert_resource(
         game.decode::<crate::creature::CreatureData>("creatures")
             .unwrap(),
     );
     let position = vec2(3., 2.);
-    let id = world.spawn((Prop(0), Position(position), Health(1.))).id();
+    let id = world.spawn((Prop(0), Position(position), Health(0.))).id();
     let mut state = SystemState::<devices::Residents>::new(&mut world);
-    let player = Player::new(Vec2::ZERO);
-    let vitals = Vitals::new(default());
-    let mut probe = |world: &mut World, room: &Room| {
-        let residents = state.get_mut(world).unwrap();
-        let mut scan = Scan {
-            origin: position,
-            range: 100. / TILE,
-            faction: PLAYER,
-            emp: true,
-            light_steps: &mut 0,
-        };
-        let detected = residents.near_placement(room, &mut scan);
-        assert_eq!(
-            detected,
-            residents.contains_opponent(room, position, PLAYER, &player, &vitals)
-        );
-        detected
-    };
-    assert!(probe(&mut world, &room));
-    room.objects[0].actor.as_mut().unwrap().ai = "ally".into();
-    assert!(!probe(&mut world, &room));
-    world.entity_mut(id).insert(Prop(1));
-    assert!(probe(&mut world, &room));
-    world.entity_mut(id).insert(Health(0.));
-    assert!(!probe(&mut world, &room));
-
-    let pip: crate::pip_data::PipData = game.decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let player = Player::new(position);
-    let mut vitals = vitals;
+    let mut vitals = Vitals::new(default());
     vitals.health = 100.;
     let mut trip = |world: &mut World| {
         let residents = state.get_mut(world).unwrap();

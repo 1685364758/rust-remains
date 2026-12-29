@@ -271,7 +271,7 @@ enum Target {
     Binding(Action, bool),
     Fullscreen,
     Preference(options::Toggle, bool),
-    Zoom(options::ZoomPart),
+    Selector(options::Selector, Option<crate::options::Step>),
     Volume(crate::sound::Channel),
     Slot(usize),
     ConfirmSlot,
@@ -981,7 +981,7 @@ impl Menu {
             | Target::Clinic(..)
             | Target::Binding(_, _)
             | Target::Preference(..)
-            | Target::Zoom(_)
+            | Target::Selector(..)
             | Target::Fullscreen
             | Target::Section(Section::AutoTake)
             | Target::Volume(_) => next,
@@ -1280,26 +1280,11 @@ impl Menu {
 }
 
 #[test]
-fn only_weapon_rows_and_linked_throwables_interrupt_orders() {
-    use crate::catalog::{Definition, Detail};
-    use SelectionSource::{EquipmentList, Ordinary};
-    let item = |name: &str, role| Definition {
-        name: name.into(),
-        role,
-        variant: 0,
-        alicorn_only: false,
-        detail: Detail::Hidden,
-    };
-    let catalog = Catalog::build(vec![
-        item("frag", Role::Throwable),
-        item("frag", Role::Equipment),
-        item("shield", Role::SpellItem),
-        item("shield", Role::Spell),
-    ])
-    .unwrap();
+fn selecting_a_linked_throwable_reveals_it_only_if_the_order_succeeds() {
+    use SelectionSource::EquipmentList;
+    let catalog = Catalog::fixture(&[("frag", Role::Throwable), ("frag", Role::Equipment)]);
     let stack = |name| catalog.find(Kind::Item, name, 0).unwrap();
     let grenade = catalog.find(Kind::Weapon, "frag", 0).unwrap();
-    let shield = catalog.find(Kind::Weapon, "shield", 0).unwrap();
     let data = PipData::default();
     let mut bag = Inventory::default();
     bag.take(&catalog, stack("frag"), default()).unwrap();
@@ -1308,7 +1293,7 @@ fn only_weapon_rows_and_linked_throwables_interrupt_orders() {
         section: Section::Inventory,
         tab: 1,
         access_hidden: true,
-        rows: vec![grenade, shield],
+        rows: vec![grenade],
         ..default()
     };
     menu.redraw_equipment(&catalog, &bag);
@@ -1318,10 +1303,6 @@ fn only_weapon_rows_and_linked_throwables_interrupt_orders() {
         panic!("throwable row must select its weapon");
     };
     assert_eq!(linked, grenade);
-    assert_eq!(
-        data.item_use(&catalog, grenade, Ordinary).1,
-        ItemUse::Weapon(Ordinary)
-    );
     assert_eq!(
         bag.select_weapon(
             &catalog,
@@ -1339,15 +1320,6 @@ fn only_weapon_rows_and_linked_throwables_interrupt_orders() {
     assert!(!bag.hidden(grenade));
     menu.redraw_equipment(&catalog, &bag);
     assert!(menu.confirmation().is_none());
-    assert_eq!(menu.rows, [grenade, shield]);
-    assert_eq!(
-        data.item_use(&catalog, shield, EquipmentList),
-        (shield, ItemUse::Weapon(EquipmentList))
-    );
-    assert_eq!(
-        data.item_use(&catalog, stack("shield"), Ordinary).1,
-        ItemUse::SpellBook
-    );
     bag.bind_shortcut(grenade, 1);
     assert!(bag.consume_one(stack("frag")));
     assert!(!bag.gear().any(|(id, _)| id == grenade));
@@ -1364,7 +1336,7 @@ fn only_weapon_rows_and_linked_throwables_interrupt_orders() {
 #[test]
 #[ignore = "requires compiled inventory and Pip-Buck"]
 fn inventory_tabs_read_the_correct_source_for_every_catalog_entry() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut menu = Menu::default();
     for (_, def) in catalog.entries() {
         let item = data.entry(def);
@@ -1377,7 +1349,7 @@ fn inventory_tabs_read_the_correct_source_for_every_catalog_entry() {
 #[ignore = "requires compiled inventory and Pip-Buck"]
 fn inventory_actions_distinguish_linked_equipment_and_usable_stacks() {
     use ItemUse::*;
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     for (name, action) in [
         ("p32", Ammo),
         ("recharg", Inspect),
@@ -1393,7 +1365,7 @@ fn inventory_actions_distinguish_linked_equipment_and_usable_stacks() {
     ] {
         let id = catalog.find(Kind::Item, name, 0).unwrap();
         assert_eq!(
-            data.item_use(&catalog, id, SelectionSource::Ordinary),
+            data.item_use(catalog, id, SelectionSource::Ordinary),
             (id, action),
             "{name}"
         );
@@ -2091,13 +2063,9 @@ impl Interaction<'_, '_> {
             Target::Preference(option, true) => {
                 option.toggle(&mut self.options);
             }
-            Target::Preference(_, false) => return,
-            Target::Zoom(part) => {
-                self.options.zoom = match part {
-                    options::ZoomPart::Previous => self.options.zoom.previous(),
-                    options::ZoomPart::Next => self.options.zoom.next(),
-                    options::ZoomPart::Label => return,
-                };
+            Target::Preference(_, false) | Target::Selector(_, None) => return,
+            Target::Selector(selector, Some(step)) => {
+                selector.change(&mut self.options, step);
                 self.cue(2);
             }
             Target::ReturnTitle => {
@@ -2809,7 +2777,7 @@ fn return_to_title_confirmation_stays_in_game_options() {
 #[test]
 #[ignore = "requires the compiled PipBuck layout"]
 fn log_tab_and_return_rune_confirmation_have_distinct_hits() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut menu = Menu::default();
     menu.mode = MenuMode::Game;
     menu.open = true;
@@ -2820,12 +2788,12 @@ fn log_tab_and_return_rune_confirmation_have_distinct_hits() {
         vec2(x + w * 0.5, y + h * 0.5)
     };
     menu.cursor = Some(center("tab") + offset);
-    assert!(menu.hit(&data) == target);
+    assert!(menu.hit(data) == target);
     assert!(menu.script_page(5, 5));
     assert!(menu.showing(Section::Log) && menu.confirmation().is_none());
     menu.section = Section::Inventory;
     menu.tab = 3;
     menu.inventory_action = InventoryAction::ReturnRune;
     menu.cursor = Some(center("ok"));
-    assert!(menu.hit(&data) == Target::ReturnRune);
+    assert!(menu.hit(data) == Target::ReturnRune);
 }

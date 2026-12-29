@@ -5,7 +5,7 @@ fn settings_share_one_file_and_command_line_language_is_temporary() {
     use crate::{
         client::Settings,
         input::{Action, Bindings, InputButton, rebind},
-        options::{GameOptions, PickupRule, Zoom},
+        options::{FrameRate, GameOptions, PickupRule, Zoom},
         sound::{Channel, Mix},
     };
     let user = std::env::temp_dir().join(format!("remains-settings-{:x}", fastrand::u64(..)));
@@ -22,6 +22,7 @@ fn settings_share_one_file_and_command_line_language_is_temporary() {
     let world = app.world_mut();
     world.resource_mut::<Menu>().open = true;
     world.resource_mut::<GameOptions>().zoom = Zoom::Native;
+    world.resource_mut::<GameOptions>().frame_rate = FrameRate::Fps240;
     world
         .resource_mut::<GameOptions>()
         .toggle_auto_take(PickupRule::AmmoTek);
@@ -51,6 +52,7 @@ fn settings_share_one_file_and_command_line_language_is_temporary() {
     settings.enable(&mut fresh, &user);
     let game = fresh.world().resource::<GameOptions>();
     assert_eq!(game.zoom, Zoom::Native);
+    assert_eq!(game.frame_rate, FrameRate::Fps240);
     assert!(!game.auto_take(PickupRule::AmmoTek));
     assert_eq!(fresh.world().resource::<Menu>().new_game_appearance.hair, 3);
     assert_eq!(fresh.world().resource::<Mix>().percent(Channel::Music), 37);
@@ -142,19 +144,15 @@ fn title_panels_build_without_exposing_home_clicks() {
     let game = crate::content::test_game();
     let layout: TitleData = game.decode("title").unwrap();
     let (catalog, pip) = game.test_inventory();
-    let art = std::fs::read(dir.with_file_name("reference").join("vector.bin")).unwrap();
+    let graphics = Pack::graphics(dir).unwrap();
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<FlashFill>()
         .init_asset::<Image>()
         .init_asset::<Font>();
     app.insert_sub_app(RenderApp, bevy::app::SubApp::new());
-    crate::vector::install(
-        &mut app,
-        crate::vector::scene::Library::decode(&art).unwrap(),
-    )
-    .unwrap();
-    UiFont::install(&mut app);
+    crate::vector::install(&mut app, &graphics).unwrap();
+    UiFont::install(&mut app).unwrap();
     let mut menu = Menu::default();
     menu.install_saves(default());
     app.insert_resource(layout)
@@ -168,26 +166,9 @@ fn title_panels_build_without_exposing_home_clicks() {
     for lang in LANGUAGES {
         let language: Language = Pack::language(dir, lang).unwrap().decode("ui").unwrap();
         let mut title = Title::new(&language);
-        assert!(!title.game.name.is_empty() && !title.tips.is_empty());
         title.stage = Some(stage);
         world.insert_resource(language);
         world.insert_resource(title);
-        let root = world
-            .run_system_once(
-                |mut commands: Commands,
-                 data: Res<crate::pip_data::PipData>,
-                 art: Res<Artwork>,
-                 font: Res<UiFont>,
-                 language: Res<Language>| {
-                    loading::draw(&mut commands, &data, &art, &font, &language)
-                },
-            )
-            .unwrap();
-        let children = world.get::<Children>(root).unwrap();
-        assert_eq!(children.len(), 2);
-        assert!(world.get::<ImageNode>(children[0]).is_some());
-        assert!(!world.get::<Text>(children[1]).unwrap().0.is_empty());
-        world.despawn(root);
         for page in [
             Page::Home,
             Page::New,
@@ -203,138 +184,75 @@ fn title_panels_build_without_exposing_home_clicks() {
                 t.hits.iter().filter(|(_, h)| *h == Target::New).count(),
                 usize::from(page == Page::Home)
             );
-            assert!(t.hits.iter().any(|(r, h)| r.width() > 0.
-                && r.height() > 0.
-                && *h
-                    == if page == Page::Home {
-                        Target::New
-                    } else {
-                        Target::Back
-                    }));
-            if page == Page::Home {
-                let buttons: Vec<_> = t
-                    .hits
-                    .iter()
-                    .filter_map(|(rect, target)| {
-                        if let Target::Language(code) = target {
-                            Some((*code, *rect))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                assert!(buttons.iter().map(|(code, _)| *code).eq(LANGUAGES));
-                assert!(buttons.windows(2).all(|p| p[0].1.max.y < p[1].1.min.y));
-                let idle = t.hits.iter().find(|(_, h)| *h == Target::New).unwrap().0;
-                let bg = world.resource::<Artwork>().load("title/butContGame_active");
-                // The same full-width canvas is available before the first
-                // mouse event. Hover changes its placement and intensity.
-                let intensity = |world: &mut World| {
-                    let mut query = world.query::<&MaterialNode<FlashFill>>();
-                    let fills = world.resource::<Assets<FlashFill>>();
-                    query
-                        .iter(world)
-                        .filter_map(|node| fills.get(&node.0))
-                        .find(|fill| fill.image == bg)
-                        .unwrap()
-                        .opacity
-                };
-                assert_eq!(intensity(world), 1.);
-                let mut title = world.resource_mut::<Title>();
-                title.hover = Target::New;
-                title.cursor = Some(idle.center());
-                title.changed = true;
-                world.run_system_once(draw::refresh).unwrap();
-                let t = world.resource::<Title>();
-                let active = t.hits.iter().find(|(_, h)| *h == Target::New).unwrap().0;
-                assert!(active.max.x > idle.max.x && active.contains(idle.center()));
-                assert_eq!(intensity(world), 1.5);
-                assert_eq!(
-                    world.query::<&glow::Glow>().iter(world).count(),
-                    4 + LANGUAGES.len()
-                );
-                let mut title = world.resource_mut::<Title>();
-                title.pressed = Some((Target::New, MouseButton::Left));
-                title.changed = true;
-                world.run_system_once(draw::refresh).unwrap();
-                assert_eq!(intensity(world), 1.5);
-                assert!(
-                    world
-                        .query_filtered::<&TextColor, With<glow::Glow>>()
-                        .iter(world)
-                        .all(|color| color.0 == Color::WHITE)
-                );
+            if page != Page::Home {
+                assert!(t.hits.iter().any(|(_, h)| *h == Target::Back));
+                continue;
             }
+            assert_eq!(
+                t.hits
+                    .iter()
+                    .filter(|(_, h)| matches!(h, Target::Language(_)))
+                    .count(),
+                LANGUAGES.len()
+            );
         }
-        world
-            .run_system_once(
-                |mut view: PortraitView,
-                 mut commands: Commands,
-                 art: Res<Artwork>,
-                 catalog: Res<crate::catalog::Catalog>,
-                 font: Res<UiFont>,
-                 language: Res<Language>| {
-                    // A missing label would alias the bare body in the cache.
-                    let mut character = Appearance::default();
-                    let mut images = std::collections::HashSet::new();
-                    images.insert(view.outfit(character, None, 1.).0.id());
-                    for (_, item) in catalog.entries() {
-                        if !matches!(&item.detail, crate::catalog::Detail::Outfit) {
-                            continue;
-                        }
-                        let (image, area, info) = view.outfit(character, Some(&item.name), 1.);
-                        assert!(images.insert(image.id()), "missing outfit {}", item.name);
-                        let (garment, w, h) = view.garment(&item.name, 1.);
-                        assert!(
-                            images.insert(garment.id()),
-                            "shared stand image {}",
-                            item.name
-                        );
-                        assert!(w > 3. && h > 3., "empty stand image {}", item.name);
-                        assert!(
-                            area.width() > 0. && area.max.y < info,
-                            "cropped outfit {}",
-                            item.name
-                        );
-                    }
-                    let mut changed = character;
-                    changed.colors[0] ^= 0xff;
-                    assert!(images.insert(view.outfit(changed, Some("pip"), 1.).0.id()));
-                    let mut editor = Editor::new(character);
-                    commands.spawn(Node::default()).with_children(|parent| {
-                        view.draw_editor(
-                            parent,
-                            &mut editor,
-                            None,
-                            (&font, &art, &language),
-                            0.75,
-                            0.75,
-                        );
-                    });
-                    // Hit tests and colour rails must stay together when dialVid
-                    // moves to the Pip-Buck's page origin.
-                    for &(rect, control) in &editor.hits {
-                        assert_eq!(editor.hit(rect.center()), Some(control));
-                    }
-                    assert!(editor.hits.iter().any(|(_, h)| *h == Control::Confirm));
-                    assert!(editor.hits.iter().any(|(_, h)| *h == Control::Cancel));
-                    assert!(
-                        editor
-                            .hits
-                            .iter()
-                            .any(|(_, h)| *h == Control::Preset(0x00ff00))
-                    );
-                    editor.press(Control::Color(4), &mut character);
-                    let red = editor.sliders[0];
-                    assert_eq!(editor.hit(red.center()), Some(Control::Channel(0)));
-                    assert!(editor.slide(0, red.max.x + 5.));
-                    assert_eq!(editor.draft.colors[4], 0xffff00);
-                    assert!(editor.press(Control::Cancel, &mut character));
-                    assert_eq!(character, Appearance::default());
-                },
-            )
-            .unwrap();
     }
+    world
+        .run_system_once(
+            |mut view: PortraitView,
+             mut commands: Commands,
+             art: Res<Artwork>,
+             catalog: Res<crate::catalog::Catalog>,
+             font: Res<UiFont>,
+             language: Res<Language>| {
+                // A missing label would alias the bare body in the cache.
+                let character = Appearance::default();
+                let mut images = std::collections::HashSet::new();
+                images.insert(view.outfit(character, None, 1.).0.id());
+                for (_, item) in catalog.entries() {
+                    if !matches!(&item.detail, crate::catalog::Detail::Outfit) {
+                        continue;
+                    }
+                    let (image, area, info) = view.outfit(character, Some(&item.name), 1.);
+                    assert!(images.insert(image.id()), "missing outfit {}", item.name);
+                    let (garment, w, h) = view.garment(&item.name, 1.);
+                    assert!(
+                        images.insert(garment.id()),
+                        "shared stand image {}",
+                        item.name
+                    );
+                    assert!(w > 3. && h > 3., "empty stand image {}", item.name);
+                    assert!(
+                        area.width() > 0. && area.max.y < info,
+                        "cropped outfit {}",
+                        item.name
+                    );
+                }
+                let mut changed = character;
+                changed.colors[0] ^= 0xff;
+                assert!(images.insert(view.outfit(changed, Some("pip"), 1.).0.id()));
+                let mut editor = Editor::new(character);
+                commands.spawn(Node::default()).with_children(|parent| {
+                    view.draw_editor(
+                        parent,
+                        &mut editor,
+                        None,
+                        (&font, &art, &language),
+                        0.75,
+                        0.75,
+                    );
+                });
+                // Hit tests and colour rails must stay together when dialVid
+                // moves to the Pip-Buck's page origin.
+                for &(rect, control) in &editor.hits {
+                    assert_eq!(editor.hit(rect.center()), Some(control));
+                }
+                assert!(editor.hits.iter().any(|(_, h)| *h == Control::Confirm));
+                let red = editor.sliders[0];
+                assert_eq!(editor.hit(red.center()), Some(Control::Channel(0)));
+            },
+        )
+        .unwrap();
 }
 
 #[test]

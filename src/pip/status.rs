@@ -371,8 +371,7 @@ fn armor_step(a: &ArmorSpec, condition: Option<f32>, key: &str) -> Option<Step> 
 #[test]
 #[ignore = "requires the compiled armor table"]
 fn status_uses_current_armor_protection_with_an_amulet() {
-    let game = crate::content::test_game();
-    let data: PipData = game.decode("pip").unwrap();
+    let (catalog, data) = crate::content::inventory_tables();
     let armor = &data.armor["astealth"][0];
     let amulet = &data.armor["amul_spark"][0];
     let value = |key, base| {
@@ -388,16 +387,15 @@ fn status_uses_current_armor_protection_with_an_amulet() {
     assert_eq!(value("marmor", 0.), 9.);
     assert_eq!(value("armor_qual", 1.), 0.75);
 
-    let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
     let mut bag = Inventory::default();
     for spec in [armor, amulet] {
         let id = catalog.find(Kind::Armor, &spec.id, 0).unwrap();
-        bag.take(&catalog, id, default()).unwrap();
-        assert!(bag.toggle_armor(&catalog, id));
+        bag.take(catalog, id, default()).unwrap();
+        assert!(bag.toggle_armor(catalog, id));
     }
     let v = Vitals::new(data.physiology);
-    let gear = Protection::equipped(&bag, &catalog, &data);
-    let sources = stat_sources(&data, &v, &gear, ["res/19", "res/9"].into_iter());
+    let gear = Protection::equipped(&bag, catalog, data);
+    let sources = stat_sources(data, &v, &gear, ["res/19", "res/9"].into_iter());
     for (key, kind, expected) in [("res/19", 19, 1.5), ("res/9", 9, 0.7)] {
         let shown = sources[key].iter().fold(1., |n, (_, step)| step.apply(n));
         assert_eq!(shown, expected);

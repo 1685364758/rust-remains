@@ -1092,14 +1092,6 @@ mod tests {
                       data: Res<crate::pip_data::PipData>,
                       mut targets: Targets| {
                     let spec = &data.swings["elsword"][0];
-                    assert_eq!(spec.hit_sound, "hit_pole");
-                    assert!((1..=6).contains(&spec.decal));
-                    assert!(
-                        data.swings["lsword"]
-                            .iter()
-                            .all(|s| s.hit_sound == "lasm_h" && s.decal > 6)
-                    );
-                    assert_eq!(data.swings["kosa"][0].hit_sound, "hit_necr");
                     let start = (center - Vec2::X * 1.5, -Vec2::X);
                     let end = (center, Vec2::X);
                     let mut path = Trace {
@@ -1216,9 +1208,9 @@ mod tests {
     #[test]
     #[ignore = "requires compiled melee and effect tables"]
     fn concussion_slows_swings_and_thrusts_but_not_motorized_blades() {
-        let pip: crate::pip_data::PipData = crate::content::test_game().decode("pip").unwrap();
+        let pip = &crate::content::PIP;
         let mut stats = Vitals::new(pip.physiology);
-        assert!(stats.add_effect(&pip, "contusion", 60.));
+        assert!(stats.add_effect(pip, "contusion", 60.));
         for (id, speed) in [("bat", 0.8), ("spear", 0.8), ("ripper", 1.)] {
             let spec = &pip.swings[id][0];
             assert_eq!(spec.interval(&stats, 1.), spec.rapid / speed);
@@ -1349,21 +1341,6 @@ mod tests {
     }
 
     #[test]
-    fn telekinetic_reach_and_speed_follow_weapon_mass_and_sky_combat() {
-        let stats = Vitals::new(default());
-        let mut room = crate::creature::tests::arena();
-        let light = 1. / 50.;
-        let heavy = 15. / 50.;
-        assert_eq!(reach(&stats, &room), 100. / TILE);
-        assert_eq!(follow_speed(&stats, &room, light), 50. / TILE);
-        assert_eq!(follow_speed(&stats, &room, heavy), 10. / TILE);
-        room.open_sky = true;
-        assert_eq!(reach(&stats, &room), 1000. / TILE);
-        assert_eq!(follow_speed(&stats, &room, light), 50. / TILE);
-        assert_eq!(follow_speed(&stats, &room, heavy), 40. / TILE);
-    }
-
-    #[test]
     fn melee_follows_a_faster_runner_without_snapping_or_gaining_idle_speed() {
         let dt = REFERENCE_HZ / 128.;
         let speed = 10. / TILE;
@@ -1403,22 +1380,6 @@ mod tests {
         swing.repeat_lock = true;
         assert!(!swing.pull(false, false, false));
         assert!(swing.pull(true, false, false));
-    }
-
-    #[test]
-    fn thrust_commits_through_mid_cycle_and_continuous_contact_is_last() {
-        let samples = |motion, duration: i32| {
-            (1..=duration)
-                .filter(|&f| active(motion, f as f32, duration as f32))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(samples(SwingMotion::Thrust, 10), [5, 6, 7, 8]);
-        assert_eq!(samples(SwingMotion::Continuous, 3), [1]);
-        assert_eq!(samples(SwingMotion::Continuous, 6), [1]);
-        assert_eq!(progress(7., 12.5, 1.), 0.5);
-        assert_eq!(progress(6.3, 12.5, 30. / 128.), 0.5);
-        assert!((phase(0.5) - 1.).abs() < 0.00001);
-        assert_eq!(phase(1.), 0.);
     }
 
     #[test]

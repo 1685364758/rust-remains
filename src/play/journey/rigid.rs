@@ -474,7 +474,7 @@ fn settled(
 
 #[test]
 fn a_cached_pickup_uses_the_new_impulse_for_its_landing_sound() {
-    use crate::room::{LootSpec, Quantity};
+    use crate::room::LootSpec;
     let mut journey = Journey::default();
     let room = crate::creature::tests::arena();
     let data = crate::pip_data::PipData::default();
@@ -482,13 +482,8 @@ fn a_cached_pickup_uses_the_new_impulse_for_its_landing_sound() {
     let mut scene = Box::new(Scene::new());
     let mut drop = Drop::spill(
         LootSpec {
-            origin: default(),
-            kind: GoodKind::Item,
-            id: "book".into(),
-            variant: 0,
-            quantity: Quantity::Fixed(1),
-            size: [0.5, 0.5],
             fall_sound: "fall_paper".into(),
+            ..LootSpec::test_item("book", [0.5, 0.5])
         },
         vec2(2., 1.),
         &mut fastrand::Rng::with_seed(1),

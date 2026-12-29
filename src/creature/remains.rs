@@ -438,13 +438,7 @@ fn a_thrown_body_preserves_lateral_motion_at_the_synthetic_ceiling() {
         player_throw: true,
         ..default()
     };
-    let body = Body {
-        room: &room,
-        feet: vec2(3.5, 3.75),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3.5, 3.75), Vec2::ONE);
     for physical in [false, true] {
         brain.velocity = vec2(1., 24. * SPEED);
         let (center, contact) = brain.sweep_body(&body, 0.25, 10., 0., 0., physical);
@@ -455,13 +449,7 @@ fn a_thrown_body_preserves_lateral_motion_at_the_synthetic_ceiling() {
     }
 
     room.tiles[4 * 8 + 3].solid = true;
-    let body = Body {
-        room: &room,
-        feet: vec2(3.5, 2.75),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3.5, 2.75), Vec2::ONE);
     brain.velocity = vec2(0., 24. * SPEED);
     let (center, contact) = brain.sweep_body(&body, 0.125, 10., 0., 0., true);
     assert_eq!(center.y, 3.5);
@@ -489,13 +477,7 @@ fn a_corpse_can_only_fall_through_an_uncovered_exit() {
     assert!(contact.impact.is_none());
 
     room.tiles[3].shelf = true;
-    let body = Body {
-        room: &room,
-        feet: vec2(3.5, 1.25),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(3.5, 1.25), Vec2::ONE);
     brain.thrown = 0;
     brain.velocity.y = -1.;
     let (center, contact) = brain.sweep_body(&body, 2., 10., 0., 0., true);

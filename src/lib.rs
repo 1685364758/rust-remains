@@ -1,4 +1,4 @@
-//! Windows native remake. The simulation progresses independently of render frames.
+//! The simulation progresses independently of render frames.
 use bevy::prelude::*;
 
 #[cfg(feature = "physics")]

@@ -226,7 +226,7 @@ impl Brain {
 #[test]
 #[ignore = "requires the compiled squad weapons"]
 fn squad_launcher_finishes_recoil_before_reloading_between_volleys() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let launcher = &data.entries["bossencl3"];
     let shot = &launcher.projectiles[0];
     let mut pilot = Pilot::new(2, launcher);

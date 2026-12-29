@@ -87,9 +87,8 @@ impl Targets<'_> {
 #[ignore = "requires the compiled workshop and tutorial"]
 fn an_inverted_couch_hits_with_its_back_before_the_background_solver_starts() {
     let pack = crate::content::test_game();
-    let data: CreatureData = pack.decode("creatures").unwrap();
-    let lands: BTreeMap<String, Vec<u8>> = pack.decode("lands").unwrap();
-    let workshop: Region = postcard::from_bytes(&lands["workshop"]).unwrap();
+    let data = &crate::content::CREATURES;
+    let workshop = crate::content::test_land("workshop");
     let mut couch = workshop
         .rooms
         .values()
@@ -129,7 +128,7 @@ fn an_inverted_couch_hits_with_its_back_before_the_background_solver_starts() {
             default(),
         ),
     );
-    assert!(matches!(targets.box_hits(&data).as_slice(), [(1, damage, _, false)] if *damage > 0.));
+    assert!(matches!(targets.box_hits(data).as_slice(), [(1, damage, _, false)] if *damage > 0.));
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -138,7 +137,7 @@ fn an_inverted_couch_hits_with_its_back_before_the_background_solver_starts() {
 fn launch_overlaps_end_on_separation_even_during_a_slow_step() {
     let pack = crate::content::test_game();
     let mut region: Region = pack.decode("region").unwrap();
-    let data: CreatureData = pack.decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut room = region.rooms.remove(&[3, 0, 0]).unwrap();
     let template = |id| {
         room.objects
@@ -171,13 +170,13 @@ fn launch_overlaps_end_on_separation_even_during_a_slow_step() {
         ..default()
     };
     targets.motion.boxes.insert(0, (speed, default(), fall));
-    assert!(targets.box_hits(&data).is_empty());
+    assert!(targets.box_hits(data).is_empty());
     assert!(targets.motion.boxes[&0].2.launched);
     targets.room.objects[1].center = [12., 8.];
     targets.motion.boxes.get_mut(&0).unwrap().0 = default();
-    assert!(targets.box_hits(&data).is_empty());
+    assert!(targets.box_hits(data).is_empty());
     targets.room.objects[1].center = [9.1, 8.];
     targets.motion.boxes.get_mut(&0).unwrap().0 = speed;
-    assert!(matches!(targets.box_hits(&data).as_slice(), [(1, damage, _, true)] if *damage > 0.));
+    assert!(matches!(targets.box_hits(data).as_slice(), [(1, damage, _, true)] if *damage > 0.));
     assert!(!targets.motion.boxes[&0].2.launched);
 }

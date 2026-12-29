@@ -184,74 +184,12 @@ impl Brain {
 
 #[test]
 #[cfg(feature = "client")]
-#[ignore = "uses the compiled actor, weapon and muzzle tables"]
-fn cached_raider_fires_on_a_local_rival_without_sending_muzzle_art_to_the_next_room() {
-    let game = crate::content::test_game();
-    let region: crate::room::Region = game.decode("region").unwrap();
-    let pip: PipData = game.decode("pip").unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
-    let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
-    let art: crate::pulse::PulseData = game.decode("pulse").unwrap();
-    let mut room = super::tests::arena();
-    let mut obj = region.encounters["molerat"].clone();
-    obj.id = "raider1".into();
-    obj.enabled = true;
-    obj.size = [1., 2.];
-    obj.center = [1.5, 2.];
-    let actor = obj.actor.as_mut().unwrap();
-    actor.facing = 1;
-    actor.equipped = Some(crate::room::LootSpec {
-        origin: Default::default(),
-        kind: crate::catalog::Kind::Weapon,
-        id: "rail".into(),
-        variant: 0,
-        quantity: crate::room::Quantity::Pristine,
-        fall_sound: String::new(),
-        size: [1., 1.],
-    });
-    let mut pos = Position(obj.center.into());
-    let (mut brain, _) = data.resident(&room, &obj, &mut pos, Health(100.), false);
-    brain.notice_delay = 0;
-    room.objects.push(obj);
-    let mark = ResidentMark {
-        generation: 0,
-        index: 1,
-        center: vec2(6., 2.),
-        half: Vec2::splat(0.5),
-        group: Group::Rodents,
-        vx: 0.,
-    };
-    let mut world = World::new();
-    let mut heard = Vec::new();
-    let mut commands = world.commands();
-    let mut field = ResidentField {
-        key: [1, 0, 0],
-        room: &room,
-        species: &data,
-        pip: &pip,
-        catalog: &catalog,
-        commands: &mut commands,
-        art: Some(&art),
-        sound: &mut |_, s| heard.push(s.to_owned()),
-        toss: &mut |_| unreachable!(),
-        marks: &[mark],
-    };
-    for _ in 0..300 {
-        brain.resident_action(0, pos.0, &mut field);
-    }
-    world.flush();
-    assert!(!heard.is_empty());
-    let mut rounds = world.query::<&super::raider::Projectile>();
-    assert!(rounds.iter(&world).next().is_some());
-}
-
-#[test]
-#[cfg(feature = "client")]
 #[ignore = "uses compiled creature and equipment tables"]
 fn cached_rat_closes_and_bites_a_local_scorpion() {
     let game = crate::content::test_game();
+    let (catalog, pip) = crate::content::inventory_tables();
     let region: crate::room::Region = game.decode("region").unwrap();
-    let data: CreatureData = game.decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut room = super::tests::arena();
     let mut rat = region.encounters["molerat"].clone();
     rat.id = "rat".into();
@@ -268,9 +206,9 @@ fn cached_rat_closes_and_bites_a_local_scorpion() {
     let mut field = ResidentField {
         key: [1, 0, 0],
         room: &room,
-        species: &data,
-        pip: &game.decode("pip").unwrap(),
-        catalog: &Catalog::decode(&game.read("inventory").unwrap()).unwrap(),
+        species: data,
+        pip,
+        catalog,
         commands: &mut world.commands(),
         art: None,
         sound: &mut |_, _| {},
@@ -298,7 +236,7 @@ fn cached_rat_closes_and_bites_a_local_scorpion() {
                 &mut resistance,
                 field.key,
                 0.25,
-                &data,
+                data,
                 &mut [],
             );
             assert!(step.exit.is_none());

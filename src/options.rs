@@ -78,23 +78,64 @@ pub enum Zoom {
     Magnified,
 }
 
-impl Zoom {
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Native => Self::Fill,
-            Self::Fill => Self::Fit,
-            Self::Fit => Self::Magnified,
-            Self::Magnified => Self::Native,
-        }
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Previous,
+    Next,
+}
+
+#[cfg(feature = "client")]
+impl Step {
+    fn select<T: Copy + PartialEq>(self, order: &[T], current: T) -> T {
+        let index = order.iter().position(|&v| v == current).unwrap();
+        let n = order.len();
+        order[match self {
+            Self::Previous => (index + n - 1) % n,
+            Self::Next => (index + 1) % n,
+        }]
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameRate {
+    #[default]
+    VSync,
+    Fps60,
+    Fps120,
+    Fps240,
+    Unlimited,
+}
+
+#[cfg(feature = "client")]
+impl FrameRate {
+    pub const ALL: [Self; 5] = [
+        Self::VSync,
+        Self::Fps60,
+        Self::Fps120,
+        Self::Fps240,
+        Self::Unlimited,
+    ];
+
+    pub(crate) fn step(self, step: Step) -> Self {
+        step.select(&Self::ALL, self)
     }
 
-    pub const fn previous(self) -> Self {
+    pub(crate) fn limit(self) -> Option<u32> {
         match self {
-            Self::Native => Self::Magnified,
-            Self::Fill => Self::Native,
-            Self::Fit => Self::Fill,
-            Self::Magnified => Self::Fit,
+            Self::VSync | Self::Unlimited => None,
+            Self::Fps60 => Some(60),
+            Self::Fps120 => Some(120),
+            Self::Fps240 => Some(240),
         }
+    }
+}
+
+impl Zoom {
+    #[cfg(feature = "client")]
+    pub(crate) fn step(self, step: Step) -> Self {
+        use Zoom::*;
+        step.select(&[Native, Fill, Fit, Magnified], self)
     }
 
     pub const fn key(self) -> &'static str {
@@ -121,6 +162,9 @@ pub struct GameOptions {
     pub system_cursor: bool,
     pub filter_language: bool,
     pub zoom: Zoom,
+    // Appended to the settings file after the bindings.
+    #[serde(skip)]
+    pub frame_rate: FrameRate,
     pub show_errors: bool,
     pub(crate) disabled_pickups: u16,
 }
@@ -147,27 +191,9 @@ impl Default for GameOptions {
             system_cursor: false,
             filter_language: true,
             zoom: Zoom::default(),
+            frame_rate: FrameRate::default(),
             show_errors: false,
             disabled_pickups: 0,
         }
     }
-}
-
-#[cfg(all(test, feature = "client"))]
-#[test]
-fn pickup_rules_are_independent_and_zoom_wraps() {
-    let mut options = GameOptions::default();
-    assert!(!options.show_errors);
-    for rule in PickupRule::ALL {
-        assert!(options.auto_take(rule));
-        options.toggle_auto_take(rule);
-        assert!(!options.auto_take(rule));
-    }
-    options.toggle_auto_take(PickupRule::AmmoTek);
-    for mode in [Zoom::Fit, Zoom::Magnified, Zoom::Native, Zoom::Fill] {
-        assert_eq!(options.zoom, mode);
-        options.zoom = options.zoom.next();
-        assert_eq!(options.zoom.previous(), mode);
-    }
-    assert_eq!(options.zoom, Zoom::Fit);
 }

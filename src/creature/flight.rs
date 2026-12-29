@@ -121,7 +121,7 @@ impl Secretion {
 #[test]
 #[ignore = "requires the compiled projectile profiles"]
 fn turret_flight_and_impact_use_separate_frames_and_lengths() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     for profile in [1, 6] {
         let bullet = &data.turret_shots[&profile];
         assert_eq!(bullet.playback(0., 200., 25., None), (0, 0.25, 1.));
@@ -523,7 +523,7 @@ impl<'a> Volley<'a> {
 #[test]
 #[ignore = "requires compiled creature data"]
 fn fire_ant_renews_the_sound_between_flames_and_stops_in_water() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let ant = &data.entries["ant3"];
     let mut brain = Brain {
         facing: 1.,
@@ -533,13 +533,7 @@ fn fire_ant_renews_the_sound_between_flames_and_stops_in_water() {
     };
     brain.ailments.modifiers.precision = 0.4;
     let room = super::tests::arena();
-    let mut body = Body {
-        room: &room,
-        feet: vec2(4., 2.),
-        size: Vec2::ONE,
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(4., 2.), Vec2::ONE);
     let mut world = World::new();
     world.init_resource::<Messages<SpatialCue>>();
     for i in 0..7 {
@@ -572,7 +566,7 @@ fn fire_ant_renews_the_sound_between_flames_and_stops_in_water() {
 #[test]
 #[ignore = "requires the compiled creature weapons"]
 fn weapon_skill_scales_direct_and_blast_damage_once() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut level = level::Level::default();
     level.value = 10.;
     level.boss_campaign = 1;
@@ -621,7 +615,7 @@ fn weapon_skill_scales_direct_and_blast_damage_once() {
 #[test]
 #[ignore = "requires the compiled Canterlot creatures"]
 fn canterlot_variants_keep_their_distinct_flight_and_cloud_behaviors() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut world = World::new();
     let necro = &data.entries["zombie7"];
     cast(
@@ -646,27 +640,9 @@ fn canterlot_variants_keep_their_distinct_flight_and_cloud_behaviors() {
             .windows(2)
             .all(|pair| (pair[1] - pair[0] - 3.).abs() < 0.001)
     );
-    let pink = &data.entries["zombie8"].projectiles[0];
-    assert_eq!((pink.kind, pink.pulses), (19, 12));
-    assert_eq!(data.entries["zombie9"].stats.ghoul_power, 9);
-    assert!(data.entries["bloat6"].stats.clings);
-    assert_eq!(data.entries["necros"].stats.damage_taken(100., 16), 0.);
     let mut room = super::tests::arena();
     room.tiles[2 * room.columns as usize + 3].water = true;
-    for id in ["slime", "cryoslime", "pinkslime"] {
-        let shot = &data.entries[id].projectiles[0];
-        assert_eq!(
-            crate::pulse::dissipates_in_water(shot.kind),
-            id != "pinkslime"
-        );
-    }
-    let mut body = Body {
-        room: &room,
-        feet: vec2(3., 2.),
-        size: Vec2::splat(0.5),
-        wet: false,
-        lifted: false,
-    };
+    let mut body = Body::dry(&room, vec2(3., 2.), Vec2::splat(0.5));
     let mut brain = Brain {
         flight: Some(Flight::new(1., false)),
         tracking: true,

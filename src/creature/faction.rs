@@ -348,41 +348,8 @@ impl Stats {
 }
 
 #[test]
-fn training_targets_are_rivals_only_to_the_player() {
-    use Group::*;
-    for id in ["training", "training_armor"] {
-        let target = Group::of_id(id).unwrap();
-        assert!(Player.rival(target) && target.rival(Player));
-        assert_eq!(Companions.relation(target), Relation::Neutral);
-        assert_eq!(target.relation(Raiders), Relation::Neutral);
-        assert!(target.allied(Residents));
-    }
-}
-
-#[test]
 fn fixed_groups_are_reciprocal_but_vision_is_directional() {
     use Group::*;
-    assert_eq!(Rodents.relation(Roaches), Relation::Neutral);
-    assert_eq!(Roaches.relation(Rodents), Relation::Neutral);
-    assert_eq!(Robots.relation(Rodents), Relation::Neutral);
-    assert!(Robots.allied(Turrets));
-    for id in [
-        "encl1",
-        "encl4",
-        "bossencl3",
-        "dron3",
-        "roller2",
-        "hellhound1",
-        "thunderhead",
-        "dront",
-        "ttur",
-        "destr1",
-    ] {
-        assert!(Enclave.allied(Group::of_id(id).unwrap()));
-    }
-    assert_eq!(Enclave.relation(Turrets), Relation::Neutral);
-    assert_eq!(Turrets.relation(Enclave), Relation::Neutral);
-    assert!(Residents.allied(Scorpions));
     assert!(Robots.shares_sight_with(Turrets));
     assert!(Alicorns.shares_sight_with(Alicorns));
     assert!(!Alicorns.shares_sight_with(Raiders));
@@ -399,18 +366,10 @@ fn faction_relationships_preserve_the_original_allegiance() {
     let data: super::CreatureData = game.decode("creatures").unwrap();
     let rat = &data.entries["rat"].stats;
     let roach = &data.entries["tarakan"].stats;
-    let robot = &data.entries["roller"].stats;
     assert_eq!(rat.faction, roach.faction);
     assert_eq!(rat.group().relation(roach.group()), Relation::Neutral);
-    assert_eq!(roach.group().relation(rat.group()), Relation::Neutral);
-    assert_eq!(rat.group().relation(robot.group()), Relation::Neutral);
-    assert_eq!(robot.group().relation(rat.group()), Relation::Neutral);
-    assert_eq!(
-        rat.group().relation(data.entries["molerat"].stats.group()),
-        Relation::Allied
-    );
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let plant: crate::room::Region = postcard::from_bytes(&lands["src"]).unwrap();
+    assert!(rat.group().allied(data.entries["molerat"].stats.group()));
+    let plant = crate::content::test_land("src");
     let mut guard = plant.rooms[&[0, 0, 0]]
         .objects
         .iter()

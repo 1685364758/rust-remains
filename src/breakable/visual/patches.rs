@@ -1,6 +1,7 @@
 //! Cache only changed terrain pixels. Unchanged rectangles refer to the
 //! current room images, so this cache cannot pin an entire map.
 use super::*;
+use crate::client::{ArtKey, TERRAIN_Z};
 use bevy::tasks::ComputeTaskPool;
 use std::collections::VecDeque;
 
@@ -20,9 +21,8 @@ struct Patch {
 }
 
 pub(super) struct Prepared {
-    artwork: String,
+    artwork: ArtKey,
     instance: String,
-    mirrored: bool,
     marks: Vec<Mark>,
     pixels: usize,
     unchanged: Vec<Section>,
@@ -48,22 +48,21 @@ impl Cache {
             self.bounds = None;
             self.mask = Some(mask.id());
         }
-        if let Some(index) = self.recent.iter().position(|entry| {
-            entry.artwork == room.artwork()
-                && entry.mirrored == room.mirrored
-                && entry.marks == marks
-        }) {
+        if let Some(index) = self
+            .recent
+            .iter()
+            .position(|entry| entry.artwork.matches(room) && entry.marks == marks)
+        {
             let hit = self.recent.remove(index)?;
             self.recent.push_front(hit);
             return self.recent.front();
         }
         // A new impact supersedes only this instance. Other rooms may
         // use the same artwork with different holes.
-        let prior = self.recent.iter().position(|entry| {
-            entry.instance == room.name
-                && entry.artwork == room.artwork()
-                && entry.mirrored == room.mirrored
-        });
+        let prior = self
+            .recent
+            .iter()
+            .position(|entry| entry.instance == room.name && entry.artwork.matches(room));
         let prepared = Prepared::build(
             room,
             layers,
@@ -198,9 +197,8 @@ impl Prepared {
             pixels += (size.x * size.y) as usize * (1 + usize::from(patch.back.is_some()));
         }
         Some(Self {
-            artwork: room.artwork().into(),
+            artwork: ArtKey::new(room),
             instance: room.name.clone(),
-            mirrored: room.mirrored,
             marks: original.to_vec(),
             pixels,
             unchanged,
@@ -243,14 +241,14 @@ pub(super) fn display(
     }
     if let Some(prepared) = prepared {
         for part in &prepared.unchanged {
-            paint(part.min, part.max, &layers.foreground, 7., true);
+            paint(part.min, part.max, &layers.foreground, TERRAIN_Z, true);
             if relit {
                 paint(part.min, part.max, &layers.background, 0., true);
             }
         }
         for patch in &prepared.patches {
             let area = &patch.area;
-            paint(area.min, area.max, &patch.front, 7., false);
+            paint(area.min, area.max, &patch.front, TERRAIN_Z, false);
             if let Some(bg) = &patch.back {
                 paint(area.min, area.max, bg, 0., false);
             } else if relit {
@@ -258,7 +256,7 @@ pub(super) fn display(
             }
         }
     } else {
-        paint(IVec2::ZERO, size, &layers.foreground, 7., false);
+        paint(IVec2::ZERO, size, &layers.foreground, TERRAIN_Z, false);
     }
     for entity in old.into_values() {
         commands.entity(entity).despawn();
@@ -274,7 +272,7 @@ fn sample(images: &mut Assets<Image>, size: IVec2) -> (RoomImages, Handle<Image>
             foreground: layer(size),
             background: layer(size),
             light: vec![[255; 3]; (size.x * size.y) as usize],
-            water: None,
+            water: Handle::default(),
         },
         layer(ivec2(4, 11) * DECAL),
     )
@@ -307,12 +305,15 @@ fn patch_cache_reuses_only_matching_holes_and_limits_pixels() {
     };
     let id = prepare(&mut cache, &room, &marks);
     assert_eq!(prepare(&mut cache, &room, &marks), id);
+    room.apertures.push([0, 1]);
+    let opened = prepare(&mut cache, &room, &marks);
+    assert_ne!(opened, id);
     room.mirrored = true;
-    assert_ne!(prepare(&mut cache, &room, &marks), id);
+    assert_ne!(prepare(&mut cache, &room, &marks), opened);
     assert_eq!(cache.recent.len(), 1);
     room.mirrored = false;
     marks[0].stamp = Stamp::hole(Tile::default(), Some(Flash::Melt));
-    assert_ne!(prepare(&mut cache, &room, &marks), id);
+    assert_ne!(prepare(&mut cache, &room, &marks), opened);
     assert!(cache.pixels <= (size.x * size.y * 2) as usize);
     cache.clear();
     assert_eq!(cache.pixels, 0);
@@ -344,20 +345,25 @@ fn an_opening_on_a_section_seam_preserves_both_alpha_and_cast_shadow() {
         masks,
     };
     let split = ivec2(size.x / 2, size.y);
-    let marks = [Mark {
-        cell: ivec2(3, 2),
-        pixel: ivec2(split.x - CELL / 2, size.y / 2 - CELL / 2),
-        opening: true,
+    let opening = |cell: IVec2| Mark {
+        cell,
+        pixel: cell * CELL + IVec2::splat(CELL / 2),
+        clear_cell: true,
         broken: true,
-        stamp: Stamp::opening(),
-    }];
+        stamp: Stamp::hole(Tile::default(), Some(Flash::Burn)),
+    };
+    let marks = [opening(ivec2(3, 2)), opening(ivec2(0, 5))];
     // Only the shadow reaches the right half.
     let (front, back) = art.patch(IVec2::ZERO, size, &marks);
     let back = back.unwrap();
     let center = (size.y / 2 + CELL / 2 + SHADOW_OFFSET) * size.x + split.x - CELL / 2;
-    let red = |x: i32| back.data.as_ref().unwrap()[((center + x) * 4) as usize];
-    assert_eq!(red(0), 0);
-    assert!(red(1) > 180);
+    let red = |i: i32| back.data.as_ref().unwrap()[(i * 4) as usize];
+    assert_eq!(red(center), 0);
+    assert!(red(center + 1) > 180);
+    // The top-left opening reaches both room edges. Clamped coverage
+    // restores the full 75% shade, starting at the same row as the room.
+    assert_eq!(red((SHADOW_OFFSET - 1) * size.x + 1), 0);
+    assert_eq!(red(SHADOW_OFFSET * size.x + 1), 191);
     for origin in [IVec2::ZERO, IVec2::X * split.x] {
         let (part, light) = art.patch(origin, split, &marks);
         for (piece, full) in [(part, &front), (light.unwrap(), &back)] {
@@ -390,7 +396,7 @@ fn another_shot_keeps_distant_wall_textures_and_sprites() {
     let (layers, mask) = sample(&mut images, ivec2(room.columns, room.rows) * CELL);
     let mut drawn = Drawn::default();
     let mut marks = Vec::new();
-    let mut add = |x| {
+    let mut add = |room: &Room, x| {
         let tile = Tile {
             broken: true,
             ..default()
@@ -403,9 +409,9 @@ fn another_shot_keeps_distant_wall_textures_and_sprites() {
             Stamp::hole(tile, None),
         );
         let set = cache
-            .prepare(&room, &layers, &mask, &marks, &mut images)
+            .prepare(room, &layers, &mask, &marks, &mut images)
             .unwrap();
-        display(&mut world.commands(), &room, &layers, Some(set), &mut drawn);
+        display(&mut world.commands(), room, &layers, Some(set), &mut drawn);
         world.flush();
         let first = set
             .patches
@@ -417,9 +423,14 @@ fn another_shot_keeps_distant_wall_textures_and_sprites() {
         assert!(world.get::<Sprite>(entity).is_some());
         (entity, first.front.id())
     };
-    assert_eq!(add(1), add(25));
+    let first = add(&room, 1);
+    assert_eq!(first, add(&room, 25));
+    // The mark in the first section stays the same, but it now lies beside
+    // a generated passage. The previous pixels can no longer be reused.
+    room.apertures.push([0, 1]);
+    assert_ne!(first.1, add(&room, 26).1);
 
-    // A window under either hole must be composited exactly once, just
+    // A window under any hole must be composited exactly once, just
     // like the undamaged tiles between them.
     let mut coverage = vec![0; room.columns as usize];
     for (sprite, transform) in world.query::<(&Sprite, &Transform)>().iter(&world) {

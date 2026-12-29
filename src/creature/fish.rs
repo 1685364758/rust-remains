@@ -176,7 +176,7 @@ impl Brain {
 #[test]
 #[ignore = "requires compiled creature data"]
 fn fish_tracks_a_wading_target_and_reflects_its_course_before_the_next_scan() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["fish1"].stats;
     let room = super::tests::arena();
     let body = Body {

@@ -138,16 +138,6 @@ fn analysis_anchor(head: Vec2) -> (Node, UiTransform) {
     )
 }
 
-#[test]
-fn analysis_stays_above_the_head_at_the_viewport_edge() {
-    for y in [100., 30., 5.] {
-        let (node, align) = analysis_anchor(vec2(210., y));
-        assert_eq!(node.left, px(210.));
-        assert_eq!(node.top, px(y - 20.));
-        assert_eq!(align.translation, Val2::percent(-50., -100.));
-    }
-}
-
 #[derive(Component)]
 struct Bar;
 

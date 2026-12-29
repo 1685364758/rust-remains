@@ -340,31 +340,34 @@ impl Step<'_, '_, '_, '_, '_> {
     }
 }
 
-#[test]
-#[ignore = "requires the compiled creature tables"]
-fn offscreen_fall_hits_spikes_once_without_a_throw() {
-    use crate::creature::{
-        CreatureData,
-        tests::{alerted_walker, arena},
-    };
+#[cfg(test)]
+fn offscreen_walker(at: RoomKey) -> (World, Journey, Object) {
     let (mut world, _, target, _) = strike::mortal_target();
     world.despawn(target);
     let mut obj = world.resource::<Room>().objects[0].clone();
     obj.enabled = true;
     obj.size = [1., 1.];
+    let mut journey = Journey::default();
+    journey.at = [1, 0, 0];
+    journey.schedule.enter(at, journey.at);
+    let mut room = crate::creature::tests::arena();
+    room.region = "random_plant".into();
+    journey.region.rooms.insert(at, room);
+    (world, journey, obj)
+}
+
+#[test]
+#[ignore = "requires the compiled creature tables"]
+fn offscreen_fall_hits_spikes_once_without_a_throw() {
+    use crate::creature::{CreatureData, tests::alerted_walker};
+    let a = [0, 0, 0];
+    let (mut world, mut journey, mut obj) = offscreen_walker(a);
+    let room = journey.region.rooms.get_mut(&a).unwrap();
     obj.center = [3.5, 1.8];
     let (mut brain, resistance) =
         alerted_walker(&world.resource::<CreatureData>().entries[&obj.id].stats);
     brain.direct_hit(0., -Vec2::Y * (14. * crate::play::SPEED_UNIT));
-    let (a, b) = ([0, 0, 0], [1, 0, 0]);
-    let mut journey = Journey::default();
-    journey.at = b;
-    journey.schedule.enter(a, b);
-    let mut room = arena();
-    room.region = "random_plant".into();
-    let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["surf"]).unwrap();
+    let region = crate::content::test_land("surf");
     let mut spike = region
         .rooms
         .values()
@@ -390,7 +393,6 @@ fn offscreen_fall_hits_spikes_once_without_a_throw() {
             exposure: None,
         },
     );
-    journey.region.rooms.insert(a, room);
     let mut schedule = offscreen::arena_schedule(&mut world, journey);
     schedule.run(&mut world);
     let hp = world.resource::<Journey>().rooms[&a].creatures[&0].health.0;
@@ -403,23 +405,12 @@ fn offscreen_fall_hits_spikes_once_without_a_throw() {
 #[test]
 #[ignore = "requires the compiled creature tables"]
 fn offscreen_throw_resolves_damage_and_defeat_once() {
-    use crate::creature::{
-        CreatureData,
-        tests::{alerted_walker, arena},
-    };
-    let (mut world, _, target, _) = strike::mortal_target();
-    world.despawn(target);
-    let mut obj = world.resource::<Room>().objects[0].clone();
-    obj.enabled = true;
-    obj.size = [1., 1.];
+    use crate::creature::{CreatureData, tests::alerted_walker};
+    let a = [0, 0, 0];
+    let (mut world, mut journey, mut obj) = offscreen_walker(a);
+    let room = journey.region.rooms.get_mut(&a).unwrap();
     let (mut brain, resistance) =
         alerted_walker(&world.resource::<CreatureData>().entries[&obj.id].stats);
-    let (a, b) = ([0, 0, 0], [1, 0, 0]);
-    let mut journey = Journey::default();
-    journey.at = b;
-    journey.schedule.enter(a, b);
-    let mut room = arena();
-    room.region = "random_plant".into();
     // The first impact also touches the left rim. With no exit there,
     // the physical floor must inflict its usual impact damage.
     for (index, (x, hp, speed)) in [(0.54, 100., vec2(-16., -20.)), (5.5, 0.1, vec2(0., -25.))]
@@ -469,7 +460,6 @@ fn offscreen_throw_resolves_damage_and_defeat_once() {
         );
         room.objects.push(corpse);
     }
-    journey.region.rooms.insert(a, room);
     // The last emergence tick still suppresses movement, just as in the live room.
     let mut fade = Emergence::default();
     fade.finished(1. - 0.5 / crate::SIMULATION_HZ as f32);
@@ -606,60 +596,59 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
     assert!(world.resource::<Messages<Trigger>>().is_empty());
 }
 
+#[cfg(test)]
+fn pursuers(count: usize) -> (World, Journey) {
+    use crate::creature::{CreatureData, tests::alerted_walker};
+    let origin = [0, 0, 0];
+    let (world, mut journey, mut obj) = offscreen_walker(origin);
+    obj.center = [6.5, 1.5];
+    let (mut brain, resistance) =
+        alerted_walker(&world.resource::<CreatureData>().entries[&obj.id].stats);
+    brain.follow_exit(&obj, Some(Pursuit::through(journey.at, vec2(8., 1.5))));
+    let room = journey.region.rooms.get_mut(&origin).unwrap();
+    let cache = journey.rooms.entry(origin).or_default();
+    for index in 0..count {
+        cache.creatures.insert(
+            index,
+            SleepingCreature {
+                position: Position(obj.center.into()),
+                health: Health(9.),
+                brain: brain.clone(),
+                resistance: resistance.clone(),
+                exposure: None,
+            },
+        );
+        room.objects.push(obj.clone());
+    }
+    (world, journey)
+}
+
 #[test]
 #[ignore = "requires the compiled creature tables"]
 fn pursuit_stops_in_unobserved_room() {
-    chase_fixture(true);
+    let (mut world, mut journey) = pursuers(1);
+    let middle = journey.at;
+    journey
+        .region
+        .rooms
+        .insert(middle, crate::creature::tests::arena());
+    journey.rooms.entry(middle).or_default();
+    journey.at = [2, 0, 0];
+    journey.schedule.enter(middle, journey.at);
+    let mut schedule = offscreen::arena_schedule(&mut world, journey);
+    for _ in 0..5 * crate::SIMULATION_HZ {
+        schedule.run(&mut world);
+    }
+    let rooms = &world.resource::<Journey>().rooms;
+    let mut units = rooms[&middle].creatures.values();
+    assert!(units.next().unwrap().brain.following().is_none());
 }
+
 #[test]
 #[ignore = "requires the compiled creature tables"]
 fn pursuit_releases_capacity_on_death() {
-    chase_fixture(false);
-}
-#[cfg(test)]
-fn chase_fixture(left_early: bool) {
-    use crate::creature::{
-        CreatureData,
-        tests::{alerted_walker, arena},
-    };
-    let (mut world, _, target, _) = strike::mortal_target();
-    world.despawn(target);
-    let mut obj = world.resource::<Room>().objects[0].clone();
-    obj.enabled = true;
-    obj.size = [1., 1.];
-    obj.center = [6.5, 1.5];
-    let (brain, resistance) =
-        alerted_walker(&world.resource::<CreatureData>().entries[&obj.id].stats);
-    let (a, b, c) = ([0, 0, 0], [1, 0, 0], [2, 0, 0]);
-    let mut journey = Journey::default();
-    journey.at = if left_early { c } else { b };
-    for (key, to) in [(a, b), (b, c)]
-        .into_iter()
-        .take(if left_early { 2 } else { 1 })
-    {
-        let room = journey.region.rooms.entry(key).or_insert_with(arena);
-        let cache = journey.rooms.entry(key).or_default();
-        let trail = Some(Pursuit::through(to, vec2(8., 1.5)));
-        journey.schedule.enter(key, to);
-        if key == a {
-            let count = if left_early { 1 } else { 65 };
-            for index in 0..count {
-                let mut brain = brain.clone();
-                brain.follow_exit(&obj, trail);
-                cache.creatures.insert(
-                    index,
-                    SleepingCreature {
-                        position: Position(obj.center.into()),
-                        health: Health(9.),
-                        brain,
-                        resistance: resistance.clone(),
-                        exposure: None,
-                    },
-                );
-                room.objects.push(obj.clone());
-            }
-        }
-    }
+    let (mut world, journey) = pursuers(65);
+    let active_room = journey.at;
     let mut schedule = offscreen::arena_schedule(&mut world, journey);
     let mut units = world.query::<(Entity, &Health, &Brain)>();
     let mut removed = false;
@@ -668,37 +657,35 @@ fn chase_fixture(left_early: bool) {
         let mut active = units
             .iter(&world)
             .filter(|(_, hp, brain)| hp.alive() && brain.pursuer());
-        let first = active.next().map(|(entity, ..)| entity);
-        let count = usize::from(first.is_some()) + active.count();
-        if left_early {
-            assert_eq!(count, 0);
+        let Some((first, ..)) = active.next() else {
+            continue;
+        };
+        let count = 1 + active.count();
+        assert!(count <= 64);
+        if count < 64 {
             continue;
         }
-        assert!(count <= 64);
-        if count == 64 {
-            if removed {
-                let journey = world.resource::<Journey>();
-                assert!(journey.in_battle() && !journey.discovered(""));
-                assert!(!journey.triggers.contains(&Journey::discovery_key("", b)));
-                assert_eq!(world.resource::<Room>().objects.len(), 65);
-                assert!((0..65).all(|i| journey.original_room(i) == Some(a)));
-                let mut journey = world.resource_mut::<Journey>();
-                journey.spotted(None);
-                assert!(journey.discovered(""));
-                assert!(!journey.triggers.contains(&Journey::discovery_key("", a)));
-                return;
-            }
-            world.get_mut::<Health>(first.unwrap()).unwrap().0 = 0.;
+        if !removed {
+            world.get_mut::<Health>(first).unwrap().0 = 0.;
             removed = true;
+            continue;
         }
+        assert_eq!(world.resource::<Room>().objects.len(), 65);
+        let mut journey = world.resource_mut::<Journey>();
+        assert!(
+            journey.in_battle()
+                && !journey
+                    .triggers
+                    .contains(&Journey::discovery_key("", active_room))
+        );
+        journey.spotted(None);
+        assert!(journey.discovered(""));
+        assert!(
+            !journey
+                .triggers
+                .contains(&Journey::discovery_key("", [0, 0, 0]))
+        );
+        return;
     }
-    assert!(left_early);
-    let journey = world.resource::<Journey>();
-    assert!(!journey.rooms[&b].creatures.is_empty());
-    assert!(
-        journey.rooms[&b]
-            .creatures
-            .values()
-            .all(|u| u.brain.following().is_none())
-    );
+    panic!("expected a new pursuer to replace the fallen one");
 }

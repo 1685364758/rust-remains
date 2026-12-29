@@ -4266,13 +4266,22 @@ fn simulate(
 #[cfg(feature = "client")]
 pub(crate) mod view;
 
-#[cfg(all(test, feature = "client"))]
-pub(crate) mod bench;
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::room::Tile;
+
+    impl<'a> Body<'a> {
+        pub(super) fn dry(room: &'a Room, feet: Vec2, size: Vec2) -> Self {
+            Self {
+                room,
+                feet,
+                size,
+                wet: false,
+                lifted: false,
+            }
+        }
+    }
 
     pub(crate) fn alerted_walker(stats: &Stats) -> (Brain, Resistance) {
         let mut brain = Brain {
@@ -4478,7 +4487,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires the compiled 1.04 skill curves"]
     fn sneak_compares_sight_only_and_crouching_reduces_both_channels() {
-        let pip: PipData = crate::content::test_game().decode("pip").unwrap();
+        let pip = &crate::content::PIP;
         let mut progress = crate::progression::Progress::default();
         progress.skills.insert("sneak".into(), 5);
         let bonuses = progress.bonuses(&pip.progression);
@@ -4705,13 +4714,7 @@ pub(crate) mod tests {
     fn thrown_corner_retains_the_wall_hit_on_a_soft_landing() {
         let mut room = arena();
         room.tiles[8 + 4].solid = true;
-        let body = Body {
-            room: &room,
-            feet: vec2(3.65, 1.001),
-            size: Vec2::splat(0.625),
-            wet: false,
-            lifted: false,
-        };
+        let body = Body::dry(&room, vec2(3.65, 1.001), Vec2::splat(0.625));
         let mut brain = Brain {
             thrown: 45,
             player_throw: true,
@@ -4730,13 +4733,7 @@ pub(crate) mod tests {
         let mut room = arena();
         room.tiles[8 + 3].shelf = true;
         room.tiles[8 + 5].slope = 1;
-        let mut body = Body {
-            room: &room,
-            feet: vec2(3.5, 2.03125),
-            size: Vec2::splat(0.625),
-            wet: false,
-            lifted: false,
-        };
+        let mut body = Body::dry(&room, vec2(3.5, 2.03125), Vec2::splat(0.625));
         let mut brain = Brain {
             thrown: 45,
             player_throw: true,
@@ -4802,13 +4799,7 @@ pub(crate) mod tests {
         let mut room = arena();
         room.tiles[8 + 3].shelf = true;
         room.tiles[16 + 4].solid = true;
-        let body = Body {
-            room: &room,
-            feet: vec2(3.6875, 2.03125),
-            size: Vec2::splat(0.625),
-            wet: false,
-            lifted: false,
-        };
+        let body = Body::dry(&room, vec2(3.6875, 2.03125), Vec2::splat(0.625));
         let mut brain = Brain {
             flight: Some(flight::Flight::new(1., false)),
             velocity: vec2(8., -8.),
@@ -4843,11 +4834,8 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires the compiled creatures and expedition libraries"]
     fn patrol_alarm_and_environmental_exposure_follow_different_rules() {
-        let game = crate::content::test_game();
-        let data: CreatureData = game.decode("creatures").unwrap();
-        let books: BTreeMap<String, crate::room::expedition::Library> =
-            game.decode("libraries").unwrap();
-        let room = &books["random_mane"]
+        let data = &crate::content::CREATURES;
+        let room = &crate::content::LIBRARIES["random_mane"]
             .templates
             .iter()
             .find(|room| room.name == "slavers")
@@ -4891,10 +4879,8 @@ pub(crate) mod tests {
     fn slime_contact_between_ai_pulses_burns_or_deals_direct_pink_damage() {
         use crate::progression::{Contribution, Operation, Step};
 
-        let game = crate::content::test_game();
-        let pip = game.decode::<PipData>("pip").unwrap();
-        let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
-        let data = game.decode::<CreatureData>("creatures").unwrap();
+        let (catalog, pip) = crate::content::inventory_tables();
+        let data = &crate::content::CREATURES;
         let room = arena();
         for (id, skin) in [
             ("slime", 0.),
@@ -4913,13 +4899,7 @@ pub(crate) mod tests {
                     step: Step(Operation::Set, value),
                 });
             }
-            let body = Body {
-                room: &room,
-                feet: vec2(3., 1.),
-                size: vec2(1., 0.75),
-                wet: false,
-                lifted: false,
-            };
+            let body = Body::dry(&room, vec2(3., 1.), vec2(1., 0.75));
             let mut brain = Brain {
                 decision: 5,
                 facing: 1.,
@@ -4955,7 +4935,7 @@ pub(crate) mod tests {
                         &mut world.commands(),
                         Contact::Body,
                         (&mut brain, species, None, body.feet + Vec2::Y * 0.375),
-                        (&room, &catalog, &pip),
+                        (&room, catalog, pip),
                         0.,
                     );
                 }
@@ -4990,13 +4970,7 @@ pub(crate) mod tests {
         let room = arena();
         let player = Player::new(vec2(3., 1.));
         let mut senses = Senses::default();
-        let mut body = Body {
-            room: &room,
-            feet: vec2(1., 1.),
-            size: vec2(1., 0.375),
-            wet: false,
-            lifted: false,
-        };
+        let mut body = Body::dry(&room, vec2(1., 1.), vec2(1., 0.375));
         assert!(!senses.touch(&body, &player));
         body.feet.x = 2.;
         assert!(senses.touch(&body, &player));

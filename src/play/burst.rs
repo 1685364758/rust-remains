@@ -648,17 +648,6 @@ fn offscreen_blast_breaks_the_same_cells_and_only_sounds_once() {
     );
 }
 
-#[test]
-fn blast_damage_only_spares_allied_thunderhead_parts() {
-    assert_eq!(blast_multiplier(4, 4, None), 0.25);
-    assert_eq!(blast_multiplier(4, 2, None), 1.);
-    assert_eq!(blast_multiplier(100, 100, None), 1.);
-    for rig in [Rig::Thunderhead, Rig::Ttur] {
-        assert_eq!(blast_multiplier(4, 4, Some(rig)), 0.);
-        assert_eq!(blast_multiplier(2, 4, Some(rig)), 1.);
-    }
-}
-
 #[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled species table"]

@@ -47,6 +47,7 @@ pub(crate) struct Artwork {
     snapshots: snapshot::Requests,
     server: AssetServer,
     canvases: Mutex<Canvases>,
+    aliases: HashMap<String, String>,
 }
 
 fn prefixed<'a, T>(
@@ -152,7 +153,8 @@ impl Artwork {
         let path = path.as_ref();
         let Some(&size) = self.library.sizes.get(path) else {
             // Bevy keeps size and sampler metadata after moving pixels to the GPU.
-            return self.bitmap(path, RenderAssetUsages::RENDER_WORLD);
+            let key = self.aliases.get(path).map_or(path, String::as_str);
+            return self.bitmap(key, RenderAssetUsages::RENDER_WORLD);
         };
         let mut canvases = self.canvases.lock().unwrap();
         if let Some(handle) = canvases.handles.get(path) {
@@ -182,7 +184,11 @@ fn unused_canvases_retire_with_their_ui_sources() {
     assert!(cache.handles.is_empty() && cache.sources.is_empty());
 }
 
-pub(crate) fn install(app: &mut App, library: Library) -> Result<(), String> {
+pub(crate) fn install(
+    app: &mut App,
+    graphics: &crate::content::Pack,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let library = Library::decode(&graphics.read("vector")?)?;
     let motion = actor::Motion::index(&library)?;
     app.insert_resource(motion.cast_origins(&library)?);
     let library = Arc::new(library);
@@ -194,6 +200,7 @@ pub(crate) fn install(app: &mut App, library: Library) -> Result<(), String> {
         snapshots: default(),
         server,
         canvases: Mutex::default(),
+        aliases: graphics.bitmap_aliases(),
     })
     .insert_resource(motion)
     .add_systems(PostUpdate, fit_ui.in_set(bevy::ui::UiSystems::PostLayout));

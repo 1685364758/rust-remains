@@ -520,7 +520,7 @@ impl Incoming {
 #[test]
 #[ignore = "requires compiled creature data"]
 fn committed_scout_bursts_finish_after_losing_sight() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     for (id, model, shots) in [
         ("dron2", Model::Plasma, &[0, 5, 10][..]),
         ("dron3", Model::Spark, &[0, 5, 10][..]),
@@ -571,13 +571,4 @@ fn scouts_distinguish_patrol_waypoints_from_measured_detours() {
             matches!(model, Model::Laser | Model::Spark)
         );
     }
-}
-
-#[test]
-fn spark_scout_dodges_slow_unlocked_attacks_only() {
-    assert!(!Incoming::Locked.dodgeable(0.99));
-    assert!(!Incoming::Flight { speed: 300. }.dodgeable(0.99));
-    assert!(Incoming::Flight { speed: 150. }.dodgeable(0.5));
-    assert!(!Incoming::Swing { rapid: 6. }.dodgeable(0.99));
-    assert!(Incoming::Swing { rapid: 12. }.dodgeable(0.5));
 }

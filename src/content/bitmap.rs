@@ -92,6 +92,7 @@ fn decode_jpeg(bytes: &[u8], w: u32, h: u32, len: usize) -> Result<Vec<u8>> {
     }
     for (p, a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
         p[3] = a;
+        super::terrain::alpha::straight(p);
     }
     Ok(pixels)
 }

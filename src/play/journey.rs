@@ -94,18 +94,6 @@ impl RoomMotion {
         self.projectiles.push(ParkedToss { item, hp, entrance });
     }
 
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.boxes.is_empty()
-            && self.resting.is_empty()
-            && self.tracks.is_empty()
-            && self.projectiles.is_empty()
-            && self.pending.is_empty()
-            && self.corpses.is_empty()
-            && self.sensors.is_empty()
-            && self.devices.is_empty()
-    }
-
     fn keep_body(
         &mut self,
         prop: Prop,
@@ -160,13 +148,14 @@ fn returning_corpse_keeps_its_pose_and_can_break_without_another_kill() {
     let movable = resistance.available_for_lift();
     obj.remember_corpse();
     motion.keep_body(Prop(0), moved, brain, resistance, body);
-    assert!(!motion.is_empty() && !obj.spawns_entity());
+    assert_eq!(motion.corpses.len(), 1);
+    assert!(!obj.spawns_entity());
     assert_eq!(obj.full_health(), full);
     world.despawn(target);
     motion.restore_bodies(&mut world.commands(), &room);
     world.insert_resource(room);
     world.flush();
-    assert!(motion.is_empty());
+    assert!(motion.corpses.is_empty());
     let (entity, position, hp, restored, lift) = world
         .query::<(Entity, &Position, &Health, &Remains, &Resistance)>()
         .single(&world)
@@ -1500,7 +1489,7 @@ fn room_mine_keeps_scanning_until_reentry_and_remembers_light_step() {
     let (mut world, _, _, east) = adjoining_rooms();
     let game = crate::content::test_game();
     let region: Region = game.decode("region").unwrap();
-    let data: crate::pip_data::PipData = game.decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut mine = region
         .encounters
         .into_values()
@@ -1660,9 +1649,8 @@ fn adjacent_checkpoint_recall_schedules_the_origin_without_a_pursuit() {
 #[ignore = "requires the compiled camp challenges"]
 fn camp_boss_injury_defeat_and_fall_return_to_the_camp() {
     use bevy::ecs::system::RunSystemOnce;
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
     for cause in ["injury", "defeat", "fall"] {
-        let camp: Region = postcard::from_bytes(&lands[Journey::HOME]).unwrap();
+        let camp = crate::content::test_land(Journey::HOME);
         let arena = *camp
             .trial_origins
             .keys()
@@ -1747,10 +1735,9 @@ fn camp_boss_injury_defeat_and_fall_return_to_the_camp() {
 #[test]
 #[ignore = "requires the compiled boss rooms"]
 fn entrance_hints_follow_the_whole_encounter_on_return() {
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
     for id in ["nio", "comm", "mtn"] {
         let mut journey = Journey {
-            region: postcard::from_bytes(&lands[id]).unwrap(),
+            region: crate::content::test_land(id),
             ..default()
         };
         let at = *journey
@@ -1790,8 +1777,7 @@ fn entrance_hints_follow_the_whole_encounter_on_return() {
 #[test]
 #[ignore = "requires the compiled ministry interior"]
 fn indoor_passage_keeps_its_anchor_and_checks_destination_clearance() {
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let region: Region = postcard::from_bytes(&lands["minst"]).unwrap();
+    let region = crate::content::test_land("minst");
     let (mut journey, _) = Journey::enter(region, None).unwrap();
     let (&at, source) = journey
         .region
@@ -2165,8 +2151,7 @@ pub(super) fn track_encounter(
 #[ignore = "requires the compiled surface ambush"]
 fn surface_ambush_releases_on_last_defeat_without_a_boss_or_sighting() {
     use bevy::ecs::system::RunSystemOnce;
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let region = postcard::from_bytes::<Region>(&lands["surf"]).unwrap();
+    let region = crate::content::test_land("surf");
     let (mut journey, _) = Journey::enter(region, None).unwrap();
     let at = journey
         .region
@@ -2204,8 +2189,7 @@ fn surface_ambush_releases_on_last_defeat_without_a_boss_or_sighting() {
 #[ignore = "requires the compiled camp challenges"]
 fn bloat_king_locks_on_sighting_and_leaves_stealth_broken_after_death() {
     use bevy::ecs::system::RunSystemOnce;
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let camp = postcard::from_bytes::<Region>(&lands["rbl"]).unwrap();
+    let camp = crate::content::test_land("rbl");
     let (mut journey, _) = Journey::enter(camp, None).unwrap();
     let at = *journey
         .region

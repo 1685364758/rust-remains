@@ -200,16 +200,12 @@ impl CreatureItem<'_, '_> {
 #[test]
 #[ignore = "requires the compiled military base library and creature table"]
 fn carrier_destruction_commits_the_gate_and_reward_on_frame_150() {
-    use crate::{
-        play::{Experience, Trigger},
-        room::expedition::Library,
-    };
+    use crate::play::{Experience, Trigger};
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
-    let books: BTreeMap<String, Library> = game.decode("libraries").unwrap();
     let mut data: CreatureData = game.decode("creatures").unwrap();
     let species = data.entries.remove("bossdron").unwrap();
-    let obj = books["random_mbase"]
+    let obj = crate::content::LIBRARIES["random_mbase"]
         .templates
         .iter()
         .flat_map(|t| &t.room.objects)

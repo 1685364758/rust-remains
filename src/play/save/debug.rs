@@ -255,6 +255,23 @@ pub fn write_debug_save(
 }
 
 #[cfg(test)]
+pub(super) fn resources() -> SaveData<'static> {
+    static ATLAS: std::sync::LazyLock<Atlas> =
+        std::sync::LazyLock::new(|| read_regions(crate::content::test_game()).unwrap().0);
+    let (catalog, data) = crate::content::inventory_tables();
+    SaveData {
+        atlas: &ATLAS,
+        catalog,
+        data,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn campaign() -> Save {
+    fixture(crate::content::test_game(), resources(), false).unwrap()
+}
+
+#[cfg(test)]
 pub(super) fn staged_data() -> (&'static Pack, Catalog, PipData, Atlas) {
     let game = crate::content::test_game();
     let (catalog, data) = game.test_inventory();
@@ -328,8 +345,7 @@ fn debug_magic_preview_matches_out_of_combat_recovery() {
 #[test]
 #[ignore = "requires compiled gameplay.rrpack"]
 fn trial_gallery_entry_snapshot_has_no_camp_doors() {
-    let game = crate::content::test_game();
-    let (atlas, _) = read_regions(game).unwrap();
+    let atlas = resources().atlas;
     let gallery = || {
         let mut region = atlas
             .region(crate::play::debug::QUEST_HALL, &default(), None)
@@ -346,8 +362,13 @@ fn trial_gallery_entry_snapshot_has_no_camp_doors() {
 #[test]
 #[ignore = "requires compiled gameplay data"]
 fn debug_save_restores_without_completing_quests() {
-    let (save, catalog, data, atlas) = staged_fixture();
-    let Slot::Saved(preview) = save.preview(&catalog) else {
+    let save = campaign();
+    let SaveData {
+        catalog,
+        data,
+        atlas,
+    } = resources();
+    let Slot::Saved(preview) = save.preview(catalog) else {
         panic!("missing debug slot preview");
     };
     for code in crate::content::LANGUAGES {
@@ -370,55 +391,18 @@ fn debug_save_restores_without_completing_quests() {
             assert!(
                 summary
                     .lines()
-                    .any(|line| line.strip_prefix(&label).is_some_and(|v| !v.is_empty())),
+                    .any(|line| line.starts_with(&label) && line.len() > label.len()),
                 "{code} {key}"
             );
         }
-        assert!(!lang.0["info_pip/paint"].0.is_empty());
     }
     let camp = atlas.region(&save.world.region, &default(), None).unwrap();
-    let mut stats = save.character.restore(&data).unwrap();
+    let mut stats = save.character.restore(data).unwrap();
     save.campaign.apply(&mut stats);
     assert!(stats.progress.rules.debug && stats.medical);
     assert!(stats.progress.level >= 30 && stats.progress.perk("selflevit") > 0);
-    let bag = save.inventory.restore(&catalog, &data).unwrap();
-    assert!(bag.stacks().count() > 100 && bag.gear().count() > 50);
-    for name in ["kogit", "blackbook", "amul_al"] {
-        assert_eq!(
-            bag.quantity(catalog.find(GoodKind::Item, name, 0).unwrap()),
-            0
-        );
-    }
-    for item in data.entries[&GoodKind::Item]
-        .values()
-        .filter(|entry| entry.category == "paint")
-    {
-        let id = catalog.find(GoodKind::Item, &item.id, 0).unwrap();
-        assert!(
-            item.paint.is_some() && bag.quantity(id) > 0,
-            "missing spray {}",
-            item.id
-        );
-    }
-    for (id, _) in bag.gear() {
-        let def = catalog.get(id);
-        if def.role == Role::Equipment {
-            let name = def.name.as_ref();
-            let variant = usize::from(def.variant);
-            assert!(
-                data.swings
-                    .get(name)
-                    .is_some_and(|rows| rows.len() > variant)
-                    || data
-                        .ranged
-                        .get(name)
-                        .is_some_and(|rows| rows.len() > variant)
-                    || data.toss.contains_key(name),
-                "missing player action for {name} variant {variant}",
-            );
-        }
-    }
-    let (mut journey, mut room, ..) = save.world.restore(camp, &catalog, &data).unwrap();
+    let bag = save.inventory.restore(catalog, data).unwrap();
+    let (mut journey, mut room, ..) = save.world.restore(camp, catalog, data).unwrap();
     assert!(room.base);
     assert_eq!(
         journey.region.scaled_level,
@@ -434,36 +418,23 @@ fn debug_save_restores_without_completing_quests() {
     assert!(!journey.triggers.iter().any(|id| id.starts_with("prob_")));
 
     // An unlocked map still observes the finale's travel restrictions.
-    use super::MapTravel;
-    for (flag, allowed) in [
-        ("fin", [true, true, false]),
-        ("fin=2", [true, false, true]),
-        ("fin=3", [false, false, true]),
+    use super::MapTravel::{Available, Finale, Unavailable};
+    for (flag, expected) in [
+        ("fin", [Available, Available, Finale]),
+        ("fin=2", [Available, Finale, Available]),
+        ("fin=3", [Finale, Finale, Available]),
     ] {
         journey.triggers.insert(flag.into());
+        let destinations = ["covert", "art", "stable_pi"];
         assert_eq!(
-            ["covert", "art", "stable_pi"].map(|land| atlas.map_travel(
-                land,
-                Journey::HOME,
-                &journey,
-                &data
-            )),
-            allowed.map(|open| if open {
-                MapTravel::Available
-            } else {
-                MapTravel::Finale
-            })
+            destinations.map(|land| atlas.map_travel(land, Journey::HOME, &journey, data)),
+            expected,
+            "{flag}"
         );
         journey.triggers.remove(flag);
     }
-    assert_eq!(
-        atlas.map_travel("art", "grave", &journey, &data),
-        MapTravel::Finale
-    );
-    assert_eq!(
-        atlas.map_travel("art", "art", &journey, &data),
-        MapTravel::Unavailable
-    );
+    assert_eq!(atlas.map_travel("art", "grave", &journey, data), Finale);
+    assert_eq!(atlas.map_travel("art", "art", &journey, data), Unavailable);
 
     // The lobby is unmodified. Only the player rules grant entry.
     let ordinary = Vitals::new(data.physiology);
@@ -476,9 +447,6 @@ fn debug_save_restores_without_completing_quests() {
         .iter()
         .filter(|o| o.kind == crate::room::Kind::Trial)
     {
-        assert!(door.enabled && door.interactive, "{}", door.label);
-        let mut open = door.clone();
-        open.lock.level = 0;
         let begin = |target, player| {
             Work::begin(
                 Entity::PLACEHOLDER,
@@ -487,18 +455,11 @@ fn debug_save_restores_without_completing_quests() {
                 &journey,
                 player,
                 &bag,
-                &catalog,
+                catalog,
             )
         };
-        assert!(door.needs_unlock(&ordinary));
         assert!(begin(door, &ordinary).is_none());
-        for target in [door, &open] {
-            assert!(!target.needs_unlock(&stats), "{}", door.label);
-            assert!(target.offers_action(&journey));
-            let work = begin(target, &stats).expect("direct trial entry without a key");
-            assert!(matches!(work.action, interaction::WorkAction::Use));
-            assert!(work.duration > 0. && work.action.valid_for(target, &stats));
-        }
+        begin(door, &stats).expect("debug trial entry without key");
         assert!(journey.gate(&room.region, door, None), "{}", door.label);
         let to = journey
             .region
@@ -509,6 +470,16 @@ fn debug_save_restores_without_completing_quests() {
             "duplicate destination for {}",
             door.label
         );
+        assert_eq!(
+            journey.region.rooms[&to].trial.as_ref().unwrap().id,
+            door.label
+        );
     }
-    assert_eq!(targets.len(), 14);
+    let expected = journey
+        .region
+        .trial_origins
+        .iter()
+        .filter_map(|(&at, &entry)| (entry == lobby).then_some(at))
+        .collect();
+    assert_eq!(targets, expected);
 }

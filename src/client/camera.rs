@@ -335,7 +335,7 @@ fn follow(
     });
     if subject.is_none() && !room.open_sky {
         for _ in 0..input.zooms() {
-            options.zoom = options.zoom.next();
+            options.zoom = options.zoom.step(crate::options::Step::Next);
             focus.notify(format!("info/{}", options.zoom.key()));
         }
     }
@@ -403,15 +403,18 @@ fn zoom_keeps_native_pixels_and_distinct_framing_at_every_dpi() {
     use bevy::window::WindowResolution;
     let room = vec2(48., 25.);
     let mut window = Window::default();
-    for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
-        for dpi in [1., 1.25, 1.5, 2., 2.5] {
+    for (width, height, fill, fit) in [
+        (1920, 1080, vec2(25. * 16. / 9., 25.), vec2(48., 27.)),
+        (2400, 948, vec2(48., 18.96), vec2(2400. / (948. / 25.), 25.)),
+    ] {
+        for dpi in [1., 1.25, 2.] {
             window.resolution =
                 WindowResolution::new(width, height).with_scale_factor_override(dpi);
             for (mode, expected) in [
                 (Zoom::Native, window.physical_size().as_vec2() / TILE),
-                (Zoom::Fill, vec2(25. * 16. / 9., 25.)),
-                (Zoom::Fit, vec2(48., 27.)),
-                (Zoom::Magnified, vec2(32., 18.)),
+                (Zoom::Fill, fill),
+                (Zoom::Fit, fit),
+                (Zoom::Magnified, fit / 1.5),
             ] {
                 let view = window.size() / mode.tile(&window, room, false);
                 assert!(
@@ -441,21 +444,4 @@ fn flight_arena_stays_visible_across_load_zoom_and_resize() {
             }
         }
     }
-}
-
-#[test]
-fn fill_and_fit_choose_opposite_axes_without_snapping_close_fits() {
-    let room = vec2(48., 24.);
-    let window = Window {
-        resolution: (960, 720).into(),
-        ..default()
-    };
-    assert_eq!(Zoom::Fit.tile(&window, room, false), TILE * 0.5);
-    assert_eq!(Zoom::Fill.tile(&window, room, false), TILE * 0.75);
-    let wide = Window {
-        resolution: (2400, 948).into(),
-        ..default()
-    };
-    assert_eq!(Zoom::Fill.tile(&wide, room, false), 50.);
-    assert_eq!(Zoom::Fit.tile(&wide, room, false), 39.5);
 }

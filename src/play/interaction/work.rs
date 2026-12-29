@@ -173,7 +173,7 @@ fn held_work_stops_when_another_layer_takes_priority() {
         .find(|obj| obj.kind == Kind::Door)
         .unwrap()
         .clone();
-    let (catalog, _) = game.test_inventory();
+    let (catalog, _) = crate::content::inventory_tables();
     let stats = Vitals::new(default());
     let mut bag = Inventory::default();
     bag.add_stack(catalog.find(GoodKind::Item, "pin", 0).unwrap(), 1);
@@ -185,7 +185,7 @@ fn held_work_stops_when_another_layer_takes_priority() {
             &default(),
             &stats,
             &bag,
-            &catalog,
+            catalog,
         )
         .unwrap()
     };

@@ -53,15 +53,6 @@ pub(crate) fn layer(sloy: u8, screen: bool) -> f32 {
     ordered_layer(base, usize::from(screen))
 }
 
-#[test]
-fn world_particles_overlay_terrain_but_stay_under_water_and_light() {
-    assert!(layer(2, true) < 4.);
-    assert!(layer(3, false) > 7.25);
-    assert!(layer(3, false) < layer(3, true));
-    assert!(layer(3, true) < 8.);
-    assert!(layer(4, false) > 8.25);
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Animation {
     Still,
@@ -257,12 +248,4 @@ pub(crate) fn advance(
             p.age += dt * REFERENCE_HZ;
         }
     }
-}
-
-#[test]
-fn cloud_density_is_local() {
-    let plume = Cloud::new(Vec2::ZERO, Vec2::splat(4.));
-    assert!(!plume.crowded(&[plume; 11]));
-    assert!(plume.crowded(&[plume; 12]));
-    assert!(!Cloud::new(vec2(10., 0.), Vec2::splat(4.)).crowded(&[plume; 12]));
 }

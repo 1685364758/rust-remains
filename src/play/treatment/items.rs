@@ -85,10 +85,10 @@ impl Vitals {
 #[test]
 #[ignore = "requires compiled inventory"]
 fn repair_kit_follows_the_preview_during_a_paused_weapon_change() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut stats = Vitals::new(data.physiology);
-    stats.recalculate(&data);
-    let mut bag = Inventory::new_game(&catalog, true);
+    stats.recalculate(data);
+    let mut bag = Inventory::new_game(catalog, true);
     bag.finish_switch();
     let gun = catalog
         .find(crate::catalog::Kind::Weapon, "zebr", 0)
@@ -96,17 +96,15 @@ fn repair_kit_follows_the_preview_during_a_paused_weapon_change() {
     let kit = catalog.find(crate::catalog::Kind::Item, "rep", 0).unwrap();
     bag.add_stack(kit, 2);
     assert!(matches!(
-        stats.consume(&mut bag, &catalog, &data, kit, false),
+        stats.consume(&mut bag, catalog, data, kit, false),
         Err(Refusal::Message("info/noRepair"))
     ));
-    bag.take_drop(&catalog, gun, 1, 0., Default::default(), Default::default())
+    bag.take_drop(catalog, gun, 1, 0., Default::default(), Default::default())
         .unwrap();
-    bag.select(&catalog, gun, Default::default()).unwrap();
-    let plan = stats.kit_repair(&bag, &catalog, &data).unwrap();
+    bag.select(catalog, gun, Default::default()).unwrap();
+    let plan = stats.kit_repair(&bag, catalog, data).unwrap();
     assert_eq!((plan.weapon, plan.before), (gun, 0.));
-    stats
-        .consume(&mut bag, &catalog, &data, kit, false)
-        .unwrap();
+    stats.consume(&mut bag, catalog, data, kit, false).unwrap();
     assert_eq!(bag.durability(gun), Some(plan.after));
     assert_eq!(bag.quantity(kit), 1);
 }

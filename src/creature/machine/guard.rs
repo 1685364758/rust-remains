@@ -402,7 +402,7 @@ mod tests {
     #[test]
     #[ignore = "requires compiled creature data"]
     fn a_short_circuit_interrupts_a_guard_burst_but_shock_does_not() {
-        let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+        let data = &crate::content::CREATURES;
         let guard = &data.entries["protect"];
         let room = crate::creature::tests::arena();
         let body = Body {
@@ -473,13 +473,7 @@ mod tests {
     #[test]
     fn guard_distinguishes_noise_from_a_shared_alarm_without_locking_on() {
         let room = crate::creature::tests::arena();
-        let body = Body {
-            room: &room,
-            feet: Vec2::ONE,
-            size: Vec2::ONE,
-            wet: false,
-            lifted: false,
-        };
+        let body = Body::dry(&room, Vec2::ONE, Vec2::ONE);
         let mut brain = Brain {
             target: Vec2::X,
             decision: 5,

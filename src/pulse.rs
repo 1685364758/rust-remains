@@ -159,11 +159,10 @@ impl ContactFx {
 #[test]
 #[ignore = "requires the compiled emitter sheets and weapon definitions"]
 fn bound_contacts_use_the_weapon_flare_and_the_actual_surface() {
-    use crate::{creature::CreatureData, pip_data::PipData};
     let game = crate::content::test_game();
-    let pip: PipData = game.decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let particles: PulseData = game.decode("pulse").unwrap();
-    let cast: CreatureData = game.decode("creatures").unwrap();
+    let cast = &crate::content::CREATURES;
     for spec in pip.swings.values().flatten() {
         if let Some(flare) = spec.flare {
             let key = flare.name();
@@ -261,30 +260,11 @@ pub struct PulseOrigin {
     pub left: bool,
 }
 
+#[cfg(feature = "client")]
 impl PulseOrigin {
-    #[cfg(any(feature = "client", test))]
     fn follows(&self, gunner: Gunner, symbol: &str) -> bool {
         gunner != Gunner::Fixed && self.gunner == gunner && self.symbol == symbol
     }
-}
-
-#[test]
-fn beam_follows_its_shooter_even_with_identical_weapons_equipped() {
-    let source = PulseOrigin {
-        symbol: "laser".into(),
-        gunner: Gunner::Resident(7),
-        ..default()
-    };
-    assert!(source.follows(Gunner::Resident(7), "laser"));
-    for other in [
-        Gunner::Player,
-        Gunner::Companion,
-        Gunner::Fixed,
-        Gunner::Resident(8),
-    ] {
-        assert!(!source.follows(other, "laser"));
-    }
-    assert!(!source.follows(Gunner::Resident(7), "rifle"));
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]

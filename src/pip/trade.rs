@@ -897,7 +897,7 @@ mod tests {
     #[test]
     #[ignore = "requires compiled 1.04 vendor data"]
     fn carrying_capacity_goods_require_limited_weight_and_stay_sold() {
-        let data: PipData = crate::content::test_game().decode("pip").unwrap();
+        let data = &crate::content::PIP;
         let journey = Journey::default();
         for (vendor, item) in [
             ("vendor_weapon", "bag1"),
@@ -993,14 +993,7 @@ mod tests {
 
     #[test]
     fn basket_clicks_apply_the_same_steps_in_both_directions() {
-        let catalog = Catalog::build(vec![Definition {
-            name: "ammo".into(),
-            variant: 0,
-            role: Role::Stack,
-            alicorn_only: false,
-            detail: Detail::Hidden,
-        }])
-        .unwrap();
+        let catalog = Catalog::fixture(&[("ammo", Role::Stack)]);
         let ammo = catalog.find(Kind::Item, "ammo", 0).unwrap();
         for tab in [Tab::Buy, Tab::Sell] {
             let mut trade = Trade { tab, ..default() };

@@ -13,7 +13,10 @@ use std::{
     num::NonZeroU16,
 };
 
+mod mixer;
+#[cfg(not(target_arch = "wasm32"))]
 mod music_stream;
+#[cfg_attr(target_arch = "wasm32", path = "sound/web.rs")]
 mod output;
 mod pan;
 
@@ -21,10 +24,11 @@ pub struct SoundPlugin;
 
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<Mix>();
         output::install(app);
+        mixer::install(app);
         pan::install(app);
-        app.init_resource::<Mix>()
-            .add_systems(Startup, preload)
+        app.add_systems(Startup, preload)
             .add_systems(
                 Update,
                 (
@@ -160,7 +164,8 @@ type MusicScene<'w> = (
 fn music(
     mut commands: Commands,
     (server, time): (Res<AssetServer>, Res<Time<Real>>),
-    current: Query<(Entity, &Track, Has<Fading>, Has<AudioSink>)>,
+    current: Query<(Entity, &Track, Has<Fading>)>,
+    playing: Query<(), output::Playing>,
     (music, journey, room, creatures, story): MusicScene,
     (title, mix): (Option<Res<Title>>, Res<Mix>),
     mut visit: Local<Visit>,
@@ -207,15 +212,15 @@ fn music(
     };
     if current
         .iter()
-        .any(|(_, track, fading, _)| !fading && track.id == id)
+        .any(|(_, track, fading)| !fading && track.id == id)
     {
         return;
     }
     // Snd.playMusic retains at most one previous channel.
-    for (entity, _, fading, playing) in &current {
+    for (entity, _, fading) in &current {
         // A quick Continue can beat the title track's asynchronous load.
         // Only an audible stream needs a tail.
-        if fading || !playing {
+        if fading || !playing.contains(entity) {
             commands.entity(entity).despawn();
         } else {
             commands
@@ -225,7 +230,7 @@ fn music(
     }
     if !id.is_empty() {
         // ONCE retains the exhausted sink and identity through pauses. The
-        // packet stream handles any finite number of passes before it ends.
+        // music backend handles any finite number of passes before it ends.
         let settings = if plays.is_some() {
             PlaybackSettings::ONCE
         } else {
@@ -242,9 +247,7 @@ fn music(
         if memorial {
             track.insert(AudioPlayer::new(server.load(format!("sounds/{id}.wav"))));
         } else {
-            track.insert(AudioPlayer::<music_stream::Song>(
-                server.load(format!("music/{id}.opus")),
-            ));
+            track.insert(output::song(&server, id));
         }
     }
 }
@@ -282,8 +285,7 @@ fn levels(
         }
         let volume = Volume::Linear(gain);
         if settings.volume != volume || global.is_changed() {
-            // Bevy multiplies in GlobalVolume when it creates a new sink.
-            // For streams already playing we have to apply it ourselves.
+            // New sinks pick up GlobalVolume on creation. Update live sinks too.
             settings.volume = volume;
             if let Some(mut sink) = sink {
                 sink.set_volume(volume * global.volume);
@@ -544,8 +546,7 @@ fn play(
     }
 }
 
-// With no device Bevy skips its entire PostUpdate audio set. Reclaim a
-// resolved one-shot if it still has no sink after that set has run.
+// Don't replay old one-shots when a device becomes available later.
 fn discard_unplayable(
     mut commands: Commands,
     server: Res<AssetServer>,

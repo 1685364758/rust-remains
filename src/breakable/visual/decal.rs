@@ -63,7 +63,7 @@ impl Bounds {
     }
 
     pub fn radius(&self, mark: &Mark, pad: i32) -> i32 {
-        if mark.opening {
+        if mark.clear_cell {
             return CELL / 2 + pad;
         }
         let stamp = mark.stamp;
@@ -74,15 +74,6 @@ impl Bounds {
 }
 
 impl Stamp {
-    pub fn opening() -> Self {
-        Self {
-            ink: HOLE,
-            erase: Some(HOLE),
-            hard_light: false,
-            inverse: Vec2::X,
-        }
-    }
-
     pub fn same_print(self, other: Self) -> bool {
         self.erase == other.erase && self.ink == other.ink && self.hard_light == other.hard_light
     }

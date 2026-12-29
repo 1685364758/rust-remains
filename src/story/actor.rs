@@ -392,8 +392,7 @@ fn direct(
 fn surface_actor_progress_restores_support_until_the_camp_visit() {
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["surf"]).unwrap();
+    let region = crate::content::test_land("surf");
     let content = Content {
         programs: game.decode("story").unwrap(),
         texts: default(),
@@ -447,8 +446,7 @@ fn surface_actor_progress_restores_support_until_the_camp_visit() {
 fn storm_show_reveals_the_hidden_observer_without_restoring_interaction() {
     use bevy::ecs::system::RunSystemOnce;
     let game = crate::content::test_game();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let mut region: crate::room::Region = postcard::from_bytes(&lands["src"]).unwrap();
+    let mut region = crate::content::test_land("src");
     let mut room = region.rooms.remove(&[0, 0, 0]).unwrap();
     let mut journey = Journey::default();
     journey.triggers.insert("storm=3".into());
@@ -727,11 +725,10 @@ mod view {
     #[test]
     #[ignore = "requires the compiled covert camp"]
     fn treated_patient_falls_asleep_again_after_an_interaction() {
-        use std::{collections::BTreeMap, time::Duration};
+        use std::time::Duration;
 
-        let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
         let (mut journey, entry) =
-            Journey::enter(postcard::from_bytes(&lands["covert"]).unwrap(), None).unwrap();
+            Journey::enter(crate::content::test_land("covert"), None).unwrap();
         let mut room = if entry.name == "covert/room_0_0" {
             entry
         } else {

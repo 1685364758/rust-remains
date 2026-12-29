@@ -54,7 +54,7 @@ pub(super) fn spawn(
         // The back and front independently choose a fixed variant. The latter
         // sits above the foreground tiles, below water and the exploration mask.
         let spikes = &art.spikes[&obj.id];
-        for (frames, z) in [(&spikes.back, 1.5), (&spikes.front, 7.25)] {
+        for (frames, z) in [(&spikes.back, 1.5), (&spikes.front, FRONT_OBJECT_Z)] {
             layer(
                 Hazard::Spikes(frames[fastrand::usize(..frames.len())], z),
                 atlas(),
@@ -124,7 +124,7 @@ pub(super) fn animate(
             feet + frame.offset
         };
         let (center, z) = match &mut *hazard {
-            Hazard::Spikes(sample, layer) => (place(*sample), *layer),
+            Hazard::Spikes(sample, layer) => (place(*sample), actor_layer(*layer, rank, 0)),
             Hazard::Bonus(frame) => {
                 if obj.opened {
                     *frame = if *frame == 0. { 1. } else { *frame + step };
@@ -133,7 +133,7 @@ pub(super) fn animate(
                     commands.entity(entity).despawn();
                     continue;
                 };
-                (place(*sample), 5.)
+                (place(*sample), actor_layer(FRONT_OBJECT_Z, rank, 0))
             }
             Hazard::Device { frame } => {
                 let clip = &art.devices[&obj.id];
@@ -199,7 +199,7 @@ pub(super) fn heal_bonuses(
     journey: Res<Journey>,
     mut pickups: Query<(Entity, &crate::play::HealBonus, Option<BonusSprite>)>,
 ) {
-    for (entity, bonus, view) in &mut pickups {
+    for (order, (entity, bonus, view)) in pickups.iter_mut().enumerate() {
         let Some(sample) = bonus.frame(&art) else {
             if let Some((_, _, mut visible)) = view {
                 visible.set_if_neq(Visibility::Hidden);
@@ -207,7 +207,8 @@ pub(super) fn heal_bonuses(
             continue;
         };
         let frame = sample.placement(1.);
-        let position = Transform::from_translation((bonus.center + frame.offset).extend(5.));
+        let z = ordered_layer(FRONT_OBJECT_Z + 0.125, order);
+        let position = Transform::from_translation((bonus.center + frame.offset).extend(z));
         let tint = journey.tint();
         if let Some((mut sprite, mut pose, _)) = view {
             frame.update(&mut sprite);

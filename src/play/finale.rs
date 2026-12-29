@@ -123,16 +123,16 @@ pub(super) fn artillery(
 #[test]
 #[ignore = "requires compiled game content"]
 fn story_armor_grants_only_its_own_weapons_and_releases_them_on_exit() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let mut stats = Vitals::new(data.physiology);
-    stats.recalculate(&data);
+    stats.recalculate(data);
     let before = stats.max_health;
     stats.radiation = 10.;
     stats.health = 1.;
     stats.spells.shield = 500.;
     stats.addictions.insert("post_mint".into(), 250);
     let mut bag = Inventory::default();
-    change_form(true, &mut stats, &mut bag, &catalog, &data);
+    change_form(true, &mut stats, &mut bag, catalog, data);
     let full = stats.magic_health;
     stats.strain(20., 1., true);
     assert_eq!(stats.magic_health, full);
@@ -146,7 +146,7 @@ fn story_armor_grants_only_its_own_weapons_and_releases_them_on_exit() {
     let mut player = Player::new(Vec2::ZERO);
     let mut focus = Focus::default();
     let mut hit = |stats: &mut Vitals, raw| {
-        health::Protection::equipped(&bag, &catalog, &data).hit_with_impact(
+        health::Protection::equipped(&bag, catalog, data).hit_with_impact(
             &mut player,
             stats,
             raw,
@@ -163,14 +163,14 @@ fn story_armor_grants_only_its_own_weapons_and_releases_them_on_exit() {
     assert_eq!(stats.blood, stats.organ_hp);
     let shield = stats.spells.shield;
     assert!(shield > 0. && shield < 500.);
-    let mut restored = bag.snapshot(&catalog).restore(&catalog, &data).unwrap();
-    restored.set_alicorn(&catalog, true);
+    let mut restored = bag.snapshot(catalog).restore(catalog, data).unwrap();
+    restored.set_alicorn(catalog, true);
     let weapons = WEAPONS.map(|key| catalog.find(GoodKind::Weapon, key, 0).unwrap());
     for id in weapons {
         assert_eq!(restored.owned_variant(id), Some(id));
         assert!(restored.available_in_form(catalog.get(id)));
     }
-    change_form(false, &mut stats, &mut restored, &catalog, &data);
+    change_form(false, &mut stats, &mut restored, catalog, data);
     assert_eq!(stats.max_health, before);
     assert_eq!(stats.spells.shield, shield);
     assert!(

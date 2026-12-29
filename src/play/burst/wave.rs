@@ -290,7 +290,7 @@ impl Loose<'_, '_> {
 mod tests {
     use super::*;
     use crate::creature::tests::arena;
-    use crate::room::{LootSpec, Quantity, Tile};
+    use crate::room::{LootSpec, Tile};
 
     fn charge(origin: Vec2) -> Burst {
         traps::explosion(origin, 8., 100., 80., Periodic::Discharge)
@@ -375,15 +375,7 @@ mod tests {
         let mut room = arena();
         room.objects.push(chest);
         let mut item = Drop::discarded(
-            LootSpec {
-                origin: Default::default(),
-                kind: GoodKind::Item,
-                id: "apple".into(),
-                variant: 0,
-                quantity: Quantity::Fixed(1),
-                size: [0.5, 0.25],
-                fall_sound: String::new(),
-            },
+            LootSpec::test_item("apple", [0.5, 0.25]),
             vec2(5., 2.),
             &mut fastrand::Rng::with_seed(0),
         );

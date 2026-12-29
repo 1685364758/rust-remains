@@ -1,8 +1,10 @@
+#[cfg(target_arch = "wasm32")]
+pub(super) use super::web::{choose, date};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::room::Language;
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::{io, path::PathBuf};
 
 #[cfg(windows)]
 pub(super) fn date(ms: u64) -> Option<String> {
@@ -33,13 +35,13 @@ pub(super) fn date(ms: u64) -> Option<String> {
     ))
 }
 
-struct SaveNames {
-    native: String,
-    flash: String,
+pub(super) struct SaveNames {
+    pub(super) native: String,
+    pub(super) flash: String,
 }
 
 impl SaveNames {
-    fn new(name: &str, level: u32) -> Self {
+    pub(super) fn new(name: &str, level: u32) -> Self {
         // Imported character names need not be valid Windows file names.
         // Leave room for the suffix even when every scalar uses two UTF-16 units.
         let clean: String = name
@@ -62,6 +64,7 @@ impl SaveNames {
         }
     }
 
+    #[cfg(any(windows, test))]
     fn switch(&self, typed: &str, filter: u32) -> Option<&str> {
         // Windows can already have replaced or hidden the suffix.
         let stem = typed
@@ -127,11 +130,20 @@ unsafe extern "system" fn save_type_changed(
 
 // A typed extension wins over the filter. Ask once, after resolving the
 // full path, so an omitted suffix cannot bypass or misdirect confirmation.
+#[cfg(any(windows, test))]
 fn selected_path(
-    mut path: PathBuf,
+    path: PathBuf,
     save_filter: Option<u32>,
     confirm: impl FnOnce(&Path) -> io::Result<bool>,
 ) -> io::Result<Option<PathBuf>> {
+    let path = with_extension(path, save_filter)?;
+    if save_filter.is_some() && path.try_exists()? && !confirm(&path)? {
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+pub(super) fn with_extension(mut path: PathBuf, save_filter: Option<u32>) -> io::Result<PathBuf> {
     if let Some(filter) = save_filter
         && path.extension().is_none_or(|ext| ext.is_empty())
     {
@@ -143,10 +155,7 @@ fn selected_path(
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    if save_filter.is_some() && path.try_exists()? && !confirm(&path)? {
-        return Ok(None);
-    }
-    Ok(Some(path))
+    Ok(path)
 }
 
 #[cfg(windows)]
@@ -257,12 +266,12 @@ pub(super) fn choose(
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 pub(super) fn date(_ms: u64) -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 pub(super) fn choose(
     _character: Option<(&str, u32)>,
     _language: &Language,

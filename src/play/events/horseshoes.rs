@@ -47,9 +47,7 @@ pub(super) fn take(room: &mut Room, index: usize, journey: &Journey) -> Option<R
 #[test]
 #[ignore = "requires compiled expedition libraries"]
 fn horseshoe_set_doubles_once_and_remembers_detection() {
-    let books: std::collections::BTreeMap<String, crate::room::expedition::Library> =
-        crate::content::test_game().decode("libraries").unwrap();
-    let book = &books["random_plant"];
+    let book = &crate::content::LIBRARIES["random_plant"];
     let mut run = book.start(1, 0);
     run.seed = 17;
     let plan = [([1, 0], String::from("labirint"))].into_iter().collect();

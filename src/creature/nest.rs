@@ -139,18 +139,12 @@ impl Brain {
 #[test]
 #[ignore = "requires compiled creature data"]
 fn a_nest_can_release_a_brood_on_noise_but_needs_sight_to_bite() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut room = super::tests::arena();
     for row in room.tiles.chunks_mut(8) {
         row[4].solid = true;
     }
-    let body = Body {
-        room: &room,
-        feet: vec2(2., 1.),
-        size: vec2(2., 3.),
-        wet: false,
-        lifted: false,
-    };
+    let body = Body::dry(&room, vec2(2., 1.), vec2(2., 3.));
     for id in ["ebloat", "eant"] {
         let stats = &data.entries[id].stats;
         let mut player = Player::new(vec2(6., 1.));
@@ -294,9 +288,7 @@ pub(crate) fn valid_child(source: &crate::room::Object, kind: &str, slot: u8) ->
 #[test]
 #[ignore = "requires compiled deployment trials"]
 fn placed_deployments_keep_their_group_and_spent_slots_after_death() {
-    use crate::room::expedition::Library;
     let game = crate::content::test_game();
-    let books: BTreeMap<String, Library> = game.decode("libraries").unwrap();
     let mut world = World::new();
     world.insert_resource(game.decode::<PipData>("pip").unwrap());
     world.init_resource::<LootRolls>();
@@ -307,7 +299,7 @@ fn placed_deployments_keep_their_group_and_spent_slots_after_death() {
         ("random_plant", "lair", "raider8", Group::Raiders),
         ("random_mane", "grav", "merc3", Group::Griffons),
     ] {
-        let book = &books[land];
+        let book = &crate::content::LIBRARIES[land];
         let mut run = book.start(12, 2);
         run.seed = 17;
         let draw = book.draw_trials(&run, &default());

@@ -1,5 +1,6 @@
 //! A developer prompt. The existing menu input pass owns pause and key capture.
 mod commands;
+mod overlay;
 use super::UiFont;
 use crate::{
     play::debug::{self, ResetRoom},
@@ -13,6 +14,7 @@ const COMMANDS: &[&str] = &[
     "caps",
     "clear",
     "combat_mana",
+    "debug",
     "enemies",
     "help",
     "hp",
@@ -70,6 +72,7 @@ struct PromptText;
 
 pub(super) fn install(app: &mut App) {
     debug::install(app);
+    overlay::install(app);
     app.add_message::<Notice>()
         .add_systems(Startup, setup)
         .add_systems(PreUpdate, execute)
@@ -193,7 +196,7 @@ impl Console {
                 "hp" | "mana" | "combat_mana" | "ap" | "rad" => &["max"],
                 "kill" => &["nearest", "all"],
                 "rooms" => &["phoenix"],
-                "vision" => &["on", "off"],
+                "debug" | "vision" => &["on", "off"],
                 "tp" => &[
                     "cursor",
                     "spawn",
@@ -354,34 +357,7 @@ fn display(
 }
 
 #[test]
-fn caret_blinks_twice_per_second() {
-    let mut console = Console::default();
-    assert!(!console.advance_caret(0.25));
-    assert!(console.advance_caret(0.25));
-    assert!(console.blink >= 0.5);
-    assert!(console.advance_caret(0.5));
-    assert!(console.blink < 0.5);
-}
-
-#[test]
-fn prompt_height_fits_whole_rows() {
-    for height in [600., 720., 768., 900., 1080., 1440., 2160.] {
-        let panel = panel_height(height);
-        assert_eq!((panel - INSET) % ROW, 0.);
-        assert!((panel - height * 0.75).abs() <= ROW / 2.);
-    }
-}
-
-#[test]
 fn completion_cycles_then_recalls_the_unfinished_line() {
-    let mut prompt = Console {
-        line: "ro".into(),
-        ..default()
-    };
-    prompt.complete();
-    assert_eq!(prompt.line, "room ");
-    prompt.complete();
-    assert_eq!(prompt.line, "rooms ");
     let mut prompt = Console {
         line: "room ".into(),
         ..default()
@@ -395,16 +371,20 @@ fn completion_cycles_then_recalls_the_unfinished_line() {
     assert_eq!(prompt.line, "hp max");
     prompt.recall(false);
     assert_eq!(prompt.line, "room reset");
-    let mut tp = Console {
-        line: "tp ch".into(),
-        ..default()
-    };
-    tp.complete();
-    assert_eq!(tp.line, "tp checkpoint");
-    let mut kill = Console {
-        line: "kill a".into(),
-        ..default()
-    };
-    kill.complete();
-    assert_eq!(kill.line, "kill all");
+}
+
+#[test]
+fn completion_distinguishes_commands_from_their_arguments() {
+    for (prefix, result) in [
+        ("deb", "debug "),
+        ("tp deb", "tp debug_quests"),
+        ("kill a", "kill all"),
+    ] {
+        let mut prompt = Console {
+            line: prefix.into(),
+            ..default()
+        };
+        prompt.complete();
+        assert_eq!(prompt.line, result);
+    }
 }

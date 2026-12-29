@@ -1,8 +1,9 @@
-//! Immutable asset packs. Only the directory stays resident. An entry can be
+//! Immutable asset packs. Only the directory is decoded up front. An entry can be
 //! read without inflating its neighbours or touching the player's profile.
 pub mod bitmap;
 #[cfg(feature = "client")]
 mod media;
+mod pcm;
 pub mod terrain;
 mod writer;
 #[cfg(feature = "client")]
@@ -12,10 +13,8 @@ pub use writer::Writer;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{self, ErrorKind, Read, Seek, SeekFrom},
+    io::{self, ErrorKind},
     path::Path,
-    sync::Mutex,
 };
 
 // Packed entries, Postcard directory, then CRC32 + directory size + signature.
@@ -35,9 +34,14 @@ struct Entry {
 
 type Index = BTreeMap<String, Entry>;
 
+mod reader;
+use reader::PackReader;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use reader::web_asset;
+
 pub struct Pack {
-    file: Mutex<File>,
-    entries: Index,
+    file: PackReader,
+    entries: std::sync::Arc<Index>,
 }
 
 fn invalid(reason: impl Into<String>) -> io::Error {
@@ -74,6 +78,17 @@ pub fn package_paths() -> impl Iterator<Item = String> {
 #[cfg(test)]
 pub(crate) const TEST_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.build/play");
 
+#[cfg(all(test, feature = "client"))]
+pub(crate) static VECTOR: std::sync::LazyLock<crate::vector::scene::Library> =
+    std::sync::LazyLock::new(|| {
+        let pack = Pack::graphics(TEST_ROOT).unwrap();
+        crate::vector::scene::Library::decode(&pack.read("vector").unwrap()).unwrap()
+    });
+
+#[cfg(all(test, feature = "physics"))]
+pub(crate) static PIP: std::sync::LazyLock<crate::pip_data::PipData> =
+    std::sync::LazyLock::new(|| test_game().decode("pip").unwrap());
+
 #[cfg(test)]
 pub(crate) fn test_game() -> &'static Pack {
     static GAME: std::sync::LazyLock<Pack> =
@@ -82,9 +97,35 @@ pub(crate) fn test_game() -> &'static Pack {
 }
 
 #[cfg(all(test, feature = "physics"))]
+pub(crate) fn inventory_tables() -> (
+    &'static crate::catalog::Catalog,
+    &'static crate::pip_data::PipData,
+) {
+    static CATALOG: std::sync::LazyLock<crate::catalog::Catalog> = std::sync::LazyLock::new(|| {
+        crate::catalog::Catalog::decode(&test_game().read("inventory").unwrap()).unwrap()
+    });
+    (&CATALOG, &PIP)
+}
+
+#[cfg(all(test, feature = "physics"))]
+pub(crate) static CREATURES: std::sync::LazyLock<crate::creature::CreatureData> =
+    std::sync::LazyLock::new(|| test_game().decode("creatures").unwrap());
+
+#[cfg(all(test, feature = "physics"))]
+pub(crate) fn test_land(id: &str) -> crate::room::Region {
+    static LANDS: std::sync::LazyLock<BTreeMap<String, Vec<u8>>> =
+        std::sync::LazyLock::new(|| test_game().lands().unwrap());
+    postcard::from_bytes(&LANDS[id]).unwrap()
+}
+
+#[cfg(test)]
 pub(crate) static LIBRARIES: std::sync::LazyLock<
     BTreeMap<String, crate::room::expedition::Library>,
-> = std::sync::LazyLock::new(|| test_game().decode("libraries").unwrap());
+> = std::sync::LazyLock::new(|| {
+    let mut books = test_game().decode("libraries").unwrap();
+    crate::room::expedition::link_templates(&mut books).unwrap();
+    books
+});
 
 impl Pack {
     #[cfg(all(test, feature = "physics"))]
@@ -107,6 +148,13 @@ impl Pack {
             .map(|(key, entry)| (key.as_str(), entry.stored, entry.decoded))
     }
 
+    /// Physical ranges, including shared offsets. Pages never split a block.
+    pub fn ranges(&self) -> impl Iterator<Item = (&str, std::ops::Range<u64>)> {
+        self.entries
+            .iter()
+            .map(|(key, e)| (key.as_str(), e.offset..e.offset + u64::from(e.stored)))
+    }
+
     pub fn game(root: impl AsRef<Path>) -> io::Result<Self> {
         Self::open(root.as_ref().join(GAMEPLAY))
     }
@@ -117,19 +165,20 @@ impl Pack {
     }
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let end = file.seek(SeekFrom::End(-(FOOTER as i64)))?;
+        let (file, len) = PackReader::open(path.as_ref())?;
+        let end = len
+            .checked_sub(FOOTER as u64)
+            .ok_or_else(|| invalid("missing pack footer"))?;
         let mut footer = [0; FOOTER];
-        file.read_exact(&mut footer)?;
+        file.read_at(end, &mut footer)?;
         let checksum = u32::from_le_bytes(footer[..4].try_into().unwrap());
         let size = u32::from_le_bytes(footer[4..8].try_into().unwrap()) as usize;
         if &footer[8..] != SIGNATURE || size > MAX_DIRECTORY || size as u64 > end {
             return Err(invalid("invalid or unsupported content pack"));
         }
         let limit = end - size as u64;
-        file.seek(SeekFrom::Start(limit))?;
         let mut bytes = vec![0; size];
-        file.read_exact(&mut bytes)?;
+        file.read_at(limit, &mut bytes)?;
         if crc32fast::hash(&bytes) != checksum {
             return Err(invalid("corrupt pack directory"));
         }
@@ -145,8 +194,8 @@ impl Pack {
             }
         }
         Ok(Self {
-            file: Mutex::new(file),
-            entries,
+            file,
+            entries: entries.into(),
         })
     }
 
@@ -154,23 +203,32 @@ impl Pack {
         self.entries.contains_key(name)
     }
 
-    pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        let entry = self
-            .entries
+    fn entry(&self, name: &str) -> io::Result<&Entry> {
+        self.entries
             .get(name)
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, name.to_owned()))?;
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, name.to_owned()))
+    }
+
+    fn block(&self, name: &str) -> io::Result<(&Entry, Vec<u8>)> {
+        let entry = self.entry(name)?;
         let mut data = vec![0; entry.stored as usize];
-        {
-            // Windows file handles share a cursor. Lock only the seek/read pair.
-            // Verification, decompression and image decoding run independently.
-            let mut file = self
-                .file
-                .lock()
-                .map_err(|_| io::Error::other("pack lock poisoned"))?;
-            file.seek(SeekFrom::Start(entry.offset))?;
-            file.read_exact(&mut data)?;
+        self.file.read_at(entry.offset, &mut data)?;
+        if crc32fast::hash(&data) != entry.checksum {
+            return Err(invalid(format!("corrupt packed asset {name}")));
         }
-        entry.unpack(name, data)
+        Ok((entry, data))
+    }
+
+    pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        let (entry, mut data) = self.block(name)?;
+        if entry.stored != entry.decoded {
+            data = entry.inflate(name, &data)?;
+        }
+        if pcm::applies(name) {
+            pcm::decode(data)
+        } else {
+            Ok(data)
+        }
     }
 
     /// Regions stay encoded until travel. Read each blob in one pass rather
@@ -190,9 +248,42 @@ impl Pack {
     }
 }
 
+impl Entry {
+    fn inflate(&self, name: &str, data: &[u8]) -> io::Result<Vec<u8>> {
+        let decoded = zstd::bulk::decompress(data, self.decoded as usize)?;
+        if decoded.len() != self.decoded as usize {
+            return Err(invalid(format!("wrong decoded length for {name}")));
+        }
+        Ok(decoded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilding_ignores_corrupt_blocks_and_changed_pixels() -> io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(".build/temp");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("rebuild-{}.rrpack", std::process::id()));
+        let build = |color| -> io::Result<()> {
+            let mut writer = Writer::create(&path)?;
+            writer.add("data", &[42; 512])?;
+            writer.bitmap("icon.rgba", 2, 1, &[color; 8])?;
+            writer.finish()
+        };
+        build(0)?;
+        let mut bytes = std::fs::read(&path)?;
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes)?;
+        build(12)?;
+        let pack = Pack::open(&path)?;
+        assert_eq!(pack.read("data")?, [42; 512]);
+        assert_eq!(bitmap::decode(&pack.read("icon.rgba")?)?.2, [12; 8]);
+        drop(pack);
+        std::fs::remove_file(path)
+    }
 
     #[test]
     fn corruption_is_detected_on_the_affected_read() -> io::Result<()> {
@@ -207,6 +298,11 @@ mod tests {
         assert_eq!(writer.stored_bytes(), size);
         writer.store("tail", b"end")?;
         assert!(writer.store("scene", b"duplicate").is_err());
+        writer.arrange(|key| match key {
+            "music/clip" => 0,
+            "tail" => 1,
+            _ => 2,
+        })?;
         writer.finish()?;
 
         let mut bytes = std::fs::read(&path)?;
@@ -227,20 +323,5 @@ mod tests {
         std::fs::write(&path, bytes)?;
         assert!(Pack::open(&path).is_err());
         std::fs::remove_file(path)
-    }
-}
-
-impl Entry {
-    fn unpack(&self, name: &str, mut data: Vec<u8>) -> io::Result<Vec<u8>> {
-        if crc32fast::hash(&data) != self.checksum {
-            return Err(invalid(format!("corrupt packed asset {name}")));
-        }
-        if self.decoded != self.stored {
-            data = zstd::bulk::decompress(&data, self.decoded as usize)?;
-            if data.len() != self.decoded as usize {
-                return Err(invalid(format!("wrong decoded length for {name}")));
-            }
-        }
-        Ok(data)
     }
 }

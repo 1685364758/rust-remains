@@ -281,10 +281,8 @@ fn a_machine_alarm_starts_a_scan_without_a_hit_or_a_weapon_lock() {
 #[test]
 #[ignore = "requires the compiled creature and encounter tables"]
 fn absorbed_impact_alerts_allies_without_identifying_a_shooter_or_restarting_pursuit() {
-    use crate::room::expedition::Library;
     let game = crate::content::test_game();
-    let books: std::collections::BTreeMap<String, Library> = game.decode("libraries").unwrap();
-    let prototype = &books["random_plant"].encounters["molerat"];
+    let prototype = &crate::content::LIBRARIES["random_plant"].encounters["molerat"];
     let mut room = super::tests::arena();
     let mut world = World::new();
     world.insert_resource(game.decode::<CreatureData>("creatures").unwrap());
@@ -336,10 +334,8 @@ fn absorbed_impact_alerts_allies_without_identifying_a_shooter_or_restarting_pur
 #[test]
 #[ignore = "requires the compiled guard and encounter prototypes"]
 fn arrivals_receive_their_orders_once_before_the_fade() {
-    use crate::room::expedition::Library;
     let game = crate::content::test_game();
-    let books: std::collections::BTreeMap<String, Library> = game.decode("libraries").unwrap();
-    let prototype = &books["random_plant"].encounters["alicorn1"];
+    let prototype = &crate::content::LIBRARIES["random_plant"].encounters["alicorn1"];
     let mut room = super::tests::arena();
     let mut world = World::new();
     world.insert_resource(game.decode::<CreatureData>("creatures").unwrap());

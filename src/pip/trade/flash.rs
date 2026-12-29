@@ -109,7 +109,7 @@ impl VendorLedger {
 #[test]
 #[ignore = "requires compiled vendor offers"]
 fn shipment_reaches_flash_before_reopening_the_shop() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let stats = Vitals::new(data.physiology);
     let mut ledger = VendorLedger::default();
     let key = (Kind::Item, "pot1".into(), 0);
@@ -126,16 +126,16 @@ fn shipment_reaches_flash_before_reopening_the_shop() {
         .or_default()
         .goods
         .insert(key.clone(), sold);
-    ledger.refill(&data, &stats);
+    ledger.refill(data, &stats);
     let mut restored = VendorLedger::default();
-    restored.import_flash(&ledger.export_flash(&data), &data);
+    restored.import_flash(&ledger.export_flash(data), data);
     assert_eq!(restored.shops["vendor_medic"].goods[&key].count, 7);
 }
 
 #[test]
 #[ignore = "requires compiled vendor offers"]
 fn flash_vendor_keeps_sold_out_lots_and_weapon_condition() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut vendors = V::array();
     for (name, merchant) in [
         ("vendor_weapon", "vendor_weapon"),
@@ -167,7 +167,7 @@ fn flash_vendor_keeps_sold_out_lots_and_weapon_condition() {
     }
     let mut ledger = VendorLedger::default();
     vendors.put("invalid_shop", false);
-    ledger.import_flash(&vendors, &data);
+    ledger.import_flash(&vendors, data);
     assert_eq!(ledger.shops.len(), 2);
     let carbine = (Kind::Weapon, "carbine".to_owned(), 1);
     assert_eq!(ledger.shops["vendor_random"].goods[&carbine].count, 1);
@@ -188,7 +188,7 @@ fn flash_vendor_keeps_sold_out_lots_and_weapon_condition() {
             (0, 0.75, 3, 2)
         );
     }
-    let restored = loaded.export_flash(&data);
+    let restored = loaded.export_flash(data);
     assert_eq!(restored.fields().unwrap().len(), 2);
     assert_eq!(restored.get("random").get("0").get("sost").num(), 0.75);
 }

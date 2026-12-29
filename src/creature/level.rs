@@ -498,7 +498,7 @@ fn armor_wear_and_flat_protection_have_distinct_damage_classes() {
 #[test]
 #[ignore = "requires the compiled creature tables"]
 fn ranger_loses_coverage_on_the_breaking_hit() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let stats = &data.entries["ranger1"].stats;
     let mut unit = Brain {
         armor: Armor {

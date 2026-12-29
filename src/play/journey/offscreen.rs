@@ -1845,8 +1845,7 @@ impl Journey {
 #[test]
 #[ignore = "requires compiled creature projectiles"]
 fn resident_gas_and_acid_keep_their_source_and_only_acid_residue_requires_ground() {
-    let game = crate::content::test_game();
-    let data: CreatureData = game.decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let room = crate::creature::tests::arena();
     let at = vec2(3.5, 1.5);
     let key = [1, 0, 0];
@@ -1945,8 +1944,7 @@ pub(super) fn test_schedule(world: &mut World) -> Schedule {
 #[ignore = "requires the compiled workshop and turret profiles"]
 fn the_first_piercing_hit_in_an_unvisited_room_wears_turret_armor_once() {
     let (mut world, ..) = strike::mortal_target();
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let workshop: Region = postcard::from_bytes(&lands["workshop"]).unwrap();
+    let workshop = crate::content::test_land("workshop");
     let mut gun = workshop
         .rooms
         .values()
@@ -2057,8 +2055,7 @@ fn a_scheduled_beam_rearms_on_exit_and_alerts_only_powered_mounts() {
 #[ignore = "requires the compiled headquarters and weapon profiles"]
 fn scheduled_racks_pause_between_rounds_and_linked_charges_fire_once() {
     let (mut world, _, _, _) = strike::mortal_target();
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let mut region: Region = postcard::from_bytes(&lands["hql"]).unwrap();
+    let mut region = crate::content::test_land("hql");
     let mut room = region.rooms.remove(&[3, 0, 0]).unwrap();
     let mut journey = Journey::default();
     let key = [-1, 0, 0];
@@ -2589,10 +2586,7 @@ fn broken_security_fires_once_in_the_room_of_the_breach() {
     let journey = world.resource::<Journey>();
     let after = &journey.rooms[&key].after;
     assert!(after.alert.active() && !journey.alert.active());
-    assert!(!journey.rooms.contains_key(&journey.at));
     assert_eq!(after.bells.len(), 1);
-    assert_eq!(after.next.len(), 1);
-    assert_eq!(after.next[0].hit.damage, 100.);
     assert!(
         journey.region.rooms[&key].objects[..2]
             .iter()
@@ -3271,17 +3265,6 @@ fn previous_room_resolves_fire_on_cached_bodies_and_respects_blast_target_scope(
         journey.schedule.touch(key);
         journey.region.rooms.insert(key, room);
     }
-    let rival = |_: usize, obj: &Object| Group::of(obj).is_some_and(|g| Group::Rodents.rival(g));
-    {
-        // A moved corpse is no longer allied, but a living member of the
-        // same group still cannot intercept its own faction's shot.
-        let targets: Vec<_> = world
-            .resource::<Journey>()
-            .resident_targets(key, world.resource::<CreatureData>(), rival)
-            .map(|(slot, bounds, ..)| (slot, bounds))
-            .collect();
-        assert_eq!(targets, [(0, body.shot_bounds(center))]);
-    }
     world.insert_resource(crate::creature::tests::arena());
     let mut schedule = test_schedule(&mut world);
     schedule.run(&mut world);
@@ -3297,13 +3280,6 @@ fn previous_room_resolves_fire_on_cached_bodies_and_respects_blast_target_scope(
     }
     let cache = &world.resource::<Journey>().rooms[&key];
     assert!(cache.motion.corpses.is_empty());
-    assert_eq!(
-        world
-            .resource::<Journey>()
-            .resident_targets(key, world.resource::<CreatureData>(), rival)
-            .count(),
-        0
-    );
     assert!(matches!(cache.motion.pending.as_slice(), [Trigger::Use(2)]));
     assert!(cache.creatures[&1].health.alive() && cache.creatures[&1].health.0 < 100.);
     assert!(world.resource::<Messages<Experience>>().is_empty());

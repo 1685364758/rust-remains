@@ -116,7 +116,7 @@ impl Corpse {
 #[test]
 #[ignore = "requires the compiled creature clips"]
 fn corpse_landing_holds_the_last_gutsy_pose_until_lifted_again() {
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let data = &crate::content::CREATURES;
     let mut corpse = Corpse {
         since: Some(0.),
         landing: false,
@@ -948,6 +948,7 @@ impl Default for Cast {
 
 fn emit(
     mut commands: Commands,
+    #[cfg(target_arch = "wasm32")] title: Option<Res<crate::client::title::Title>>,
     (server, blend, flash_art): (
         Res<crate::vector::Artwork>,
         Res<ScreenBlend>,
@@ -960,6 +961,10 @@ fn emit(
     messages: Emissions,
     mut flashes: MessageWriter<Flash>,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    if title.is_some() {
+        return;
+    }
     let (player, vitals) = *actor;
     let Emissions {
         mut events,

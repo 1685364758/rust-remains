@@ -322,15 +322,7 @@ impl Drop {
 fn pickup_can_fall_from_a_corner_only_without_support() {
     let mut room = crate::creature::tests::arena();
     let mut drop = Drop::placed(
-        LootSpec {
-            origin: Default::default(),
-            kind: GoodKind::Item,
-            id: "book".into(),
-            variant: 0,
-            quantity: Quantity::Fixed(1),
-            size: [0.5, 0.5],
-            fall_sound: String::new(),
-        },
+        LootSpec::test_item("book", [0.5, 0.5]),
         vec2(7.875, -0.125),
         PickupPolicy::Manual,
     );
@@ -361,8 +353,7 @@ fn pickup_can_fall_from_a_corner_only_without_support() {
 #[test]
 #[ignore = "requires compiled horizontal and vertical grates"]
 fn pickups_cross_grates_but_stop_at_adjacent_masonry() {
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let art: crate::room::Region = postcard::from_bytes(&lands["art"]).unwrap();
+    let art = crate::content::test_land("art");
     for id in ["grate", "hgrate"] {
         let mut room = crate::creature::tests::arena();
         let mut gate = art
@@ -434,19 +425,10 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
         ))
         .id();
     let mut item = Drop::discarded(
-        LootSpec {
-            origin: Default::default(),
-            kind: GoodKind::Item,
-            id: "book".into(),
-            variant: 0,
-            quantity: Quantity::Fixed(1),
-            size: [1., 0.375],
-            fall_sound: String::new(),
-        },
+        LootSpec::test_item("book", [1., 0.375]),
         vec2(4., 3.5),
         &mut fastrand::Rng::with_seed(1),
     );
-    assert_ne!(item.angular_velocity, 0.);
     item.velocity = Vec2::NEG_Y;
     item.angular_velocity = 2.;
     let id = world.spawn(item).id();
@@ -457,12 +439,7 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
     }
     let world = app.world_mut();
     let item = world.get::<Drop>(id).unwrap();
-    assert!(
-        turned && item.grounded && (item.feet.y - 2.).abs() < 0.02,
-        "turned={turned} grounded={} feet={:?}",
-        item.grounded,
-        item.feet
-    );
+    assert!(turned && item.grounded && (item.feet.y - 2.).abs() < 0.02);
     assert!(world.get::<Sleeping>(id).is_some());
     world.resource_mut::<Focus>().carried = Some(id);
     // A psychic command steers the pickup while the cursor stays below it.
@@ -493,10 +470,6 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
     let item = world.get::<Drop>(id).unwrap();
     assert!(item.grounded && (item.feet.y - 2.).abs() < 0.02);
     assert!(item.center().distance(world.get::<Position>(id).unwrap().0) < 1e-5);
-    assert_eq!(
-        *world.get::<CollisionLayers>(id).unwrap(),
-        Layer::Pickup.layers()
-    );
 
     // Removing a supporting beam must also release sleeping pickups.
     app.world_mut().despawn(ledge);

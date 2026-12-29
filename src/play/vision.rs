@@ -194,15 +194,17 @@ impl Vision {
         self.level(self.grid_point(cursor).round().as_ivec2()) >= 0.1
     }
 
-    // Location.getDist rounds ties to the right, so a centered click can
-    // sample the shadow behind a one-tile door. At the center pixel accept
-    // either face for the door itself. Keep the dark half unselectable.
+    // The nearest corner can be in shadow even on a lit door panel.
+    // Match the visibility texture's bilinear sampling for that door only.
     pub(super) fn visible_door(&self, room: &Room, cursor: Vec2) -> Option<usize> {
         let tile = room.tile(cursor.x.floor() as i32, cursor.y.floor() as i32);
         let index = tile.door_index()?;
-        let half_pixel = Vec2::X * (0.5 / TILE);
-        (tile.solid && (self.can_point(cursor - half_pixel) || self.can_point(cursor + half_pixel)))
-            .then_some(index)
+        let point = self.grid_point(cursor);
+        let base = point.floor().as_ivec2();
+        let weight = point.fract().as_dvec2();
+        let row = |p| self.level(p).lerp(self.level(p + IVec2::X), weight.x);
+        let light = row(base).lerp(row(base + IVec2::Y), weight.y);
+        (tile.solid && light >= 0.1).then_some(index)
     }
 
     pub fn sees_unit(&self, center: Vec2) -> bool {
@@ -402,6 +404,32 @@ pub(super) fn update(
         return;
     }
     vision.step(&room, &actor, time.delta_secs());
+}
+
+#[test]
+fn a_partly_lit_door_is_selectable_on_its_visible_pixels_in_both_orientations() {
+    let mut room = Room::test_grid(4, 4);
+    room.tiles[5].door = std::num::NonZeroU16::new(1);
+    room.tiles[5].solid = true;
+    let center = Vec2::splat(1.5);
+    for dark in [Vec2::X, Vec2::Y, Vec2::NEG_Y] {
+        let mut vision = Vision {
+            size: IVec2::splat(4),
+            field: vec![Sample::default(); 16],
+            ..default()
+        };
+        for (i, sample) in vision.field.iter_mut().enumerate() {
+            let p = vec2((i % 4) as f32, 4. - (i / 4) as f32);
+            if (p - center).dot(dark) < 0. {
+                sample.level = 1.;
+            }
+        }
+        // The iron hatch artwork is centered one pixel above the grid midline.
+        let cursor = center + dark / TILE;
+        assert!(!vision.can_point(cursor));
+        assert_eq!(vision.visible_door(&room, cursor), Some(0));
+        assert_eq!(vision.visible_door(&room, center + dark * 0.45), None);
+    }
 }
 
 #[test]

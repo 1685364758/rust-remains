@@ -182,7 +182,7 @@ pub(in crate::play) fn blink(
 #[test]
 fn ordinary_blink_can_finish_in_bases_but_not_where_teleport_is_disabled() {
     use crate::{
-        catalog::{Definition, Detail, Role},
+        catalog::Role,
         input::ControlsPlugin,
         pip_data::PipData,
         progression::{Contribution, Operation, Step},
@@ -230,16 +230,7 @@ fn ordinary_blink_can_finish_in_bases_but_not_where_teleport_is_disabled() {
     world.insert_resource(room);
     world.insert_resource(vision);
     world.insert_resource(Pointer(Some(cursor)));
-    world.insert_resource(
-        Catalog::build(vec![Definition {
-            name: "fixture".into(),
-            variant: 0,
-            role: Role::Equipment,
-            alicorn_only: false,
-            detail: Detail::Hidden,
-        }])
-        .unwrap(),
-    );
+    world.insert_resource(Catalog::fixture(&[("fixture", Role::Equipment)]));
     world.init_resource::<PipData>();
     world.init_resource::<StoryState>();
     world.init_resource::<Focus>();

@@ -1883,47 +1883,28 @@ fn critical_warning_is_a_wound_edge_on_every_difficulty() {
 }
 
 #[test]
-fn magic_stages_include_half_in_normal_and_quarter_in_severe() {
-    let mut stats = Vitals::new(Physiology::default());
-    for capacity in [200., 400., 600., 1000.] {
-        stats.max_magic_health = capacity;
-        for (left, stage) in [
-            (capacity, 0),
-            (capacity * 0.75, 1),
-            (capacity * 0.5, 1),
-            (capacity * 0.5 - 0.01, 2),
-            (capacity * 0.25 + 0.01, 2),
-            (capacity * 0.25, 3),
-            (1., 3),
-            (0., 4),
-        ] {
-            stats.magic_health = left;
-            assert_eq!(stats.injury_stages()[4], stage);
-            stats.update_trauma();
-            assert_eq!(stats.severity[4], stage);
-        }
-    }
-}
-
-#[test]
 #[ignore = "requires compiled injury curves"]
 fn magic_exhaustion_scales_lift_and_spell_damage_but_not_mana_cost() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
-    stats.max_magic_health = 1000.;
-    for (left, lift, damage) in [
-        (1000., 1., 1.),
-        (500., 1., 1.),
-        (499., 0.9, 0.9),
-        (250., 0.7, 0.6),
-        (0., 0.3, 0.),
-        (500., 1., 1.),
-    ] {
-        stats.magic_health = left;
-        stats.update_trauma();
-        assert_eq!(stats.lift_limit, BASE_LIFT * lift);
-        assert_eq!(stats.parameter("spellsDamMult"), damage);
-        assert_eq!(stats.mana_cost(), 1.);
+    for capacity in [200., 1000.] {
+        stats.max_magic_health = capacity;
+        for (left, stage, lift, damage) in [
+            (capacity, 0, 1., 1.),
+            (capacity / 2., 1, 1., 1.),
+            (capacity / 2. - 0.01, 2, 0.9, 0.9),
+            (capacity / 4. + 0.01, 2, 0.9, 0.9),
+            (capacity / 4., 3, 0.7, 0.6),
+            (0., 4, 0.3, 0.),
+            (capacity / 2., 1, 1., 1.),
+        ] {
+            stats.magic_health = left;
+            stats.update_trauma();
+            assert_eq!(stats.severity[4], stage);
+            assert_eq!(stats.lift_limit, BASE_LIFT * lift);
+            assert_eq!(stats.parameter("spellsDamMult"), damage);
+            assert_eq!(stats.mana_cost(), 1.);
+        }
     }
 }
 
@@ -2228,7 +2209,7 @@ fn radiation_reduces_capacity_before_current_health() {
 #[test]
 #[ignore = "requires the compiled 1.04 player parameters"]
 fn hidden_injuries_reduce_capacity_and_recovery_keeps_the_hp_ratio() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
     stats.health = 50.;
     // Even a hidden torso wound crosses both boundaries before the
@@ -2252,7 +2233,7 @@ fn hidden_injuries_reduce_capacity_and_recovery_keeps_the_hp_ratio() {
             .enumerate()
             .filter_map(|(i, (key, _))| (key == "stat_aj").then_some(i)),
     );
-    stats.recalculate(&data);
+    stats.recalculate(data);
     assert_eq!((stats.health, stats.max_health), (57.5, 115.));
     stats.organs[1] = stats.organ_hp;
     stats.update_trauma();
@@ -2262,7 +2243,7 @@ fn hidden_injuries_reduce_capacity_and_recovery_keeps_the_hp_ratio() {
 #[test]
 #[ignore = "requires the compiled implant curves"]
 fn implant_only_restores_hp_outside_combat_and_below_both_caps() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
     stats.carried.extend(
         data.carried
@@ -2270,7 +2251,7 @@ fn implant_only_restores_hp_outside_combat_and_below_both_caps() {
             .enumerate()
             .filter_map(|(i, (name, _))| (name == "impl_regen").then_some(i)),
     );
-    stats.recalculate(&data);
+    stats.recalculate(data);
     stats.health = 30.;
     stats.passive_regeneration(true);
     assert_eq!(stats.health, 30.);
@@ -2291,39 +2272,39 @@ fn implant_only_restores_hp_outside_combat_and_below_both_caps() {
 #[test]
 #[ignore = "requires the compiled leg injury and effect curves"]
 fn rat_jump_replaces_the_injured_jump_until_the_shape_ends() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
     stats.organs[2] *= 0.25;
     stats.update_trauma();
     assert_eq!(stats.exertion(false).jump, 10.);
-    stats.add_effect(&data, "stupor", 9.);
+    stats.add_effect(data, "stupor", 9.);
     assert_eq!(stats.exertion(false).jump, 7.);
-    stats.add_effect(&data, "potion_rat", 30.);
+    stats.add_effect(data, "potion_rat", 30.);
     assert_eq!(stats.exertion(false).jump, 11.);
-    stats.remove_effect(&data, "potion_rat");
+    stats.remove_effect(data, "potion_rat");
     assert_eq!(stats.exertion(false).jump, 7.);
 }
 
 #[test]
 #[ignore = "requires the compiled skill and meal curves"]
 fn injuries_precede_food_and_expiration_preserves_the_injury() {
-    let data: PipData = crate::content::test_game().decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut stats = Vitals::new(data.physiology);
     stats.organs[0] *= 0.75;
     stats.magic_health = MAGIC_HP / 4.;
     stats.update_trauma();
     assert_eq!(stats.parameter("spellsDamMult"), 0.6);
-    stats.add_effect(&data, "f_prec", 1.);
+    stats.add_effect(data, "f_prec", 1.);
     assert_eq!(stats.parameter("allPrecMult"), 1.);
-    stats.tick_effects(1., &data, None, |_, _| {});
+    stats.tick_effects(1., data, None, |_, _| {});
     assert_eq!(stats.parameter("allPrecMult"), 0.9);
     // The same additions and multipliers may each have a different source.
-    stats.add_effect(&data, "drunk", 60.);
-    stats.add_effect(&data, "f_melee", 60.);
+    stats.add_effect(data, "drunk", 60.);
+    stats.add_effect(data, "f_melee", 60.);
     assert!((stats.parameter("meleeDamMult") - 1.2).abs() < 1e-6);
 
     let mut fresh = Vitals::new(data.physiology);
-    fresh.add_effect(&data, "f_cucsand", 60.);
+    fresh.add_effect(data, "f_cucsand", 60.);
     // The meal reduces fang damage by 10% before flat protection.
     assert_eq!(fresh.wound(10., 14, 2.), 7.);
     assert_eq!(fresh.wound(10., 0, 2.), 8.);
@@ -2333,15 +2314,15 @@ fn injuries_precede_food_and_expiration_preserves_the_injury() {
 #[test]
 #[ignore = "requires the compiled 1.04 item and effect definitions"]
 fn shadow_form_stows_gear_silences_steps_and_excludes_stealth() {
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let id = catalog.find(GoodKind::Item, "potion_shadow", 0).unwrap();
-    let mut bag = Inventory::new_game(&catalog, true);
+    let mut bag = Inventory::new_game(catalog, true);
     let mut stats = Vitals::new(data.physiology);
-    stats.add_effect(&data, "stealth", 60.);
+    stats.add_effect(data, "stealth", 60.);
     let lift = stats.lift_limit;
     let apply = |v: &mut Vitals, b: &mut Inventory| {
-        b.take(&catalog, id, Default::default()).unwrap();
-        let result = v.consume(b, &catalog, &data, id, true).unwrap();
+        b.take(catalog, id, Default::default()).unwrap();
+        let result = v.consume(b, catalog, data, id, true).unwrap();
         assert!(matches!(result.kind, super::treatment::Kind::Transform));
         assert_eq!(v.effects.len(), 1);
         assert_eq!(v.effects[0].id, "potion_shadow");
@@ -2354,11 +2335,11 @@ fn shadow_form_stows_gear_silences_steps_and_excludes_stealth() {
     assert_eq!(stats.trap_tier(), 0);
     assert_eq!(stats.exertion(false).run_noise, 0.);
     assert!((stats.lift_limit - lift * 0.01).abs() < 1e-6);
-    stats.add_effect(&data, "stealth", 60.);
+    stats.add_effect(data, "stealth", 60.);
     assert!(stats.can_attack() && !stats.shadow_form());
     assert_eq!(stats.trap_tier(), 2);
     apply(&mut stats, &mut bag);
-    stats.tick_effects(60., &data, None, |id, _| assert_eq!(id, "potion_shadow"));
+    stats.tick_effects(60., data, None, |id, _| assert_eq!(id, "potion_shadow"));
     assert!(stats.can_attack() && !stats.shadow_form());
     assert_eq!(stats.lift_limit, lift);
     assert_eq!(bag.selected(), None);
@@ -2369,21 +2350,21 @@ fn shadow_form_stows_gear_silences_steps_and_excludes_stealth() {
 fn stealth_refreshes_in_combat_without_replacing_the_meal() {
     use super::treatment::Kind::Device;
 
-    let (catalog, data) = crate::content::test_game().test_inventory();
+    let (catalog, data) = crate::content::inventory_tables();
     let id = catalog.find(GoodKind::Item, "stealth", 0).unwrap();
     let mut bag = Inventory::default();
-    bag.take(&catalog, id, Default::default()).unwrap();
-    bag.take(&catalog, id, Default::default()).unwrap();
+    bag.take(catalog, id, Default::default()).unwrap();
+    bag.take(catalog, id, Default::default()).unwrap();
     let mut stats = Vitals::new(data.physiology);
-    stats.add_effect(&data, "f_prec", 120.);
+    stats.add_effect(data, "f_prec", 120.);
     let activate = |stats: &mut Vitals, bag: &mut Inventory| {
-        stats.consume(bag, &catalog, &data, id, true).unwrap().kind
+        stats.consume(bag, catalog, data, id, true).unwrap().kind
     };
     assert!(matches!(
         activate(&mut stats, &mut bag),
         Device { started: true }
     ));
-    stats.tick_effects(10., &data, None, |_, _| unreachable!());
+    stats.tick_effects(10., data, None, |_, _| unreachable!());
     assert!(matches!(
         activate(&mut stats, &mut bag),
         Device { started: false }
@@ -2395,7 +2376,7 @@ fn stealth_refreshes_in_combat_without_replacing_the_meal() {
     assert_eq!(stats.bonuses.value("stealthMult", 1.), 0.2);
     assert_eq!(stats.bonuses.value("showObsInd", 0.), 1.);
 
-    stats.tick_effects(60., &data, None, |id, meal| {
+    stats.tick_effects(60., data, None, |id, meal| {
         assert_eq!((id, meal), ("stealth", false))
     });
     assert_eq!(stats.bonuses.value("stealthMult", 1.), 1.);

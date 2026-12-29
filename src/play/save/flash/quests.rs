@@ -294,7 +294,8 @@ fn flash_empty_slots_do_not_start_quests_or_reveal_the_surface_ally() {
 #[test]
 #[ignore = "requires compiled gameplay.rrpack"]
 fn flash_discovery_precedes_acceptance_and_preserves_npc_progress() {
-    let (mut save, _, data, _) = debug::staged_fixture();
+    let mut save = debug::campaign();
+    let data = debug::resources().data;
     // The server can be discovered before the merchant ever offers the job.
     let id = "collectData";
     let discovery = "quest/collectData/1";
@@ -307,14 +308,14 @@ fn flash_discovery_precedes_acceptance_and_preserves_npc_progress() {
             save.world.triggers.insert(completion.into());
         }
         let mut game = V::object();
-        write(&save, &data, &mut game);
+        write(&save, data, &mut game);
         let game = amf::decode(&game.encode()).unwrap();
         assert_eq!(game.get("npcs").get("calam").get("rep").num(), 1.);
         assert!(matches!(game.get("triggers").get("npc/calam"), V::Null));
         let quests = game.get("quests");
         assert_eq!(quests.fields().unwrap().len(), 1);
         assert_eq!(quests.get(id).get("state").num(), f64::from(state));
-        let flags = read(&game, &data, &mut default(), &mut default()).unwrap();
+        let flags = read(&game, data, &mut default(), &mut default()).unwrap();
         assert_eq!(flags, save.world.triggers);
     }
 }

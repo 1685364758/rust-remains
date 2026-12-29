@@ -336,9 +336,7 @@ fn authored_stack_starts_in_contact_but_returning_velocity_is_preserved() {
 #[test]
 #[ignore = "requires the compiled camp"]
 fn storage_vault_is_a_fixed_support_not_a_movable_box() {
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let camp: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let camp = crate::content::test_land("rbl");
     let mut vault = camp
         .rooms
         .values()
@@ -397,8 +395,7 @@ fn storage_vault_is_a_fixed_support_not_a_movable_box() {
 fn returning_deck_supports_a_broken_chest_without_reopening_it() {
     let game = crate::content::test_game();
     let tutorial: crate::room::Region = game.decode("region").unwrap();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let workshop: crate::room::Region = postcard::from_bytes(&lands["workshop"]).unwrap();
+    let workshop = crate::content::test_land("workshop");
     let mut deck = workshop
         .rooms
         .values()

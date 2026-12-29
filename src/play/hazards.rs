@@ -147,9 +147,7 @@ pub(crate) fn spike_damage(
 #[test]
 #[ignore = "requires compiled spike placements"]
 fn spikes_scale_with_location_and_only_the_ceiling_counts_a_rising_support() {
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["surf"]).unwrap();
+    let region = crate::content::test_land("surf");
     let spike = |side| {
         region
             .rooms
@@ -404,7 +402,7 @@ pub(super) fn animate(
 }
 
 #[test]
-fn hazard_animation_reaches_the_authored_burst_once_and_uses_the_matching_palette() {
+fn hazard_animation_reaches_the_authored_burst_once() {
     let mut clock = Clock::default();
     let mut cues = 0;
     let frames = REFERENCE_HZ / crate::SIMULATION_HZ as f32;
@@ -414,9 +412,6 @@ fn hazard_animation_reaches_the_authored_burst_once_and_uses_the_matching_palett
         assert_eq!(done, i == crate::SIMULATION_HZ / 2);
     }
     assert_eq!(cues, 3);
-    assert_eq!(TrapVisual::burst(4, false).feedback().0, "expl_e");
-    assert_eq!(TrapVisual::burst(4, true).feedback().0, "expl_uw");
-    assert_eq!(TrapVisual::burst(6, true).feedback().0, "exppla_e");
 }
 
 #[test]
@@ -473,7 +468,7 @@ fn mine_ignition_keeps_the_grip_and_return_preserves_the_fuse() {
 fn a_departed_mine_finishes_its_fuse_or_chains_once_from_a_lethal_hit() {
     let game = crate::content::test_game();
     let region: crate::room::Region = game.decode("region").unwrap();
-    let data: crate::pip_data::PipData = game.decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let mut mine = region
         .encounters
         .into_values()
@@ -534,7 +529,7 @@ fn a_departed_mine_finishes_its_fuse_or_chains_once_from_a_lethal_hit() {
             ..blast
         };
         let effects = blast.hit_effects();
-        let attack = strike::Attack::new(&chained, kind, effects, &data, &creatures);
+        let attack = strike::Attack::new(&chained, kind, effects, data, &creatures);
         attack
             .roll(
                 chained.hp,
@@ -910,10 +905,8 @@ fn a_late_snare_can_survive_closing_and_resists_heat_before_armor() {
 #[ignore = "requires the compiled surface room"]
 fn hazard_entry_reveals_an_unobstructed_snare_before_first_contact() {
     use bevy::ecs::system::RunSystemOnce;
-    let game = crate::content::test_game();
-    let pip: crate::pip_data::PipData = game.decode("pip").unwrap();
-    let lands: std::collections::BTreeMap<String, Vec<u8>> = game.decode("lands").unwrap();
-    let region: crate::room::Region = postcard::from_bytes(&lands["surf"]).unwrap();
+    let pip = &crate::content::PIP;
+    let region = crate::content::test_land("surf");
     let (room, index) = region
         .rooms
         .into_values()

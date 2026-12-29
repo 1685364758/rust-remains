@@ -1,6 +1,14 @@
+[workspace]
+members = []
+default-members = ["."]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.1"
+
 [package]
 name = "rust-remains"
-version = "0.1.0"
+version.workspace = true
 license = "Unlicense"
 edition = "2024"
 rust-version = "1.101"
@@ -11,6 +19,7 @@ default = ["client"]
 physics = ["dep:avian2d"]
 client = [
     "physics",
+    "dep:web-time",
     "dep:rodio",
     "dep:clipboard-win",
     "dep:windows-sys",
@@ -38,10 +47,9 @@ client = [
 ]
 
 [dependencies]
-skrifa = { version = "0.44.0", optional = true }
-ogg = { version = "0.9", optional = true }
-opus = { version = "0.4", optional = true }
 rodio = { version = "0.22.2", optional = true, default-features = false, features = ["playback"] }
+skrifa = { version = "0.44.0", optional = true }
+web-time = { version = "1.1", optional = true }
 avian2d = { version = "0.8.0", optional = true, default-features = false, features = [
     "2d",
     "parry-f32",
@@ -66,7 +74,14 @@ crc32fast = "1"
 zune-jpeg = "0.5.15"
 zstd = { version = "0.13.3", default-features = false }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["web", "webgpu"] }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+
 [target.'cfg(windows)'.dependencies]
+ogg = { version = "0.9", optional = true }
+opus = { version = "0.4", optional = true }
 winit = { version = "0.30", default-features = false, optional = true }
 clipboard-win = { version = "5.5", optional = true }
 windows-sys = { version = "0.61.2", optional = true, features = [
@@ -82,7 +97,6 @@ windows-sys = { version = "0.61.2", optional = true, features = [
 find-msvc-tools = "0.1.18"
 
 [dev-dependencies]
-csv = "1.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.dev.package."*"]
@@ -91,17 +105,7 @@ opt-level = 2
 [profile.release]
 trim-paths = "object"
 
-[[example]]
-name = "pack_game"
-path = "tools/pack_game.rs"
-required-features = ["physics"]
-
 [[bin]]
 name = "rust-remains"
 path = "src/main.rs"
-required-features = ["client"]
-
-[[example]]
-name = "pack_media"
-path = "tools/pack_media.rs"
 required-features = ["client"]

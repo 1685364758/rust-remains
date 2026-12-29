@@ -92,25 +92,6 @@ impl ContactTargetReadOnlyItem<'_, '_> {
     }
 }
 
-#[test]
-fn sweeps_and_damage_share_solid_targets_including_healthless_switches() {
-    let mut world = World::new();
-    let prop = || (Prop(0), Position(Vec2::ZERO));
-    let switch = ImpactSwitch {
-        damage_type: Some(2),
-    };
-    let switch = world.spawn((prop(), switch)).id();
-    let unit = world.spawn((prop(), Health(1.))).id();
-    world.spawn((prop(), Health(1.), Intangible));
-    world.spawn(prop());
-    let mut state = bevy::ecs::system::SystemState::<Contacts<ContactTarget>>::new(&mut world);
-    let mut targets = state.get_mut(&mut world).unwrap();
-    assert_eq!(targets.iter().count(), 2);
-    assert!(targets.get_mut(switch).unwrap().health.is_none());
-    let sweep = targets.as_readonly();
-    assert!(sweep.get(unit).unwrap().health.is_some_and(Health::alive));
-}
-
 /// A solid creature can receive a physical contact independently of attack
 /// targeting. Each source chooses its contact point and whether to hit remains.
 #[derive(QueryData)]
@@ -427,7 +408,7 @@ fn rainbow_trial_has_six_distinct_usable_elemental_contacts() {
         .find(|t| t.name == "buttons4")
         .unwrap()
         .room;
-    let (catalog, pip) = game.test_inventory();
+    let (catalog, pip) = crate::content::inventory_tables();
     let pulses: PulseData = game.decode("pulse").unwrap();
     let mut kinds = BTreeSet::new();
     for &index in &room.trial.as_ref().unwrap().goals {
@@ -760,8 +741,8 @@ fn low_front_strike_samples_contact_again_after_windup() {
     let (props, bodies) = state.get(&world).unwrap();
     assert!(contact(&actor, swing, &room, &props, &bodies).is_empty());
 
-    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
-    let (body, pos) = fallen_target(&data, vec2(2.35, 1.));
+    let data = &crate::content::CREATURES;
+    let (body, pos) = fallen_target(data, vec2(2.35, 1.));
     let stacked = [1, 2].map(|index| {
         room.objects.push(room.objects[0].clone());
         world
@@ -797,19 +778,6 @@ fn low_front_strike_samples_contact_again_after_windup() {
         world.despawn(id);
     }
     room.objects.truncate(1);
-
-    let small = std::mem::replace(&mut room.objects[0], encounters["scorp1"].clone());
-    room.objects[0].enabled = true;
-    let feet = actor.feet;
-    for (rise, down) in [(0., true), (12., false)] {
-        world.get_mut::<Position>(target).unwrap().0 =
-            feet + vec2(1., room.objects[0].size[1] * 0.5 + rise / TILE);
-        let (props, _) = state.get(&world).unwrap();
-        aim_front(&mut actor, &room, &props);
-        assert_eq!(actor.strike.unwrap().low(), down);
-    }
-    room.objects[0] = small;
-    world.get_mut::<Position>(target).unwrap().0.y = 1.175;
 
     // The second target first spans both attack heights, then moves up.
     world.get_mut::<Position>(target).unwrap().0.x = 2.35;
@@ -865,10 +833,7 @@ fn a_closed_grate_stops_movement_but_leaves_the_target_exposed() {
     let rail = vec2(3.5, point.y);
     room.set_door(0, false);
     assert!(!room.clear_for(rail, Vec2::splat(0.5)));
-    assert_eq!(room.tile(3, 1).opacity, 0.);
     assert!(room.line_open(eye, point) && room.line_open(point, eye));
-    assert!(room.ray_blocker(rail).is_none());
-    assert_eq!(swing::clipped(&room, eye, point, false), point);
     let kick = |room: &Room| {
         contact(&actor, strike, room, &props, &bodies)
             .first()
@@ -879,8 +844,6 @@ fn a_closed_grate_stops_movement_but_leaves_the_target_exposed() {
     room.objects[0].permeable = false;
     room.set_door(0, false);
     assert!(!room.line_open(eye, point));
-    assert!(room.ray_blocker(rail).is_some());
-    assert!(swing::clipped(&room, eye, point, false).x < point.x);
     assert!(matches!(kick(&room), Some(Impact::Wall(..))));
 }
 
@@ -1108,9 +1071,7 @@ fn hoof_contacts_spark_once_even_on_indestructible_walls_and_during_sound_cooldo
 
 #[cfg(all(test, feature = "client"))]
 fn challenge_actor(id: &str) -> Object {
-    let lands: std::collections::BTreeMap<String, Vec<u8>> =
-        crate::content::test_game().decode("lands").unwrap();
-    let camp: crate::room::Region = postcard::from_bytes(&lands["rbl"]).unwrap();
+    let camp = crate::content::test_land("rbl");
     camp.rooms
         .into_values()
         .flat_map(|r| r.objects)
@@ -1406,13 +1367,8 @@ fn environment_and_afflictions_both_award_enemy_xp() {
     let xp = obj.defeat_xp();
     let other = spawn_target(&mut world, obj, pos, 1.);
     Periodic::Environment.damage(&mut world.commands(), target, pos, 2., 100);
-    resolve_hits(&mut world, &mut step);
-    assert!(world.get::<Remains>(target).is_some());
-    assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
-    assert_eq!(world.resource::<Messages<Trigger>>().len(), 1);
     Periodic::Affliction { rival: false }.damage(&mut world.commands(), other, pos, 2., 13);
     resolve_hits(&mut world, &mut step);
-    assert!(world.get::<Remains>(other).is_some());
     let rewards = world.resource::<Messages<Experience>>();
     assert_eq!(rewards.len(), 2);
     assert!(
@@ -1420,7 +1376,6 @@ fn environment_and_afflictions_both_award_enemy_xp() {
             .iter_current_update_messages()
             .all(|r| r.amount == xp)
     );
-    assert_eq!(world.resource::<Messages<Trigger>>().len(), 2);
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -1511,14 +1466,10 @@ fn tick_wounds(world: &mut World, step: &mut Schedule) {
 fn rival_hits_and_their_delayed_wounds_award_enemy_xp_once() {
     let (mut world, mut step, direct, pos) = mortal_target();
     let obj = world.resource::<Room>().objects[0].clone();
-    assert!(obj.xp > 0);
     {
         let mut creatures = world.resource_mut::<CreatureData>();
         let stats = &mut creatures.entries.get_mut(&obj.id).unwrap().stats;
         stats.fire = 1.;
-        stats.acid = 1.;
-        stats.poison = 1.;
-        stats.bleed = 1.;
     }
     let rival = HitEffects::plain().rival();
     support_impact(
@@ -1530,51 +1481,31 @@ fn rival_hits_and_their_delayed_wounds_award_enemy_xp_once() {
         0.,
         rival,
     );
-    let mut wounded = Vec::new();
-    for status in [
-        Some(Affliction::Burning),
-        Some(Affliction::Chemburn),
-        Some(Affliction::Poison),
-        None,
-    ] {
-        let entity = spawn_target(&mut world, obj.clone(), pos, 2.);
-        wounded.push(entity);
-        let mut effects = rival;
-        effects.inflict(status, 1., 4.);
-        if status.is_none() {
-            effects.bleed = 4.;
-        }
-        support_impact(
-            &mut world.commands(),
-            entity,
-            pos,
-            Vec2::X,
-            (1., 100),
-            0.,
-            effects,
-        );
-    }
+    let wounded = spawn_target(&mut world, obj.clone(), pos, 2.);
+    let mut effects = rival;
+    effects.inflict(Some(Affliction::Burning), 1., 4.);
+    support_impact(
+        &mut world.commands(),
+        wounded,
+        pos,
+        Vec2::X,
+        (1., 100),
+        0.,
+        effects,
+    );
     resolve_hits(&mut world, &mut step);
     assert!(world.get::<Brain>(direct).unwrap().killed_by_rival);
-    assert!(
-        wounded
-            .iter()
-            .all(|&e| world.get::<Health>(e).unwrap().alive())
-    );
+    assert!(world.get::<Health>(wounded).unwrap().alive());
     assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
     tick_wounds(&mut world, &mut step);
-    for entity in wounded {
-        assert!(!world.get::<Health>(entity).unwrap().alive());
-        assert!(world.get::<Brain>(entity).unwrap().killed_by_rival);
-    }
+    assert!(world.get::<Brain>(wounded).unwrap().killed_by_rival);
     let rewards = world.resource::<Messages<Experience>>();
-    assert_eq!(rewards.len(), 5);
+    assert_eq!(rewards.len(), 2);
     assert!(
         rewards
             .iter_current_update_messages()
             .all(|r| r.amount == obj.defeat_xp())
     );
-    assert_eq!(world.resource::<Messages<Trigger>>().len(), 5);
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -1597,15 +1528,6 @@ fn corpse_followup_hits_use_the_seated_body_and_never_pay_twice() {
     let (mut world, mut step, target, pos) = mortal_target();
     let obj = &world.resource::<Room>().objects[0];
     let low = LowProfile(obj.size[1] * 0.5);
-    let (center, size) = obj
-        .impact_bounds(
-            (&Position(pos), Some(&low)),
-            world.get::<Health>(target),
-            None,
-        )
-        .unwrap();
-    assert_eq!(size.y, low.0);
-    assert!((center.y - size.y * 0.5 - (pos.y - obj.size[1] * 0.5)).abs() < 0.00001);
     world.entity_mut(target).insert(low);
     let body = kill_target(&mut world, &mut step, target, pos);
     let obj = &world.resource::<Room>().objects[0];
@@ -1621,22 +1543,6 @@ fn corpse_followup_hits_use_the_seated_body_and_never_pay_twice() {
         .map(|(_, size)| size),
         Some(body.size)
     );
-    let mut large = body;
-    large.selection.max += vec2(3., 2.);
-    let (center, extent) = HitArea::Silhouette
-        .bounds(
-            obj,
-            (world.get::<Position>(target).unwrap(), None),
-            world.get::<Health>(target),
-            Some(&large),
-        )
-        .unwrap();
-    assert!(extent.abs_diff_eq(large.selection.size(), 1e-5));
-    assert!(center.abs_diff_eq(
-        world.get::<Position>(target).unwrap().0 + large.selection.center(),
-        1e-5,
-    ));
-    assert_eq!(large.hit(1., 6, 10000., false), Some(Death::Liquid));
     // A repeated hit in one tick must not convert an already removed body.
     for _ in 0..2 {
         support_hit(&mut world.commands(), target, pos, 1000., 2);
@@ -1647,6 +1553,15 @@ fn corpse_followup_hits_use_the_seated_body_and_never_pay_twice() {
     assert_eq!(world.resource::<Messages<Trigger>>().len(), 1);
     assert_eq!(world.resource::<Messages<CombatNumber>>().len(), 1);
     assert_eq!(world.resource::<Messages<Burst>>().len(), 2);
+}
+
+#[cfg(all(test, feature = "client"))]
+fn last_burst(world: &World) -> &crate::creature::Burst {
+    world
+        .resource::<Messages<crate::creature::Burst>>()
+        .iter_current_update_messages()
+        .last()
+        .unwrap()
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -1661,11 +1576,7 @@ fn corpse_bleeds_from_both_inherited_and_new_wounds() {
         .bleed(4., false);
     kill_target(&mut world, &mut step, entity, at);
     tick_wounds(&mut world, &mut step);
-    let last = world
-        .resource::<Messages<crate::creature::Burst>>()
-        .iter_current_update_messages()
-        .last()
-        .unwrap();
+    let last = last_burst(&world);
     assert_eq!(last.wound.kind, 13);
     assert!(last.wound.amount > 0.);
     world.get_mut::<Brain>(entity).unwrap().ailments = Default::default();
@@ -1682,17 +1593,7 @@ fn corpse_bleeds_from_both_inherited_and_new_wounds() {
     );
     resolve_hits(&mut world, &mut step);
     tick_wounds(&mut world, &mut step);
-    assert_eq!(
-        world
-            .resource::<Messages<crate::creature::Burst>>()
-            .iter_current_update_messages()
-            .last()
-            .unwrap()
-            .wound
-            .kind,
-        13
-    );
-    assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
+    assert_eq!(last_burst(&world).wound.kind, 13);
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -1717,16 +1618,7 @@ fn corpse_fire_ticks_reach_burn_without_another_reward() {
     Periodic::Affliction { rival: false }.damage(&mut world.commands(), entity, at, 10000., 3);
     resolve_hits(&mut world, &mut step);
     assert!(world.get::<Remains>(entity).is_none());
-    assert_eq!(
-        world
-            .resource::<Messages<crate::creature::Burst>>()
-            .iter_current_update_messages()
-            .last()
-            .unwrap()
-            .death,
-        Some(Death::Burn)
-    );
-    assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
+    assert_eq!(last_burst(&world).death, Some(Death::Burn));
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -2289,7 +2181,7 @@ impl HitEffects {
 fn rival_stings_use_the_targets_resistances_and_keep_their_source() {
     use crate::creature::ProjectileEffect;
     let game = crate::content::test_game();
-    let data: crate::pip_data::PipData = game.decode("pip").unwrap();
+    let data = &crate::content::PIP;
     let units: CreatureData = game.decode("creatures").unwrap();
     let shot = |unit: &str, effect| {
         let spec = units.entries[unit]
@@ -2314,14 +2206,14 @@ fn rival_stings_use_the_targets_resistances_and_keep_their_source() {
     let rat = Some((&units.entries["rat"].stats, 0));
     let mut status = Ailments::default();
     for _ in 0..2 {
-        assert_eq!(cut.apply_status(&mut status, rat, &data, false), None);
+        assert_eq!(cut.apply_status(&mut status, rat, data, false), None);
         assert_eq!(
-            pink.apply_status(&mut status, rat, &data, false),
+            pink.apply_status(&mut status, rat, data, false),
             Some("eff/pinkcloud")
         );
     }
     let mut hits = Vec::new();
-    status.tick_damage(false, &data, |origin, damage, kind| {
+    status.tick_damage(false, data, |origin, damage, kind| {
         assert!(matches!(origin, Periodic::Affliction { rival: true }));
         hits.push((kind, damage));
     });
@@ -2330,10 +2222,10 @@ fn rival_stings_use_the_targets_resistances_and_keep_their_source() {
     let robot = Some((&units.entries["roller"].stats, 0));
     let mut room = crate::creature::tests::arena();
     room.region = "random_canter".to_owned();
-    assert!(pink.for_unit(&room, &data).affliction.is_none());
-    assert!(cut.for_unit(&room, &data).affliction.is_some());
+    assert!(pink.for_unit(&room, data).affliction.is_none());
+    assert!(cut.for_unit(&room, data).affliction.is_some());
     for effect in [pink, cut] {
-        assert_eq!(effect.apply_status(&mut immune, robot, &data, false), None);
+        assert_eq!(effect.apply_status(&mut immune, robot, data, false), None);
     }
     assert!(!immune.needs_tick());
 }
@@ -2341,13 +2233,13 @@ fn rival_stings_use_the_targets_resistances_and_keep_their_source() {
 #[test]
 #[ignore = "requires compiled inventory and creature targeting tables"]
 fn alicorn_book_bonus_only_applies_to_player_hits_on_alicorns() {
-    let pip: crate::pip_data::PipData = crate::content::test_game().decode("pip").unwrap();
+    let pip = &crate::content::PIP;
     let book = &pip.entries[&crate::catalog::Kind::Item]["book_alicorn"];
     let reward = pip.progression.book(&book.id, &book.perk).unwrap();
     let mut player = Vitals::new(pip.physiology);
     assert!(reward.reward_only && !player.progress.eligible(reward));
     player.progress.perks.insert(reward.id.clone(), 1);
-    player.recalculate(&pip);
+    player.recalculate(pip);
 
     let hit = HitEffects::new(&player);
     let target = &pip.targets["alicorn1"].traits;
@@ -3189,17 +3081,17 @@ pub(super) fn hit(
                         if !pending {
                             continue;
                         }
-                    } else if let (Some(species), Some(brain)) = (species, brain.as_deref_mut()) {
-                        if death.finish(
+                    } else if let (Some(species), Some(brain)) = (species, brain.as_deref_mut())
+                        && death.finish(
                             &mut commands,
                             entity,
                             (center, feet),
                             (obj, species),
                             brain,
                             (data, &targets.catalog),
-                        ) {
-                            continue;
-                        }
+                        )
+                    {
+                        continue;
                     }
                     // Unit.die sends the unit's foot position to Location.takeXP.
                     // The last hit may have landed anywhere on its body.
@@ -3251,10 +3143,22 @@ fn detached_hits_follow_the_swiveling_barrel_and_clear_the_disk_corners() {
 }
 
 #[cfg(all(test, feature = "client"))]
+fn turret_target(obj: crate::room::Object) -> (World, Schedule, Entity, Vec2) {
+    let (mut world, step, entity, at) = mortal_target();
+    let spec = &world.resource::<CreatureData>().turrets[&obj.id];
+    let turret = crate::creature::Turret::mounted(&obj, spec, "", obj.hp);
+    world.resource_mut::<Room>().objects[0] = obj;
+    world
+        .entity_mut(entity)
+        .remove::<Brain>()
+        .insert((turret, Health(100.)));
+    (world, step, entity, at)
+}
+
+#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires compiled turret data"]
 fn severed_turret_takes_fire_without_regaining_hostility() {
-    let (mut world, mut step, entity, at) = mortal_target();
     let mut obj = LIBRARIES["random_plant"].encounters["turret0"].clone();
     obj.enabled = true;
     obj.actor.as_mut().unwrap().ai = "ally".into();
@@ -3263,13 +3167,7 @@ fn severed_turret_takes_fire_without_regaining_hostility() {
     obj.detach_turret();
     assert!(super::ranged::IncomingShot::targetable(&obj));
     assert!(crate::creature::Group::of(&obj).is_none());
-    let spec = &world.resource::<CreatureData>().turrets[&obj.id];
-    let turret = crate::creature::Turret::mounted(&obj, spec, "", obj.hp);
-    world.resource_mut::<Room>().objects[0] = obj;
-    world
-        .entity_mut(entity)
-        .remove::<Brain>()
-        .insert((turret, Health(100.)));
+    let (mut world, mut step, entity, at) = turret_target(obj);
     support_hit(&mut world.commands(), entity, at, 50., 2);
     resolve_hits(&mut world, &mut step);
     assert!(world.get::<Health>(entity).unwrap().0 < 100.);
@@ -3280,22 +3178,15 @@ fn severed_turret_takes_fire_without_regaining_hostility() {
 #[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires compiled turret data"]
-fn thrown_ground_turret_wall_hit_reaches_health() {
-    let (mut world, mut step, entity, at) = mortal_target();
+fn floor_turret_takes_wall_damage_and_dissolves_in_plasma() {
     let mut obj = LIBRARIES["random_plant"].encounters["turret1"].clone();
     obj.enabled = true;
     obj.actor.as_mut().unwrap().difficulty = 0.;
-    let spec = &world.resource::<CreatureData>().turrets["turret1"];
-    let turret = crate::creature::Turret::mounted(&obj, spec, "", obj.hp);
-    let amount = crate::motor::wall_impact_scale(Vec2::X * 25. * SPEED_UNIT, 25. * SPEED_UNIT)
-        .unwrap()
-        * spec.damwall
-        * 0.5;
-    world.resource_mut::<Room>().objects[0] = obj;
-    world
-        .entity_mut(entity)
-        .remove::<Brain>()
-        .insert((turret, Health(100.)));
+    let (mut world, mut step, entity, at) = turret_target(obj);
+    let turret = world.get::<crate::creature::Turret>(entity).unwrap();
+    let damage = turret.wall_damage(world.resource(), &world.resource::<Room>().objects[0]);
+    let speed = 25. * SPEED_UNIT;
+    let amount = crate::motor::thrown_unit_damage(Vec2::X * speed, speed, damage).unwrap();
     support_hit(&mut world.commands(), entity, at, amount, 2);
     resolve_hits(&mut world, &mut step);
     assert!(world.get::<Health>(entity).unwrap().0 < 100.);

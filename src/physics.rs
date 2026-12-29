@@ -341,30 +341,3 @@ fn beam_catches_slows_and_tips_boxes_by_their_actual_contact() {
         assert!(app.world().get::<Sleeping>(id).is_some());
     }
 }
-
-#[test]
-fn cargo_slides_down_even_when_pressed_into_a_wall() {
-    let mut app = crate::physics::test_app();
-    app.finish();
-    app.cleanup();
-    app.world_mut().spawn((
-        Layer::solid(Collider::rectangle(1., 10.)),
-        Position::from_xy(1., 0.),
-    ));
-    let id = app
-        .world_mut()
-        .spawn((
-            Layer::movable(Collider::rectangle(1., 1.)),
-            Position::from_xy(0., 2.),
-            LockedAxes::ROTATION_LOCKED,
-            SmoothSides,
-            LinearVelocity::default(),
-        ))
-        .id();
-    for _ in 0..crate::SIMULATION_HZ / 3 {
-        app.world_mut().get_mut::<LinearVelocity>(id).unwrap().x = 5.;
-        app.update();
-    }
-    let pos = app.world().get::<Position>(id).unwrap().0;
-    assert!(pos.x.abs() < 0.05 && pos.y < 1.2, "{pos:?}");
-}

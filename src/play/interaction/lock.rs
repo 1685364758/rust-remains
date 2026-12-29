@@ -339,15 +339,8 @@ fn test_lock(kind: u8, level: u8) -> Lock {
 
 #[cfg(test)]
 fn pin_catalog() -> Catalog {
-    use crate::catalog::{Definition, Detail, Role};
-    Catalog::build(vec![Definition {
-        name: "pin".into(),
-        variant: 0,
-        role: Role::Stack,
-        alicorn_only: false,
-        detail: Detail::Hidden,
-    }])
-    .unwrap()
+    use crate::catalog::Role;
+    Catalog::fixture(&[("pin", Role::Stack)])
 }
 
 #[test]

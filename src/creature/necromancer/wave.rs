@@ -134,9 +134,8 @@ pub(in crate::creature) fn resolve(
 #[test]
 #[ignore = "requires the compiled ministry encounter"]
 fn summoning_reuses_defeated_children_without_replacing_the_scripted_boss() {
-    use crate::{play::Journey, room::Region};
-    let lands: BTreeMap<String, Vec<u8>> = crate::content::test_game().decode("lands").unwrap();
-    let mut region: Region = postcard::from_bytes(&lands["minst"]).unwrap();
+    use crate::play::Journey;
+    let mut region = crate::content::test_land("minst");
     let key = *region
         .rooms
         .iter()

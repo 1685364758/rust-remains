@@ -126,7 +126,7 @@ armor,socks,袜子
 armor,spec,特战护甲
 armor,tre,寻宝者套装
 console,blocked,No valid destination
-console,help,hp  mana  ap  rad   [N / +N / -N / max]|combat_mana         [N / +N / -N / max]|caps                [N / +N / -N]|perk skill level    [N / +N / -N] (no rewards)|xp                  N (gain experience)|refill              hp + mana + ap|recover             full recovery + clear effects|room                [info / reset]|rooms  enemies      [page]   rooms phoenix|kill                [nearest / all / ID]|tp                  cursor / spawn / checkpoint / X Y|tp room             X Y [Z]|tp                  debug_quests / camp|vision              [on / off]|clear               clear screen
+console,help,hp  mana  ap  rad   [N / +N / -N / max]|combat_mana         [N / +N / -N / max]|caps                [N / +N / -N]|perk skill level    [N / +N / -N] (no rewards)|xp                  N (gain experience)|refill              hp + mana + ap|recover             full recovery + clear effects|room                [info / reset]|rooms  enemies      [page]   rooms phoenix|kill                [nearest / all / ID]|tp                  cursor / spawn / checkpoint / X Y|tp room             X Y [Z]|tp                  debug_quests / camp|vision              [on / off]|debug               [on / off]   FPS / TPS overlay|clear               clear screen
 console,invalid,Invalid command or argument. Type help.
 console,moved,Teleported
 console,no_enemy,No matching hostile target
@@ -658,6 +658,8 @@ info,weaponCircuit,武器电池短路
 info,weaponJammed,武器卡壳
 info,weaponSkillLevel,武器能力等级不足
 info,withdraw,物品丢弃：@1（@2）
+info,frameSync,垂直同步
+info,frameFree,不限
 info,zoom0,缩放：原始
 info,zoom1,缩放：填充
 info,zoom2,缩放：完整
@@ -1585,6 +1587,7 @@ info_pip,vsVal,宝石、信息碟、战前书籍等供出售的物品
 info_pip,vsWeaponNew,武器栏有空位时，自动拾取新武器
 info_pip,vsWeaponRep,自动拾取已有的同款武器，用于维修
 info_pip,wmana,只影响攻击魔法。实际消耗率为此项与“总魔法消耗率”的乘积。
+info_pip,frameRate,垂直同步让画面跟随显示器刷新，避免撕裂。选择数字可以限制每秒绘制的帧数，降低显卡负载。不限帧率时，游戏会尽量以最快速度绘制。
 info_pip,zoom,“原始”按100%显示，“填充”铺满屏幕，“完整”显示整个房间，“放大”在完整视图上放大至1.5倍。按[@1]切换，按住[@2]并移动鼠标环顾四周。
 info_unit,alicorn,“女神”用强制进化药剂将普通小马改造成天角兽。她们体型更大，双翼宽阔，角也更长。她们能飞行，能用心灵感应交流，还精通念力、攻击魔法和防御魔法，是最危险的敌人之一。
 info_unit,alicorn1,除了天角兽共有的本领，蓝色天角兽还会用隐形魔法潜伏起来，伺机突袭。她们也是生命力最顽强的天角兽。
@@ -3211,6 +3214,7 @@ pip,work1,制造
 pip,work2,升级
 pip,work3,维修
 pip,wrLevel,等级偏低，暂不建议前往。
+pip,frameRate,帧率
 pip,zoom,视野缩放
 quest_info,collectAlc,收购稀有的战前苹果酒。我只要上等货，那些劣酒你们自己留着喝吧。
 quest_info,collectBbatt,既然和铁骑卫鸣马分部翻了脸，咱们就得给基地添点装备。这得有个大功率电源。地堡的仓库里有几块野火电池一直闲着，弄一块来就行。
@@ -7000,21 +7004,21 @@ story,roomLPbook/0,"尊敬的读者！您既然把这本书捧在蹄中，想必
 1. 能过审的骂法
 本节列举的都是常用骂法，公认还算文明，即便当着幼驹的面也说得过去，却仍足以让对方清楚领会您的意思和心情。
 
-哦，愿塞拉斯蒂娅诅咒他们（你们／你）受尽折磨！
+哦，愿塞拉斯蒂娅诅咒他们（你们/你）受尽折磨！
 露娜的诅咒啊！
 塞拉斯蒂娅在上！
 无序的孽种！
 女神们啊！
-噎死他们（你们／你）算了！
-让露娜狠狠敲他们（你们／你）的脑袋！
-烧死他们（你们／你）算了！
-愿塞拉斯蒂娅和露娜诅咒他们（你们／你）！
-咒他们（你们／你）一个朋友也不剩！
-让无序收了他们（你们／你）吧！
+噎死他们（你们/你）算了！
+让露娜狠狠敲他们（你们/你）的脑袋！
+烧死他们（你们/你）算了！
+愿塞拉斯蒂娅和露娜诅咒他们（你们/你）！
+咒他们（你们/你）一个朋友也不剩！
+让无序收了他们（你们/你）吧！
 仁慈的塞拉斯蒂娅啊！
 天马的羽毛啊！
-愿女神们降怒于他们（你们／你）！
-让它（他们／你们／你）见鬼去吧！
+愿女神们降怒于他们（你们/你）！
+让它（他们/你们/你）见鬼去吧！
 天马的独角啊！
 真盼着见你穿着白拖鞋躺进棺材里！"
 story,roomLPbook/1,*以下几节收录的脏话实在粗俗不堪，连经验老到的掠夺者看了也能学会好几句新花样*
@@ -7028,7 +7032,7 @@ story_raw,roomLPbook/1,"2. 粗话
 滚你妈的蛋！
 （对母马）你这缝补过的烂货！
 （独角兽或公马适用）坐到我角上转几圈吧！
-一蹄子踹烂他们（你们／你）的屁股！
+一蹄子踹烂他们（你们/你）的屁股！
 你这尾巴底下挨过操的舔屌货！
 给尿浇透的烂玩意儿！
 挨千刀的骚山羊！
@@ -7043,7 +7047,7 @@ story_raw,roomLPbook/1,"2. 粗话
 本节所列种种不堪入耳的骂法，或多或少都牵涉到两位神圣的公主，塞拉斯蒂娅和露娜。许多人相信，单是用如此污秽的字眼提及两位公主，便已构成亵渎。天上的守护者恐怕未必肯宽恕这等冒犯。因此，如要使用，后果自负。
 
 塞拉斯蒂娅啊，拿蹄子操我吧！
-愿露娜拿角干死你（你们／他们）！
+愿露娜拿角干死你（你们/他们）！
 拿月亮日我吧！
 露娜拉出来的混蛋！
 往我身上塞拉斯蒂娅照不到的地方捅根角吧！
