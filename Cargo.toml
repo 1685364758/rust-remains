@@ -1,5 +1,5 @@
 [workspace]
-members = []
+members = ["tools/import", "tools/pack"]
 default-members = ["."]
 resolver = "3"
 

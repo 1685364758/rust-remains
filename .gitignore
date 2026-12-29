@@ -2,7 +2,6 @@
 /.tool/
 /.build/
 /user/
-__pycache__/
 *.rrpack
 *.rrsav
 *.sav
@@ -17,7 +16,7 @@ __pycache__/
 /original/*
 !/original/manifests/
 /original/manifests/*
-!/original/manifests/steam-26511491.csv
+!/original/manifests/steam-27653903.csv
 
 # Rust, Cargo and MSVC diagnostics
 /debug/
