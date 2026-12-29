@@ -43,3 +43,16 @@
 ```
 
 这条命令只更新 `.build/play/` 和本机同版本游戏目录里的中文包。如果两个目录的玩法数据不同，请重新构建游戏。已生成的 ZIP 保持原样。
+
+## 在浏览器里试运行
+
+先完成一次 Windows 构建。浏览器版沿用 `.build/play/` 里的玩法和语言包。[打包器](pack/src/pages.rs)会把图形、地形和音频拆成小文件，供浏览器按需加载。
+
+请安装 Clang、LLVM 的 `llvm-ar` 和与 [Cargo.lock](../Cargo.lock) 中 `wasm-bindgen` 版本相同的 `wasm-bindgen-cli`。首次构建时，[字体脚本](web/Fonts.ps1)会下载并校验 Arimo、Noto、缝合像素字体和文泉驿点阵宋体，按游戏用字裁剪字体，并保留许可文件。
+
+```powershell
+rustup target add wasm32-unknown-unknown
+./tools/web/Build.ps1
+```
+
+用本机静态文件服务器把 `.build/site/` 设为站点根目录，为 `.wasm` 文件返回 `application/wasm`。用支持 WebGPU 的 64 位浏览器打开本机地址。浏览器会按站点保存游戏进度，换地址或端口后会使用另一套存档。清除站点数据前，可以在游戏里导出 `.rrsav`。

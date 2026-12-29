@@ -1,0 +1,12 @@
+[package]
+name = "rr-web-fonts"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+rust-remains = { path = "../..", default-features = false, features = ["physics"] }
+skera = "0.10"
+skrifa = "0.50"
+swash = "0.2.10"
+write-fonts = "0.56"

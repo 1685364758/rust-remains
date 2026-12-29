@@ -1,0 +1,96 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IndexedDB save transactions</title>
+<body>Running…</body>
+<script type="module">
+import { openSaves } from "../web/saves.js";
+
+const database = "rr-test-" + crypto.randomUUID();
+const slot = "slot-00.rrsav";
+const backup = "backup/" + slot;
+
+function check(value, message) {
+    if (!value) throw new Error(message);
+}
+
+async function commit(store) {
+    while (!store.committed()) await new Promise(resolve => setTimeout(resolve, 5));
+}
+
+async function select(name, size) {
+    rrSaves.choose("Load", 8);
+    const dialog = document.querySelector("dialog");
+    const input = dialog.querySelector("input");
+    const files = new DataTransfer();
+    files.items.add(new File([new Uint8Array(size)], name));
+    input.files = files.files;
+    const closed = new Promise(resolve => dialog.addEventListener("close", resolve));
+    input.dispatchEvent(new Event("change"));
+    await closed;
+    return rrSaves.selected();
+}
+
+async function test() {
+    await openSaves(database);
+    const tab = rrSaves;
+    const source = Uint8Array.of(1);
+    tab.write(slot, source, backup);
+    source.fill(0);
+    check(!tab.committed() && !tab.read(slot), "Uncommitted data visible");
+    await commit(tab);
+    await openSaves(database);
+    check(rrSaves.read(slot)[0] === 1, "Slot failed to survive reload or retained WASM memory");
+    tab.write(slot, Uint8Array.of(2), backup);
+    await commit(tab);
+
+    rrSaves.write(slot, Uint8Array.of(3), backup);
+    const conflict = await commit(rrSaves).catch(error => error);
+    check(conflict instanceof Error, "Another tab's newer slot was overwritten");
+
+    // Simulate a storage failure after both requests have been queued.
+    const put = IDBObjectStore.prototype.put;
+    try {
+        IDBObjectStore.prototype.put = function (value, key) {
+            const request = put.call(this, value, key);
+            if (key === slot) this.transaction.abort();
+            return request;
+        };
+        tab.write(slot, Uint8Array.of(4), backup);
+        const failure = await commit(tab).catch(error => error);
+        check(failure instanceof Error && tab.read(slot)[0] === 2, "Aborted write looked successful");
+    } finally {
+        IDBObjectStore.prototype.put = put;
+    }
+    const db = await new Promise((resolve, reject) => {
+        const open = indexedDB.open(database);
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction("saves");
+    const current = tx.objectStore("saves").get(slot);
+    const previous = tx.objectStore("saves").get(backup);
+    await new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    check(current.result[0] === 2 && previous.result[0] === 1, "Primary and backup diverged");
+
+    await openSaves(database);
+    const external = await select(slot, 8);
+    check(rrSaves.read(external).length === 8 && rrSaves.read(slot)[0] === 2, "Import aliased a numbered slot");
+    check((await select("example.SAV", 1)).endsWith(".sav"), "Flash format lost");
+    const oversized = await select("too-big.rrsav", 9).catch(error => error);
+    check(oversized instanceof Error, "Oversized file accepted");
+}
+
+try {
+    await test();
+    document.body.textContent = "PASS";
+} catch (error) {
+    document.body.textContent = "FAIL " + error;
+    throw error;
+} finally {
+    indexedDB.deleteDatabase(database);
+}
+</script>
