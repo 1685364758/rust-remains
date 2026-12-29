@@ -107,6 +107,9 @@ fn show(
     keys: Res<ButtonInput<KeyCode>>,
     font: Res<UiFont>,
     lang: Res<Language>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] mut clipboard: ResMut<
+        bevy::clipboard::Clipboard,
+    >,
 ) {
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     let reports = reports.0.lock().unwrap();
@@ -123,6 +126,10 @@ fn show(
     #[cfg(windows)]
     if panel.visible.is_some() && ctrl && keys.just_pressed(KeyCode::Insert) {
         let _ = clipboard_win::set_clipboard_string(&panel.last);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if panel.visible.is_some() && ctrl && keys.just_pressed(KeyCode::Insert) {
+        let _ = clipboard.set_text(panel.last.as_str());
     }
     if panel.visible.is_some() {
         return;

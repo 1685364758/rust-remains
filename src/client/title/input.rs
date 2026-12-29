@@ -211,6 +211,18 @@ fn visit(url: &str) {
             );
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Pass the validated URL as one argument without going through a shell.
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        if let Err(error) = std::process::Command::new(opener).arg(url).spawn() {
+            warn!("Open link: {error}");
+        }
+    }
 }
 
 pub(super) fn read(

@@ -2,7 +2,7 @@
 pub(super) use super::web::{choose, date};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::room::Language;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 use std::path::Path;
 use std::{io, path::PathBuf};
 
@@ -32,6 +32,25 @@ pub(super) fn date(ms: u64) -> Option<String> {
     Some(format!(
         "{:04}.{:02}.{:02}  {}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn date(ms: u64) -> Option<String> {
+    use chrono::{Datelike, Local, TimeZone, Timelike};
+
+    // Saves store UTC Unix milliseconds. Only this display label follows the
+    // current local timezone; the stored value and save ordering stay unchanged.
+    let local = Local
+        .timestamp_millis_opt(i64::try_from(ms).ok()?)
+        .earliest()?;
+    Some(format!(
+        "{:04}.{:02}.{:02}  {}:{:02}",
+        local.year(),
+        local.month(),
+        local.day(),
+        local.hour(),
+        local.minute()
     ))
 }
 
@@ -130,7 +149,7 @@ unsafe extern "system" fn save_type_changed(
 
 // A typed extension wins over the filter. Ask once, after resolving the
 // full path, so an omitted suffix cannot bypass or misdirect confirmation.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn selected_path(
     path: PathBuf,
     save_filter: Option<u32>,
@@ -266,12 +285,81 @@ pub(super) fn choose(
     })
 }
 
-#[cfg(not(any(windows, target_arch = "wasm32")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn choose(
+    character: Option<(&str, u32)>,
+    language: &Language,
+) -> io::Result<Option<PathBuf>> {
+    use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+
+    let names = character.map(|(name, level)| SaveNames::new(name, level));
+    let save = names.is_some();
+    let label = &language.0[if save { "pip/savefile" } else { "pip/loadfile" }].0;
+    let mut dialog = FileDialog::new().set_title(label.as_str());
+    if let Some(names) = &names {
+        dialog = dialog
+            .set_file_name(names.native.as_str())
+            .add_filter("Rust Remains (*.rrsav)", &["rrsav"])
+            .add_filter("Remains 1.04 (*.sav)", &["sav"]);
+    } else {
+        dialog = dialog.add_filter(
+            "Rust Remains / Remains 1.04 (*.rrsav, *.sav)",
+            &["rrsav", "sav"],
+        );
+    }
+    let Some(path) = (if save {
+        dialog.save_file()
+    } else {
+        dialog.pick_file()
+    }) else {
+        return Ok(None);
+    };
+    // Temporary Linux/macOS behavior: rfd returns only a path, not the selected
+    // filter. Infer the export format from the suffix, defaulting to .rrsav.
+    // Replace this with one explicit format chooser shared by Windows, Linux,
+    // and macOS once the desktop save interface is unified.
+    let save_filter = save.then(|| {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sav"))
+        {
+            2
+        } else {
+            1
+        }
+    });
+    selected_path(path, save_filter, |path| {
+        let message = format!(
+            "{}\n\n{}",
+            language.0["pip/confirmOverwrite"].0,
+            path.display()
+        );
+        let dialog = MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title(label.as_str())
+            .set_description(message)
+            .set_buttons(MessageButtons::YesNo);
+        let result = dialog.show();
+        Ok(matches!(result, MessageDialogResult::Yes))
+    })
+}
+
+#[cfg(not(any(
+    windows,
+    target_arch = "wasm32",
+    target_os = "linux",
+    target_os = "macos"
+)))]
 pub(super) fn date(_ms: u64) -> Option<String> {
     None
 }
 
-#[cfg(not(any(windows, target_arch = "wasm32")))]
+#[cfg(not(any(
+    windows,
+    target_arch = "wasm32",
+    target_os = "linux",
+    target_os = "macos"
+)))]
 pub(super) fn choose(
     _character: Option<(&str, u32)>,
     _language: &Language,
@@ -297,6 +385,20 @@ fn export_name_follows_format_until_the_player_edits_it() {
     let imported = SaveNames::new("  小马/\\:*?  ", 1);
     assert_eq!(imported.native, "小马_____-Lv1.rrsav");
     assert_eq!(imported.flash, "小马_____(1).sav");
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn save_dates_use_the_slot_label_shape() {
+    let formatted = date(1_700_000_000_000).unwrap();
+    let (day, time) = formatted.split_once("  ").unwrap();
+    assert_eq!(day.len(), 10);
+    assert_eq!(&day.as_bytes()[4..5], b".");
+    assert_eq!(&day.as_bytes()[7..8], b".");
+    let (hour, minute) = time.split_once(':').unwrap();
+    assert!((1..=2).contains(&hour.len()));
+    assert_eq!(minute.len(), 2);
+    assert!(date(u64::MAX).is_none());
 }
 
 #[test]

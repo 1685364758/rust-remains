@@ -102,12 +102,33 @@ impl UiFont {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn install_system_faces(app: &mut App) {
+        // System font discovery resolves these families through the platform
+        // font database and supplies the CJK fallback.
+        let body = FontSource::sans_serif();
+        let console = FontSource::list([FontSource::monospace(), body.clone()]);
+        app.insert_resource(Self {
+            body,
+            console: console.clone(),
+            prompt: console,
+            cjk: None,
+        });
+    }
+
     pub(super) fn install(app: &mut App) -> std::io::Result<()> {
         #[cfg(windows)]
         Self::install_windows_faces(app);
         #[cfg(target_arch = "wasm32")]
         Self::install_web_faces(app)?;
-        #[cfg(not(any(windows, target_arch = "wasm32")))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Self::install_system_faces(app);
+        #[cfg(not(any(
+            windows,
+            target_arch = "wasm32",
+            target_os = "linux",
+            target_os = "macos"
+        )))]
         app.init_resource::<Self>();
         app.init_resource::<GlyphPages>()
             .add_systems(
