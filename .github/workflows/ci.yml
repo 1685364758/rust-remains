@@ -33,9 +33,9 @@ jobs:
         with:
           workspaces: ". -> .build/target"
 
-      - name: Check Linux target
+      - name: Test Linux target
         run: |
-          cargo test --locked --bin rust-remains
+          cargo test --locked --workspace
 
   check-wasm:
     runs-on: ubuntu-latest
