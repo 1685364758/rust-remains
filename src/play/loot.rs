@@ -45,6 +45,7 @@ pub struct Drop {
     pub feet: Vec2,
     pub(crate) size: Vec2,
     shape: Option<std::sync::Arc<shape::Profile>>,
+    pub(super) mass: f32,
     pub(super) velocity: Vec2,
     pub(crate) rotation: Rotation,
     pub(crate) angular_velocity: f32,
@@ -189,8 +190,20 @@ impl Drop {
         if self.shape.is_none() {
             self.shape = profiles.bind(self, data);
         }
+        self.resolve_mass(data);
         if let Some(room) = room {
             self.place_ejection(room);
+        }
+    }
+
+    fn resolve_mass(&mut self, data: Option<&PipData>) {
+        if self.kind == GoodKind::Weapon
+            && let Some(entry) = data.and_then(|d| d.entries.get(&self.kind)?.get(&self.id))
+        {
+            let mass = entry.weapon_mass_for(self.variant);
+            if mass > 0. {
+                self.mass = mass;
+            }
         }
     }
 
@@ -314,6 +327,7 @@ impl Drop {
             feet,
             size: spec.size.into(),
             shape: None,
+            mass: 0.01, // 500 g per pickup without phis.massa, regardless of count.
             velocity: Vec2::ZERO,
             rotation: Rotation::default(),
             angular_velocity: 0.,
@@ -416,8 +430,6 @@ impl Drop {
         }
         self.feet = feet;
     }
-
-    pub(super) const LIFT_MASS: f32 = 0.1;
 
     pub(crate) fn selectable(&self) -> bool {
         self.policy != PickupPolicy::Display
@@ -792,8 +804,7 @@ pub(super) fn offscreen_loot(
         if source.has_body() && container {
             drop.feet.y += source.size[1] * 0.5;
         }
-        drop.shape = profiles.bind(drop, Some(data));
-        drop.place_ejection(room);
+        drop.prepare_body(&mut profiles, Some(data), Some(room));
         drop.settle_offscreen(room);
     }
     ambush

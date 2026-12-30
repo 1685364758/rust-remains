@@ -113,7 +113,7 @@ pub struct Layers {
     pub height: u32,
     pub background: Vec<u8>,
     pub foreground: Vec<u8>,
-    /// Two 40 px frames, deep water followed by the surface.
+    /// Surface above deep water, with matching colors across the seam.
     pub water: Vec<u8>,
     pub light: Vec<[u8; 3]>,
 }
@@ -397,7 +397,10 @@ impl Materials {
             room.tint,
             (1. + (170. - room.darkness as f64) / 33.).max(1.),
         );
-        let mut water = self.pages[&room.water].to_vec();
+        // MSAA can sample just outside a strip at fractional screen positions.
+        // Keep the bright waterline at the clamped edge of the texture.
+        let (deep, surface) = self.pages[&room.water].split_at(CELL * CELL * 4);
+        let mut water = [surface, deep].concat();
         palette.apply(water.as_chunks_mut::<4>().0);
         let material::Surfaces {
             background: mut back,

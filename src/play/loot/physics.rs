@@ -25,7 +25,7 @@ pub(in crate::play) fn body(
         Layer::LOOSE_CCD,
         ActiveCollisionHooks::MODIFY_CONTACTS,
         collider,
-        ColliderDensity(Drop::LIFT_MASS / area),
+        ColliderDensity(item.mass / area),
         // Loot.run settles on impact. Off-center impulses can still tip it.
         Restitution::ZERO,
         Position(item.center()),
@@ -315,6 +315,25 @@ impl Drop {
 
     pub(in crate::play) fn in_motion(&self) -> bool {
         !self.grounded || self.velocity != Vec2::ZERO || self.angular_velocity != 0.
+    }
+}
+
+#[test]
+#[ignore = "requires compiled inventory weights"]
+fn pickup_mass_uses_weapon_variant_or_half_a_kilo_per_stack() {
+    let mut profiles = Profiles::default();
+    for (kind, id, variant, expected) in [
+        (GoodKind::Item, "p32", 0, 0.01),
+        (GoodKind::Weapon, "gatl", 0, 0.4),
+        (GoodKind::Weapon, "gatl", 1, 0.3),
+    ] {
+        let mut spec = LootSpec::test_item(id, [0.5, 0.25]);
+        spec.kind = kind;
+        spec.variant = variant;
+        spec.quantity = Quantity::Fixed(100);
+        let mut item = Drop::rolled(spec, Vec2::ZERO, &mut fastrand::Rng::with_seed(1));
+        item.prepare_body(&mut profiles, Some(&crate::content::PIP), None);
+        assert_eq!(item.mass, expected);
     }
 }
 

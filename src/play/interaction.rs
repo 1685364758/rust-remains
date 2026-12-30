@@ -329,7 +329,13 @@ fn box_layers_keep_wooden_doors_behind_ammo_crates_for_drawing_and_picking() {
         .iter()
         .rposition(|o| o.id == "ammobox")
         .unwrap();
-    assert!(Prop(next).draw_order(room, None) < Prop(ammo).draw_order(room, Some(&Depth(0))));
+    // A smaller box under a recently released crate must not steal its hover.
+    let mut small = target(next);
+    small.selection = Rect::from_center_size(Vec2::ZERO, front.selection.size() * 0.5);
+    front.order = Prop(ammo).pick_order(room, Some(&Depth(0)), None);
+    assert!(front.rank(false) > small.rank(false));
+    front.lift_mass = None;
+    assert!(front.rank(false) < small.rank(false));
     let other = Prop(next).pick_order(room, Some(&Depth(0)), None);
     let mut flight = Falling {
         launched: true,
@@ -419,29 +425,15 @@ struct Target {
 }
 
 impl Target {
-    // Resolve an overlap using what can be done now, then the visible layer.
-    // Box.as favors the smaller control on a shared plane.
-    fn rank(&self, lift: bool) -> (bool, Priority, bool, u8, f32, u64) {
-        let (layer, order) = self.order;
+    // Within an interaction priority, follow draw order even on the same layer.
+    fn rank(&self, lift: bool) -> (bool, Priority, bool, (u8, u64)) {
         let can_lift = self.lift_mass.is_some();
         let priority = if can_lift {
             self.priority.max(Priority::Action)
         } else {
             self.priority
         };
-        let area = if priority == Priority::Action {
-            self.selection.area()
-        } else {
-            0.
-        };
-        (
-            lift && can_lift,
-            priority,
-            self.prop.is_some(),
-            layer,
-            -area,
-            order,
-        )
+        (lift && can_lift, priority, self.prop.is_some(), self.order)
     }
 
     fn contains(self, room: &Room, loose: &LooseItems, point: Vec2) -> bool {
@@ -664,7 +656,7 @@ fn pick(
             selection: Rect::from_center_size(Vec2::ZERO, drop.size),
             rotation: drop.rotation,
             prop: None,
-            lift_mass: lift_mass(Drop::LIFT_MASS).filter(|_| drop.available_for_lift()),
+            lift_mass: lift_mass(drop.mass).filter(|_| drop.available_for_lift()),
             priority: Priority::Pickup,
             order: (2 + u8::from(drop.foreground), drop.stack),
         })
@@ -1288,7 +1280,7 @@ pub(super) fn sustain(
             drops
                 .get(entity)
                 .ok()
-                .map(|drop| (drop.feet, Drop::LIFT_MASS, true))
+                .map(|drop| (drop.feet, drop.mass, true))
         }
     });
     if let Some((_, mass, item)) = target.filter(|(feet, _, _)| {

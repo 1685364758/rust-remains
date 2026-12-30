@@ -68,12 +68,16 @@ fn setup(
 fn project(info: &HoverInfo) -> Option<(Vec2, ThrowAim)> {
     let entity = info.focus.carried?;
     let mass = info.focus.carried_mass;
-    // GUI.tharrow omits loads up to five kilograms, including floor loot.
+    // GUI.tharrow omits loads up to five kilograms.
     if mass <= 0.1 || !info.targets_visible() {
         return None;
     }
-    let body = info.props.get(entity).ok()?;
-    let center = body.pose(&info.room.objects[body.prop.0])?.center;
+    let center = if let Ok((_, position)) = info.drops.get(entity) {
+        position.0
+    } else {
+        let body = info.props.get(entity).ok()?;
+        body.pose(&info.room.objects[body.prop.0])?.center
+    };
     let (_, stats, actor, _) = *info.player;
     let aim = throw_aim(actor, stats, &info.room, center, mass)?;
     let (camera, transform) = *info.camera;
