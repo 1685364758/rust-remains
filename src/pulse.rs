@@ -94,6 +94,15 @@ pub enum ImpactArt {
     Emitter(Option<crate::pip_data::Flare>),
 }
 
+/// Visible part of a flight in one room. Velocity is in tiles per source frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Trail {
+    pub origin: Vec2,
+    pub head: Vec2,
+    pub velocity: Vec2,
+    pub frame: usize,
+}
+
 #[derive(Message, Debug, Clone)]
 pub enum PulseFx {
     Quake(Vec2),
@@ -107,17 +116,10 @@ pub enum PulseFx {
         at: Vec2,
         angle: f32,
     },
-    /// One source frame of movement. Positions and full span are in tiles.
-    Flight {
+    Afterglow {
         gunner: Gunner,
         symbol: String,
-        /// Initial emit point, independent of subsequent trail segments.
-        origin: Vec2,
-        from: Vec2,
-        to: Vec2,
-        span: f32,
-        frame: usize,
-        last: bool,
+        trail: Trail,
     },
     Impact {
         art: ImpactArt,
@@ -376,7 +378,9 @@ mod view {
             }
             app.add_systems(Startup, prepare).add_systems(
                 Update,
-                (receive, weapons, animate).chain().in_set(RenderPulse),
+                (receive, weapons, flights, animate)
+                    .chain()
+                    .in_set(RenderPulse),
             );
         }
     }
@@ -420,6 +424,34 @@ mod view {
     }
 
     impl Effect {
+        fn flight(visual: &Visual, trail: Trail) -> Option<Self> {
+            let delta = trail.head - trail.origin;
+            if delta == Vec2::ZERO {
+                return None;
+            }
+            let mut clip = visual.flight;
+            // A multicolor beam indexes the strip by ray, not time.
+            if visual.beam && clip.count > 1 {
+                clip.first += trail.frame % clip.count;
+                clip.count = 1;
+            }
+            let dir = if visual.beam { delta } else { trail.velocity };
+            let mut fx = Self::new(clip, trail.head, dir.to_angle());
+            // Stretch tracers over one source frame of travel, never behind
+            // the muzzle. The authored beam and tracer are 100 pixels long.
+            fx.scale.x = if visual.beam {
+                delta.length() * TILE / 100.
+            } else if visual.split_impact {
+                trail.velocity.length().min(delta.length()) * TILE / 100.
+            } else {
+                (trail.velocity.length() * TILE / 100.).max(1.)
+            };
+            if clip.count > 1 {
+                fx.playback = Playback::Loop(trail.frame);
+            }
+            Some(fx)
+        }
+
         fn particle(clip: Clip, origin: Vec2, angle: f32) -> Self {
             Self {
                 playback: Playback::Particle,
@@ -783,58 +815,74 @@ mod view {
                         atlas.spawn(&mut commands, effect);
                     }
                 }
-                PulseFx::Flight {
+                PulseFx::Afterglow {
                     gunner,
-                    origin,
-                    from,
-                    to,
-                    span,
-                    frame,
-                    last,
                     ref symbol,
+                    trail,
                 } => {
                     let Some(visual) = data.visuals.get(symbol) else {
                         continue;
                     };
-                    let delta = to - if visual.beam { origin } else { from };
-                    let distance = delta.length();
-                    if distance == 0. || span <= 0. {
+                    let Some(mut fx) = Effect::flight(visual, trail) else {
                         continue;
-                    }
-                    let mut clip = visual.flight;
-                    // A multicolor beam indexes the strip by ray, not time.
-                    if visual.beam && clip.count > 1 {
-                        clip.first += frame % clip.count;
-                        clip.count = 1;
-                    }
-                    let mut fx = Effect::new(clip, to, delta.to_angle());
-                    // Bullet.popadalo keeps the final energy sprite alive for
-                    // four source frames, independently of the impact clip.
-                    fx.lifetime = if last && !visual.split_impact { 4. } else { 1. };
+                    };
+                    fx.lifetime = if visual.split_impact { 1. } else { 4. };
                     if visual.beam {
-                        // The laser symbol spans exactly 100 authored pixels.
-                        fx.scale.x = distance * TILE / 100.;
-                        if last {
-                            fx.playback = Playback::Beam {
-                                gunner,
-                                symbol: symbol.clone(),
-                                start: origin,
-                            };
-                        }
-                    } else {
-                        fx.scale.x = (span * TILE / 100.).max(1.);
-                        if visual.split_impact {
-                            fx.scale.x = fx.scale.x.min(distance * TILE / 100.);
-                        }
-                        if visual.flight.count > 1 {
-                            // Segments are dispatched at source-frame boundaries.
-                            // Keep each independent animated arc in phase.
-                            fx.playback = Playback::Loop(frame);
-                        }
+                        fx.playback = Playback::Beam {
+                            gunner,
+                            symbol: symbol.clone(),
+                            start: trail.origin,
+                        };
                     }
                     atlas.spawn(&mut commands, fx);
                 }
             }
+        }
+    }
+
+    #[derive(Component)]
+    struct InFlight;
+
+    // Read the live paths once per display frame. Slots have no shot identity:
+    // every pose comes from simulation, even if a pellet disappeared mid-volley.
+    fn flights(
+        mut commands: Commands,
+        fixed: Res<Time<Fixed>>,
+        journey: Res<crate::play::Journey>,
+        shots: Res<crate::play::ranged::Flights>,
+        hostile: Query<&crate::creature::Projectile>,
+        data: Res<PulseData>,
+        atlas: Res<Atlas>,
+        mut sprites: Query<(Entity, &mut Effect), With<InFlight>>,
+    ) {
+        let t = fixed.overstep_fraction();
+        let incoming = hostile.iter().filter_map(|p| p.visible_path(journey.at));
+        let mut slots = sprites.iter_mut();
+        for path in shots.paths().chain(incoming) {
+            let Some(visual) = data.visuals.get(&path.symbol) else {
+                continue;
+            };
+            let Some(fx) = Effect::flight(visual, path.trail(t)) else {
+                continue;
+            };
+            if let Some((entity, mut current)) = slots.next() {
+                if current.clip.screen != fx.clip.screen {
+                    if fx.clip.screen {
+                        commands
+                            .entity(entity)
+                            .insert(SpriteMaterial(atlas.screen.clone()));
+                    } else {
+                        commands.entity(entity).remove::<SpriteMaterial<Screen>>();
+                    }
+                }
+                *current = fx;
+            } else {
+                let entity = atlas.spawn(&mut commands, fx);
+                commands.entity(entity).insert(InFlight);
+            }
+        }
+        for (entity, _) in slots {
+            commands.entity(entity).despawn();
         }
     }
 

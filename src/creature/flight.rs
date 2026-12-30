@@ -62,6 +62,7 @@ pub(super) struct Droplet {
     pub(super) travel: ballistics::Travel,
     pub(super) linger: Option<Residue>,
     pub(super) kind: String,
+    pub(super) previous: Vec2,
     pub(super) position: Vec2,
     pub(super) velocity: Vec2,
     pub(super) room: crate::room::RoomKey,
@@ -315,6 +316,32 @@ impl Brain {
 #[derive(Component)]
 pub(super) struct Sticky(crate::play::toss::Path);
 
+#[test]
+fn sticky_crosses_before_the_first_fuse_tick_and_adheres_in_the_next_room() {
+    let room = crate::creature::tests::arena();
+    let mut east = room.clone();
+    east.tiles[2 * 8 + 1].solid = true;
+    let mut journey = crate::play::Journey::default();
+    let mut key = journey.at;
+    journey.region.rooms.insert([1, 0, 0], east);
+    let start = vec2(7.95, 2.5);
+    let mut path = crate::play::toss::Path::sticky(start, start + Vec2::X * 8., 32., 1., 6, 0.);
+    let dt = 1. / crate::SIMULATION_HZ as f32;
+    let fuse = (3. / (dt * REFERENCE_HZ)).ceil() as u32;
+    let mut stuck = None;
+    for step in 1..=fuse {
+        let (at, impact, expired) = path.unassisted(&mut journey, &room, &mut key, dt).unwrap();
+        assert_eq!(key, [1, 0, 0]);
+        assert_eq!(expired, step == fuse);
+        if impact > 0. {
+            stuck = Some(at);
+        }
+        if expired {
+            assert_eq!(stuck, Some(at));
+        }
+    }
+}
+
 /// WThrow.throwTip 2. Use the same arc, fuse, water and adhesion as a
 /// player throw. Enemy shots keep the normal hostile explosion resolver.
 pub(super) fn throw_sticky(
@@ -346,6 +373,7 @@ pub(super) fn throw_sticky(
             travel: default(),
             linger: None,
             kind: spec.id.clone(),
+            previous: origin,
             position: origin,
             velocity: Vec2::ZERO,
             room,
@@ -502,6 +530,7 @@ impl<'a> Volley<'a> {
                     .with_live_target(self.rival),
                 linger: None,
                 kind: spec.id.clone(),
+                previous: position,
                 position,
                 velocity,
                 room,

@@ -1,6 +1,14 @@
-//! Unit movement shared by portable turrets and player-deployed mines.
+//! Passive movement for portable turrets, deployed mines and thrown explosives.
 use super::*;
 use crate::terrain::Support;
+
+// Unit.forces applies (v - gravity) * 0.8 per reference frame.
+// Interpolate about the terminal velocity for fractional steps.
+pub(crate) fn water_drag(v: &mut Vec2, gravity: f32, frames: f32) {
+    let drag = 0.8_f32.powf(frames);
+    *v *= drag;
+    v.y -= 4. * gravity * SPEED * (1. - drag);
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Motion {
@@ -92,9 +100,7 @@ impl Motion {
         if !lifted {
             let frames = dt * REFERENCE_HZ;
             if wet {
-                let drag = 0.8_f32.powf(frames);
-                *v *= drag;
-                v.y -= 4. * SPEED * (1. - drag);
+                water_drag(v, 1., frames);
             } else {
                 if room.wading_at(motion.feet, size.y) {
                     v.x *= 0.5_f32.powf(frames);

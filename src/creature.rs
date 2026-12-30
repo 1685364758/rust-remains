@@ -72,6 +72,8 @@ mod phase;
 mod quake;
 pub(crate) use quake::Quake;
 mod raider;
+#[cfg(feature = "client")]
+pub(crate) use raider::Projectile;
 pub(crate) use raider::{Attack as WeaponAttack, ShotScene, mount_shot};
 mod remains;
 #[cfg(feature = "client")]
@@ -1528,17 +1530,13 @@ impl Brain {
             v.x = v.x.signum() * (v.x.abs() - brake).max(0.);
         }
         if wet {
-            // Unit.forces applies (v - 1) * 0.8 per reference frame.
-            // Interpolate about the fixed point so drag is independent of TPS.
-            let drag = 0.8_f32.powf(frames);
-            *v *= drag;
             // A dead fish loses its swim drive and rises slowly (UnitFish.control).
             let gravity = if stats.rig == Rig::Fish {
                 -0.2
             } else {
                 stats.water_gravity
             };
-            v.y -= 4. * gravity * SPEED * (1. - drag);
+            passive::water_drag(v, gravity, frames);
         } else {
             v.y = body.fall_velocity(v.y, dt);
         }

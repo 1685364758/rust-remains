@@ -1,5 +1,7 @@
 use super::*;
 
+const STEP: f32 = REFERENCE_HZ / crate::SIMULATION_HZ as f32;
+
 #[test]
 #[ignore = "requires compiled weapon specs"]
 fn explosives_scale_once_and_only_placed_mines_use_sapper() {
@@ -128,7 +130,7 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
         } else {
             goal
         };
-        held.step(low, Some((cursor, default()))).unwrap();
+        held.step(low, Some((cursor, default())), STEP).unwrap();
     }
     assert!(reached(low, held.pos).contains(&button), "{:?}", held.pos);
 
@@ -144,13 +146,13 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
         vec2(36.5, 1.),
         vec2(44.5, 17.5),
         vec2(45.5, 8.5),
-        vec2(41., 22.5),
+        vec2(38., 22.5),
         vec2(23.5, 20.),
-        vec2(39.5, 14.),
+        vec2(33., 15.5),
     ] {
         let mut path = arc.launch(start, aim, 0.);
         while path.left > 0 {
-            path.step(gallery, None).unwrap();
+            path.step(gallery, None, STEP).unwrap();
         }
         hits.extend(reached(gallery, path.pos));
     }
@@ -163,12 +165,13 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
         vec2(20.5, 5.5),
         vec2(20.5, 2.5),
     ] {
-        for _ in 0..28 {
-            near.step(gallery, Some((corner, default()))).unwrap();
+        let end = near.left - 28;
+        while near.left > end {
+            near.step(gallery, Some((corner, default())), STEP).unwrap();
         }
     }
     while near.left > 0 {
-        near.step(gallery, None).unwrap();
+        near.step(gallery, None, STEP).unwrap();
     }
     hits.extend(reached(gallery, near.pos));
     for goal in &gallery.trial.as_ref().unwrap().goals {
@@ -190,13 +193,14 @@ fn grenades_escape_open_edges_but_bounce_on_actual_walls() {
             ..default()
         },
         left: 12,
+        phase: 0.,
         motion: TossMotion::Free,
         shell: None,
     };
     let mut free = shot;
-    assert_eq!(free.step(&room, None), Some(0.));
-    assert_eq!(free.step(&room, None), Some(0.));
-    assert_eq!(free.step(&room, None), None);
+    assert_eq!(free.step(&room, None, 1.), Some(0.));
+    assert_eq!(free.step(&room, None, 1.), Some(0.));
+    assert_eq!(free.step(&room, None, 1.), None);
 
     for (name, train, base) in [
         ("rbl/room_-1_0", false, false),
@@ -211,7 +215,7 @@ fn grenades_escape_open_edges_but_bounce_on_actual_walls() {
         assert_eq!(sandbox.practice(), !base);
         let mut grenade = shot;
         for _ in 0..3 {
-            assert!(grenade.step(&sandbox, None).is_some());
+            assert!(grenade.step(&sandbox, None, 1.).is_some());
         }
         assert!(grenade.body.velocity.x > 0. && grenade.pos.x >= 0.);
         assert_eq!(grenade.left, 9);
@@ -219,18 +223,19 @@ fn grenades_escape_open_edges_but_bounce_on_actual_walls() {
 
     room.tiles[16].solid = true;
     let mut bounced = shot;
-    assert!(bounced.step(&room, None).unwrap() > 0.);
+    assert!(bounced.step(&room, None, STEP).unwrap() > 0.);
+    assert_eq!(bounced.left, shot.left);
     assert!(bounced.body.velocity.x > 0.);
 
     let mut high = shot;
     high.pos = vec2(4., 4.99);
     high.body.velocity = Vec2::Y * (0.1 * REFERENCE_HZ);
     let mut sky = high;
-    assert!(high.step(&room, None).is_some() && high.pos.y > 5.);
+    assert!(high.step(&room, None, STEP).is_some() && high.pos.y > 5.);
     room.open_sky = true;
-    assert_eq!(sky.step(&room, None), None);
+    assert_eq!(sky.step(&room, None, STEP), None);
     let mut crossing = shot;
-    assert_eq!(crossing.step(&room, None), Some(0.));
+    assert_eq!(crossing.step(&room, None, STEP), Some(0.));
 }
 
 #[test]
@@ -248,11 +253,12 @@ fn held_explosives_stop_at_open_edges_without_losing_their_fuse() {
                     ..default()
                 },
                 left: 12,
+                phase: 0.,
                 motion,
                 shell: motion.placed().then(|| shell("x37")),
             };
             for _ in 0..2 {
-                assert_eq!(shot.step(&room, Some((cursor, default()))), Some(0.));
+                assert_eq!(shot.step(&room, Some((cursor, default())), 1.), Some(0.));
             }
             let half = shot.size() * 0.5 - Vec2::splat(1e-6);
             assert!(
@@ -264,20 +270,20 @@ fn held_explosives_stop_at_open_edges_without_losing_their_fuse() {
             assert_eq!(shot.left, 10);
             if !motion.placed() && dir == Vec2::NEG_X {
                 shot.body.launch(dir * REFERENCE_HZ, 1);
-                assert_eq!(shot.step(&room, None), None);
+                assert_eq!(shot.step(&room, None, 1.), None);
             }
         }
     }
 }
 
 #[test]
-fn placed_motion_waits_for_activation_instead_of_running_the_flight_clock() {
+fn placed_preview_starts_at_rest_and_a_thrown_mine_falls_through_beams() {
     let start = vec2(2., 2.);
     let launch = |motion| {
         ArcSpec {
             speed: 1.,
             skill: 1.,
-            ticks: 10,
+            ticks: 120,
             motion,
             shell: motion.placed().then(|| shell("mine")),
         }
@@ -287,27 +293,24 @@ fn placed_motion_waits_for_activation_instead_of_running_the_flight_clock() {
         let path = launch(motion);
         assert_eq!(path.pos, start);
         assert_eq!(path.body.velocity, Vec2::ZERO);
-        assert_eq!(path.left, 10);
     }
     assert_ne!(launch(TossMotion::Free).body.velocity, Vec2::ZERO);
     let mut room = crate::creature::tests::arena();
     room.tiles[8 + 2].shelf = true;
     let mut mine = launch(TossMotion::Proximity);
     mine.pos = vec2(2.5, 3.);
-    for _ in 0..60 {
-        mine.travel(&room, None).unwrap();
+    for _ in 0..2 * crate::SIMULATION_HZ {
+        mine.step(&room, None, STEP).unwrap();
     }
     assert!(mine.body.grounded);
     assert!((mine.pos.y - mine.size().y * 0.5 - 2.).abs() < 1e-6);
     mine.body.thrown = 30;
-    // The timer removes only the beam. The floor remains solid, and
-    // moving an armed mine does not start the explosion countdown.
-    for _ in 0..60 {
-        mine.travel(&room, None).unwrap();
+    // The throw ignores only the beam. The floor remains solid.
+    for _ in 0..2 * crate::SIMULATION_HZ {
+        mine.step(&room, None, STEP).unwrap();
     }
     assert!(mine.body.grounded && mine.body.thrown == 0);
     assert!((mine.pos.y - mine.size().y * 0.5 - 1.).abs() < 1e-6);
-    assert_eq!(mine.left, 10);
 }
 
 fn test_toss(id: &str, motion: TossMotion) -> Toss {
@@ -320,11 +323,10 @@ fn test_toss(id: &str, motion: TossMotion) -> Toss {
             pos: vec2(2., 3.),
             body: default(),
             left: 4,
+            phase: 0.,
             motion,
             shell: motion.placed().then(|| shell(id)),
         },
-        previous: Vec2::ZERO,
-        elapsed: 0.,
         angle: 0.,
         angular_speed: 0.,
         base_offset: 0.,
@@ -343,18 +345,49 @@ fn test_toss(id: &str, motion: TossMotion) -> Toss {
 }
 
 #[test]
-fn toss_pointer_follows_interpolated_flight_and_rotated_shells() {
+#[ignore = "requires compiled weapon specs"]
+fn flight_moves_each_physics_step_but_expires_on_the_authored_arc() {
+    let (_, pip) = crate::content::inventory_tables();
+    let spec = &pip.toss["grenade"];
+    let room = crate::creature::tests::arena();
     let mut grenade = test_toss("grenade", TossMotion::Free);
-    grenade.previous = grenade.center() - Vec2::X * (20. / TILE);
-    grenade.elapsed = 0.5;
-    let visible = grenade.previous + Vec2::X * (10. / TILE);
+    let start = grenade.center();
+    grenade.launch(Vec2::X * 6., 0);
+    let mut step = move || {
+        let before = grenade.center();
+        let hit = grenade.step_offscreen(
+            None,
+            &room,
+            spec,
+            STEP,
+            None,
+            |_, _| false,
+            |_| false,
+            &mut |_, _| {},
+        );
+        assert!(grenade.center().x > before.x);
+        assert_eq!(grenade.pose().0, grenade.center());
+        hit
+    };
+    for _ in 0..(4. / STEP).floor() as usize {
+        assert!(step().is_none());
+    }
+    let end = step().unwrap().center;
+    // PhisBullet applies gravity before each move, dropping 1 + 2 + 3 + 4 px.
+    let expected = start + vec2(6. * 4. / REFERENCE_HZ, -10. / TILE);
+    assert!(end.distance(expected) < 1e-5);
+}
+
+#[test]
+fn toss_pointer_follows_flight_and_rotated_shells() {
+    let grenade = test_toss("grenade", TossMotion::Free);
+    let visible = grenade.center();
     assert!(grenade.label_anchor().distance(visible) < 1e-6);
     assert!(grenade.contains_pointer(visible + vec2(-14., 14.) / TILE));
     assert!(grenade.contains_pointer(visible + vec2(14., 0.) / TILE));
     assert!(!grenade.contains_pointer(visible + vec2(16., 0.) / TILE));
 
     let mut charge = test_toss("x37", TossMotion::Remote);
-    charge.previous = charge.center();
     charge.angle = std::f32::consts::FRAC_PI_2;
     let bottom = charge.center() - Vec2::Y * (shell("x37").size.x * 0.5);
     assert!(charge.label_anchor().distance(bottom) < 1e-6);
@@ -402,7 +435,6 @@ fn only_live_placed_mines_keep_their_fuse_and_health_on_return() {
     for _ in 0..crate::SIMULATION_HZ {
         tilted.move_charge(&room, None, 1. / crate::SIMULATION_HZ as f32, None);
     }
-    tilted.previous = tilted.path.pos;
     assert!(tilted.path.resting() && tilted.waiting.is_some());
     let (pivot, pitch) = tilted.pose();
     assert!((pitch - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
@@ -424,7 +456,7 @@ fn only_live_placed_mines_keep_their_fuse_and_health_on_return() {
     });
     stuck.enter_room(entry);
     assert_eq!(
-        (stuck.center(), stuck.previous, stuck.path.left),
+        (stuck.center(), stuck.pose().0, stuck.path.left),
         (entry, entry, 2)
     );
     assert!(stuck.attached.is_none() && stuck.mechanism(Some(&hp)).is_none());

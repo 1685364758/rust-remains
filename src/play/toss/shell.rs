@@ -199,6 +199,7 @@ fn stacked_mines_touch_the_same_cap_in_avian_and_the_charge_motor() {
                 pos: vec2(at.x + dx, 1. + upper.size.y * 0.5),
                 body: default(),
                 left: 10,
+                phase: 0.,
                 motion: TossMotion::Proximity,
                 shell: Some(upper),
             };

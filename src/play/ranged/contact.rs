@@ -238,7 +238,7 @@ impl Segment {
         &mut self,
         shot: &mut Flight,
         room: &Room,
-        mut fx: Option<&mut MessageWriter<PulseFx>>,
+        fx: Option<&mut MessageWriter<PulseFx>>,
     ) -> Option<Sample> {
         if matches!(self.state, Progress::Resample) {
             // A pierced outline may have moved the impact back from the
@@ -255,11 +255,7 @@ impl Segment {
                 if self.following <= 0. || !shot.path.alive_after(self.dt) {
                     return None;
                 }
-                if let Some(out) = fx.as_deref_mut() {
-                    shot.path.finish(self.from, self.to, self.dt, false, out);
-                } else {
-                    shot.path.advance_clock(self.dt);
-                }
+                shot.path.advance_clock(self.dt);
                 *self = Self::new(shot, self.following);
             }
             self.index += 1;
@@ -341,7 +337,7 @@ impl Segment {
             return true;
         }
         shot.path
-            .finish(self.from, self.to, self.dt, self.state.stopped(), fx)
+            .finish(self.from, self.dt, self.state.stopped(), fx)
     }
 }
 

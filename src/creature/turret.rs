@@ -916,6 +916,7 @@ impl Turret {
             linger: None,
             kind: shot.id.clone(),
             room,
+            previous: origin,
             position: origin,
             velocity: Vec2::from_angle(self.angle + spread) * speed,
             group,

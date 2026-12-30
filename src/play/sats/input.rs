@@ -41,6 +41,7 @@ pub(super) struct Screen {
     pub origin: Vec2,
     pub cursor: Option<Vec2>,
     pub speed: f32,
+    pub acceleration: f32,
     pub gravity: f32,
     pub arc: Option<toss::ArcSpec>,
     pub melee: bool,
@@ -218,6 +219,7 @@ impl Planner<'_, '_> {
         let mut screen = Screen {
             origin: melee.as_ref().map_or(origin, |aim| aim.origin),
             speed: shot.map_or(0., |s| s.speed * bonus.speed / TILE),
+            acceleration: shot.map_or(0., |s| s.acceleration / TILE),
             gravity: shot.map_or(0., |s| s.gravity / TILE),
             arc: toss.map(|s| toss::ArcSpec::new(s, &bonus)),
             melee: spec.melee,
