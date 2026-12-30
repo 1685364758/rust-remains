@@ -32,6 +32,11 @@ impl Lessons {
         self.panel.is_some()
     }
 
+    pub(crate) fn blocks_play(&self, story: &StoryState) -> bool {
+        // First can dismiss one discovery before Update shows the next.
+        self.active() || !self.queue.is_empty() && !story.input_blocked()
+    }
+
     pub(super) fn age(&self) -> Option<u32> {
         self.panel.map(|_| self.elapsed as u32)
     }
@@ -291,7 +296,9 @@ fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
     app.update();
     app.world_mut().resource_mut::<GameOptions>().training = false;
     // A return rune replaces the player's position on the same entity.
-    app.world_mut().entity_mut(actor).insert(Player::new(Vec2::X));
+    app.world_mut()
+        .entity_mut(actor)
+        .insert(Player::new(Vec2::X));
     app.world_mut().write_message(Loaded);
     app.world_mut().write_message(pickup(tool));
     app.world_mut().write_message(pickup(artifact));

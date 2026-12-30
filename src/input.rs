@@ -739,8 +739,8 @@ fn collect(
     }
     #[cfg(feature = "client")]
     let planning = capture.sats.as_ref().is_some_and(|sats| sats.planning());
-    // Resolve edges and the persistent pointer against the same camera. Keep
-    // the cursor at each edge, even if it moves again before the fixed step.
+    // Clicks belong to the view on screen. The simulation reprojects the
+    // held pointer each step as the room scrolls.
     #[cfg(feature = "client")]
     let camera = camera.single().ok();
     #[cfg(feature = "client")]
