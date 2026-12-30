@@ -24,7 +24,7 @@ impl Session<'_, '_> {
                 .read(path, slot, self.resources())
                 .map_err(|e| e.to_string());
         }
-        let bytes = file::read_bytes(path).map_err(|e| e.to_string())?;
+        let bytes = platform::read_bytes(path).map_err(|e| e.to_string())?;
         let save = import(&bytes, &self.catalog, &self.data, &self.atlas)?;
         storage
             .check_binding(path, slot, save, self.resources())
@@ -39,7 +39,7 @@ pub(super) fn export(
     atlas: &Atlas,
 ) -> Result<(), String> {
     let bytes = encode(save, c, d, atlas)?;
-    file::replace(path, &[&bytes]).map_err(|e| e.to_string())
+    platform::replace(path, &[&bytes]).map_err(|e| e.to_string())
 }
 const COLORS: [&str; 5] = ["cFur", "cHair", "cHair1", "cEye", "cMagic"];
 

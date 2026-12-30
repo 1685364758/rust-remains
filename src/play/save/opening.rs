@@ -34,17 +34,18 @@ pub(super) fn pending_death(opening: Res<Opening>, stats: Single<&Vitals, With<P
 
 pub(crate) enum Start {
     New(NewGame),
-    Load(LoadSource),
+    Load(SaveTarget),
 }
 
-pub(crate) enum LoadSource {
+#[derive(Clone)]
+pub(crate) enum SaveTarget {
     Slot(usize),
     File(PathBuf),
 }
 
-impl LoadSource {
+impl SaveTarget {
     pub(crate) fn choose(language: &Language) -> io::Result<Option<Self>> {
-        Ok(native::choose(None, language)?.map(Self::File))
+        Ok(platform::choose(None, language)?.map(Self::File))
     }
 }
 
@@ -229,7 +230,7 @@ impl Session<'_, '_> {
         let campaign = setup.campaign()?;
         let slot = campaign.rules.hardcore.map(usize::from);
         if let Some(i) = slot
-            && file::exists(&storage.path(i)).map_err(|e| e.to_string())?
+            && platform::exists(&storage.path(i)).map_err(|e| e.to_string())?
         {
             return Err("single-life slot no longer empty".into());
         }
@@ -285,9 +286,9 @@ impl Session<'_, '_> {
             Start::New(setup) => self.new_game(commands, storage, setup)?,
             Start::Load(source) => {
                 let (path, slot) = match source {
-                    LoadSource::Slot(i) if i <= 10 => (storage.path(i), Some(i)),
-                    LoadSource::Slot(_) => return Err("unknown slot".into()),
-                    LoadSource::File(path) => (path, None),
+                    SaveTarget::Slot(i) if i <= 10 => (storage.path(i), Some(i)),
+                    SaveTarget::Slot(_) => return Err("unknown slot".into()),
+                    SaveTarget::File(path) => (path, None),
                 };
                 let save = self.read_save(storage, &path, slot)?;
                 let slot = save.campaign.rules.hardcore.map(usize::from);
@@ -317,7 +318,7 @@ impl Session<'_, '_> {
         if opening.active {
             if let Some(request) = opening.request.take() {
                 let target = match &request {
-                    Start::Load(LoadSource::Slot(index)) => Some(*index),
+                    Start::Load(SaveTarget::Slot(index)) => Some(*index),
                     Start::Load(_) => None,
                     Start::New(setup) => setup.slot,
                 };
@@ -339,9 +340,7 @@ impl Session<'_, '_> {
             let index = usize::from(slot);
             let result = self.save_life(storage, index).map(|_| ());
             menu.loaded();
-            #[cfg(target_arch = "wasm32")]
-            if result.is_ok() {
-                storage.pending = Some(web::Pending::Memorial(index));
+            if result.is_ok() && storage.after_write(index, Pending::Memorial).is_none() {
                 return true;
             }
             self.memorial(storage, menu, opening, index, result);
@@ -374,7 +373,7 @@ impl Session<'_, '_> {
         {
             browser.slots = storage.slots(&self.catalog, &self.data);
             browser.hardcore = None;
-            browser.selected = Some(index);
+            browser.selected = Some(SaveTarget::Slot(index));
             browser.auto_requested = false;
         }
     }
@@ -403,7 +402,7 @@ fn return_to_title_pauses_the_session_and_discards_pending_saves() {
     menu.install_saves(Browser {
         request: Some(SaveRequest::ReturnToTitle),
         auto_requested: true,
-        selected: Some(2),
+        selected: Some(SaveTarget::Slot(2)),
         ..default()
     });
     world.insert_resource(menu);

@@ -7,7 +7,7 @@ use crate::{
     inventory::{Inventory, Refused, SelectionRules, SelectionSource},
     motor::Player,
     pip_data::{CraftStation, Entry, PipData},
-    play::save::{Browser, LoadSource, MapTravel, Page, SaveRequest},
+    play::save::{Browser, MapTravel, Page, SaveRequest, SaveTarget},
     play::summon::pet::Kind as Pet,
     play::{CombatNumber, Cue, Drop, Focus, Journey, LootRolls, NumberKind, Vitals},
     room::{Language, LootSpec, Quantity, Room},
@@ -552,22 +552,22 @@ impl Browser {
         }
     }
 
-    fn selection(&self) -> Option<usize> {
-        self.selected.filter(|&i| self.selectable(i))
+    fn selection(&self) -> Option<&SaveTarget> {
+        self.selected.as_ref().filter(|target| match target {
+            SaveTarget::Slot(i) => self.selectable(*i),
+            SaveTarget::File(_) => self.page == Some(Page::Save) && self.file_allowed(),
+        })
     }
 
     fn request_for(&self, target: Target) -> Option<SaveRequest> {
-        let page = self.page?;
-        // Only the dedicated file button opens the native dialog. A second
-        // click on an OK button that just disappeared has no target.
-        let slot = match target {
+        let selection = match target {
             Target::File if self.file_allowed() => None,
-            Target::ConfirmSlot => Some(self.selection()?),
+            Target::ConfirmSlot => Some(self.selection()?.clone()),
             _ => return None,
         };
-        Some(match (page, slot) {
-            (Page::Save, index) => SaveRequest::Save(index),
-            (Page::Load, Some(i)) => SaveRequest::Load(LoadSource::Slot(i)),
+        Some(match (self.page?, selection) {
+            (Page::Save, target) => SaveRequest::Save(target),
+            (Page::Load, Some(source)) => SaveRequest::Load(source),
             (Page::Load, None) => SaveRequest::Browse,
         })
     }
@@ -582,7 +582,9 @@ impl Menu {
             return;
         }
         if let Some(browser) = &mut self.saves {
-            browser.selected = browser.selection();
+            if browser.selection().is_none() {
+                browser.selected = None;
+            }
         }
         // A write or rescan can remove the row preview or the OK button
         // without a CursorMoved event.
@@ -1151,8 +1153,11 @@ impl Menu {
     // label so a press cannot confirm a different action on release.
     fn confirmation(&self) -> Option<(Target, &'static str)> {
         if let Some(page) = self.save_page() {
-            self.saves.as_ref()?.selection()?;
-            let label = if page == Page::Load { "opt1" } else { "opt2" };
+            let label = match self.saves.as_ref()?.selection()? {
+                SaveTarget::File(_) => "accept",
+                SaveTarget::Slot(_) if page == Page::Load => "opt1",
+                SaveTarget::Slot(_) => "opt2",
+            };
             return Some((Target::ConfirmSlot, label));
         }
         Some(match self.section {
@@ -1376,12 +1381,12 @@ fn inventory_actions_distinguish_linked_equipment_and_usable_stacks() {
 fn confirming_a_cleared_slot_cannot_open_the_file_dialog() {
     let mut browser = Browser {
         page: Some(Page::Save),
-        selected: Some(0),
+        selected: Some(SaveTarget::Slot(0)),
         ..default()
     };
     assert!(matches!(
         browser.request_for(Target::ConfirmSlot),
-        Some(SaveRequest::Save(Some(0)))
+        Some(SaveRequest::Save(Some(SaveTarget::Slot(0))))
     ));
     browser.selected = None;
     assert!(browser.request_for(Target::ConfirmSlot).is_none());
@@ -1389,13 +1394,19 @@ fn confirming_a_cleared_slot_cannot_open_the_file_dialog() {
         browser.request_for(Target::File),
         Some(SaveRequest::Save(None))
     ));
+    browser.selected = Some(SaveTarget::File("chosen.sav".into()));
+    assert!(matches!(
+        browser.request_for(Target::ConfirmSlot),
+        Some(SaveRequest::Save(Some(SaveTarget::File(path)))) if path == std::path::Path::new("chosen.sav")
+    ));
     browser.page = Some(Page::Load);
-    browser.selected = Some(0);
+    assert!(browser.request_for(Target::ConfirmSlot).is_none());
+    browser.selected = Some(SaveTarget::Slot(0));
     assert!(browser.request_for(Target::ConfirmSlot).is_none());
     browser.request = browser.request_for(Target::File);
     assert!(matches!(browser.request, Some(SaveRequest::Browse)));
     assert!(!browser.loading());
-    browser.request = Some(SaveRequest::Load(LoadSource::File("chosen.rrsav".into())));
+    browser.request = Some(SaveRequest::Load(SaveTarget::File("chosen.rrsav".into())));
     assert!(browser.loading());
 }
 
@@ -2044,13 +2055,16 @@ impl Interaction<'_, '_> {
                 if let Some(browser) = &mut m.saves
                     && browser.selectable(i)
                 {
-                    browser.selected = Some(i);
+                    browser.selected = Some(SaveTarget::Slot(i));
                     m.notice = None;
                 }
             }
             Target::File | Target::ConfirmSlot => {
                 if let Some(browser) = &mut m.saves {
                     browser.request = browser.request_for(m.hover);
+                    if matches!(browser.selected, Some(SaveTarget::File(_))) {
+                        browser.selected = None;
+                    }
                 }
                 return;
             }
@@ -2740,7 +2754,7 @@ fn save_overlay_owns_confirmation_and_the_file_button() {
     menu.saves = Some(Browser {
         page: Some(Page::Save),
         hardcore: Some(2),
-        selected: Some(1),
+        selected: Some(SaveTarget::Slot(1)),
         ..default()
     });
     assert!(menu.inventory_scope().is_none());
@@ -2763,7 +2777,7 @@ fn save_overlay_owns_confirmation_and_the_file_button() {
 
     let browser = menu.saves.as_mut().unwrap();
     assert!(!browser.file_allowed() && browser.request_for(Target::File).is_none());
-    browser.selected = Some(2);
+    browser.selected = Some(SaveTarget::Slot(2));
     assert!(menu.confirmation() == Some((Target::ConfirmSlot, "opt2")));
     menu.page(Some(Page::Load));
     let browser = menu.saves.as_ref().unwrap();

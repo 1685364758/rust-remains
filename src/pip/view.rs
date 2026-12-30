@@ -786,7 +786,7 @@ impl Canvas<'_, '_, '_, '_> {
         for (i, slot) in saves.slots.iter().enumerate() {
             let by = vec2(0., i as f32 * ROW_HEIGHT);
             self.art("save_row", by);
-            if selected == Some(i) {
+            if matches!(selected, Some(SaveTarget::Slot(slot)) if *slot == i) {
                 self.selection("save_row", by);
             }
             let label = match slot {
@@ -1728,10 +1728,20 @@ pub(super) fn inspect(
                     return;
                 }
                 if let Some(saves) = m.saves.as_ref().filter(|s| s.page.is_some()) {
-                    let preview = saves.selection().or(match m.inspected {
-                        Target::Slot(i) => Some(i),
-                        _ => None,
-                    });
+                    let preview = match saves.selection() {
+                        Some(SaveTarget::File(path)) => {
+                            canvas.colored("title", Vec2::ZERO, c.pip("savefile"), MINT);
+                            let prompt =
+                                format!("{}\n\n{}", c.pip("confirmOverwrite"), path.display());
+                            canvas.colored("save_info", Vec2::ZERO, &prompt, YELLOW);
+                            return;
+                        }
+                        Some(SaveTarget::Slot(i)) => Some(*i),
+                        None => match m.inspected {
+                            Target::Slot(i) => Some(i),
+                            _ => None,
+                        },
+                    };
                     if let Some(Slot::Saved(info)) = preview.and_then(|i| saves.slots.get(i)) {
                         canvas.label("title", Vec2::ZERO, c.character(&info.name));
                         canvas.outfit(info.appearance, info.outfit.as_deref());

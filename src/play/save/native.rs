@@ -1,10 +1,148 @@
-#[cfg(target_arch = "wasm32")]
-pub(super) use super::web::{choose, date};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::room::Language;
-#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
-use std::path::Path;
-use std::{io, path::PathBuf};
+pub(super) use self::exists as export_exists;
+use super::{
+    SaveTarget, Storage,
+    file::{MAX_BYTES, SaveNames, with_extension},
+};
+use crate::{profile::store, room::Language};
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+pub(super) use store::replace;
+
+// A Save As dialog can also point back to a numbered slot. Unlike Windows,
+// Linux may have both SLOT-03.rrsav and slot-03.rrsav in the same directory.
+fn slot_in(folder: &Path, path: &Path) -> Option<usize> {
+    let name = path.file_name()?.to_str()?;
+    let index = (0..=10).find(|i| {
+        let slot = format!("slot-{i:02}.rrsav");
+        name == slot || cfg!(windows) && name.eq_ignore_ascii_case(&slot)
+    })?;
+    (path.parent()?.canonicalize().ok()? == folder.canonicalize().ok()?).then_some(index)
+}
+
+impl Storage {
+    pub(super) fn numbered_slot(&self, path: &Path) -> Option<usize> {
+        slot_in(&self.folder, path)
+    }
+
+    pub(super) fn is_backup(&self, path: &Path, slot: usize) -> io::Result<bool> {
+        let backup = self
+            .folder
+            .join("backup")
+            .join(format!("slot-{slot:02}.rrsav"));
+        Ok(backup.is_file() && path.canonicalize()? == backup.canonicalize()?)
+    }
+}
+
+pub(super) const DEFERRED: bool = false;
+
+pub(super) fn committed() -> io::Result<bool> {
+    Ok(true)
+}
+
+impl SaveTarget {
+    pub(crate) fn selected() -> io::Result<Option<Self>> {
+        Ok(None)
+    }
+}
+
+impl Storage {
+    pub(super) fn log_failure(&self, message: &str) {
+        let _ = store::replace(&self.folder.join("last-error.txt"), &[message.as_bytes()]);
+    }
+}
+
+pub(crate) fn log(world: &bevy::prelude::World, details: &str) {
+    use std::{
+        io::Write,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let Some(storage) = world.get_resource::<Storage>() else {
+        return;
+    };
+    let save = || -> io::Result<()> {
+        let path = storage.folder.join("recovery.log");
+        std::fs::create_dir_all(&storage.folder)?;
+        if path.metadata().is_ok_and(|m| m.len() >= 64 * 1024) {
+            std::fs::rename(&path, path.with_extension("old.log"))?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        writeln!(file, "[{}] {details}", now.as_secs())
+    };
+    if let Err(error) = save() {
+        bevy::log::warn!("Could not record save diagnostics: {error}");
+    }
+}
+
+pub(super) fn exists(path: &Path) -> io::Result<bool> {
+    path.try_exists()
+}
+
+pub(super) fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    read_file(File::open(path)?)
+}
+
+fn read_file(source: File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "save too large"));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn publish(
+    path: &Path,
+    index: usize,
+    chunks: &[&[u8]],
+    verified: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<()> {
+    preserve_slot(path, index, verified)
+        .map_err(|e| io::Error::new(e.kind(), format!("backup: {e}")))?;
+    replace(path, chunks).map_err(|e| io::Error::new(e.kind(), format!("publish: {e}")))
+}
+
+// One ordinary, user-loadable previous generation per numbered slot. Never
+// displace a backup with corrupt data or silently discard an unknown format.
+// An I/O failure leaves the primary untouched and goes through the normal UI.
+fn preserve_slot(
+    path: &Path,
+    index: usize,
+    verified: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<()> {
+    let mut source = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let folder = path.with_file_name("backup");
+    let invalid = || {
+        folder.join(format!(
+            "slot-{index:02}-{:016x}.invalid",
+            fastrand::u64(..)
+        ))
+    };
+    // The reader's size cap protects decoding. A pre-existing oversized file
+    // still needs a complete archive before the slot can be reused.
+    if source.metadata()?.len() > MAX_BYTES {
+        return store::replace_with(&invalid(), |sink| io::copy(&mut source, sink).map(|_| ()));
+    }
+    let previous = read_file(source)?;
+    let backup = if verified(&previous) {
+        folder.join(format!("slot-{index:02}.rrsav"))
+    } else {
+        invalid()
+    };
+    store::replace(&backup, &[&previous])
+}
 
 #[cfg(windows)]
 pub(super) fn date(ms: u64) -> Option<String> {
@@ -35,54 +173,7 @@ pub(super) fn date(ms: u64) -> Option<String> {
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn date(ms: u64) -> Option<String> {
-    use chrono::{Datelike, Local, TimeZone, Timelike};
-
-    // Saves store UTC Unix milliseconds. Only this display label follows the
-    // current local timezone; the stored value and save ordering stay unchanged.
-    let local = Local
-        .timestamp_millis_opt(i64::try_from(ms).ok()?)
-        .earliest()?;
-    Some(format!(
-        "{:04}.{:02}.{:02}  {}:{:02}",
-        local.year(),
-        local.month(),
-        local.day(),
-        local.hour(),
-        local.minute()
-    ))
-}
-
-pub(super) struct SaveNames {
-    pub(super) native: String,
-    pub(super) flash: String,
-}
-
 impl SaveNames {
-    pub(super) fn new(name: &str, level: u32) -> Self {
-        // Imported character names need not be valid Windows file names.
-        // Leave room for the suffix even when every scalar uses two UTF-16 units.
-        let clean: String = name
-            .trim()
-            .chars()
-            .take((255 - "-Lv4294967295.rrsav".len()) / 2)
-            .map(|c| {
-                if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let name = clean.trim_matches([' ', '.']);
-        let name = if name.is_empty() { "Remains" } else { name };
-        Self {
-            native: format!("{name}-Lv{level}.rrsav"),
-            flash: format!("{name}({level}).sav"),
-        }
-    }
-
     #[cfg(any(windows, test))]
     fn switch(&self, typed: &str, filter: u32) -> Option<&str> {
         // Windows can already have replaced or hidden the suffix.
@@ -147,36 +238,6 @@ unsafe extern "system" fn save_type_changed(
     0
 }
 
-// A typed extension wins over the filter. Ask once, after resolving the
-// full path, so an omitted suffix cannot bypass or misdirect confirmation.
-#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
-fn selected_path(
-    path: PathBuf,
-    save_filter: Option<u32>,
-    confirm: impl FnOnce(&Path) -> io::Result<bool>,
-) -> io::Result<Option<PathBuf>> {
-    let path = with_extension(path, save_filter)?;
-    if save_filter.is_some() && path.try_exists()? && !confirm(&path)? {
-        return Ok(None);
-    }
-    Ok(Some(path))
-}
-
-pub(super) fn with_extension(mut path: PathBuf, save_filter: Option<u32>) -> io::Result<PathBuf> {
-    if let Some(filter) = save_filter
-        && path.extension().is_none_or(|ext| ext.is_empty())
-    {
-        path.set_extension(if filter == 2 { "sav" } else { "rrsav" });
-    }
-    if !path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rrsav") || ext.eq_ignore_ascii_case("sav"))
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(path)
-}
-
 #[cfg(windows)]
 pub(super) fn choose(
     character: Option<(&str, u32)>,
@@ -186,10 +247,7 @@ pub(super) fn choose(
     use windows_sys::{
         Win32::UI::{
             Controls::Dialogs::*,
-            WindowsAndMessaging::{
-                GetForegroundWindow, GetWindowThreadProcessId, IDYES, MB_DEFBUTTON2,
-                MB_ICONWARNING, MB_YESNO, MessageBoxW,
-            },
+            WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
         },
         core::w,
     };
@@ -260,111 +318,45 @@ pub(super) fn choose(
         .position(|&ch| ch == 0)
         .ok_or(io::ErrorKind::InvalidData)?;
     let path = PathBuf::from(OsString::from_wide(&file[..end]));
-    selected_path(path, save.then_some(dialog.nFilterIndex), |path| {
-        use std::os::windows::ffi::OsStrExt;
-        let message: Vec<_> = language.0["pip/confirmOverwrite"]
-            .0
-            .encode_utf16()
-            .chain("\n\n".encode_utf16())
-            .chain(path.as_os_str().encode_wide())
-            .chain([0])
-            .collect();
-        // SAFETY: Both strings are NUL-terminated and live until the prompt returns.
-        let result = unsafe {
-            MessageBoxW(
-                dialog.hwndOwner,
-                message.as_ptr(),
-                title.as_ptr(),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-            )
-        };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(result == IDYES)
-    })
+    with_extension(path, save.then_some(dialog.nFilterIndex)).map(Some)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(super) fn date(ms: u64) -> Option<String> {
+    let utc = chrono::DateTime::from_timestamp_millis(ms.try_into().ok()?)?;
+    Some(
+        utc.with_timezone(&chrono::Local)
+            .format("%Y.%m.%d  %-H:%M")
+            .to_string(),
+    )
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn choose(
     character: Option<(&str, u32)>,
     language: &Language,
 ) -> io::Result<Option<PathBuf>> {
-    use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
-
-    let names = character.map(|(name, level)| SaveNames::new(name, level));
-    let save = names.is_some();
-    let label = &language.0[if save { "pip/savefile" } else { "pip/loadfile" }].0;
-    let mut dialog = FileDialog::new().set_title(label.as_str());
-    if let Some(names) = &names {
-        dialog = dialog
-            .set_file_name(names.native.as_str())
+    let dialog = rfd::FileDialog::new();
+    let path = if let Some((name, level)) = character {
+        // The portal returns a file name, not the selected filter.
+        let names = SaveNames::new(name, level);
+        dialog
+            .set_title(format!(
+                "{} · Remains 1.04: {}",
+                language.0["pip/savefile"].0, names.flash
+            ))
+            .set_file_name(names.native)
             .add_filter("Rust Remains (*.rrsav)", &["rrsav"])
-            .add_filter("Remains 1.04 (*.sav)", &["sav"]);
+            .add_filter("Remains 1.04 (*.sav)", &["sav"])
+            .save_file()
     } else {
-        dialog = dialog.add_filter(
-            "Rust Remains / Remains 1.04 (*.rrsav, *.sav)",
-            &["rrsav", "sav"],
-        );
-    }
-    let Some(path) = (if save {
-        dialog.save_file()
-    } else {
-        dialog.pick_file()
-    }) else {
-        return Ok(None);
+        dialog
+            .set_title(&language.0["pip/loadfile"].0)
+            .add_filter("Rust Remains / Remains 1.04", &["rrsav", "sav"])
+            .pick_file()
     };
-    // Temporary Linux/macOS behavior: rfd returns only a path, not the selected
-    // filter. Infer the export format from the suffix, defaulting to .rrsav.
-    // Replace this with one explicit format chooser shared by Windows, Linux,
-    // and macOS once the desktop save interface is unified.
-    let save_filter = save.then(|| {
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("sav"))
-        {
-            2
-        } else {
-            1
-        }
-    });
-    selected_path(path, save_filter, |path| {
-        let message = format!(
-            "{}\n\n{}",
-            language.0["pip/confirmOverwrite"].0,
-            path.display()
-        );
-        let dialog = MessageDialog::new()
-            .set_level(MessageLevel::Warning)
-            .set_title(label.as_str())
-            .set_description(message)
-            .set_buttons(MessageButtons::YesNo);
-        let result = dialog.show();
-        Ok(matches!(result, MessageDialogResult::Yes))
-    })
-}
-
-#[cfg(not(any(
-    windows,
-    target_arch = "wasm32",
-    target_os = "linux",
-    target_os = "macos"
-)))]
-pub(super) fn date(_ms: u64) -> Option<String> {
-    None
-}
-
-#[cfg(not(any(
-    windows,
-    target_arch = "wasm32",
-    target_os = "linux",
-    target_os = "macos"
-)))]
-pub(super) fn choose(
-    _character: Option<(&str, u32)>,
-    _language: &Language,
-) -> io::Result<Option<PathBuf>> {
-    Ok(None)
+    path.map(|p| with_extension(p, character.map(|_| 1)))
+        .transpose()
 }
 
 #[test]
@@ -387,57 +379,22 @@ fn export_name_follows_format_until_the_player_edits_it() {
     assert_eq!(imported.flash, "小马_____(1).sav");
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
-fn save_dates_use_the_slot_label_shape() {
-    let formatted = date(1_700_000_000_000).unwrap();
-    let (day, time) = formatted.split_once("  ").unwrap();
-    assert_eq!(day.len(), 10);
-    assert_eq!(&day.as_bytes()[4..5], b".");
-    assert_eq!(&day.as_bytes()[7..8], b".");
-    let (hour, minute) = time.split_once(':').unwrap();
-    assert!((1..=2).contains(&hour.len()));
-    assert_eq!(minute.len(), 2);
-    assert!(date(u64::MAX).is_none());
-}
-
-#[test]
-fn confirm_only_the_resolved_save_destination() {
+fn only_the_resolved_slot_in_the_save_folder_is_internal() {
     let dir = std::env::temp_dir().join(format!("rr-dialog-{}", fastrand::u64(..)));
     std::fs::create_dir(&dir).unwrap();
-    let bare = dir.join("测试");
-    for (filter, ext) in [(1, "rrsav"), (2, "sav")] {
-        let file = bare.with_extension(ext);
-        assert_eq!(
-            selected_path(bare.clone(), Some(filter), |_| unreachable!()).unwrap(),
-            Some(file.clone())
-        );
-        std::fs::write(&file, b"old").unwrap();
-        assert!(
-            selected_path(bare.clone(), Some(filter), |p| {
-                assert_eq!(p, file);
-                Ok(false)
-            })
-            .unwrap()
-            .is_none()
-        );
-        assert_eq!(std::fs::read(&file).unwrap(), b"old");
-        let mut asked = false;
-        assert_eq!(
-            selected_path(file.clone(), Some(3 - filter), |p| {
-                asked = true;
-                assert_eq!(p, file);
-                Ok(true)
-            })
-            .unwrap(),
-            Some(file.clone())
-        );
-        assert!(asked);
-        assert_eq!(
-            selected_path(file.clone(), None, |_| unreachable!()).unwrap(),
-            Some(file.clone())
-        );
-        std::fs::remove_file(file).unwrap();
-    }
+    let bare = dir.join("slot-03");
+    let main = with_extension(bare.clone(), Some(1)).unwrap();
+    std::fs::write(&main, b"old").unwrap();
+    assert!(export_exists(&main).unwrap());
+    assert_eq!(slot_in(&dir, &main), Some(3));
+    assert_eq!(
+        slot_in(&dir, &dir.join("SLOT-03.rrsav")),
+        cfg!(windows).then_some(3)
+    );
+    assert_eq!(slot_in(dir.parent().unwrap(), &main), None);
+    assert_eq!(slot_in(&dir, &with_extension(bare, Some(2)).unwrap()), None);
+    assert_eq!(with_extension(main.clone(), Some(2)).unwrap(), main);
+    std::fs::remove_file(main).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

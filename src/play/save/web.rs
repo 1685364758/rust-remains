@@ -11,8 +11,8 @@ extern "C" {
     fn read(name: &str) -> Result<Option<Uint8Array>, JsValue>;
     #[wasm_bindgen(catch, js_namespace = rrSaves)]
     fn write(name: &str, bytes: &[u8], backup: &str) -> Result<(), JsValue>;
-    #[wasm_bindgen(catch, js_namespace = rrSaves)]
-    fn committed() -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch, js_namespace = rrSaves, js_name = committed)]
+    fn acknowledged() -> Result<bool, JsValue>;
     #[wasm_bindgen(catch, js_namespace = rrSaves, js_name = choose)]
     fn pick(label: &str, limit: u32) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_namespace = rrSaves)]
@@ -33,7 +33,18 @@ fn name(path: &Path) -> io::Result<&str> {
         .ok_or(io::ErrorKind::InvalidInput.into())
 }
 
+pub(super) const DEFERRED: bool = true;
+
+pub(super) fn committed() -> io::Result<bool> {
+    acknowledged().map_err(error)
+}
+
+// Warnings and failures already go to the browser console.
+pub(crate) fn log(_: &World, _: &str) {}
+
 impl Storage {
+    pub(super) fn log_failure(&self, _: &str) {}
+
     pub(super) fn numbered_slot(&self, _: &Path) -> Option<usize> {
         None
     }
@@ -57,6 +68,11 @@ pub(super) fn date(ms: u64) -> Option<String> {
     })
 }
 
+// The browser owns download destinations and their overwrite prompts.
+pub(super) fn export_exists(_: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 pub(super) fn exists(path: &Path) -> io::Result<bool> {
     Ok(read(name(path)?).map_err(error)?.is_some())
 }
@@ -73,6 +89,7 @@ pub(super) fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 
 pub(super) fn publish(
     path: &Path,
+    _: usize,
     chunks: &[&[u8]],
     verified: impl FnOnce(&[u8]) -> bool,
 ) -> io::Result<()> {
@@ -100,107 +117,21 @@ pub(super) fn choose(
         pick(&language.0["pip/loadfile"].0, file::MAX_BYTES as u32).map_err(error)?;
         return Ok(None);
     };
-    let names = native::SaveNames::new(name, level);
+    let names = file::SaveNames::new(name, level);
     let label = format!(
         "{}\nRemains 1.04: {}",
         language.0["pip/savefile"].0, names.flash
     );
     filename(&label, &names.native)
         .map_err(error)?
-        .map(|name| native::with_extension(name.into(), Some(1)))
+        .map(|name| file::with_extension(name.into(), Some(1)))
         .transpose()
 }
 
-impl LoadSource {
+impl SaveTarget {
     pub(crate) fn selected() -> io::Result<Option<Self>> {
         selected()
             .map(|name| name.map(|s| Self::File(s.into())))
             .map_err(error)
-    }
-}
-
-pub(super) enum Pending {
-    Save { update: SlotUpdate, requested: bool },
-    Switch { slot: usize, preview: Slot },
-    Memorial(usize),
-}
-
-impl Session<'_, '_> {
-    // A paused menu keeps its request while IndexedDB is writing. Autosaves
-    // leave input alone and use the location captured when the write started.
-    pub(super) fn resume(
-        &mut self,
-        storage: &mut Storage,
-        menu: &mut Menu,
-        opening: &mut Opening,
-        focus: &mut Focus,
-        levels: &mut MessageReader<LevelUp>,
-    ) -> Option<bool> {
-        let now = self.real.elapsed_secs_f64();
-        if storage.pending.is_none() {
-            if !opening.active && menu.browsing_saves() {
-                match LoadSource::selected() {
-                    Ok(Some(source)) => {
-                        menu.saves.as_mut()?.request = Some(SaveRequest::Load(source));
-                    }
-                    Err(error) => {
-                        warn!("Read browser file: {error}");
-                        menu.report("info/noLoadGame", now);
-                    }
-                    Ok(None) => {}
-                }
-            }
-            return Some(false);
-        }
-        let result = match committed() {
-            Ok(false) => {
-                if let Some(browser) = &mut menu.saves {
-                    browser.auto_requested |= levels.read().count() != 0;
-                }
-                return None;
-            }
-            Ok(true) => Ok(()),
-            Err(error) => Err(format!("{error:?}")),
-        };
-        let browser = menu.saves.as_mut()?;
-        match storage.pending.take()? {
-            Pending::Memorial(slot) => {
-                self.memorial(storage, menu, opening, slot, result);
-                None
-            }
-            Pending::Switch { slot, preview } => {
-                if let Err(error) = result {
-                    browser.request = None;
-                    storage.report_failure("single-life", Some(slot), &self.room, &error);
-                    menu.report("info/noSaveGame", now);
-                    return None;
-                }
-                browser.slots[slot] = preview;
-                Some(true)
-            }
-            Pending::Save { update, requested } => {
-                let manual = update.manual;
-                if manual {
-                    browser.request = None;
-                }
-                if let Err(error) = result {
-                    // Retain a failed level-up request across the retry cooldown.
-                    browser.auto_requested |= requested;
-                    if manual {
-                        storage.report_failure("save", Some(update.index), &self.room, &error);
-                        menu.report("info/noSaveGame", now);
-                    } else {
-                        self.autosave_failed(storage, focus, Some(update.index), error);
-                    }
-                } else {
-                    update.commit(storage, browser);
-                    if manual {
-                        menu.report("info/SaveGame", now);
-                    }
-                    menu.refresh_saves(&self.data);
-                }
-                Some(false)
-            }
-        }
     }
 }

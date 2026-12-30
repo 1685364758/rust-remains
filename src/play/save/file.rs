@@ -1,14 +1,54 @@
 //! Framed Postcard. A failed write must leave the previous slot usable.
-#[cfg(target_arch = "wasm32")]
-pub(super) use super::web::{exists, read_bytes, replace};
-use super::{Save, SaveData, VerifiedVisits};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::profile;
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) use crate::profile::replace;
-#[cfg(not(target_arch = "wasm32"))]
-use std::{fs::File, io::Read};
-use std::{io, path::Path};
+use super::{Save, SaveData, VerifiedVisits, platform};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+pub(super) struct SaveNames {
+    pub(super) native: String,
+    pub(super) flash: String,
+}
+
+impl SaveNames {
+    pub(super) fn new(name: &str, level: u32) -> Self {
+        // Imported character names need not be valid Windows file names.
+        // Leave room for the suffix even when every scalar uses two UTF-16 units.
+        let clean: String = name
+            .trim()
+            .chars()
+            .take((255 - "-Lv4294967295.rrsav".len()) / 2)
+            .map(|c| {
+                if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let name = clean.trim_matches([' ', '.']);
+        let name = if name.is_empty() { "Remains" } else { name };
+        Self {
+            native: format!("{name}-Lv{level}.rrsav"),
+            flash: format!("{name}({level}).sav"),
+        }
+    }
+}
+
+pub(super) fn with_extension(mut path: PathBuf, save_filter: Option<u32>) -> io::Result<PathBuf> {
+    if let Some(filter) = save_filter
+        && path.extension().is_none_or(|ext| ext.is_empty())
+    {
+        path.set_extension(if filter == 2 { "sav" } else { "rrsav" });
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rrsav") || ext.eq_ignore_ascii_case("sav"))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(path)
+}
 
 // Patch releases share the same Postcard layout.
 const FORMAT: &[u8] = concat!(
@@ -21,27 +61,7 @@ const FORMAT: &[u8] = concat!(
 pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) fn read(path: &Path) -> io::Result<Save> {
-    decode(&read_bytes(path)?)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn exists(path: &Path) -> io::Result<bool> {
-    path.try_exists()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    read_file(File::open(path)?)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn read_file(source: File) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    source.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "save too large"));
-    }
-    Ok(bytes)
+    decode(&platform::read_bytes(path)?)
 }
 
 fn decode(bytes: &[u8]) -> io::Result<Save> {
@@ -91,15 +111,11 @@ pub(super) fn write(
     let crc = crc32fast::hash(&data).to_le_bytes();
     let chunks: &[&[u8]] = &[FORMAT, &crc, &data];
     if let Some((index, verified)) = slot {
-        #[cfg(target_arch = "wasm32")]
-        return super::web::publish(path, chunks, |previous| {
+        return platform::publish(path, index, chunks, |previous| {
             verified_backup(previous, index, resources, verified)
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        preserve_slot(path, index, resources, verified)
-            .map_err(|e| io::Error::new(e.kind(), format!("backup: {e}")))?;
     }
-    replace(path, chunks).map_err(|e| io::Error::new(e.kind(), format!("publish: {e}")))
+    platform::replace(path, chunks).map_err(|e| io::Error::new(e.kind(), format!("publish: {e}")))
 }
 
 fn verified_backup(
@@ -121,42 +137,6 @@ fn verified_backup(
         ));
     }
     good
-}
-
-// One ordinary, user-loadable previous generation per numbered slot. Never
-// displace a backup with corrupt data or silently discard an unknown format.
-// An I/O failure leaves the primary untouched and goes through the normal UI.
-#[cfg(not(target_arch = "wasm32"))]
-fn preserve_slot(
-    path: &Path,
-    index: usize,
-    resources: SaveData<'_>,
-    verified: &mut VerifiedVisits,
-) -> io::Result<()> {
-    let mut source = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let folder = path.with_file_name("backup");
-    let invalid = || {
-        folder.join(format!(
-            "slot-{index:02}-{:016x}.invalid",
-            fastrand::u64(..)
-        ))
-    };
-    // The reader's size cap protects decoding. A pre-existing oversized file
-    // still needs a complete archive before the slot can be reused.
-    if source.metadata()?.len() > MAX_BYTES {
-        return profile::replace_with(&invalid(), |sink| io::copy(&mut source, sink).map(|_| ()));
-    }
-    let previous = read_file(source)?;
-    let backup = if verified_backup(&previous, index, resources, verified) {
-        folder.join(format!("slot-{index:02}.rrsav"))
-    } else {
-        invalid()
-    };
-    profile::replace(&backup, &[&previous])
 }
 
 #[test]
@@ -191,7 +171,7 @@ fn single_life_backup_recovers_corruption_but_cannot_replace_a_memorial() {
     assert!(write(&slot, &save, Some((3, &mut store.verified)), resources).is_err());
     assert_eq!(std::fs::read(&slot).unwrap(), good);
     let bad = postcard::to_allocvec(&save).unwrap();
-    profile::replace(&slot, &[FORMAT, &crc32fast::hash(&bad).to_le_bytes(), &bad]).unwrap();
+    platform::replace(&slot, &[FORMAT, &crc32fast::hash(&bad).to_le_bytes(), &bad]).unwrap();
     assert!(store.read(&backup, None, resources).is_ok());
     save.memory.objectives.counts.remove("unmapped");
     save.campaign.dead = true;

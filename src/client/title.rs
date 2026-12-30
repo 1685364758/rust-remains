@@ -5,7 +5,7 @@ use crate::{
     content::{LANGUAGES, Pack},
     pip::Menu,
     pip_data::TitleData,
-    play::save::{LoadSource, NewGame, Opening, Slot, Start},
+    play::save::{NewGame, Opening, SaveTarget, Slot, Start},
     room::{Appearance, Language},
     vector::Artwork,
 };
@@ -121,7 +121,7 @@ pub fn check_startup(
                         let path = std::env::current_exe()
                             .unwrap()
                             .with_file_name("debug.rrsav");
-                        title.queue(Start::Load(LoadSource::File(path)));
+                        title.queue(Start::Load(SaveTarget::File(path)));
                     }
                     _ if debug_save => {}
                     1 => {

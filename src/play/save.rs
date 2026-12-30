@@ -6,13 +6,13 @@ mod debug;
 pub use debug::write_debug_save;
 mod file;
 pub(crate) mod flash;
-mod native;
 mod opening;
+#[cfg_attr(target_arch = "wasm32", path = "save/web.rs")]
+#[cfg_attr(not(target_arch = "wasm32"), path = "save/native.rs")]
+mod platform;
 pub(crate) mod recovery;
-#[cfg(target_arch = "wasm32")]
-mod web;
 use opening::Campaign;
-pub(crate) use opening::{LoadSource, NewGame, Opening, Start};
+pub(crate) use opening::{NewGame, Opening, SaveTarget, Start};
 mod travel;
 pub(crate) use travel::MapTravel;
 use travel::{arrival, departed, travel};
@@ -218,7 +218,7 @@ fn played_seconds(ms: u64) -> u64 {
 
 impl Save {
     fn preview(&self, catalog: &Catalog) -> Slot {
-        let Some(date) = native::date(self.timestamp) else {
+        let Some(date) = platform::date(self.timestamp) else {
             return Slot::Invalid;
         };
         let seconds = played_seconds(self.played);
@@ -252,9 +252,9 @@ pub(crate) enum Page {
 }
 
 pub(crate) enum SaveRequest {
-    Save(Option<usize>),
+    Save(Option<SaveTarget>),
     Browse,
-    Load(LoadSource),
+    Load(SaveTarget),
     ReturnToTitle,
 }
 
@@ -266,7 +266,7 @@ pub(crate) struct Browser {
     pub auto_requested: bool,
     pub played_secs: u64,
     pub page: Option<Page>,
-    pub selected: Option<usize>,
+    pub selected: Option<SaveTarget>,
     pub request: Option<SaveRequest>,
 }
 
@@ -302,10 +302,9 @@ impl SlotUpdate {
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct Storage {
-    #[cfg(target_arch = "wasm32")]
-    pending: Option<web::Pending>,
+    pending: Option<Pending>,
     folder: PathBuf,
     region: String,
     started: Duration,
@@ -320,17 +319,9 @@ struct Storage {
 impl Storage {
     fn new(folder: PathBuf, region: String) -> Self {
         Self {
-            #[cfg(target_arch = "wasm32")]
-            pending: None,
             folder,
             region,
-            started: Duration::ZERO,
-            played: 0,
-            last_auto: Duration::ZERO,
-            last_auto_error: None,
-            verified: default(),
-            checkpoint: None,
-            unfocused: false,
+            ..default()
         }
     }
 
@@ -342,23 +333,6 @@ impl Storage {
         // World.saveGame exempts single-life slots from the normal interval.
         // A failed write still needs a delay before the next attempt.
         elapsed >= 100. || (single_life && self.last_auto_error.is_none())
-    }
-
-    // A native Save As dialog can also point back to a numbered slot.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn numbered_slot(&self, path: &std::path::Path) -> Option<usize> {
-        let name = path.file_name()?.to_str()?;
-        let index = (0..=10).find(|i| name.eq_ignore_ascii_case(&format!("slot-{i:02}.rrsav")))?;
-        (path.parent()?.canonicalize().ok()? == self.folder.canonicalize().ok()?).then_some(index)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn is_backup(&self, path: &std::path::Path, slot: usize) -> io::Result<bool> {
-        let backup = self
-            .folder
-            .join("backup")
-            .join(format!("slot-{slot:02}.rrsav"));
-        Ok(backup.is_file() && path.canonicalize()? == backup.canonicalize()?)
     }
 
     // A single-life save will write back to its bound slot. Never let a
@@ -421,8 +395,7 @@ impl Storage {
         let target = slot.map_or_else(|| "file".to_owned(), |i| format!("slot-{i:02}"));
         let message = format!("{action} {target} {} {}: {error}\n", room.region, room.name);
         warn!("{}", message.trim());
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = crate::profile::replace(&self.folder.join("last-error.txt"), &[message.as_bytes()]);
+        self.log_failure(&message);
     }
 
     fn played_ms(&self, now: Duration) -> u64 {
@@ -1043,6 +1016,105 @@ impl Session<'_, '_> {
     }
 }
 
+enum Pending {
+    Save { update: SlotUpdate, requested: bool },
+    Switch { slot: usize, preview: Slot },
+    Memorial(usize),
+}
+
+impl Storage {
+    // The file backend returns the preview immediately. IndexedDB publishes
+    // the same preview only after its transaction succeeds.
+    fn after_write<T>(&mut self, value: T, pending: impl FnOnce(T) -> Pending) -> Option<T> {
+        if platform::DEFERRED {
+            self.pending = Some(pending(value));
+            None
+        } else {
+            Some(value)
+        }
+    }
+}
+
+impl Session<'_, '_> {
+    // A paused menu keeps its request while IndexedDB is writing. Autosaves
+    // leave input alone and use the location captured when the write started.
+    fn resume(
+        &mut self,
+        storage: &mut Storage,
+        menu: &mut Menu,
+        opening: &mut Opening,
+        focus: &mut Focus,
+        levels: &mut MessageReader<LevelUp>,
+    ) -> Option<bool> {
+        let now = self.real.elapsed_secs_f64();
+        if storage.pending.is_none() {
+            if !opening.active && menu.browsing_saves() {
+                match SaveTarget::selected() {
+                    Ok(Some(source)) => {
+                        menu.saves.as_mut()?.request = Some(SaveRequest::Load(source));
+                    }
+                    Err(error) => {
+                        warn!("Read browser file: {error}");
+                        menu.report("info/noLoadGame", now);
+                    }
+                    Ok(None) => {}
+                }
+            }
+            return Some(false);
+        }
+        let result = match platform::committed() {
+            Ok(false) => {
+                if let Some(browser) = &mut menu.saves {
+                    browser.auto_requested |= levels.read().count() != 0;
+                }
+                return None;
+            }
+            Ok(true) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        let browser = menu.saves.as_mut()?;
+        match storage.pending.take()? {
+            Pending::Memorial(slot) => {
+                self.memorial(storage, menu, opening, slot, result);
+                None
+            }
+            Pending::Switch { slot, preview } => {
+                if let Err(error) = result {
+                    browser.request = None;
+                    storage.report_failure("single-life", Some(slot), &self.room, &error);
+                    menu.report("info/noSaveGame", now);
+                    return None;
+                }
+                browser.slots[slot] = preview;
+                Some(true)
+            }
+            Pending::Save { update, requested } => {
+                let manual = update.manual;
+                if manual {
+                    browser.request = None;
+                }
+                if let Err(error) = result {
+                    // Retain a failed level-up request across the retry cooldown.
+                    browser.auto_requested |= requested;
+                    if manual {
+                        storage.report_failure("save", Some(update.index), &self.room, &error);
+                        menu.report("info/noSaveGame", now);
+                    } else {
+                        self.autosave_failed(storage, focus, Some(update.index), error);
+                    }
+                } else {
+                    update.commit(storage, browser);
+                    if manual {
+                        menu.report("info/SaveGame", now);
+                    }
+                    menu.refresh_saves(&self.data);
+                }
+                Some(false)
+            }
+        }
+    }
+}
+
 fn process(
     _: NonSendMarker,
     mut commands: Commands,
@@ -1056,7 +1128,6 @@ fn process(
     requests: Res<Messages<StoryRequest>>,
     screen: Option<Res<LoadScreen>>,
 ) {
-    #[cfg(target_arch = "wasm32")]
     let Some(saved_life) = session.resume(
         &mut storage,
         &mut menu,
@@ -1066,8 +1137,6 @@ fn process(
     ) else {
         return;
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let saved_life = false;
     let lost_focus = menu.unfocused && !storage.unfocused;
     storage.unfocused = menu.unfocused;
     let elapsed =
@@ -1118,15 +1187,12 @@ fn process(
         }
         match session.save_life(&mut storage, slot) {
             Ok(preview) => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    storage.pending = Some(web::Pending::Switch { slot, preview });
+                let Some(preview) =
+                    storage.after_write(preview, |preview| Pending::Switch { slot, preview })
+                else {
                     return;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    browser.slots[slot] = preview;
-                }
+                };
+                browser.slots[slot] = preview;
             }
             Err(error) => {
                 browser.request = None;
@@ -1150,12 +1216,14 @@ fn process(
                 commands.insert_resource(crate::client::title::Title::new(&session.language));
                 return;
             }
-            SaveRequest::Save(i) => (Page::Save, i, None),
-            SaveRequest::Load(LoadSource::Slot(i)) => (Page::Load, Some(i), None),
-            SaveRequest::Load(LoadSource::File(path)) => (Page::Load, None, Some(path)),
+            SaveRequest::Save(None) => (Page::Save, None, None),
+            SaveRequest::Save(Some(SaveTarget::Slot(i))) => (Page::Save, Some(i), None),
+            SaveRequest::Save(Some(SaveTarget::File(path))) => (Page::Save, None, Some(path)),
+            SaveRequest::Load(SaveTarget::Slot(i)) => (Page::Load, Some(i), None),
+            SaveRequest::Load(SaveTarget::File(path)) => (Page::Load, None, Some(path)),
             SaveRequest::Browse => {
                 let started = Instant::now();
-                match LoadSource::choose(&session.language) {
+                match SaveTarget::choose(&session.language) {
                     Ok(source) => browser.request = source.map(SaveRequest::Load),
                     Err(error) => {
                         warn!("Open save dialog: {error}");
@@ -1212,11 +1280,16 @@ fn process(
         } else {
             let stats = &session.actor.2;
             let Some(path) =
-                native::choose(Some((&stats.name, stats.progress.level)), &session.language)
+                platform::choose(Some((&stats.name, stats.progress.level)), &session.language)
                     .map_err(|e| e.to_string())?
             else {
                 return Ok(None);
             };
+            // Confirm the final name, including any extension supplied by the picker.
+            if platform::export_exists(&path).map_err(|e| e.to_string())? {
+                menu.saves.as_mut().unwrap().selected = Some(SaveTarget::File(path));
+                return Ok(None);
+            }
             target = storage.numbered_slot(&path);
             path
         };
@@ -1258,20 +1331,16 @@ fn process(
                 checkpoint: session.journey.checkpoint,
                 tick: session.fixed.elapsed(),
             };
-            #[cfg(target_arch = "wasm32")]
-            let requested = browser.auto_requested;
-            if i == browser.hardcore.unwrap_or(0) {
-                browser.auto_requested = false;
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                storage.pending = Some(web::Pending::Save { update, requested });
+            let requested =
+                i == browser.hardcore.unwrap_or(0) && std::mem::take(&mut browser.auto_requested);
+            let Some(update) =
+                storage.after_write(update, |update| Pending::Save { update, requested })
+            else {
                 if manual {
-                    browser.request = Some(SaveRequest::Save(Some(i)));
+                    browser.request = Some(SaveRequest::Save(Some(SaveTarget::Slot(i))));
                 }
                 return Ok(None);
-            }
-            #[cfg(not(target_arch = "wasm32"))]
+            };
             update.commit(&mut storage, browser);
         }
         Ok(manual.then_some("info/SaveGame"))

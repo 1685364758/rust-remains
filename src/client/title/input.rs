@@ -49,7 +49,7 @@ impl Title {
         })
     }
 
-    fn open_file(&mut self, selection: std::io::Result<Option<LoadSource>>) {
+    fn open_file(&mut self, selection: std::io::Result<Option<SaveTarget>>) {
         match selection {
             Ok(Some(source)) => self.queue(Start::Load(source)),
             Ok(None) => {}
@@ -118,7 +118,7 @@ impl Title {
                     self.begin();
                 }
             }
-            File if self.page == Page::Load => self.open_file(LoadSource::choose(lang)),
+            File if self.page == Page::Load => self.open_file(SaveTarget::choose(lang)),
             Slot(i) => {
                 let Some(slot) = menu.saves.as_ref().and_then(|s| s.slots.get(i)) else {
                     return false;
@@ -129,7 +129,7 @@ impl Title {
                         self.begin();
                     }
                     Page::Home | Page::Load if slot.playable().is_some() => {
-                        self.queue(Start::Load(LoadSource::Slot(i)))
+                        self.queue(Start::Load(SaveTarget::Slot(i)))
                     }
                     _ => return false,
                 }
@@ -227,7 +227,10 @@ pub(super) fn read(
         {
             let mut next = Title::new(&lang);
             next.page = Page::Load;
-            next.preview = menu.saves.as_ref().and_then(|s| s.selected);
+            if let Some(SaveTarget::Slot(i)) = menu.saves.as_ref().and_then(|s| s.selected.as_ref())
+            {
+                next.preview = Some(*i);
+            }
             menu.pause_title(&mut clock);
             commands.insert_resource(next);
         }
@@ -257,9 +260,8 @@ pub(super) fn read(
         events.clear();
         return;
     }
-    #[cfg(target_arch = "wasm32")]
     if t.page == Page::Load && t.pending.is_none() {
-        t.open_file(LoadSource::selected());
+        t.open_file(SaveTarget::selected());
     }
     if let Some((_, wait)) = &mut t.pending {
         *wait -= time.delta_secs();

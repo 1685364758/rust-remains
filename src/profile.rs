@@ -11,24 +11,12 @@ use crate::{
 };
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_arch = "wasm32"))]
-use std::{
-    fs::{self, File},
-    io::{Read, Write},
-};
 use std::{io, path::Path};
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = readSettings)]
-    fn read_settings() -> Result<Option<js_sys::Uint8Array>, wasm_bindgen::JsValue>;
-    #[wasm_bindgen(catch, js_name = writeSettings)]
-    fn write_settings(data: &[u8]) -> Result<(), wasm_bindgen::JsValue>;
-}
 
 const FILE: &str = "settings.pc";
 const VERSION: u8 = 1;
+// Even two custom buttons on every control fit in 4 KiB.
+const LIMIT: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
@@ -74,21 +62,8 @@ impl Settings {
 
     pub fn load(user: &Path) -> Self {
         let path = user.join(FILE);
-        // Even two custom buttons on every control fit in 4 KiB.
-        const LIMIT: usize = 4096;
-        #[cfg(not(target_arch = "wasm32"))]
-        let data = File::open(&path).and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
-        });
-        #[cfg(target_arch = "wasm32")]
-        let data = read_settings()
-            .map(|bytes| bytes.map(|b| b.to_vec()))
-            .map_err(|e| io::Error::other(format!("{e:?}")));
-        match data {
-            Ok(None) => {}
-            Ok(Some(bytes)) => {
+        match store::read(&path) {
+            Ok(bytes) => {
                 if bytes.len() <= LIMIT
                     && let Some(settings) = Self::decode(&bytes)
                 {
@@ -102,15 +77,10 @@ impl Settings {
         default()
     }
 
-    fn write(&self, _path: &Path) -> io::Result<()> {
+    fn write(&self, path: &Path) -> io::Result<()> {
         let bytes = postcard::to_allocvec(&(VERSION, self, self.game.frame_rate))
             .map_err(io::Error::other)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        return replace(_path, &[&bytes]);
-        #[cfg(target_arch = "wasm32")]
-        {
-            write_settings(&bytes).map_err(|e| io::Error::other(format!("{e:?}")))
-        }
+        store::write(path, &bytes)
     }
 
     pub fn enable(mut self, app: &mut App, user: &Path) {
@@ -179,37 +149,80 @@ fn report_write_failure(world: &mut World) {
     }
 }
 
-/// Publish only after the complete file has reached disk. Temporary files
-/// stay in the destination folder so a rename never crosses volumes.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn replace(path: &Path, chunks: &[&[u8]]) -> io::Result<()> {
-    replace_with(path, |file| {
-        for chunk in chunks {
-            file.write_all(chunk)?;
+pub(crate) mod store {
+    use super::{LIMIT, Path, io};
+    use std::{
+        fs::{self, File},
+        io::{Read, Write},
+    };
+
+    pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        replace(path, &[bytes])
+    }
+
+    /// Publish only after the complete file has reached disk. Temporary files
+    /// stay in the destination folder so a rename never crosses volumes.
+    pub(crate) fn replace(path: &Path, chunks: &[&[u8]]) -> io::Result<()> {
+        replace_with(path, |file| {
+            for chunk in chunks {
+                file.write_all(chunk)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn replace_with(
+        path: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
         }
-        Ok(())
-    })
+        let temp = path.with_extension(format!("{}.tmp", fastrand::u64(..)));
+        let mut file = File::create_new(&temp)?;
+        let result = (move || {
+            write(&mut file)?;
+            file.sync_all()
+        })()
+        .and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn replace_with(
-    path: &Path,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
+#[cfg(target_arch = "wasm32")]
+mod store {
+    use super::{Path, io};
+
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(catch, js_name = readSettings)]
+        fn read_settings() -> Result<Option<js_sys::Uint8Array>, wasm_bindgen::JsValue>;
+        #[wasm_bindgen(catch, js_name = writeSettings)]
+        fn write_settings(data: &[u8]) -> Result<(), wasm_bindgen::JsValue>;
     }
-    let temp = path.with_extension(format!("{}.tmp", fastrand::u64(..)));
-    let mut file = File::create_new(&temp)?;
-    let result = (move || {
-        write(&mut file)?;
-        file.sync_all()
-    })()
-    .and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
+
+    pub(super) fn read(_: &Path) -> io::Result<Vec<u8>> {
+        read_settings()
+            .map_err(|e| io::Error::other(format!("{e:?}")))?
+            .map(|bytes| bytes.to_vec())
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
-    result
+
+    pub(super) fn write(_: &Path, bytes: &[u8]) -> io::Result<()> {
+        write_settings(bytes).map_err(|e| io::Error::other(format!("{e:?}")))
+    }
 }
 
 #[test]
