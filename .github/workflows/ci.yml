@@ -63,3 +63,14 @@ jobs:
           workspaces: ". -> .build/target"
       - name: Check workspace
         run: cargo check --locked --workspace --all-targets
+
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .build/target"
+      - name: Check workspace
+        run: cargo check --locked --workspace --all-targets
