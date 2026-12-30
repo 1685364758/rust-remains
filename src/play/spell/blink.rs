@@ -236,6 +236,7 @@ fn ordinary_blink_can_finish_in_bases_but_not_where_teleport_is_disabled() {
     world.init_resource::<Focus>();
     world.init_resource::<super::super::ranged::Aim>();
     world.init_resource::<super::super::swing::Swing>();
+    world.init_resource::<sats::Sats>();
 
     let button = |state| {
         WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput {

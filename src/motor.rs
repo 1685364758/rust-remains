@@ -1047,17 +1047,18 @@ impl Player {
     }
 
     #[cfg(any(feature = "physics", test))]
-    pub(crate) fn enter_room(&mut self, room: &Room, feet: Vec2, vertical: i32) {
+    pub(crate) fn enter_room(&mut self, room: &Room, feet: Vec2, passage_dy: Option<i32>) {
         self.cover = None;
         self.step_down = None;
         let old = self.ladder;
-        if old == 0 {
+        if passage_dy.is_none() {
             self.up_frames = 0.;
         }
         let floating = self.hovering().is_some() || self.flying();
         if room.levit_off && floating {
             self.aerial = Aerial::Spent;
         }
+        let vertical = passage_dy.unwrap_or_default();
         if vertical == 0 {
             self.velocity.x = self.outward.x;
         } else {
@@ -1065,7 +1066,7 @@ impl Player {
         }
         // Horizontal passages leave one pixel of clearance above the sill.
         // Resolve the new support before control() can treat a crawl as a fall.
-        let crossing = vertical == 0 && self.outward.x != 0. && self.support.is_some();
+        let crossing = passage_dy == Some(0) && self.support.is_some();
         self.outward = Vec2::ZERO;
         self.feet = feet;
         self.metal_touch = None;
@@ -2518,7 +2519,7 @@ mod tests {
             p.slope = 1;
             p.crouched = true;
             p.outward.x = SOURCE_SPEED;
-            p.enter_room(&room, vec2(1., 3. + 1. / TILE), 0);
+            p.enter_room(&room, vec2(1., 3. + 1. / TILE), Some(0));
             assert_eq!(p.feet, p.previous);
             assert_eq!(p.support_mat, u8::from(floor));
             assert_eq!(p.metal_touch, None);

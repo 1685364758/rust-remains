@@ -401,7 +401,7 @@ impl Session<'_, '_> {
         if refill {
             residents.sats.refill_for_transition(&self.actor.2);
         } else {
-            residents.sats.enter_room();
+            residents.sats.clear();
         }
         let center = player.feet + Vec2::Y * room.player.height * 0.5;
         commands.entity(self.actor.0).insert((

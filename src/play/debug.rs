@@ -178,7 +178,7 @@ fn teleport(
     position.0 = feet + Vec2::Y * actor.height(&room) * 0.5;
     aim.move_to(position.0);
     swing.move_to(position.0);
-    sats.enter_room();
+    sats.clear();
     notices.write(Notice("console/moved"));
 }
 
@@ -302,13 +302,13 @@ fn reset(
     actor.velocity = Vec2::ZERO;
     actor.outward = Vec2::ZERO;
     actor.strike = None;
-    actor.enter_room(&room, fresh.feet, 0);
+    actor.enter_room(&room, fresh.feet, None);
     position.0 = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
     stats.enter_room();
     inventory.reset_primary();
     aim.move_to(position.0);
     swing.move_to(position.0);
-    sats.enter_room();
+    sats.clear();
     commands
         .entity(entity)
         .insert(crate::creature::Senses::default());

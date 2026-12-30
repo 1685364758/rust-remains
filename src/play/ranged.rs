@@ -449,12 +449,31 @@ impl Aim {
         }
     }
 
-    pub(super) fn move_to(&mut self, center: Vec2) {
+    pub(super) fn translate(&mut self, delta: Vec2, sats: &mut sats::Sats) {
+        let burst = self
+            .primary()
+            .cycle
+            .series
+            .and_then(|s| Some((s.order?, s.left.get())));
+        sats.cross_room(delta, burst);
+        for hand in &mut self.hands {
+            hand.center += delta;
+            hand.origin += delta;
+            hand.previous += delta;
+        }
+    }
+
+    pub(super) fn stop_firing(&mut self) {
         // Weapon.setNull clears t_attack (and therefore pending dkol
-        // shots), not t_auto, t_prep or WMagic.t_rel. Move both endpoints
-        // so a teleport cannot sweep the weapon through the old room.
+        // shots), not t_auto, t_prep or WMagic.t_rel.
         self.firing = None;
-        self.hands[0].cycle.series = None;
+        for hand in &mut self.hands {
+            hand.cycle.series = None;
+        }
+    }
+
+    pub(super) fn move_to(&mut self, center: Vec2) {
+        self.stop_firing();
         for hand in &mut self.hands {
             hand.center = center;
             hand.origin = center;

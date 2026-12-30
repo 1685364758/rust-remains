@@ -355,6 +355,16 @@ impl Brain {
         self.inactive.pursuit = None;
     }
 
+    pub(crate) fn player_vanished(&mut self) {
+        // A previous crossing can leave a confirmed trail in another room.
+        // A siren or gunshot still has its own location to investigate.
+        if self.following().is_some_and(Pursuit::follows_player) {
+            self.rest_pursuit();
+        } else if self.remembers_player() {
+            self.lose_departed_player();
+        }
+    }
+
     pub(super) fn lose_departed_player(&mut self) {
         self.inactive.saw_player = false;
         self.memory = 0;
@@ -364,7 +374,7 @@ impl Brain {
         if self.mode.chasing() {
             self.mode = Mode::Idle;
         }
-        self.target = self.previous;
+        self.reported_target(self.previous);
         self.combat.interrupt_search();
     }
 

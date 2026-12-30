@@ -47,6 +47,7 @@ struct PlayerPortal<'w> {
     pointer: Res<'w, Pointer>,
     aim: ResMut<'w, ranged::Aim>,
     swing: ResMut<'w, swing::Swing>,
+    sats: ResMut<'w, sats::Sats>,
 }
 
 impl PlayerPortal<'_> {
@@ -62,6 +63,8 @@ impl PlayerPortal<'_> {
     ) {
         actor.teleport(feet);
         position.0 = feet + Vec2::Y * actor.height(room) * 0.5;
+        // A surviving order would restart the whole burst after setNull.
+        self.sats.clear();
         if bag.held().is_some() {
             // Keep rounds already transferred, spell cooldowns and switch time.
             bag.reset_primary();
@@ -238,6 +241,10 @@ pub(crate) struct InteractStep;
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AttackStep;
+
+/// Publish the destination and local poses before the last views of this step.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RoomTransition;
 
 pub(crate) struct Notice {
     #[cfg(feature = "client")]
@@ -430,6 +437,7 @@ impl Plugin for PlayPlugin {
         spell::install(app);
         #[cfg(feature = "client")]
         app.add_message::<save::Loaded>()
+            .add_message::<crate::hud::Remark>()
             .add_systems(
                 RunFixedMainLoop,
                 hazards::reveal
@@ -708,7 +716,7 @@ impl Plugin for PlayPlugin {
                         journey::offscreen::step.run_if(journey::offscreen::active),
                         quests::resolve,
                         journey::track_encounter,
-                        journey::cross,
+                        journey::cross.in_set(RoomTransition),
                         health::award,
                     )
                         .chain(),

@@ -1149,7 +1149,7 @@ impl Journey {
             to,
             feet,
             arrival: if door.kind == Kind::Backtrack {
-                Arrival::Crossing
+                Arrival::Recall
             } else {
                 Arrival::Spawn
             },
@@ -1584,6 +1584,69 @@ fn leaving_a_room_releases_lifts_in_place_and_keeps_only_free_spin() {
 #[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled creature and weapon tables"]
+fn crossing_before_and_after_reload_transfers_rounds_once() {
+    use bevy::ecs::system::RunSystemOnce;
+    let (mut world, avatar, _, east) = adjoining_rooms();
+    let catalog = world.resource::<Catalog>();
+    let pip = world.resource::<crate::pip_data::PipData>();
+    let mut bag = Inventory::new_game(catalog, true);
+    bag.finish_switch();
+    let gun = bag.held().unwrap();
+    assert!(bag.reload(catalog, pip, None));
+    let rounds = bag.ammo_id(gun).unwrap();
+    let stock = bag.quantity(rounds);
+    world
+        .entity_mut(avatar)
+        .insert((bag, Player::new(vec2(7., 1.))));
+    world.resource_mut::<Focus>().pickup_time = 0.25;
+    let advance = |world: &mut World, ms| {
+        world
+            .resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_millis(ms));
+        world.run_system_once(crate::magazine::tick).unwrap();
+    };
+    for (ms, direction, to, loaded) in [(500, Vec2::X, east, 0), (750, Vec2::NEG_X, [0; 3], 5)] {
+        advance(&mut world, ms);
+        let progress = world
+            .get::<Inventory>(avatar)
+            .unwrap()
+            .reload_progress()
+            .unwrap();
+        world.get_mut::<Player>(avatar).unwrap().outward = direction;
+        world.run_system_once(cross).unwrap();
+        assert_eq!(world.resource::<Journey>().at, to);
+        let bag = world.get::<Inventory>(avatar).unwrap();
+        assert_eq!(bag.reload_progress(), Some(progress));
+        assert_eq!(bag.loaded(gun), loaded);
+        assert_eq!(world.resource::<Focus>().pickup_time, 0.25);
+    }
+    world.resource_scope(|world, mut journey: Mut<Journey>| {
+        let room = world.resource::<Room>();
+        let inside = journey.other_floor();
+        journey
+            .region
+            .rooms
+            .insert(inside, crate::creature::tests::arena());
+        assert!(journey.through(room, vec2(4., 1.), room.player.height));
+    });
+    world.run_system_once(cross).unwrap();
+    assert_eq!(world.resource::<Journey>().at, [0, 0, 1]);
+    assert!(
+        world
+            .get::<Inventory>(avatar)
+            .unwrap()
+            .reload_progress()
+            .is_some()
+    );
+    advance(&mut world, 500);
+    let bag = world.get::<Inventory>(avatar).unwrap();
+    assert!(bag.reload_progress().is_none());
+    assert_eq!((bag.loaded(gun), bag.quantity(rounds)), (5, stock - 5));
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+#[ignore = "requires the compiled creature and weapon tables"]
 fn collapse_allows_committed_shots_and_reload_to_finish() {
     use bevy::ecs::system::RunSystemOnce;
     let (mut world, avatar, _, checkpoint) = adjoining_rooms();
@@ -1615,6 +1678,47 @@ fn collapse_allows_committed_shots_and_reload_to_finish() {
     let journey = world.resource::<Journey>();
     assert_eq!(journey.at, checkpoint);
     assert_eq!(journey.rooms[&[0; 3]].after.shots.len(), 1);
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+#[ignore = "requires the compiled creature tables"]
+fn defeat_breaks_contact_in_both_rooms_but_keeps_a_siren_route() {
+    use bevy::ecs::system::RunSystemOnce;
+    let (mut world, avatar, guard, east) = adjoining_rooms();
+    let obj = world.resource::<Room>().objects[0].clone();
+    let resistance = world.get::<Resistance>(guard).unwrap().clone();
+    let mut witness = world.get::<Brain>(guard).unwrap().clone();
+    witness.provoke_player();
+    let route = Pursuit::through(east, vec2(8., 1.5));
+    let mut listener = Brain::default();
+    listener.respond_to_siren(&obj, route, Vec2::X);
+    world.resource_mut::<Room>().objects.push(obj.clone());
+    let body = (Position(vec2(5., 1.5)), Health(1.), resistance);
+    world.spawn((Prop(1), body.clone(), listener));
+    let mut player = Player::new(vec2(7., 1.));
+    player.outward = Vec2::X;
+    world.entity_mut(avatar).insert(player);
+    world.run_system_once(cross).unwrap();
+    let origin = &world.resource::<Journey>().rooms[&[0; 3]].creatures;
+    assert!(origin[&0].brain.following().unwrap().follows_player());
+
+    // The checkpoint is in this room. A witness that just lost sight must
+    // not follow another exit without first finding the player again.
+    world.resource_mut::<Room>().objects.push(obj.clone());
+    let guard = world.spawn((Prop(0), body, witness)).id();
+    world.get_mut::<Vitals>(avatar).unwrap().health = 0.;
+    world
+        .resource_mut::<Time<Fixed>>()
+        .advance_by(std::time::Duration::from_secs(5));
+    world.run_system_once(cross).unwrap();
+    assert_eq!(world.get::<Player>(avatar).unwrap().feet, vec2(3., 1.));
+    let origin = &world.resource::<Journey>().rooms[&[0; 3]].creatures;
+    assert!(origin[&0].brain.following().is_none());
+    assert!(origin[&1].brain.investigating());
+    let mut witness = world.get_mut::<Brain>(guard).unwrap();
+    witness.follow_exit(&obj, Some(Pursuit::through([0; 3], Vec2::Y)));
+    assert!(witness.following().is_none() && witness.hostility.player());
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -2268,9 +2372,6 @@ pub(super) fn cross(
     let dt = time.delta_secs() * REFERENCE_HZ;
     journey.battle = (journey.battle - dt).max(0.);
     journey.score.advance(dt);
-    let mut vertical = 0;
-    let mut arrival = Arrival::Crossing;
-    let mut trail = None;
     let defeating = story.defeat > 0. || stats.health <= 0.;
     if !defeating
         && (journey.passage.is_some() || actor.outward != Vec2::ZERO)
@@ -2302,7 +2403,7 @@ pub(super) fn cross(
         actor.outward = Vec2::ZERO;
     }
     let rescue = journey.cliff_rescue;
-    let (to, feet) = if defeating || rescue.is_some() {
+    let Passage { to, feet, arrival } = if defeating || rescue.is_some() {
         // World.ggDieStep counts 300 original frames. At 150 the camera is
         // black, at 200 the resurrection starts. Inventory survives the trip.
         let last = story.defeat;
@@ -2327,6 +2428,16 @@ pub(super) fn cross(
             journey.boss = None;
             journey.last_spotted = None;
             journey.score = default();
+            // Death and a cliff rescue both break contact before the blackout,
+            // even when the checkpoint is in this room.
+            for mut unit in residents.props.iter_mut().filter_map(|prop| prop.creature) {
+                unit.brain.player_vanished();
+            }
+            for cache in journey.rooms.values_mut() {
+                for unit in cache.creatures.values_mut() {
+                    unit.brain.player_vanished();
+                }
+            }
             // UnitPlayer.die ends input. Existing shots and an active reload
             // keep advancing until the actual checkpoint transfer.
             inventory.finish_switch();
@@ -2394,14 +2505,17 @@ pub(super) fn cross(
             inventory.reset_primary();
             return;
         }
-        (target, foot)
+        Passage {
+            to: target,
+            feet: foot,
+            arrival: Arrival::Recall,
+        }
     } else if let Some(destination) = journey.passage.take() {
         if journey.room_locked() && !matches!(destination.arrival, Arrival::Script) {
             focus.notify("info/noOutLoc");
             return;
         }
-        arrival = destination.arrival;
-        (destination.to, destination.feet)
+        destination
     } else if let Some(exit) = exit {
         let descending = match &exit {
             Boundary::Passage(to, _) => to[1] > from[1],
@@ -2420,16 +2534,11 @@ pub(super) fn cross(
             return;
         }
         match exit {
-            Boundary::Passage(to, feet) => {
-                if to[2] == from[2] {
-                    vertical = to[1] - from[1];
-                }
-                // Only physical crossings leave a route. Checkpoint rescues
-                // and scripted transfers can arrive in an adjacent room too.
-                let center = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-                trail = Some(Pursuit::at_edge(&room, from, to, center));
-                (to, feet)
-            }
+            Boundary::Passage(to, feet) => Passage {
+                to,
+                feet,
+                arrival: Arrival::Crossing,
+            },
             Boundary::Fall => unreachable!("falls start a rescue before ordinary exits"),
         }
     } else {
@@ -2445,9 +2554,14 @@ pub(super) fn cross(
         &mut commands,
         feet,
     );
-    // UnitPlayer.setNull repositions the main weapon. A separate quick
-    // hand keeps its recovery when the player crosses the room boundary.
-    inventory.reset_primary();
+    // Indoor doors continue the player's actions, but have no edge to climb
+    // through or leave as a pursuit target.
+    let walking = matches!(arrival, Arrival::Crossing | Arrival::Indoor);
+    let passage_dy = matches!(arrival, Arrival::Crossing).then(|| to[1] - from[1]);
+    let trail = passage_dy.map(|_| {
+        let center = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
+        Pursuit::at_edge(&room, from, to, center)
+    });
     let held = focus.carried;
     focus.drop_carried();
     for entity in &residents.terrain {
@@ -2520,13 +2634,14 @@ pub(super) fn cross(
     spawn_environment(&mut commands, &room, &journey, returning);
     let floor = journey.take_floor();
     loot::restore_floor(&mut commands, floor);
-    actor.enter_room(&room, feet, vertical);
+    let old_feet = actor.feet;
+    actor.enter_room(&room, feet, passage_dy);
     if returning_to_base {
         actor.refill_stamina();
         stats.replenish_for_travel(inventory, &catalog, &residents.pip);
         residents.sats.refill_for_transition(stats);
-    } else {
-        residents.sats.enter_room();
+    } else if !walking || room.base {
+        residents.sats.clear();
     }
     match arrival {
         Arrival::Crossing | Arrival::Recall => {}
@@ -2545,10 +2660,25 @@ pub(super) fn cross(
         });
     }
     position.0 = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-    // The new ladder can shift the anchor by one column during entry.
-    residents.aim.move_to(position.0);
-    residents.swing.move_to(position.0);
+    if walking {
+        // Practice bursts and swings cannot finish in a no-attack room.
+        // Keep reload progress and hand positions as on any other walk.
+        if room.base {
+            residents.aim.stop_firing();
+            residents.swing.stop_attack();
+        }
+        // Translate after attaching to the new ladder or landing on the sill.
+        let delta = actor.feet - old_feet;
+        residents.aim.translate(delta, &mut residents.sats);
+        residents.swing.translate(delta);
+    } else {
+        inventory.reset_primary();
+        residents.aim.move_to(position.0);
+        residents.swing.move_to(position.0);
+        focus.pickup_time = 0.;
+    }
     *focus = Focus {
+        pickup_time: focus.pickup_time,
         notices: std::mem::take(&mut focus.notices),
         used: input.held(Action::Interact),
         tele_key: focus.tele_key,

@@ -46,7 +46,10 @@ impl Plugin for HeldPlugin {
                 ));
             },
         )
-        .add_systems(FixedPostUpdate, (attach, follow).chain())
+        .add_systems(
+            FixedLast,
+            (attach, follow).chain().after(crate::play::RoomTransition),
+        )
         .add_systems(
             Update,
             (
@@ -228,14 +231,13 @@ impl ActionArt {
         symbol: &str,
         sprite: &Sprite,
     ) -> Option<Self> {
-        Self::load(art, symbol, HeldPose::Swing, false, sprite, &default())
+        Self::load(art, symbol, HeldPose::Swing, sprite, &default())
     }
 
     fn load(
         art: &crate::vector::Artwork,
         symbol: &str,
         pose: HeldPose,
-        loading: bool,
         sprite: &Sprite,
         mask: &LevitationMask,
     ) -> Option<Self> {
@@ -253,7 +255,7 @@ impl ActionArt {
             HeldPose::Follow => {
                 let key = format!("held/gun/{symbol}");
                 (
-                    Motion::Gun(gun::Gun::load(art, &key, loading)?),
+                    Motion::Gun(gun::Gun::load(art, &key)?),
                     format!("{key}/mask/0001"),
                 )
             }
@@ -332,26 +334,31 @@ fn airborne(
 
 fn attach(
     story: Res<crate::story::StoryState>,
-    actor: Single<(&Player, &Inventory)>,
+    actor: Single<(&Player, Ref<Inventory>)>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
     server: Res<crate::vector::Artwork>,
     room: Res<Room>,
     view: Single<(&mut Held, &mut Sprite, &mut Visibility, &mut LevitationMask)>,
 ) {
-    let (player, inventory) = *actor;
+    let (player, inventory) = actor.into_inner();
     let (mut held, mut sprite, mut visibility, mut mask) = view.into_inner();
-    if !story.control || story.pose().is_some() {
-        visibility.set_if_neq(Visibility::Hidden);
-        return;
-    }
-    if inventory.held() == held.id {
-        if let Some(art) = &held.art {
-            visibility.set_if_neq(art.visibility(inventory));
+    // The view outlives the actor. A new inventory starts a fresh animation
+    // even when the previous character equipped the same model.
+    let visible = story.control && story.pose().is_none();
+    if !inventory.is_added() {
+        if !visible {
+            visibility.set_if_neq(Visibility::Hidden);
+            return;
         }
-        return;
+        if held.id == inventory.held() {
+            if let Some(art) = &held.art {
+                visibility.set_if_neq(art.visibility(&inventory));
+            }
+            return;
+        }
     }
-    held.id = inventory.held();
+    held.id = if visible { inventory.held() } else { None };
     held.art = None;
     mask.0 = None;
     *visibility = Visibility::Hidden;
@@ -397,15 +404,8 @@ fn attach(
         .has_glow_mask
         .then(|| server.load(format!("held/mask/{}", model.path)));
     sprite.custom_size = Some(size);
-    art.action = ActionArt::load(
-        &server,
-        &art.symbol,
-        art.pose,
-        inventory.reload_progress().is_some(),
-        &sprite,
-        &mask,
-    );
-    *visibility = art.visibility(inventory);
+    art.action = ActionArt::load(&server, &art.symbol, art.pose, &sprite, &mask);
+    *visibility = art.visibility(&inventory);
     held.art = Some(art);
 }
 

@@ -309,6 +309,7 @@ fn portal_world(room: Room, entry: Vec2) -> (World, Entity, Schedule) {
     world.init_resource::<Pointer>();
     world.init_resource::<ranged::Aim>();
     world.init_resource::<swing::Swing>();
+    world.init_resource::<sats::Sats>();
     world.init_resource::<Journey>();
     world.init_resource::<Messages<AreaContact>>();
     world.init_resource::<Messages<StoryRequest>>();
@@ -322,7 +323,7 @@ fn portal_world(room: Room, entry: Vec2) -> (World, Entity, Schedule) {
 #[test]
 #[ignore = "requires the compiled lift trial and inventory"]
 fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
-    let (catalog, _) = crate::content::inventory_tables();
+    let (catalog, data) = crate::content::inventory_tables();
     let room = &crate::content::LIBRARIES["random_stable"]
         .templates
         .iter()
@@ -335,11 +336,20 @@ fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
         .find_map(|o| Some((Vec2::from(o.center), Vec2::from(o.area.as_ref()?.portal?))))
         .unwrap();
     let (mut world, player, mut step) = portal_world(room.clone(), entry);
-    let gun = catalog.find(GoodKind::Weapon, "minigun", 0).unwrap();
+    let gun = catalog.find(GoodKind::Weapon, "zebr", 0).unwrap();
     let mut bag = world.get_mut::<Inventory>(player).unwrap();
     bag.take(catalog, gun, default()).unwrap();
     bag.finish_switch();
     assert_eq!(bag.held(), Some(gun));
+    // Enter on the first shot of a three-round burst.
+    let spec = data.sats_for(catalog.get(gun)).unwrap();
+    let mut sats = world.resource_mut::<sats::Sats>();
+    let initial = sats.available();
+    sats.begin(gun);
+    assert!(sats.select(None, entry, spec, 1.));
+    sats.confirm();
+    let order = sats.current_order().unwrap();
+    sats.used(order, true);
     world.get_mut::<Player>(player).unwrap().velocity = -Vec2::Y;
     world.resource_mut::<ranged::Aim>().move_to(entry);
     world.resource_mut::<swing::Swing>().move_to(entry);
@@ -348,6 +358,9 @@ fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
     let actor = world.get::<Player>(player).unwrap();
     assert_eq!(actor.feet, exit);
     assert_eq!(actor.velocity, -Vec2::Y);
+    let sats = world.resource::<sats::Sats>();
+    assert_eq!(sats.queued(), 0);
+    assert!((initial - sats.available() - spec.cost / 3.).abs() < 0.001);
     let center = world.get::<Position>(player).unwrap().0;
     let aim = world.resource::<ranged::Aim>().primary();
     let swing = world.resource::<swing::Swing>();

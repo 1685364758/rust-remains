@@ -356,11 +356,11 @@ fn setup(mut commands: Commands, layout: Layout, mut images: ResMut<Assets<Image
 
 fn gauge(
     sats: Res<Sats>,
+    room: Res<Room>,
     display: crate::hud::PipDisplay,
     mut meter: Single<&mut Visibility, With<Meter>>,
 ) {
-    // GUI.setOd shows the gauge for supported weapons even where V is disabled.
-    let visible = sats.gear.is_some() && display.visible();
+    let visible = sats.gear.is_some() && display.visible() && permitted(&room, &display.stats);
     meter.set_if_neq(if visible {
         Visibility::Inherited
     } else {

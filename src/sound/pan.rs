@@ -3,8 +3,7 @@
 use super::*;
 use crate::{
     pip_data::{PipData, WeaponLoop},
-    play::{MotorCue, SpatialCue, platforms::Travel, ranged::Aim, swing::Swing},
-    room::RoomKey,
+    play::{MotorCue, RoomVisit, SpatialCue, platforms::Travel, ranged::Aim, swing::Swing},
 };
 use avian2d::prelude::Position;
 use bevy::audio::{ChannelCount, Decodable, SampleRate, Source};
@@ -284,13 +283,8 @@ struct Request {
     start_charge: Option<f32>,
 }
 
-#[derive(Default)]
-struct Streams {
-    room: Option<RoomKey>,
-    // SpatialCue has no emitter ID. Coalesce all requests for one sample,
-    // including several simulation ticks batched into one render frame.
-    requests: HashMap<String, Option<Request>>,
-}
+// SpatialCue has no emitter ID. Coalesce ticks for one sample per render frame.
+type Ambient = HashMap<String, Option<Request>>;
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Incoming<'w, 's> {
@@ -310,28 +304,26 @@ fn queue(
         swing,
         mut loaded,
     }: Incoming,
-    (mix, data, journey, clock): (Res<Mix>, Res<PipData>, Res<Journey>, Res<Time<Virtual>>),
+    (mix, data, visit, clock): (Res<Mix>, Res<PipData>, Res<RoomVisit>, Res<Time<Virtual>>),
     camera: Single<&Transform, With<Camera2d>>,
     (server, mut sounds): (Res<AssetServer>, ResMut<Sounds>),
-    (mut noise, mut streams): (Local<Variation>, Local<Streams>),
+    (mut noise, mut requests): (Local<Variation>, Local<Ambient>),
     mut active: Query<(Entity, &mut Stream, Option<&mut Voice>)>,
 ) {
     if data.is_changed() {
-        streams.requests = data
+        *requests = data
             .weapon_loops
             .keys()
             .map(|sample| (sample.clone(), None))
             .chain(HUMS.map(|id| (id.to_owned(), None)))
             .collect();
     }
-    let changed_room = streams
-        .room
-        .replace(journey.at)
-        .is_some_and(|old| old != journey.at);
     let muted = mix.effects == 0;
-    let reset = loaded.read().count() > 0 || muted || changed_room;
+    let reset = loaded.read().count() > 0 || muted;
     let paused = clock.is_paused();
-    let stop = reset || paused;
+    // The weapon follows the player. A one-shot charge has no sustain
+    // sample to restart if the old room takes its channel away.
+    let stop_ambient = reset || paused || visit.is_changed();
     let now = clock.elapsed_secs_f64();
     let spatial = cues.read().map(|SpatialCue(Cue(key, level), at)| {
         (
@@ -354,8 +346,8 @@ fn queue(
         if muted || key.is_empty() || !request.level.is_finite() || request.level <= 0. {
             continue;
         }
-        if let Some(slot) = streams.requests.get_mut(key) {
-            if !stop {
+        if let Some(slot) = requests.get_mut(key) {
+            if !stop_ambient {
                 if HUMS.contains(&key.as_str()) {
                     request.x = camera.translation.x;
                     if let Some(old) = slot {
@@ -399,9 +391,9 @@ fn queue(
             }
             None
         } else {
-            streams.requests.get_mut(&stream.key).and_then(Option::take)
+            requests.get_mut(&stream.key).and_then(Option::take)
         };
-        if reset || paused && !player {
+        if reset || stop_ambient && !player {
             commands.entity(entity).despawn();
         } else if let StreamMode::Hum(hum) = &mut stream.mode {
             let level = request.map_or(0., |r| r.level);
@@ -430,8 +422,7 @@ fn queue(
             }
         }
     }
-    let ambient = streams
-        .requests
+    let ambient = requests
         .iter_mut()
         .filter_map(|(key, slot)| Some((key, slot.take()?, false)));
     let held = prepared.map(|cue| {

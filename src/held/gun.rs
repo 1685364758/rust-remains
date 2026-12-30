@@ -75,7 +75,7 @@ pub(super) struct Gun {
 }
 
 impl Gun {
-    pub(super) fn load(art: &Artwork, key: &str, loading: bool) -> Option<Self> {
+    pub(super) fn load(art: &Artwork, key: &str) -> Option<Self> {
         let pixels = ["prep", "reload", "spent"]
             .into_iter()
             .find_map(|track| art.canvas_size(&format!("{key}/{track}/0001")))?
@@ -85,7 +85,6 @@ impl Gun {
             ready: art.track(&format!("{key}/ready/")),
             reload: art.track(&format!("{key}/reload/")),
             spent: art.frames(&format!("{key}/spent/")).next(),
-            reloading: loading,
             ..default()
         };
         Some(Self {
@@ -196,10 +195,10 @@ fn first_reload_keeps_idle_until_canvas_registration_on_every_equip() {
     app.insert_sub_app(RenderApp, bevy::app::SubApp::new());
     crate::vector::install(&mut app, &graphics).unwrap();
     app.remove_sub_app(RenderApp);
-    for _ in 0..2 {
+    for symbol in ["visp10mm", "visglau1", "visp10mm"] {
         let art = app.world().resource::<Artwork>();
-        let mut gun = Gun::load(art, "held/gun/visp10mm", false).unwrap();
-        let idle = art.load("held/visp10mm-1");
+        let mut gun = Gun::load(art, &format!("held/gun/{symbol}")).unwrap();
+        let idle = art.load(format!("held/{symbol}-1"));
         let mut sprite = Sprite::from_image(idle.clone());
         gun.pose = gun.body.step(1., 0, false, true, false);
         assert!(gun.pose.is_some());

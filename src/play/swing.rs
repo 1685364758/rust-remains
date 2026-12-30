@@ -35,14 +35,33 @@ pub(crate) struct Swing {
 }
 
 impl Swing {
+    pub(super) fn translate(&mut self, delta: Vec2) {
+        self.origin += delta;
+        self.previous += delta;
+        self.display += delta;
+        if let Some(cycle) = &mut self.cycle {
+            // The sweep starts at the translated grip, never across the room.
+            // Only the first component of a pose is a point. The second is a direction.
+            cycle.trace.previous.0 += delta;
+            cycle.cursor += delta;
+            cycle.trace.aim = cycle.cursor.floor().as_ivec2();
+            cycle.trace.crossed.clear();
+            cycle.trace.designated = None;
+        }
+    }
+
     pub(super) fn move_to(&mut self, center: Vec2) {
         self.origin = center;
         self.previous = center;
+        self.display = center;
+        self.stop_attack();
+    }
+
+    pub(super) fn stop_attack(&mut self) {
         self.cycle = None;
         self.spinning = false;
         self.action = None;
         self.trail = 0.;
-        self.display = center;
         self.empowered = false;
     }
 

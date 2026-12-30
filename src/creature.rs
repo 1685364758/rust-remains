@@ -3585,13 +3585,6 @@ fn simulate(
         avatar.senses.population.boss = obj.is_boss();
         let species = &data.entries[&obj.id];
         let stats = &species.stats;
-        if interact.story.defeat > 0.
-            && creature.brain.rival.is_none()
-            && (creature.brain.tracks_player() || creature.brain.pursuer())
-        {
-            creature.brain.stop_following();
-            creature.brain.lose_departed_player();
-        }
         if pulse {
             creature.brain.demask.fade();
         }

@@ -493,7 +493,7 @@ impl Brain {
     }
 
     // A call can replace the waypoint between the listener's own scans.
-    fn reported_target(&mut self, target: Vec2) {
+    pub(super) fn reported_target(&mut self, target: Vec2) {
         self.target = target;
         if let Mobility::Standard { sighting } = &mut self.mobility {
             *sighting = None;

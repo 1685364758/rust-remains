@@ -19,7 +19,6 @@ use std::borrow::Cow;
 
 pub(super) fn install(app: &mut App) {
     app.add_message::<Response>()
-        .add_message::<Remark>()
         .add_message::<SpeakerLine>()
         .add_systems(
             FixedUpdate,

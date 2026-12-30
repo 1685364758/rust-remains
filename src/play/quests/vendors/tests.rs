@@ -457,6 +457,7 @@ fn trial_contract(region: &str, name: &str) -> (World, Entity, Schedule, Schedul
     world.init_resource::<Pointer>();
     world.init_resource::<ranged::Aim>();
     world.init_resource::<swing::Swing>();
+    world.init_resource::<sats::Sats>();
     world.init_resource::<Messages<Trigger>>();
     world.init_resource::<Messages<SpatialCue>>();
     world.init_resource::<Messages<CombatNumber>>();

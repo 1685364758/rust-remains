@@ -265,19 +265,47 @@ impl Sats {
     }
 
     fn refund_orders(&mut self) {
+        // Swings normally pay on recovery. Cancelling the plan cannot
+        // undo the stroke already in flight.
+        if let Some(order) = self.orders.front()
+            && order.melee
+            && order.started
+        {
+            self.used(order.id, false);
+        }
         self.available = self.points();
         self.orders.clear();
         self.planning = false;
         self.settle = 0.;
     }
 
-    pub(super) fn enter_room(&mut self) {
-        self.clear();
-        // World.ativateLoc refreshes the AP meter even with unchanged gear.
+    /// An exit carries the stroke or timed burst in progress, never the
+    /// next trigger pull. The old target belongs to the room we left.
+    pub(super) fn cross_room(&mut self, delta: Vec2, burst: Option<(OrderId, u8)>) {
+        let Some(mut order) = self.orders.pop_front() else {
+            return;
+        };
+        let shots = if order.melee && order.started {
+            1
+        } else {
+            burst
+                .filter(|(id, _)| *id == order.id)
+                .map_or(0, |(_, n)| n.min(order.left))
+        };
+        self.refund_orders();
+        let keep = order.reserved * f32::from(shots) / f32::from(order.left);
+        self.available += order.reserved - keep;
+        if shots > 0 {
+            order.point += delta;
+            order.target = None;
+            order.left = shots;
+            order.reserved = keep;
+            self.orders.push_back(order);
+        }
     }
 
     pub(super) fn refill_for_transition(&mut self, stats: &Vitals) {
-        self.enter_room();
+        self.clear();
         self.available = stats.bonuses.value("maxOd", SATS_MAX_OD);
     }
 
@@ -489,23 +517,23 @@ fn an_exact_budget_funds_the_last_round_and_an_interrupted_burst_refunds_only_un
         melee: false,
         hide_chance: false,
     };
-    let plan = || {
+    let plan = |spec: &SatsSpec| {
         let mut sats = Sats {
-            available: burst.cost,
+            available: spec.cost,
             planning: true,
             ..default()
         };
-        assert!(sats.select(None, Vec2::ZERO, &burst, 1.));
+        assert!(sats.select(None, Vec2::ZERO, spec, 1.));
         sats
     };
-    let mut sats = plan();
+    let mut sats = plan(&burst);
     assert!(!sats.select(None, Vec2::ZERO, &burst, 1.));
     assert_eq!(sats.points(), 32.);
     sats.undo();
     assert_eq!(sats.available(), 32.);
     assert!(!sats.planning());
 
-    let mut sats = plan();
+    let mut sats = plan(&burst);
     sats.confirm();
     let first = sats.current_order().unwrap();
     sats.used(first, true);
@@ -528,8 +556,22 @@ fn an_exact_budget_funds_the_last_round_and_an_interrupted_burst_refunds_only_un
     }
     assert_eq!(sats.queued(), 0);
     assert_eq!(sats.points(), 0.);
-    sats.enter_room();
+    sats.clear();
     assert_eq!(sats.points(), 0.);
+
+    let mut sats = plan(&SatsSpec {
+        melee: true,
+        shots: 4,
+        ..burst
+    });
+    sats.confirm();
+    let stroke = sats.start_swing().unwrap();
+    sats.cross_room(Vec2::X, None);
+    assert_eq!(sats.aiming_at(), Some(Vec2::X));
+    assert_eq!(sats.available(), 24.);
+    sats.used(stroke, true);
+    assert_eq!(sats.queued(), 0);
+    assert_eq!(sats.available(), 24.);
 }
 
 #[test]

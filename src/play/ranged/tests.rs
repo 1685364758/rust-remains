@@ -738,12 +738,23 @@ fn sats_doubles_reload_and_the_last_burst_recovery_without_extra_ap() {
     // Waiting for the magazine cannot spend AP. A zebr burst then fires
     // on frames 0, 3 and 6, followed by six frames of recovery.
     assert_eq!(world.resource::<sats::Sats>().points(), initial);
+    let mut crossed = false;
     for _ in 0..reload + 15 {
         step.run(&mut world);
+        if !crossed && world.get::<Inventory>(player).unwrap().loaded(gun) == 23 {
+            let mut aim = world.remove_resource::<Aim>().unwrap();
+            let mut sats = world.resource_mut::<sats::Sats>();
+            aim.translate(Vec2::X, &mut sats);
+            assert_eq!(sats.aimed_entity(), None);
+            assert_eq!(sats.aiming_at(), Some(point + Vec2::X));
+            world.insert_resource(aim);
+            crossed = true;
+        }
         if world.resource::<sats::Sats>().queued() == 0 {
             break;
         }
     }
+    assert!(crossed);
     let points = world.resource::<sats::Sats>().points();
     assert!((initial - points - spec.cost).abs() < 0.001);
     let bag = world.get::<Inventory>(player).unwrap();
