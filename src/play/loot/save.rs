@@ -180,6 +180,7 @@ impl DropSave {
         drop.condition_mult = self.condition_mult;
         drop.ejected = self.policy != PickupPolicy::Display;
         drop.resolve_throwable(pip);
+        drop.resolve_mass(Some(pip));
         Ok(drop)
     }
 }

@@ -656,7 +656,7 @@ fn pick(
             selection: Rect::from_center_size(Vec2::ZERO, drop.size),
             rotation: drop.rotation,
             prop: None,
-            lift_mass: lift_mass(Drop::LIFT_MASS).filter(|_| drop.available_for_lift()),
+            lift_mass: lift_mass(drop.mass).filter(|_| drop.available_for_lift()),
             priority: Priority::Pickup,
             order: (2 + u8::from(drop.foreground), drop.stack),
         })
@@ -1280,7 +1280,7 @@ pub(super) fn sustain(
             drops
                 .get(entity)
                 .ok()
-                .map(|drop| (drop.feet, Drop::LIFT_MASS, true))
+                .map(|drop| (drop.feet, drop.mass, true))
         }
     });
     if let Some((_, mass, item)) = target.filter(|(feet, _, _)| {

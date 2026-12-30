@@ -35,7 +35,7 @@ impl Wave {
         if !item.selectable() {
             return Vec2::ZERO;
         }
-        let delta = self.velocity(burst, room, center, item.limits(), Drop::LIFT_MASS);
+        let delta = self.velocity(burst, room, center, item.limits(), item.mass);
         if delta != Vec2::ZERO {
             item.grounded = false;
             item.velocity += delta;

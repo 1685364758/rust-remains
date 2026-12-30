@@ -449,7 +449,7 @@ pub(super) fn release(
         } else if let Ok(item) = bodies.flying.get(entity) {
             (item.center(), item.foot(), item.mass())
         } else if let Ok((drop, _)) = bodies.drops.get(entity) {
-            (drop.center(), drop.feet, Drop::LIFT_MASS)
+            (drop.center(), drop.feet, drop.mass)
         } else {
             continue;
         };
