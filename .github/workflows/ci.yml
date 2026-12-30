@@ -33,11 +33,9 @@ jobs:
         with:
           workspaces: ". -> .build/target"
 
-      - name: Check & Test workspace
+      - name: Check Linux target
         run: |
-          cargo check --locked --workspace --all-targets
-          cargo test --locked --workspace
-          cargo check --locked -p rr-pack -p rr-web-fonts
+          cargo test --locked --bin rust-remains
 
   check-wasm:
     runs-on: ubuntu-latest
@@ -67,7 +65,7 @@ jobs:
           CC_wasm32_unknown_unknown: clang
           AR_wasm32_unknown_unknown: llvm-ar
           RUSTFLAGS: -C target-feature=+simd128
-        run: cargo check --locked --target wasm32-unknown-unknown --bin rust-remains
+        run: cargo build --locked --target wasm32-unknown-unknown --bin rust-remains
 
   check-windows:
     runs-on: windows-latest
@@ -77,5 +75,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> .build/target"
-      - name: Check workspace
-        run: cargo check --locked --workspace --all-targets
+      - name: Test Windows target
+        run: cargo test --locked --workspace
