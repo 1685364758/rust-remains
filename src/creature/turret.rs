@@ -1,7 +1,7 @@
 //! A turret retains its weapon and targeting state when lifted. The mount
 //! and terminal determine power independently of the current faction.
 use super::*;
-use crate::motion::{ControlHistory, angle_delta, control_phase};
+use crate::motion::{angle_delta, lerp_angle};
 use crate::room::TurretSweep;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -14,6 +14,14 @@ const DOWN: f32 = -FRAC_PI_2;
 /// acquiring a target or putting the room into combat.
 #[derive(Component)]
 pub(crate) struct ScriptedShot;
+
+// A control tick sets the bearing. The motor can reach it between ticks.
+#[derive(Clone, Default)]
+struct Traverse {
+    target: f32,
+    rate: f32,
+    fire: Option<(Vec2, Option<Offender>)>,
+}
 
 #[derive(Component, Clone)]
 #[cfg_attr(test, derive(Default))]
@@ -44,7 +52,8 @@ pub(crate) struct Turret {
     check: u8,
     notice_delay: u8,
     angle: f32,
-    bearings: ControlHistory<f32>,
+    previous_angle: f32,
+    traverse: Traverse,
     home: f32,
     sweep: Option<TurretSweep>,
     corner: u8,
@@ -114,15 +123,6 @@ fn poses(body: u8, left: bool, sweep: Option<TurretSweep>) -> &'static [f32] {
         },
         3 if left => &[165., -165.],
         _ => &[15., -15.],
-    }
-}
-
-fn turn(from: f32, to: f32, step: f32) -> f32 {
-    let delta = angle_delta(from, to);
-    if delta.abs() <= step {
-        to
-    } else {
-        (from + step.copysign(delta) + PI).rem_euclid(TAU) - PI
     }
 }
 
@@ -225,7 +225,8 @@ impl Turret {
     /// cooldown. Recheck targets against the entities of the new visit.
     pub(crate) fn for_return(&self) -> Self {
         let mut mount = self.clone();
-        mount.bearings = ControlHistory::new(mount.angle);
+        mount.previous_angle = mount.angle;
+        mount.traverse = default();
         mount.retaliating = false;
         mount.chassis.held = false;
         if mount.mine.is_some() {
@@ -381,7 +382,8 @@ impl Turret {
             corner,
             watch: 0,
             angle,
-            bearings: ControlHistory::new(angle),
+            previous_angle: angle,
+            traverse: default(),
             phase: 0.,
             cooldown: 0,
             spent: 0,
@@ -583,7 +585,7 @@ impl Turret {
         // Look toward the last report until a sight check in that direction.
         // The normal target pass still owns visibility and permission to fire.
         if let Some(point) = self.reported {
-            if point == origin || self.track(body, (point - origin).to_angle()) && check {
+            if point == origin || self.approach(body, (point - origin).to_angle(), 0.2) && check {
                 self.reported = None;
             }
             return;
@@ -697,6 +699,7 @@ impl Turret {
     }
 
     fn clear_target(&mut self) {
+        self.traverse = default();
         self.return_fire = false;
         self.last_shot = None;
         self.player_locked = false;
@@ -714,7 +717,7 @@ impl Turret {
         self.watch = 0;
         self.recoil = 0;
         if !self.chassis.rigid {
-            self.angle = turn(self.angle, DOWN, 0.1);
+            self.aim(DOWN, 0.1);
         }
     }
 
@@ -729,48 +732,69 @@ impl Turret {
         };
     }
 
+    fn aim(&mut self, direction: f32, speed: f32) {
+        self.traverse.target = direction;
+        self.traverse.rate = speed.copysign(angle_delta(self.angle, direction));
+    }
+
     fn approach(&mut self, body: u8, direction: f32, speed: f32) -> bool {
         if matches!(body, 0 | 3 | 4) {
-            // Weapon.fixRot limits the ceiling and armored mounts. Work
-            // relative to the bracket so turns cannot cross the blind arc.
+            // Take the path inside the bracket even if the blind arc is shorter.
             let (axis, arc) = if body == 3 {
                 (self.home, PI / 6.)
             } else {
                 (DOWN, 2. * PI / 3.)
             };
             let target = angle_delta(axis, direction).clamp(-arc, arc);
-            let current = angle_delta(axis, self.angle);
-            let delta = target - current;
-            self.angle = axis
-                + if delta.abs() <= speed {
-                    target
-                } else {
-                    current + speed.copysign(delta)
-                };
-            delta.abs() <= speed
+            self.traverse.target = axis + target;
+            self.traverse.rate = speed.copysign(target - angle_delta(axis, self.angle));
         } else {
-            self.angle = turn(self.angle, direction, speed);
-            self.angle == direction
+            self.aim(direction, speed);
         }
+        self.angle == self.traverse.target
     }
 
-    fn track(&mut self, body: u8, direction: f32) -> bool {
-        // Combat turns at twice the old 0.1 radians per source frame.
-        // Pose selection and retraction keep their authored rates.
-        self.approach(body, direction, 0.2)
-    }
-
-    fn aim_ready(&mut self, body: u8, bearing: Vec2, mine: bool) -> bool {
-        let aligned = self.track(body, bearing.to_angle());
+    fn track(
+        &mut self,
+        body: u8,
+        origin: Vec2,
+        point: Vec2,
+        rival: Option<Offender>,
+        stunned: bool,
+    ) {
+        self.return_fire = false;
+        self.reported = None;
+        self.approach(body, (point - origin).to_angle(), 0.2);
         if self.state <= 1 {
             self.state = 2;
-            self.wait = if mine { 5 } else { fastrand::u8(30..40) };
+            self.wait = if self.mine.is_some() {
+                5
+            } else {
+                fastrand::u8(30..40)
+            };
         }
         if self.wait > 0 {
             self.wait -= 1;
+        } else if !stunned {
+            self.traverse.fire = Some((point, rival));
+        }
+    }
+
+    fn rotate(&mut self, frames: f32) -> bool {
+        self.previous_angle = self.angle;
+        let step = self.traverse.rate * frames;
+        if step == 0. {
             return false;
         }
-        aligned
+        let target = self.traverse.target;
+        if angle_delta(self.angle, target).abs() <= step.abs() {
+            self.angle = target;
+            self.traverse.rate = 0.;
+            true
+        } else {
+            self.angle = (self.angle + step + PI).rem_euclid(TAU) - PI;
+            false
+        }
     }
 
     fn begin_cycle(&mut self, delay: u16, capacity: u16, reload: u16) -> bool {
@@ -796,17 +820,15 @@ impl Turret {
         }
         if !active {
             self.phase = 1.;
-            self.bearings = ControlHistory::new(self.angle);
             return false;
         }
         self.phase -= 1.;
-        self.bearings.push(self.angle);
+        self.traverse = default();
         true
     }
 
     fn display_angle(&self, t: f32) -> f32 {
-        self.bearings
-            .angle(self.angle, control_phase(self.phase, t))
+        lerp_angle(self.previous_angle, self.angle, t)
     }
 
     #[cfg(feature = "client")]
@@ -825,17 +847,40 @@ impl Turret {
         index: usize,
         center: Vec2,
         field: &mut ResidentField,
+        frames: f32,
+        pulse: bool,
     ) {
         let obj = &field.room.objects[index];
         let Some(group) = Group::assigned(obj) else {
             return;
         };
+        let sleeping = obj.turret_sleeping();
+        let mut fire = |gun: &mut Self, aim| {
+            gun.emit(
+                field.species,
+                field.room,
+                center,
+                field.key,
+                group,
+                index,
+                aim,
+                field.commands,
+                &mut *field.sound,
+            );
+        };
+        if let Some(aim) = self.advance_barrel(frames)
+            && !sleeping
+        {
+            fire(self, Some(aim));
+        }
+        if !pulse {
+            return;
+        }
         let spec = &field.species.turrets[&obj.id];
         let hostile = group.rival(Group::Player);
-        let sleeping = obj.turret_sleeping();
         self.notice_damage(obj.hp, !sleeping, hostile);
         self.notice_delay = self.notice_delay.saturating_sub(1);
-        self.bearings.push(self.angle);
+        self.traverse = default();
         let stunned = self.step_timers();
         let origin = Self::origin(center, obj.size[1], spec);
         let hidden = obj
@@ -866,56 +911,59 @@ impl Turret {
             None
         };
         if let Some(mark) = target {
-            self.return_fire = false;
-            self.reported = None;
-            if !self.aim_ready(spec.body, mark.center - origin, false) {
-                return;
-            }
-            self.awareness = MEMORY + 10;
-            self.state = 3;
-            if self.cooldown == 0 {
-                self.last_shot = Some(mark.center);
-            }
+            self.track(
+                spec.body,
+                origin,
+                mark.center,
+                Some(mark.resident()),
+                stunned,
+            );
+            return;
         } else if !self.return_fire || stunned || self.fold != 0 || self.cooldown != 0 {
             self.lost(check, hidden != 0 && hostile, spec.body, origin);
             return;
         }
         self.return_fire = false;
-        let feet = center - Vec2::Y * (obj.size[1] * 0.5);
-        self.emit(
-            field.species,
-            field.room,
-            feet,
-            field.key,
-            group,
-            index,
-            target.map(|mark| mark.resident()),
-            field.commands,
-            &mut *field.sound,
-        );
+        fire(self, None);
+    }
+
+    fn advance_barrel(&mut self, frames: f32) -> Option<(Vec2, Option<Offender>)> {
+        if !self.rotate(frames) || self.stun != 0 {
+            return None;
+        }
+        self.traverse.fire.take()
     }
 
     fn emit(
         &mut self,
         data: &CreatureData,
         scene: &Room,
-        feet: Vec2,
+        center: Vec2,
         room: crate::room::RoomKey,
         group: Group,
         source: usize,
-        rival: Option<Offender>,
+        aim: Option<(Vec2, Option<Offender>)>,
         commands: &mut Commands,
         mut sound: impl FnMut(Vec2, &str),
     ) {
+        if let Some((point, _)) = aim {
+            self.awareness = MEMORY + 10;
+            if self.state == 2 && self.player_locked {
+                commands.write_message(Alarm::robot_from(center, 750., point, group));
+            }
+            self.state = 3;
+        }
         let shot = &data.turret_shots[&self.variant];
         if !self.begin_cycle(shot.delay, shot.capacity, shot.reload) {
             return;
         }
+        if let Some((point, _)) = aim {
+            self.last_shot = Some(point);
+        }
         self.expose(Demask::DEFAULT_SHINE);
         self.recoil = shot.recoil - 1;
         let spec = &data.turrets[&scene.objects[source].id];
-        // The barrel and the ray must use the same bearing on the firing tick.
-        self.bearings = ControlHistory::new(self.angle);
+        let feet = center - Vec2::Y * (scene.objects[source].size[1] * 0.5);
         let origin = spec.muzzle(scene, feet, self.variant, self.angle);
         let spread = (fastrand::f32() - 0.5) * shot.spread.to_radians();
         let speed = crate::pulse::launch_speed(shot.speed, shot.gravity, shot.wave) * SPEED;
@@ -931,7 +979,7 @@ impl Turret {
             start: origin,
             visible_from: origin,
             stream: crate::pulse::Stream::from_kind(shot.stream),
-            travel: ballistics::Travel::launched(false, rival),
+            travel: ballistics::Travel::launched(false, aim.and_then(|(_, rival)| rival)),
             linger: None,
             kind: shot.id.clone(),
             room,
@@ -1038,31 +1086,36 @@ pub(super) fn update(
         let hidden = controller.mount.expect("turret mount").concealment;
         turret.notice_damage(health.0, !room.base && !sleeping, hostile);
         let origin = Turret::origin(position.0, obj.size[1], spec);
-        let feet = position.0 - Vec2::Y * (obj.size[1] * 0.5);
-        let mut fire = |turret: &mut Turret, commands: &mut Commands, target: Option<Entity>| {
-            let rival = target.and_then(|id| {
-                let (_, _, _, prop, _) = targets.get(id).ok()?;
-                Some(room.objects[prop.0].offender(prop.0))
-            });
+        let mut fire = |turret: &mut Turret, commands: &mut Commands, aim| {
             turret.emit(
                 &data,
                 &room,
-                feet,
+                position.0,
                 at,
                 group,
                 prop.0,
-                rival,
+                aim,
                 commands,
                 |point, sample| {
                     sounds.write(SpatialCue(Cue(sample.into(), 1.), point));
                 },
             );
         };
+        let active = story.control || sleeping || room.base;
+        let aim = if active {
+            turret.advance_barrel(time.delta_secs() * REFERENCE_HZ)
+        } else {
+            turret.previous_angle = turret.angle;
+            turret.traverse = default();
+            None
+        };
         // A switch can fire the mounted weapon without a hostile target.
         if scripted && obj.enabled && !room.base {
             fire(&mut turret, &mut commands, None);
+        } else if aim.is_some() && !sleeping && !room.base && !(hostile && story.defeat > 0.) {
+            fire(&mut turret, &mut commands, aim);
         }
-        if !turret.advance_clock(time.delta_secs(), story.control || sleeping || room.base) {
+        if !turret.advance_clock(time.delta_secs(), active) {
             continue;
         }
         if obj.enabled {
@@ -1199,9 +1252,7 @@ pub(super) fn update(
             turret.lost(check, hidden != 0 && hostile, spec.body, origin);
             continue;
         };
-        turret.return_fire = false;
         turret.mine = mine.map(|(_, entity)| entity);
-        turret.reported = None;
         turret.player_locked = target_id.is_none();
         if turret.player_locked {
             if !stunned {
@@ -1220,21 +1271,11 @@ pub(super) fn update(
                 }
             }
         }
-        if !turret.aim_ready(spec.body, point - origin, mine.is_some()) {
-            continue;
-        }
-        turret.awareness = MEMORY + 10;
-        if turret.state == 2 && turret.player_locked {
-            commands.write_message(Alarm::robot_from(position.0, 750., point, group));
-        }
-        turret.state = 3;
-        if stunned {
-            continue;
-        }
-        if turret.cooldown == 0 {
-            turret.last_shot = Some(point);
-        }
-        fire(&mut turret, &mut commands, target_id);
+        let rival = target_id.and_then(|id| {
+            let (_, _, _, prop, _) = targets.get(id).ok()?;
+            Some(room.objects[prop.0].offender(prop.0))
+        });
+        turret.track(spec.body, origin, point, rival, stunned);
     }
 }
 
@@ -1248,7 +1289,7 @@ fn patrol_sweep_stays_uniform_across_physics_and_control_steps() {
     let start = 15_f32.to_radians();
     let mut gun = Turret {
         angle: start,
-        bearings: ControlHistory::new(start),
+        previous_angle: start,
         ..default()
     };
     let hz = crate::SIMULATION_HZ as f32;
@@ -1256,13 +1297,36 @@ fn patrol_sweep_stays_uniform_across_physics_and_control_steps() {
     for frame in 0..200 {
         let time = frame as f32 / 240.;
         while step < (time * hz) as u32 {
+            gun.rotate(REFERENCE_HZ / hz);
             if gun.advance_clock(1. / hz, true) {
                 gun.scan(1);
             }
             step += 1;
         }
-        let expected = start + 0.1 * ((time - 1. / hz) * REFERENCE_HZ - 1.).max(0.);
+        let first = (hz / REFERENCE_HZ).ceil();
+        let expected = start + 0.1 * REFERENCE_HZ * (time - (first + 1.) / hz).max(0.);
         assert!((gun.display_angle((time * hz).fract()) - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn moving_lock_can_fire_between_control_ticks_without_overshooting() {
+    let mut gun = Turret {
+        state: 3,
+        ..default()
+    };
+    let step = REFERENCE_HZ / crate::SIMULATION_HZ as f32;
+    for n in 1..=8 {
+        let target = Vec2::from_angle(n as f32 * 0.1);
+        gun.track(2, Vec2::ZERO, target, None, false);
+        for _ in 0..2 {
+            let from = gun.angle;
+            assert!(gun.advance_barrel(step).is_none());
+            assert!((gun.angle - from - 0.2 * step).abs() < 1e-5);
+        }
+        assert_eq!(gun.advance_barrel(step), Some((target, None)));
+        assert!((gun.angle - target.to_angle()).abs() < 1e-6);
+        assert!(gun.advance_barrel(step).is_none());
     }
 }
 
@@ -1412,10 +1476,12 @@ fn wall_sweeps_follow_the_room_reflection_only_during_patrol() {
         };
         for _ in 0..240 {
             mount.scan(2);
+            mount.rotate(1.);
             assert!(angle_delta(axis, mount.angle).abs() <= PI * 0.25 + 1e-6);
         }
         let goal = axis + FRAC_PI_2;
-        assert!((0..20).any(|_| mount.track(2, goal)));
+        mount.approach(2, goal, 0.2);
+        assert!((0..20).any(|_| mount.rotate(1.)));
     }
 }
 
@@ -1427,7 +1493,8 @@ fn ceiling_mount_turns_under_its_bracket_and_rests_after_a_full_cycle() {
     };
     for _ in 0..26 {
         let old = mount.angle;
-        mount.track(4, 120_f32.to_radians());
+        mount.approach(4, 120_f32.to_radians(), 0.2);
+        mount.rotate(1.);
         assert!(angle_delta(old, mount.angle).abs() <= 0.20001);
         assert!(mount.angle.sin() <= 0.50001);
     }
@@ -1455,11 +1522,13 @@ fn turret_returns_from_outside_its_idle_arc_and_sleeps_facing_down() {
     for _ in 0..15 {
         let previous = npc.angle;
         npc.scan(0);
+        npc.rotate(1.);
         assert!(npc.angle < previous);
     }
     for _ in 0..20 {
         let previous = npc.angle;
         npc.sleep();
+        npc.rotate(1.);
         assert!(angle_delta(previous, npc.angle).abs() <= 0.10001);
     }
     assert_eq!((npc.state, npc.wait, npc.awareness), (0, 0, 0));
@@ -1476,21 +1545,26 @@ fn turret_combat_turns_twice_as_fast_but_cannot_snap_or_overshoot() {
     npc.alarm(Some(point));
     assert_eq!(npc.angle, 0.);
     npc.lost(true, false, 2, eye);
+    npc.rotate(1.);
     assert!((npc.angle - 0.2).abs() < 1e-6);
     assert!(!npc.player_locked && npc.reported == Some(point));
-    npc.track(2, 0.25);
+    npc.approach(2, 0.25, 0.2);
+    npc.rotate(1.);
     assert_eq!(npc.angle, 0.25);
     npc.sleep();
+    npc.rotate(1.);
     assert!(npc.reported.is_none());
     assert!((npc.angle - 0.15).abs() < 1e-6);
 
     npc.alarm(Some(point));
     for frame in 0..=10 {
         npc.lost(frame % 10 == 0, false, 2, eye);
+        npc.rotate(1.);
     }
     assert!((npc.angle - FRAC_PI_2).abs() < 1e-6);
     assert!(!npc.player_locked && npc.reported.is_none());
     npc.lost(false, false, 2, eye);
+    npc.rotate(1.);
     assert_ne!(npc.angle, FRAC_PI_2);
 }
 
@@ -1498,13 +1572,18 @@ fn turret_combat_turns_twice_as_fast_but_cannot_snap_or_overshoot() {
 fn turret_turns_across_the_wrap_and_stops_on_its_pose() {
     let start = 165_f32.to_radians();
     let end = -start;
-    let mut angle = start;
+    let mut gun = Turret {
+        angle: start,
+        ..default()
+    };
+    gun.aim(end, 0.1);
     for _ in 0..6 {
-        angle = turn(angle, end, 0.1);
-        assert!(angle.cos() < -0.96);
+        gun.rotate(1.);
+        assert!(gun.angle.cos() < -0.96);
     }
-    assert_eq!(angle, end);
-    assert_eq!(turn(angle, end, 0.1), end);
+    assert_eq!(gun.angle, end);
+    gun.rotate(1.);
+    assert_eq!(gun.angle, end);
 }
 
 #[test]
@@ -1740,6 +1819,7 @@ fn timed_gates_and_sweeping_mount_can_reach_their_switches() {
     assert!(room.line_open(origin, point));
     assert!((0..4 * 121).any(|_| {
         mount.scan(spec.body);
+        mount.rotate(1.);
         let feet = Vec2::from(source.center) - Vec2::Y * source.size[1] * 0.5;
         let muzzle = spec.muzzle(&room, feet, mount.variant, mount.angle);
         let reach = Vec2::from_angle(mount.angle) * muzzle.distance(point);

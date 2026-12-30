@@ -26,7 +26,7 @@ fn explosives_scale_once_and_only_placed_mines_use_sapper() {
     assert_eq!(enemy.effects.critical.multiplier, 1.);
     assert!((enemy.effects.critical.chance - (0.1 * fire.crit + 0.1)).abs() < 1e-6);
     assert_eq!(enemy.damage, fire.damage * 1.25);
-    assert_eq!(enemy.path.left, fire.ticks - 3);
+    assert_eq!(enemy.path.left, f32::from(fire.ticks - 3));
     assert!(matches!(
         enemy.effects.affliction,
         Some(crate::play::Infliction {
@@ -124,7 +124,7 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
         .min_by(|&&a, &&b| low.objects[a].center[1].total_cmp(&low.objects[b].center[1]))
         .unwrap();
     let goal = Vec2::from(low.objects[button].center);
-    while held.left > 0 {
+    while held.left > 0. {
         let cursor = if held.pos.x < 29. {
             vec2(goal.x, 10.6)
         } else {
@@ -151,7 +151,7 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
         vec2(33., 15.5),
     ] {
         let mut path = arc.launch(start, aim, 0.);
-        while path.left > 0 {
+        while path.left > 0. {
             path.step(gallery, None, STEP).unwrap();
         }
         hits.extend(reached(gallery, path.pos));
@@ -165,12 +165,12 @@ fn trial_toss_paths_reach_the_switches_through_the_authored_openings() {
         vec2(20.5, 5.5),
         vec2(20.5, 2.5),
     ] {
-        let end = near.left - 28;
+        let end = near.left - 28.;
         while near.left > end {
             near.step(gallery, Some((corner, default())), STEP).unwrap();
         }
     }
-    while near.left > 0 {
+    while near.left > 0. {
         near.step(gallery, None, STEP).unwrap();
     }
     hits.extend(reached(gallery, near.pos));
@@ -192,8 +192,7 @@ fn grenades_escape_open_edges_but_bounce_on_actual_walls() {
             velocity: vec2(-0.5, 0.) * REFERENCE_HZ,
             ..default()
         },
-        left: 12,
-        phase: 0.,
+        left: 12.,
         motion: TossMotion::Free,
         shell: None,
     };
@@ -218,13 +217,13 @@ fn grenades_escape_open_edges_but_bounce_on_actual_walls() {
             assert!(grenade.step(&sandbox, None, 1.).is_some());
         }
         assert!(grenade.body.velocity.x > 0. && grenade.pos.x >= 0.);
-        assert_eq!(grenade.left, 9);
+        assert_eq!(grenade.left, 9.);
     }
 
     room.tiles[16].solid = true;
     let mut bounced = shot;
     assert!(bounced.step(&room, None, STEP).unwrap() > 0.);
-    assert_eq!(bounced.left, shot.left);
+    assert_eq!(bounced.left, shot.left - STEP);
     assert!(bounced.body.velocity.x > 0.);
 
     let mut high = shot;
@@ -252,8 +251,7 @@ fn held_explosives_stop_at_open_edges_without_losing_their_fuse() {
                     velocity: dir * REFERENCE_HZ,
                     ..default()
                 },
-                left: 12,
-                phase: 0.,
+                left: 12.,
                 motion,
                 shell: motion.placed().then(|| shell("x37")),
             };
@@ -267,7 +265,7 @@ fn held_explosives_stop_at_open_edges_without_losing_their_fuse() {
                 shot.pos,
                 limit - half,
             );
-            assert_eq!(shot.left, 10);
+            assert_eq!(shot.left, 10.);
             if !motion.placed() && dir == Vec2::NEG_X {
                 shot.body.launch(dir * REFERENCE_HZ, 1);
                 assert_eq!(shot.step(&room, None, 1.), None);
@@ -304,12 +302,12 @@ fn placed_preview_starts_at_rest_and_a_thrown_mine_falls_through_beams() {
     }
     assert!(mine.body.grounded);
     assert!((mine.pos.y - mine.size().y * 0.5 - 2.).abs() < 1e-6);
-    mine.body.thrown = 30;
+    mine.body.thrown = 30.;
     // The throw ignores only the beam. The floor remains solid.
     for _ in 0..2 * crate::SIMULATION_HZ {
         mine.step(&room, None, STEP).unwrap();
     }
-    assert!(mine.body.grounded && mine.body.thrown == 0);
+    assert!(mine.body.grounded && mine.body.thrown == 0.);
     assert!((mine.pos.y - mine.size().y * 0.5 - 1.).abs() < 1e-6);
 }
 
@@ -322,8 +320,7 @@ fn test_toss(id: &str, motion: TossMotion) -> Toss {
         path: Path {
             pos: vec2(2., 3.),
             body: default(),
-            left: 4,
-            phase: 0.,
+            left: 4.,
             motion,
             shell: motion.placed().then(|| shell(id)),
         },
@@ -338,7 +335,7 @@ fn test_toss(id: &str, motion: TossMotion) -> Toss {
         attached: None,
         exit: None,
         crossed: false,
-        reload: 0,
+        reload: 0.,
         waiting: motion.placed().then(proximity::Sensor::placed),
         disarm_failures: default(),
     }
@@ -406,7 +403,7 @@ fn only_live_placed_mines_keep_their_fuse_and_health_on_return() {
     let hp = Health(0.);
     let mut pending = mine.for_departure().unwrap();
     assert!(!hp.alive() && pending.mechanism(Some(&hp)).is_none());
-    pending.path.left = 0;
+    pending.path.left = 0.;
     assert!(pending.for_departure().is_none());
     let (restored, hp) = mine.for_return(Health(3.)).unwrap();
     assert_eq!((restored.center(), hp.0), (mine.center(), 3.));
@@ -423,9 +420,9 @@ fn only_live_placed_mines_keep_their_fuse_and_health_on_return() {
     assert!(restored.hit_charge(&mut casing, 8, || 2.));
     assert!(!restored.hit_charge(&mut casing, 8, || unreachable!()));
     mine.trigger();
-    mine.path.left = 2;
+    mine.path.left = 2.;
     let (active, _) = mine.for_return(hp).unwrap();
-    assert!(active.waiting.is_none() && active.path.left == 2);
+    assert!(active.waiting.is_none() && active.path.left == 2.);
 
     let mut room = crate::creature::tests::arena();
     room.tiles[8 + 2].slope = 1;
@@ -457,11 +454,11 @@ fn only_live_placed_mines_keep_their_fuse_and_health_on_return() {
     stuck.enter_room(entry);
     assert_eq!(
         (stuck.center(), stuck.pose().0, stuck.path.left),
-        (entry, entry, 2)
+        (entry, entry, 2.)
     );
     assert!(stuck.attached.is_none() && stuck.mechanism(Some(&hp)).is_none());
     let (moving, remaining) = stuck.for_return(hp).unwrap();
-    assert_eq!((moving.path.left, remaining.0), (2, hp.0));
+    assert_eq!((moving.path.left, remaining.0), (2., hp.0));
     assert_eq!(moving.path.body.velocity, Vec2::X);
 }
 
@@ -577,7 +574,7 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
                 },
             )
         };
-    // A stack can land on this X-37 before its first 30 Hz fuse tick.
+    // A stack can land on this X-37 on the first physics step.
     let mut falling = make(remote);
     falling.path.pos.y += 1. / TILE;
     falling.launch(Vec2::NEG_Y * 10., 0);
@@ -594,9 +591,11 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
     mine.trigger();
     let mut mine = mine.for_departure().unwrap();
     let left = mine.path.left;
-    assert!(advance(&mut mine, hp, &room, 75., &clear).is_none());
+    assert!(advance(&mut mine, hp, &room, 75. - STEP / 2., &clear).is_none());
     assert_eq!(mine.path.left, left);
-    let blast = advance(&mut mine, hp, &room, f32::from(left), &clear).unwrap();
+    assert!(advance(&mut mine, hp, &room, STEP, &clear).is_none());
+    assert_eq!(mine.path.left, left - STEP / 2.);
+    let blast = advance(&mut mine, hp, &room, left - STEP / 2., &clear).unwrap();
     assert!(advance(&mut mine, hp, &room, 1., &clear).is_none());
     assert!(mine.spent());
     assert_eq!(blast.center, proximity::blast_center(mine.foot()));
@@ -605,7 +604,7 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
     shaft.tiles[..8].fill(default());
     let frag = &pip.toss["grenade"];
     let mut last_tick = make(frag);
-    last_tick.path.left = 1;
+    last_tick.path.left = 1.;
     last_tick.launch(-Vec2::Y * 2. * REFERENCE_HZ, 1);
     let burst = advance(&mut last_tick, None, &shaft, 1., &clear).unwrap();
     assert_eq!(burst.center.y, 0.);
@@ -624,10 +623,10 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
     let mut contact = sent.clone();
     contact.sense_contact = true;
     let opponent = |point: Vec2, side| point.x < center.x && side == proximity::PLAYER;
-    advance(&mut sent, None, &room, 1., &opponent);
-    assert_eq!(sent.path.left, left - 1);
+    advance(&mut sent, None, &room, STEP, &opponent);
+    assert_eq!(sent.path.left, left - STEP);
     assert!(sent.center().x < center.x);
-    let burst = advance(&mut contact, None, &room, 1., &opponent).unwrap();
+    let burst = advance(&mut contact, None, &room, STEP, &opponent).unwrap();
     assert_eq!(burst.center, sent.center());
 
     let mut remote_mine = make(remote);

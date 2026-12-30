@@ -13,7 +13,7 @@ pub(crate) fn water_drag(v: &mut Vec2, gravity: f32, frames: f32) {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Motion {
     pub(crate) velocity: Vec2,
-    pub(crate) thrown: u8,
+    pub(crate) thrown: f32,
     pub(crate) grounded: bool,
     pub(crate) slope: i8,
     pub(crate) ride: Option<support::Ride>,
@@ -22,7 +22,7 @@ pub(crate) struct Motion {
 impl Motion {
     pub(crate) fn launch(&mut self, velocity: Vec2, frames: u8) {
         self.velocity = velocity;
-        self.thrown = frames;
+        self.thrown = f32::from(frames);
         self.grounded = false;
         self.slope = 0;
         self.ride = None;
@@ -60,7 +60,7 @@ impl Motion {
     ) -> (Vec2, Option<WallContact>, bool) {
         let prior = self.ride.take();
         let Some((shelves, mass)) =
-            load.filter(|_| !body.lifted && self.thrown == 0 && self.velocity.y <= 0.)
+            load.filter(|_| !body.lifted && self.thrown == 0. && self.velocity.y <= 0.)
         else {
             return self.advance(&body, dt, damwall, brake, physical);
         };
@@ -120,7 +120,7 @@ impl Motion {
         let mut impact = None;
         let mut fallen = false;
         for _ in 0..steps {
-            let rise = if free || self.thrown > 0 {
+            let rise = if free || self.thrown > 0. {
                 0.
             } else if self.grounded {
                 10. / TILE
@@ -130,17 +130,17 @@ impl Motion {
             let dx = v.x * step;
             let (next, _) = motion.horizontal_step(dx, rise, physical);
             if next.x != motion.feet.x + dx {
-                if self.thrown > 0
+                if self.thrown > 0.
                     && let Some(wall) = WallContact::new(*v, Vec2::X, damwall)
                 {
                     impact = Some(wall);
-                    self.thrown = 0;
+                    self.thrown = 0.;
                 }
                 v.x = 0.;
             }
             let follow = self.grounded.then_some((self.slope, false));
             let (mut hit, seam) =
-                motion.vertical_step(next, v.y * step, false, self.thrown > 0, follow, physical);
+                motion.vertical_step(next, v.y * step, false, self.thrown > 0., follow, physical);
             fallen = physical && !lifted && v.y < 0. && hit.y == 0. && body.over_pit(next.x);
             if fallen {
                 // An open floor transfers the body's velocity to the room below.
@@ -149,12 +149,12 @@ impl Motion {
                 v.y = 0.;
                 hit.support = None;
             } else if hit.y != next.y + v.y * step || hit.support.is_some() {
-                if self.thrown > 0
+                if self.thrown > 0.
                     && (v.y > 0. || !free && hit.support == Some(Support::Ground))
                     && let Some(wall) = WallContact::new(*v, Vec2::Y, damwall)
                 {
                     impact = Some(wall);
-                    self.thrown = 0;
+                    self.thrown = 0.;
                 }
                 v.y = 0.;
             }
@@ -165,6 +165,7 @@ impl Motion {
                 break;
             }
         }
+        self.thrown = (self.thrown - dt * REFERENCE_HZ).max(0.);
         (motion.feet + Vec2::Y * (size.y * 0.5), impact, fallen)
     }
 }
@@ -183,13 +184,13 @@ fn detached_turret_crosses_a_shelf_and_strikes_the_floor_once() {
     let mut motion = Motion::default();
     assert_eq!(motion.advance(&body, 0.1, 4., 1., true).0, vec2(3.5, 4.5));
     body.lifted = false;
-    motion.thrown = 45;
+    motion.thrown = 45.;
     motion.velocity.y = -24. * SPEED;
     let (center, wall, fallen) = motion.advance(&body, 4. / (24. * SPEED), 4., 1., true);
     assert_eq!(center, vec2(3.5, 1.5));
     assert!(!fallen);
     assert!((wall.unwrap().amount - 4.).abs() < 1e-5);
-    assert!(motion.grounded && motion.thrown == 0);
+    assert!(motion.grounded && motion.thrown == 0.);
     body.feet.y = 1.;
     assert!(
         motion
@@ -216,7 +217,7 @@ fn detached_chassis_and_mine_use_the_same_silent_ceiling_and_open_pit() {
     assert!(center.abs_diff_eq(vec2(3.625, 4.5), 1e-5));
     assert!(impact.is_none() && !fallen);
     assert_eq!(motion.velocity, Vec2::X);
-    assert_eq!(motion.thrown, 45);
+    assert_eq!(motion.thrown, 45. - 0.125 * REFERENCE_HZ);
 
     motion.launch(-24. * SPEED * Vec2::Y, 45);
     assert!(

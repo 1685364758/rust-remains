@@ -646,7 +646,7 @@ fn trace(
         let mut escaped = false;
         if let Some(arc) = screen.arc {
             let mut path = arc.launch(screen.origin, cursor, 0.);
-            while path.left > 0 {
+            while path.left > 0. {
                 let before = path.pos;
                 if path.step(&room, None, STEP).is_none() {
                     pool.points.push(path.pos);

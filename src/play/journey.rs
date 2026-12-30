@@ -1504,7 +1504,7 @@ fn room_mine_keeps_scanning_until_reentry_and_remembers_light_step() {
             scan.trips(hazards::proximity::PLAYER, 1, 1.)
         })
     };
-    // Fifty wake frames and ten four-frame Light Step samples.
+    // Fifty wake frames and forty frames of exposure use up Light Step.
     let mut clock = hazards::Clock::default();
     assert!((0..90).all(|_| !sample(&mut clock)));
     world.resource_mut::<Room>().objects.push(mine.clone());
@@ -1522,12 +1522,12 @@ fn room_mine_keeps_scanning_until_reentry_and_remembers_light_step() {
     let journey = world.resource_mut::<Journey>().into_inner();
     let sensors = &mut journey.rooms.get_mut(&[0; 3]).unwrap().motion.sensors;
     let parked = sensors.get_mut(&1).unwrap();
-    assert!((0..4).any(|_| parked.mine_tripped(1., &mine, spec, |_| true)));
+    assert!(parked.mine_tripped(1., &mine, spec, |_| true));
     cross_to(&mut world, [0; 3]);
     let mut sensors = world.query::<&mut hazards::Clock>();
     let mut clock = sensors.single_mut(&mut world).unwrap();
-    // The next eligible scan is 52 frames after the last one.
-    assert!((0..51).all(|_| !sample(&mut clock)));
+    // Re-entry only restarts the wake delay.
+    assert!((0..50).all(|_| !sample(&mut clock)));
     assert!(sample(&mut clock));
 }
 

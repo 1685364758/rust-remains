@@ -77,9 +77,8 @@ fn ceiling_mount_resists_then_loses_power_while_a_floor_gun_stays_operational() 
     assert!(turret.pull(&obj, spec, &mut load));
     let upright = avian2d::prelude::Rotation::IDENTITY;
     assert_eq!(turret.wall_damage(data, &obj), 0.);
-    turret.bearings = ControlHistory::new(-175_f32.to_radians());
+    turret.previous_angle = -175_f32.to_radians();
     turret.angle = 175_f32.to_radians();
-    turret.phase = 0.75;
     let bearing = turret.display_angle(1.);
     assert_eq!(turret.detach(&mut obj), Some(xp));
     assert!(!turret.in_combat() && !turret.hostility.player());
@@ -206,8 +205,8 @@ impl Turret {
         self.chassis.rigid = true;
         self.hostility = default();
         self.fold = 0;
-        self.angle = angle_delta(0., self.display_angle(1.));
-        self.bearings = ControlHistory::new(self.angle);
+        self.angle = angle_delta(0., self.angle);
+        self.previous_angle = self.angle;
         obj.set_barrel_angle(self.angle);
         obj.actor.as_mut().unwrap().mount.as_mut().unwrap().variant = Some(self.variant as u8);
         self.sleep();
@@ -371,9 +370,6 @@ pub(in crate::creature) fn move_turrets(
         if motion.grounded && incoming > Player::LAND_SPEED {
             let gain = (incoming / (2. * Player::LAND_SPEED)).min(1.);
             commands.write_message(SpatialCue(Cue("hit_metal".into(), gain), center));
-        }
-        if pulse {
-            motion.thrown = motion.thrown.saturating_sub(1);
         }
         if let Some(wall) = impact {
             let at = center + wall.face * size * 0.5;

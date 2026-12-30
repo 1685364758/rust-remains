@@ -1,5 +1,5 @@
-//! WThrow and PhisBullet. Flight and the cursor preview use the same physics
-//! steps. Arming, fuses and warning sounds keep the authored frame clock.
+//! WThrow and PhisBullet. Flight, preview and fuses use the same physics
+//! steps. Durations are measured in fractional source frames.
 use super::{
     hazards::proximity,
     strike::{HitEffects, WeaponStats},
@@ -107,8 +107,7 @@ impl ArcSpec {
                 },
                 ..default()
             },
-            left: self.ticks,
-            phase: 0.,
+            left: f32::from(self.ticks),
             motion: self.motion,
             shell: self.shell,
         }
@@ -119,8 +118,7 @@ impl ArcSpec {
 pub(crate) struct Path {
     pub(super) pos: Vec2,
     body: Motion,
-    pub(super) left: u16,
-    phase: f32,
+    pub(super) left: f32,
     motion: TossMotion,
     shell: Option<&'static Shell>,
 }
@@ -168,7 +166,7 @@ impl Path {
         let old = self.pos;
         let impact = self.step(room, None, dt * REFERENCE_HZ);
         let limit = vec2(room.columns as f32, room.rows as f32);
-        if self.left > 0 && (impact.is_none() || old.y < limit.y && self.pos.y >= limit.y) {
+        if self.left > 0. && (impact.is_none() || old.y < limit.y && self.pos.y >= limit.y) {
             let dir = if self.pos.x < 0. {
                 IVec2::NEG_X
             } else if self.pos.x >= limit.x {
@@ -191,7 +189,7 @@ impl Path {
                 impact?;
             }
         }
-        Some((self.pos, impact.unwrap_or_default(), self.left == 0))
+        Some((self.pos, impact.unwrap_or_default(), self.left == 0.))
     }
 
     pub(super) fn resting(&self) -> bool {
@@ -226,13 +224,6 @@ impl Path {
         fallen
     }
 
-    fn ticks(&mut self, frames: f32) -> u16 {
-        self.phase += frames;
-        let ticks = self.phase as u16;
-        self.phase -= f32::from(ticks);
-        ticks
-    }
-
     /// Advance at most to the end of the fuse. Velocities are in tiles/s.
     /// None means the projectile left the room with time left on its fuse.
     /// Otherwise return the strongest contact for the spatial sound.
@@ -242,20 +233,17 @@ impl Path {
         held: Option<(Vec2, telekinesis::Guidance)>,
         frames: f32,
     ) -> Option<f32> {
-        let frames = frames.min(f32::from(self.left) - self.phase);
-        let ticks = self.ticks(frames);
-        self.left -= ticks;
+        let frames = frames.min(self.left);
+        self.left -= frames;
         let impact = if self.motion.placed() {
             // The preview has no live boards.
-            let fell = self.move_mine(room, held, frames / REFERENCE_HZ, None);
-            self.body.thrown = self.body.thrown.saturating_sub(ticks as u8);
-            (!fell).then_some(0.)
+            (!self.move_mine(room, held, frames / REFERENCE_HZ, None)).then_some(0.)
         } else {
             self.travel(room, held, frames)
         };
         // PhisBullet applies the last fuse tick before removing an escaped
         // projectile. The blast belongs to this side of the opening.
-        if impact.is_none() && self.left == 0 {
+        if impact.is_none() && self.left == 0. {
             self.pos = self
                 .pos
                 .clamp(Vec2::ZERO, vec2(room.columns as f32, room.rows as f32));
@@ -335,7 +323,7 @@ impl Path {
                     continue;
                 }
                 if self.motion == TossMotion::Contact {
-                    self.left = 0;
+                    self.left = 0.;
                     return Some(1.);
                 }
                 if self.motion == TossMotion::Sticky {
@@ -392,7 +380,7 @@ pub(crate) struct Toss {
     attached: Option<usize>,
     exit: Option<Exit>,
     crossed: bool,
-    reload: u8,
+    reload: f32,
     waiting: Option<proximity::Sensor>,
     pub(super) disarm_failures: crate::room::FailedAttempts,
 }
@@ -493,7 +481,7 @@ impl Toss {
     }
 
     pub(super) fn spent(&self) -> bool {
-        self.path.left == 0
+        self.path.left == 0.
     }
 
     fn stuck(&self) -> bool {
@@ -571,7 +559,7 @@ impl Toss {
         let Some(exit) = self.exit.take() else { return };
         // A high ballistic arc is still allowed to fall back into the room.
         if fall || exit.outward != IVec2::Y {
-            self.path.left = 0;
+            self.path.left = 0.;
         }
     }
 
@@ -639,23 +627,24 @@ impl Toss {
     fn tick_charge(
         &mut self,
         spec: &TossSpec,
+        frames: f32,
         carried: bool,
         near: impl FnOnce(&mut proximity::Scan) -> bool,
         mut sound: impl FnMut(Vec2, &str, f32),
     ) {
-        self.path.body.thrown = self.path.body.thrown.saturating_sub(1);
-        // WThrow.reloadTime holds even a remotely activated fuse.
-        if self.waiting.is_none() && self.reload == 0 {
-            if self.path.left % 5 == 3 && !spec.warning.is_empty() {
+        // Reload and sensor wake run in parallel. A remote trigger issued
+        // during reload starts counting at the exact end of that delay.
+        let armed = (frames - self.reload).max(0.);
+        self.reload = (self.reload - frames).max(0.);
+        if self.waiting.is_none() {
+            if hazards::advance_fuse(&mut self.path.left, armed) && !spec.warning.is_empty() {
                 sound(self.path.pos, &spec.warning, 1.);
             }
-            self.path.left -= 1;
             if self.spent() {
                 self.exit = None;
             }
             return;
         }
-        self.reload = self.reload.saturating_sub(1);
         // Sample the feet after movement, never on the outgoing side of a seam.
         if self.exit.is_some() || spec.motion != TossMotion::Proximity {
             return;
@@ -663,7 +652,7 @@ impl Toss {
         let feet = self.foot();
         if let Some(sensor) = &mut self.waiting
             && sensor
-                .check_with(spec, feet, proximity::PLAYER, carried, None, near)
+                .check_with(frames, spec, feet, proximity::PLAYER, carried, None, near)
                 .is_some()
         {
             self.trigger();
@@ -677,15 +666,15 @@ impl Toss {
         spec: &TossSpec,
         frames: f32,
         supports: Option<Supports<'_>>,
-        opponent: impl Fn(Vec2, i32) -> bool,
-        near: impl Fn(&mut proximity::Scan) -> bool,
+        opponent: impl FnOnce(Vec2, i32) -> bool,
+        near: impl FnOnce(&mut proximity::Scan) -> bool,
         sound: &mut impl FnMut(&str, f32),
     ) -> Option<burst::Burst> {
         if self.spent() {
             return None;
         }
         if hp.is_some_and(|hp| !hp.alive()) {
-            self.path.left = 0;
+            self.path.left = 0.;
             return Some(self.burst(spec));
         }
         let from = self.path.pos;
@@ -716,8 +705,8 @@ impl Toss {
         held: Option<(Vec2, telekinesis::Guidance)>,
         target: Option<(usize, Rect)>,
         opponent: impl FnOnce(Vec2, i32) -> bool,
-        near: impl Fn(&mut proximity::Scan) -> bool,
-        mut sound: impl FnMut(Vec2, &str, f32),
+        near: impl FnOnce(&mut proximity::Scan) -> bool,
+        sound: impl FnMut(Vec2, &str, f32),
     ) -> Option<()> {
         if self.spent() {
             return Some(());
@@ -733,12 +722,7 @@ impl Toss {
             return self.tick_flight(room, spec, frames, held, target, opponent, sound);
         }
         self.move_charge(room, held, dt, supports);
-        for _ in 0..self.path.ticks(frames) {
-            self.tick_charge(spec, held.is_some(), &near, &mut sound);
-            if self.spent() || self.exit.is_some() {
-                break;
-            }
-        }
+        self.tick_charge(spec, frames, held.is_some(), near, sound);
         Some(())
     }
 
@@ -760,7 +744,7 @@ impl Toss {
                 self.flight_exit(room);
             }
             if self.exit.is_none() {
-                self.path.left = 0;
+                self.path.left = 0.;
             }
             return None;
         };
@@ -797,7 +781,7 @@ impl Toss {
                 _ => proximity::PLAYER,
             };
             if opponent(self.path.pos, faction) {
-                self.path.left = 0;
+                self.path.left = 0.;
             }
         }
         Some(())
@@ -829,7 +813,7 @@ impl Toss {
     }
 
     pub(crate) fn is_grenade(&self) -> bool {
-        self.radius > 0. && !self.path.motion.placed() && self.path.left > 0
+        self.radius > 0. && !self.path.motion.placed() && self.path.left > 0.
     }
 
     pub(super) fn vulnerable(&self, kind: u8) -> bool {
@@ -873,7 +857,7 @@ impl Toss {
     pub(super) fn trigger(&mut self) {
         self.waiting = None;
         if self.path.motion == TossMotion::Sticky {
-            self.path.left = 0;
+            self.path.left = 0.;
         }
     }
 
@@ -891,7 +875,7 @@ impl Toss {
     pub(super) fn selectable(&self) -> bool {
         // PhisBullet.onCursor stops at liv <= 5 for airborne projectiles.
         // Deployed explosives stay targetable until the detonation.
-        self.path.left > if self.deployed() { 0 } else { 2 }
+        self.path.left > if self.deployed() { 0. } else { 2. }
     }
     pub(super) fn push(&mut self, impulse: Vec2) -> Vec2 {
         self.launch(self.path.body.velocity + impulse, 45);
@@ -914,10 +898,11 @@ impl Toss {
 
     #[cfg(feature = "client")]
     pub(crate) fn frame(&self, spec: &TossSpec) -> usize {
-        if self.waiting.is_some() || self.reload > 0 {
-            return usize::from(self.reload <= 1);
+        if self.waiting.is_some() || self.reload > 0. {
+            return usize::from(self.reload <= 1.);
         }
-        usize::from(ArcSpec::lifetime(spec) - self.path.left) + usize::from(spec.motion.placed())
+        (f32::from(ArcSpec::lifetime(spec)) - self.path.left) as usize
+            + usize::from(spec.motion.placed())
     }
 
     pub(crate) fn pose(&self) -> (Vec2, f32) {
@@ -1101,7 +1086,7 @@ impl Toss {
             attached: None,
             exit: None,
             crossed: false,
-            reload: if placed { 75 } else { 0 },
+            reload: if placed { 75. } else { 0. },
             waiting: placed.then(proximity::Sensor::placed),
             disarm_failures: default(),
         }
@@ -1149,7 +1134,7 @@ pub(super) fn advance(
     }
     for (entity, mut item, health) in &mut flying {
         if health.is_some_and(|hp| !hp.alive()) {
-            item.path.left = 0;
+            item.path.left = 0.;
         }
         let spec = &data.toss[catalog.get(item.gear).name.as_ref()];
         let carried = focus.carried == Some(entity);
@@ -1222,7 +1207,7 @@ pub(super) fn advance(
                 count: 5,
             });
         }
-        if item.path.left != 0 {
+        if !item.spent() {
             if let Some(shell) = item.path.shell {
                 shell.support(
                     &mut commands,

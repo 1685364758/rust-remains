@@ -317,7 +317,7 @@ impl Brain {
 pub(super) struct Sticky(crate::play::toss::Path);
 
 #[test]
-fn sticky_crosses_before_the_first_fuse_tick_and_adheres_in_the_next_room() {
+fn sticky_crosses_on_the_first_physics_step_and_adheres_in_the_next_room() {
     let room = crate::creature::tests::arena();
     let mut east = room.clone();
     east.tiles[2 * 8 + 1].solid = true;
