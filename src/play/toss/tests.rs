@@ -395,6 +395,23 @@ fn toss_pointer_follows_flight_and_rotated_shells() {
 }
 
 #[test]
+#[ignore = "requires compiled weapon specs"]
+fn returning_mine_waits_for_both_wake_and_reload_before_sensing() {
+    let spec = &crate::content::PIP.toss["mine"];
+    for (reload, delay) in [(65.625, 65.625), (37.5, 50.)] {
+        let mut mine = test_toss("mine", TossMotion::Proximity);
+        mine.reload = reload;
+        let (mut mine, hp) = mine.for_return(Health(1.)).unwrap();
+        for _ in 0..(delay / STEP) as usize {
+            mine.tick_charge(spec, STEP, false, |_| true, |_, _, _| {});
+        }
+        assert!(mine.mechanism(Some(&hp)).is_some());
+        mine.tick_charge(spec, STEP, false, |_| true, |_, _, _| {});
+        assert!(mine.mechanism(Some(&hp)).is_none());
+    }
+}
+
+#[test]
 fn only_live_placed_mines_keep_their_fuse_and_health_on_return() {
     let mut mine = test_toss("mine", TossMotion::Proximity);
     mine.path.body.grounded = true;

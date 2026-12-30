@@ -228,7 +228,7 @@ impl Clock {
     // Location.reactivate calls Mine.setNull on entry. The previous room
     // keeps scanning until then, with the same fuse and Light Step count.
     pub(super) fn for_return(mut self) -> Self {
-        self.mine.reenter();
+        self.mine.reenter(0.);
         self
     }
 

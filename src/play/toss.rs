@@ -475,7 +475,7 @@ impl Toss {
         }
         let mut item = self.for_departure()?;
         if let Some(sensor) = &mut item.waiting {
-            sensor.reenter();
+            sensor.reenter(item.reload);
         }
         Some((item, health))
     }

@@ -6,7 +6,7 @@ use crate::pulse::Trail;
 // Bullet.step adds acceleration before moving. After n reference frames
 // its displacement is v*n + a*n*(n+1)/2. Extending that polynomial to
 // fractional frames makes the same arc independent of solver frequency.
-pub(in crate::play) fn ballistic_step(velocity: &mut Vec2, acceleration: Vec2, dt: f32) -> Vec2 {
+pub(crate) fn ballistic_step(velocity: &mut Vec2, acceleration: Vec2, dt: f32) -> Vec2 {
     let displacement = (*velocity + acceleration * (0.5 * (dt + 1.))) * dt;
     *velocity += acceleration * dt;
     displacement

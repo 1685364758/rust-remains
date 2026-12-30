@@ -173,8 +173,8 @@ fn draw(
         let shot = &data.turret_shots[&turret.variant];
         let frame = match part.layer {
             0 => turret.fold,
-            1 if turret.recoil == 0 => 1,
-            1 => shot.recoil - turret.recoil + 1,
+            1 if turret.recoil == 0. => 1,
+            1 => shot.recoil - turret.recoil.ceil() as u8 + 1,
             2 => turret.state,
             _ => 0,
         };

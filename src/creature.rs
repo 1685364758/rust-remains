@@ -3898,6 +3898,12 @@ fn simulate(
             }
         }
         let active = can_act && !channeling;
+        if active
+            && !friendly
+            && let Some(blade) = &mut creature.blade
+        {
+            blade.advance_orbit(dt);
+        }
         if pulse && active && stats.rig == Rig::Roller && body.wet {
             // UnitRoller dies only when the upper water probe is submerged.
             // Keep the normal death callback, including the plasma discharge.

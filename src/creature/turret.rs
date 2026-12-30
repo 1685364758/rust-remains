@@ -31,9 +31,9 @@ pub(crate) struct Turret {
     chassis: mount::Chassis,
     phase: f32,
     demask: Demask,
-    cooldown: u16,
+    cooldown: f32,
     spent: u16,
-    recoil: u8,
+    recoil: f32,
     stun: u8,
     fold: u8,
     level: f32,
@@ -204,8 +204,6 @@ impl Turret {
         self.demask.fade();
         let stunned = self.stun != 0;
         self.stun = self.stun.saturating_sub(1);
-        self.cooldown = self.cooldown.saturating_sub(1);
-        self.recoil = self.recoil.saturating_sub(1);
         stunned
     }
 
@@ -385,9 +383,9 @@ impl Turret {
             previous_angle: angle,
             traverse: default(),
             phase: 0.,
-            cooldown: 0,
+            cooldown: 0.,
             spent: 0,
-            recoil: 0,
+            recoil: 0.,
             stun: 0,
             fold: if spec.body == 0 && mount.concealment > 0 && !obj.severed() {
                 6
@@ -715,7 +713,7 @@ impl Turret {
         self.clear_target();
         self.state = 0;
         self.watch = 0;
-        self.recoil = 0;
+        self.recoil = 0.;
         if !self.chassis.rigid {
             self.aim(DOWN, 0.1);
         }
@@ -784,7 +782,7 @@ impl Turret {
         self.previous_angle = self.angle;
         let step = self.traverse.rate * frames;
         if step == 0. {
-            return false;
+            return self.angle == self.traverse.target;
         }
         let target = self.traverse.target;
         if angle_delta(self.angle, target).abs() <= step.abs() {
@@ -798,16 +796,16 @@ impl Turret {
     }
 
     fn begin_cycle(&mut self, delay: u16, capacity: u16, reload: u16) -> bool {
-        if self.cooldown > 0 {
+        if self.cooldown > 0. {
             return false;
         }
-        self.cooldown = delay;
+        self.cooldown += f32::from(delay);
         if capacity != 0 {
             self.spent += 1;
             if self.spent >= capacity {
                 // Weapon.step advances t_reload only once t_attack reaches zero.
                 self.spent = 0;
-                self.cooldown = self.cooldown.saturating_add(reload);
+                self.cooldown += f32::from(reload);
             }
         }
         true
@@ -919,7 +917,7 @@ impl Turret {
                 stunned,
             );
             return;
-        } else if !self.return_fire || stunned || self.fold != 0 || self.cooldown != 0 {
+        } else if !self.return_fire || stunned || self.fold != 0 || self.cooldown > 0. {
             self.lost(check, hidden != 0 && hostile, spec.body, origin);
             return;
         }
@@ -928,7 +926,15 @@ impl Turret {
     }
 
     fn advance_barrel(&mut self, frames: f32) -> Option<(Vec2, Option<Offender>)> {
-        if !self.rotate(frames) || self.stun != 0 {
+        // Cooldown starts at discharge, independent of the next AI tick.
+        // Carry overshoot only if the next shot fires on this very step.
+        self.cooldown = if self.cooldown > 0. {
+            self.cooldown - frames
+        } else {
+            0.
+        };
+        self.recoil = (self.recoil - frames).max(0.);
+        if !self.rotate(frames) || self.stun != 0 || self.cooldown > 0. {
             return None;
         }
         self.traverse.fire.take()
@@ -957,11 +963,13 @@ impl Turret {
         if !self.begin_cycle(shot.delay, shot.capacity, shot.reload) {
             return;
         }
+        // Show the firing bearing with the projectile on its first frame.
+        self.previous_angle = self.angle;
         if let Some((point, _)) = aim {
             self.last_shot = Some(point);
         }
         self.expose(Demask::DEFAULT_SHINE);
-        self.recoil = shot.recoil - 1;
+        self.recoil = f32::from(shot.recoil - 1);
         let spec = &data.turrets[&scene.objects[source].id];
         let feet = center - Vec2::Y * (scene.objects[source].size[1] * 0.5);
         let origin = spec.muzzle(scene, feet, self.variant, self.angle);
@@ -1244,7 +1252,11 @@ pub(super) fn update(
             turret.mine = None;
             // A hit can provoke one unaimed response along the current
             // barrel. It never supplies a target or the player's position.
-            if turret.return_fire && hostile && !stunned && turret.fold == 0 && turret.cooldown == 0
+            if turret.return_fire
+                && hostile
+                && !stunned
+                && turret.fold == 0
+                && turret.cooldown <= 0.
             {
                 turret.return_fire = false;
                 fire(&mut turret, &mut commands, None);
@@ -1331,6 +1343,34 @@ fn moving_lock_can_fire_between_control_ticks_without_overshooting() {
 }
 
 #[test]
+fn rapid_fire_keeps_its_period_when_the_barrel_arrives_on_an_ai_tick() {
+    let mut gun = Turret {
+        state: 3,
+        ..default()
+    };
+    let target = Vec2::from_angle(0.16);
+    let dt = 1. / crate::SIMULATION_HZ as f32;
+    let mut shots = Vec::new();
+    for tick in 1..=crate::SIMULATION_HZ {
+        if gun.advance_barrel(dt * REFERENCE_HZ).is_some() {
+            assert!(gun.begin_cycle(2, 90, 60));
+            gun.recoil = 2.;
+            shots.push(tick);
+        }
+        if gun.advance_clock(dt, true) {
+            let stunned = gun.step_timers();
+            gun.track(2, Vec2::ZERO, target, None, stunned);
+        }
+        if tick == 9 {
+            assert_eq!(gun.recoil, 2.);
+        }
+    }
+    assert_eq!(shots[0], 9);
+    assert_eq!(shots.len(), 14);
+    assert!(shots.windows(2).all(|w| matches!(w[1] - w[0], 8 | 9)));
+}
+
+#[test]
 fn blocked_shot_wakes_a_powered_mount_without_a_lock_or_blind_return_fire() {
     let mut gun = Turret {
         last_hp: 10.,
@@ -1351,18 +1391,19 @@ fn blocked_shot_wakes_a_powered_mount_without_a_lock_or_blind_return_fire() {
 fn turret_short_circuit_refreshes_without_stopping_the_weapon_clock() {
     let mut turret = Turret {
         player_locked: true,
-        cooldown: 5,
-        recoil: 2,
+        cooldown: 5.,
+        recoil: 2.,
         ..default()
     };
     turret.short_circuit();
     assert!(turret.step_timers() && turret.player_locked);
     turret.short_circuit();
     for remaining in (0..75).rev() {
+        assert!(turret.advance_barrel(1.).is_none());
         assert!(turret.step_timers());
         assert_eq!(turret.stun, remaining);
     }
-    assert_eq!((turret.cooldown, turret.recoil), (0, 0));
+    assert_eq!((turret.cooldown, turret.recoil), (0., 0.));
     assert!(!turret.step_timers());
 }
 
@@ -1420,12 +1461,12 @@ fn direct_return_retains_deployment_and_combat_but_reacquires_targets() {
         check: 9,
         fold: 8,
         angle: -0.7,
-        cooldown: 6,
+        cooldown: 6.,
         armor_hp: 37.,
         ..default()
     };
     let back = turret.for_return();
-    assert_eq!((back.fold, back.angle, back.cooldown), (8, -0.7, 6));
+    assert_eq!((back.fold, back.angle, back.cooldown), (8, -0.7, 6.));
     assert_eq!((back.state, back.awareness, back.armor_hp), (3, 12, 37.));
     assert!(back.unit_target.is_none() && back.check == 0);
 
@@ -1447,13 +1488,13 @@ fn taking_control_clears_old_locks_without_snapping_the_mount() {
         player_locked: true,
         mine: Some(Entity::PLACEHOLDER),
         angle: 0.65,
-        cooldown: 4,
+        cooldown: 4.,
         ..default()
     };
     turret.reprogram();
     assert!(!turret.player_locked && turret.mine.is_none());
     assert_eq!((turret.state, turret.awareness, turret.wait), (1, 0, 0));
-    assert_eq!((turret.angle, turret.cooldown), (0.65, 4));
+    assert_eq!((turret.angle, turret.cooldown), (0.65, 4.));
 }
 
 #[test]
@@ -1501,12 +1542,12 @@ fn ceiling_mount_turns_under_its_bracket_and_rests_after_a_full_cycle() {
     assert!((mount.angle.cos() - 150_f32.to_radians().cos()).abs() < 1e-6);
     for _ in 0..4 {
         assert!(mount.begin_cycle(25, 5, 30));
-        assert_eq!(mount.cooldown, 25);
+        assert_eq!(mount.cooldown, 25.);
         assert!(!mount.begin_cycle(25, 5, 30));
-        mount.cooldown = 0;
+        mount.cooldown = 0.;
     }
     assert!(mount.begin_cycle(25, 5, 30));
-    assert_eq!((mount.cooldown, mount.spent), (55, 0));
+    assert_eq!((mount.cooldown, mount.spent), (55., 0));
 }
 
 #[test]

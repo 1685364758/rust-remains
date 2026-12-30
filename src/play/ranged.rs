@@ -182,7 +182,7 @@ mod contact;
 pub(crate) use contact::remaining;
 pub(super) use contact::{Segment, Sweep};
 pub(super) mod trajectory;
-pub(crate) use trajectory::{Trajectory, WaterContact, fan};
+pub(crate) use trajectory::{Trajectory, WaterContact, ballistic_step, fan};
 
 #[derive(Resource, Default)]
 pub(crate) struct Flights {

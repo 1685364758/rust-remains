@@ -39,8 +39,10 @@ impl Default for Sensor {
 }
 
 impl Sensor {
-    pub(in crate::play) fn reenter(&mut self) {
-        self.wake = WAKE / 2.;
+    pub(in crate::play) fn reenter(&mut self, reload: f32) {
+        // Mine.setNull resets the wake delay. Mine.control still waits for
+        // any remaining reload before sampling targets or levitation.
+        self.wake = (WAKE / 2.).max(reload);
     }
 
     pub(in crate::play) fn placed() -> Self {
