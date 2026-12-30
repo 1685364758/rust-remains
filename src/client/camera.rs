@@ -363,7 +363,13 @@ fn follow(
     camera: Single<(&mut Tracking, &mut Projection, &mut Transform)>,
     player: Single<&Player>,
     (input, mut focus): (Res<Pending>, ResMut<Focus>),
-    props: Query<(&Prop, &Position, Has<crate::story::Revealed>)>,
+    props: Query<(
+        &Prop,
+        &Position,
+        Has<crate::story::Revealed>,
+        Option<&PreviousPose>,
+        Option<&crate::creature::Brain>,
+    )>,
     (room, story): (Res<Room>, Res<StoryState>),
     (fixed, time, menu): (Res<Time<Fixed>>, Res<Time<Real>>, Res<crate::pip::Menu>),
 ) {
@@ -373,9 +379,10 @@ fn follow(
     }
     let (mut tracking, mut projection, mut transform) = camera.into_inner();
     let subject = story.camera_target().and_then(|target| {
-        props.iter().find_map(|(prop, pos, revealed)| {
+        props.iter().find_map(|(prop, pos, revealed, prev, brain)| {
             let obj = room.objects.get(prop.0)?;
-            ((obj.enabled || revealed) && obj.is_script_target(target)).then_some(pos.0)
+            ((obj.enabled || revealed) && obj.is_script_target(target))
+                .then(|| PreviousPose::center(prev, brain, pos.0, fixed.overstep_fraction()))
         })
     });
     if subject.is_none() && !room.open_sky {

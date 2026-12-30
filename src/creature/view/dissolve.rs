@@ -214,10 +214,9 @@ pub(super) fn step(
         let body = &mut *body;
         let size = body.size;
         let frame = 1 + body.age as usize;
+        let phase = body.age.fract();
+        let advance = body.frame != frame;
         body.age += time.delta_secs() * REFERENCE_HZ;
-        if body.frame == frame {
-            continue;
-        }
         // Emit every crossed reference frame, even on a slow render frame.
         while body.frame < frame.min(LIGHT + FADE) {
             body.frame += 1;
@@ -234,6 +233,7 @@ pub(super) fn step(
                     wet: room.wet(body.center + Vec2::Y * size.y * 0.25),
                     lifted: false,
                 };
+                motion.previous = body.center;
                 body.center = motion
                     .integrate_body(stats, &physics, REFERENCE_HZ.recip())
                     .0;
@@ -275,14 +275,16 @@ pub(super) fn step(
             commands.entity(entity).despawn();
             continue;
         }
-        if body.moving.is_some() {
-            transform.translation = (body.center + body.offset).extend(transform.translation.z);
+        if let Some((_, motion)) = &body.moving {
+            let center = motion.display_center(body.center, phase);
+            transform.translation = (center + body.offset).extend(transform.translation.z);
         }
-        if let PictureFilter::Dissolve {
-            transform,
-            intensity,
-            ..
-        } = &mut *filter
+        if advance
+            && let PictureFilter::Dissolve {
+                transform,
+                intensity,
+                ..
+            } = &mut *filter
         {
             *intensity = frame.min(LIGHT) as f32 / LIGHT as f32;
             *transform = body.tint.at(frame);

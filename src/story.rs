@@ -355,14 +355,26 @@ impl StoryState {
     }
 
     pub fn pose(&self) -> Option<(Clip, usize)> {
-        if self.defeat > 0. {
-            let n = self.defeat.floor() as usize;
-            let motion = if n < 200 { Motion::Die } else { Motion::Res };
-            let (clip, len) = motion.clip();
-            return Some((clip, if n < 200 { n } else { n - 200 }.min(len - 1)));
-        }
-        let a = self.animation.as_ref()?;
-        Some((a.motion.clip().0, a.frame))
+        self.pose_at(1.).map(|(clip, frame)| (clip, frame as usize))
+    }
+
+    pub(crate) fn pose_at(&self, t: f32) -> Option<(Clip, f32)> {
+        let (motion, phase) = if self.defeat >= 200. {
+            (Motion::Res, self.defeat - 200.)
+        } else if self.defeat > 0. {
+            (Motion::Die, self.defeat)
+        } else {
+            let a = self.animation.as_ref()?;
+            if a.hold {
+                return Some((a.motion.clip().0, a.frame as f32));
+            }
+            (a.motion, a.frame as f32 + self.phase)
+        };
+        let (clip, len) = motion.clip();
+        Some((
+            clip,
+            crate::motion::control_phase(phase, t).clamp(0., (len - 1) as f32),
+        ))
     }
 
     #[cfg(feature = "client")]

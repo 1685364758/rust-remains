@@ -16,7 +16,7 @@ pub(super) struct Club {
     #[cfg(feature = "client")]
     action: Option<(bool, u16)>,
     #[cfg(feature = "client")]
-    previous_pose: Option<(Vec2, f32)>,
+    previous_pose: Option<crate::motion::ControlHistory<(Vec2, f32)>>,
     combo: swing::Combo,
     trigger: u8,
     cycle: Option<Cycle>,
@@ -166,13 +166,15 @@ impl Brain {
             0.
         };
         let grip = club.grip + club.offset;
-        let angle = club.angle + flip;
-        if let Some((last, previous)) = club.previous_pose {
-            let delta = angle - previous;
-            let turn = delta.sin().atan2(delta.cos());
-            return (last.lerp(grip, phase), club.side, previous + turn * phase);
+        if let Some(history) = club.previous_pose {
+            let ((last, previous), (next, to), t) = history.segment((grip, club.angle), phase);
+            return (
+                last.lerp(next, t),
+                club.side,
+                crate::motion::lerp_angle(previous, to, t) + flip,
+            );
         }
-        (grip, club.side, angle)
+        (grip, club.side, club.angle + flip)
     }
 
     #[cfg(feature = "client")]
@@ -208,10 +210,14 @@ impl Brain {
         });
         #[cfg(feature = "client")]
         {
-            club.previous_pose = (club.side == side && stats.floating_weapon).then(|| {
-                let flip = if side < 0. { std::f32::consts::PI } else { 0. };
-                (club.grip + club.offset, club.angle + flip)
-            });
+            if club.side == side && stats.floating_weapon {
+                let pose = (club.grip + club.offset, club.angle);
+                club.previous_pose
+                    .get_or_insert(crate::motion::ControlHistory::new(pose))
+                    .push(pose);
+            } else {
+                club.previous_pose = None;
+            }
         }
         // Unlike the player's weapon, an enemy's floating grip approaches
         // a point one tile ahead of its owner, independently of the target.

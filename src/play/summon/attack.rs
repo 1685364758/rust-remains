@@ -75,7 +75,7 @@ impl Gun {
 pub(super) struct Weapon {
     elapsed: f32,
     cycle: AlliedCycle,
-    origin: Vec2,
+    mount: Vec2,
     flash: u8,
 }
 
@@ -96,7 +96,7 @@ impl Weapon {
 
     #[cfg(feature = "client")]
     pub(super) fn flash(&self) -> Option<(Vec2, f32, usize)> {
-        (self.flash > 0).then(|| (self.origin, self.cycle.angle, usize::from(4 - self.flash)))
+        (self.flash > 0).then(|| (self.mount, self.cycle.angle, usize::from(4 - self.flash)))
     }
 
     fn trigger(&mut self, gun: &Gun, held: bool) -> (bool, bool) {
@@ -132,24 +132,25 @@ impl Weapon {
             self.flash = self.flash.saturating_sub(1);
             if let Some(target) = target {
                 let side = if target.x > center.x { 1. } else { -1. };
-                self.origin = center + gun.mount * vec2(side, 1.);
-                let delta = target - self.origin;
+                self.mount = gun.mount * vec2(side, 1.);
+                let delta = target - (center + self.mount);
                 self.cycle
                     .track(&gun.round, vec2(delta.x.abs() * side, delta.y));
             }
             let (active, fire) = self.trigger(&gun, target.is_some());
+            let origin = center + self.mount;
             if active && kind == Kind::Phoenix {
                 // Refresh the spatial loop once per source frame. Release,
                 // empty magazine and room changes all let the mixer stop it.
-                commands.write_message(SpatialCue(Cue("arson_s".into(), 1.), self.origin));
+                commands.write_message(SpatialCue(Cue("arson_s".into(), 1.), origin));
             }
             if !fire {
                 continue;
             }
-            flights.companion(owner, gun.symbol, &gun.round, self.origin, self.cycle.angle);
+            flights.companion(owner, gun.symbol, &gun.round, origin, self.cycle.angle);
             if kind == Kind::Owl {
                 self.flash = 4;
-                commands.write_message(SpatialCue(Cue("owl_s".into(), 1.), self.origin));
+                commands.write_message(SpatialCue(Cue("owl_s".into(), 1.), origin));
             }
         }
     }

@@ -77,17 +77,17 @@ fn ceiling_mount_resists_then_loses_power_while_a_floor_gun_stays_operational() 
     assert!(turret.pull(&obj, spec, &mut load));
     let upright = avian2d::prelude::Rotation::IDENTITY;
     assert_eq!(turret.wall_damage(data, &obj), 0.);
-    turret.previous = -175_f32.to_radians();
+    turret.bearings = ControlHistory::new(-175_f32.to_radians());
     turret.angle = 175_f32.to_radians();
     turret.phase = 0.75;
-    let bearing = turret.display_angle();
+    let bearing = turret.display_angle(1.);
     assert_eq!(turret.detach(&mut obj), Some(xp));
     assert!(!turret.in_combat() && !turret.hostility.player());
     assert!(obj.combat_target() && Group::of(&obj).is_none());
     assert!((-PI..=PI).contains(&obj.barrel_angle()));
     assert!(angle_delta(bearing, obj.barrel_angle()).abs() < 1e-6);
     turret.sleep();
-    assert_eq!(turret.display_angle(), obj.barrel_angle());
+    assert_eq!(turret.display_angle(0.), obj.barrel_angle());
     assert_eq!(
         turret.wall_damage(data, &obj),
         25. * (1. + turret.level * 0.04)
@@ -206,8 +206,8 @@ impl Turret {
         self.chassis.rigid = true;
         self.hostility = default();
         self.fold = 0;
-        self.angle = angle_delta(0., self.display_angle());
-        self.previous = self.angle;
+        self.angle = angle_delta(0., self.display_angle(1.));
+        self.bearings = ControlHistory::new(self.angle);
         obj.set_barrel_angle(self.angle);
         obj.actor.as_mut().unwrap().mount.as_mut().unwrap().variant = Some(self.variant as u8);
         self.sleep();

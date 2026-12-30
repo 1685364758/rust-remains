@@ -529,9 +529,9 @@ impl WeaponAim {
     }
 
     #[cfg(feature = "client")]
-    pub(crate) fn gun_action(&self) -> (usize, bool) {
+    pub(crate) fn gun_action(&self) -> (f32, bool) {
         let firing = self.cycle.flash.as_ref().is_some_and(|fx| fx.age < 2.);
-        (self.cycle.charge as usize, firing)
+        (self.cycle.charge, firing)
     }
 
     #[cfg(feature = "client")]

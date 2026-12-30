@@ -105,7 +105,6 @@ pub(super) struct Carrier {
     reload_divisor: f32,
     previous: Vec2,
     next: Vec2,
-    fraction: f32,
 }
 
 pub(super) struct Formation {
@@ -132,7 +131,6 @@ impl Carrier {
             reload_divisor: 1.,
             previous: Vec2::ZERO,
             next: Vec2::ZERO,
-            fraction: 0.,
         };
         // Slots of destroyed turrets and already deployed interceptors
         // still count if the player resumes a save during this encounter.
@@ -148,8 +146,8 @@ impl Carrier {
         ship
     }
 
-    pub(super) fn position(&self) -> Vec2 {
-        self.previous.lerp(self.next, self.fraction) + HIT_OFFSET
+    pub(super) fn position(&self, phase: f32) -> Vec2 {
+        self.previous.lerp(self.next, phase) + HIT_OFFSET
     }
 
     pub(super) fn lost_gun(&mut self) {
@@ -173,9 +171,7 @@ impl Carrier {
             }
             self.leg = (self.leg + 1) % (SWEEP + PAUSE);
         }
-        self.previous = self.next;
         self.next = self.orbit();
-        self.fraction = 0.;
     }
 
     pub(super) fn advance(
@@ -185,18 +181,21 @@ impl Carrier {
         player: &mut Player,
         commands: &mut Commands,
         pulse: bool,
-        dt: f32,
+        phase: f32,
     ) -> Formation {
         let obj = &room.objects[hull.prop.0];
         let alive = hull.health.alive();
         hull.brain.previous = hull.pos.0;
         hull.brain.facing = 1.;
         hull.brain.tracking = alive;
-        if alive && pulse {
-            self.maneuver();
+        if pulse {
+            // Finish the last leg even if the hull died between control ticks.
+            self.previous = self.next;
+            if alive {
+                self.maneuver();
+            }
         }
-        self.fraction = (self.fraction + dt * REFERENCE_HZ).min(1.);
-        hull.pos.0 = self.position();
+        hull.pos.0 = self.position(phase);
         let center = hull.pos.0 - HIT_OFFSET;
         let extent = self.middle * 2.;
         let target = player_target(room, player);

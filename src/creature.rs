@@ -970,6 +970,8 @@ pub(crate) struct Brain {
     flight: Option<flight::Flight>,
     anchor: Option<Anchor>,
     rotation: f32,
+    #[cfg(feature = "client")]
+    turns: crate::motion::ControlHistory<f32>,
     awake: bool,
     projectile: Option<usize>,
     quiet: bool,
@@ -1164,6 +1166,10 @@ impl Brain {
         self.vertical_wall = None;
         self.jump_blocked = false;
         self.previous = center;
+        #[cfg(feature = "client")]
+        {
+            self.turns = crate::motion::ControlHistory::new(self.rotation);
+        }
         self.combat.recovery = 0;
     }
 
@@ -2915,6 +2921,11 @@ impl CreatureData {
             0
         };
         resistance.enabled &= !veil.slime() && !veil.underground();
+        let rotation = if stats.rig == Rig::Roller {
+            fastrand::f32() * std::f32::consts::TAU
+        } else {
+            rotation
+        };
         let brain = Brain {
             // Unit.setPos calls setCel() before any alarm. With no
             // explicit report the initial waypoint is the unit's centre.
@@ -2953,11 +2964,9 @@ impl CreatureData {
             ),
             combat: raider::Combat::new(stats, obj, facing),
             anchor,
-            rotation: if stats.rig == Rig::Roller {
-                fastrand::f32() * std::f32::consts::TAU
-            } else {
-                rotation
-            },
+            rotation,
+            #[cfg(feature = "client")]
+            turns: crate::motion::ControlHistory::new(rotation),
             emission: if anchor == Some(Anchor::Slime) {
                 100
             } else {
@@ -3054,7 +3063,7 @@ fn attach(
         }
         if stats.rig == Rig::Thunderhead {
             let hull = thunder::Carrier::new(obj, &room);
-            position.0 = hull.position();
+            position.0 = hull.position(0.);
             commands.entity(entity).insert(hull);
             commands.write_message(nest::Hatch::Batteries(prop.0));
         } else if stats.rig == Rig::Ttur {
@@ -3574,7 +3583,14 @@ fn simulate(
     interact.shelves.sample(&room, interact.focus.carried);
     let formation = carrier.single_mut().ok().and_then(|(entity, mut carrier)| {
         let mut hull = creatures.get_mut(entity).ok()?;
-        Some(carrier.advance(&mut hull, &room, &mut avatar.player, commands, pulse, dt))
+        Some(carrier.advance(
+            &mut hull,
+            &room,
+            &mut avatar.player,
+            commands,
+            pulse,
+            avatar.senses.phase,
+        ))
     });
     for mut creature in &mut creatures {
         let commands = &mut interact.commands;
@@ -3660,6 +3676,8 @@ fn simulate(
         let group = Group::of(obj).expect("validated creature");
         brain.allegiance = Some(group);
         if pulse {
+            #[cfg(feature = "client")]
+            brain.turns.push(brain.rotation);
             avatar
                 .senses
                 .population

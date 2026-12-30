@@ -1,4 +1,4 @@
-use crate::client::UiFont;
+use crate::client::{PreviousPose, UiFont};
 use crate::{
     catalog::Catalog,
     input::{Action, Bindings, rebind::binding},
@@ -527,6 +527,8 @@ struct HoverInfo<'w, 's> {
     room: Res<'w, Room>,
     journey: Res<'w, Journey>,
     props: Query<'w, 's, TargetBody>,
+    motion: Query<'w, 's, (&'static Position, Option<&'static PreviousPose>)>,
+    fixed: Res<'w, Time<Fixed>>,
     birds: Query<'w, 's, &'static crate::play::summon::wild::Wild>,
     species: Res<'w, crate::creature::CreatureData>,
     creatures: Query<'w, 's, &'static crate::creature::Brain>,
@@ -537,6 +539,7 @@ struct HoverInfo<'w, 's> {
         (
             &'static crate::play::toss::Toss,
             Option<&'static crate::play::Health>,
+            &'static PreviousPose,
         ),
     >,
     camera: Single<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera2d>>,
@@ -559,6 +562,20 @@ struct HoverInfo<'w, 's> {
 }
 
 impl HoverInfo<'_, '_> {
+    // Only move the projected labels. Reach and throw strength use the solved pose.
+    fn motion_offset(&self, entity: Entity) -> Vec2 {
+        let t = self.fixed.overstep_fraction();
+        if let Ok((charge, _, prev)) = self.charges.get(entity) {
+            let pivot = charge.pose().0;
+            return PreviousPose::position(Some(prev), pivot, t) - pivot;
+        }
+        let Ok((at, previous)) = self.motion.get(entity) else {
+            return Vec2::ZERO;
+        };
+        let brain = self.creatures.get(entity).ok();
+        PreviousPose::center(previous, brain, at.0, t) - at.0
+    }
+
     fn key(&self, action: Action) -> String {
         self.dialogue.texts.action_name(&self.keys, action)
     }
@@ -686,7 +703,7 @@ fn hover(
         )
     } else if let Ok(bird) = info.birds.get(entity) {
         (bird.feet, tr("unit/phoenix"), None, "gui/tame")
-    } else if let Ok((charge, hp)) = info.charges.get(entity) {
+    } else if let Ok((charge, hp, _)) = info.charges.get(entity) {
         // Keep the name in flight. Only an available mechanism offers E.
         warning = charge.dangerous(hp);
         charge_trap = charge.mechanism(hp);
@@ -713,7 +730,9 @@ fn hover(
         return;
     };
     let (camera, transform) = *info.camera;
-    let Ok(point) = camera.world_to_viewport(transform, drop_top.unwrap_or(feet).extend(0.)) else {
+    let offset = info.motion_offset(entity);
+    let anchor = drop_top.unwrap_or(feet) + offset;
+    let Ok(point) = camera.world_to_viewport(transform, anchor.extend(0.)) else {
         hide();
         return;
     };
@@ -759,7 +778,7 @@ fn hover(
     if active.is_none() && focus.can_lift {
         if let Ok(at) = camera.world_to_viewport(
             transform,
-            (feet + Vec2::Y * (5. / crate::room::TILE)).extend(0.),
+            (feet + offset + Vec2::Y * (5. / crate::room::TILE)).extend(0.),
         ) {
             place(&mut marker_node, at / info.ui.0 + marker.0);
             show_marker = Visibility::Inherited;

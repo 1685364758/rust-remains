@@ -18,6 +18,8 @@ pub mod inventory;
 #[cfg(feature = "physics")]
 pub mod magazine;
 #[cfg(feature = "physics")]
+mod motion;
+#[cfg(feature = "physics")]
 pub mod physics;
 #[cfg(feature = "client")]
 mod pip;

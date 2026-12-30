@@ -1,8 +1,12 @@
 use super::*;
-use crate::vector::Artwork;
+use crate::vector::{Artwork, PoseCanvas};
 
-pub(super) fn blast(commands: &mut Commands, feet: Vec2) {
-    commands.spawn((Terrain, Sprite::default(), Overlay::new(Kind::Blast(feet))));
+pub(super) fn blast(commands: &mut Commands, origin: Vec2, player: bool) {
+    commands.spawn((
+        Terrain,
+        Sprite::default(),
+        Overlay::new(Kind::Blast { origin, player }),
+    ));
 }
 
 pub(in crate::play) fn install(app: &mut App) {
@@ -16,14 +20,15 @@ enum Kind {
     Fetter,
     Crystal,
     Inhibitor,
-    Blast(Vec2),
+    Blast { origin: Vec2, player: bool },
 }
 
 #[derive(Component)]
 struct Overlay {
     kind: Kind,
     age: f32,
-    frame: u8,
+    frame: f32,
+    canvas: Option<PoseCanvas>,
 }
 
 impl Overlay {
@@ -31,7 +36,8 @@ impl Overlay {
         Self {
             kind,
             age: 0.,
-            frame: 0,
+            frame: 0.,
+            canvas: None,
         }
     }
 }
@@ -68,9 +74,11 @@ fn draw(
     story: Res<StoryState>,
     owner: Single<(&Player, &Vitals)>,
     mut layers: Query<Layer>,
+    mut shield_canvas: Local<Option<PoseCanvas>>,
 ) {
     let (actor, stats) = *owner;
-    let feet = actor.previous.lerp(actor.feet, fixed.overstep_fraction());
+    let t = fixed.overstep_fraction();
+    let feet = actor.previous.lerp(actor.feet, t);
     let center = feet + Vec2::Y * (40. / TILE);
     let shield = &stats.spells;
     let avatar = crate::client::AvatarLayers::new(actor, &story);
@@ -80,32 +88,31 @@ fn draw(
         .effects
         .iter()
         .find(|a| a.id == "inhibitor")
-        .map_or(0, |a| {
+        .map_or(0., |a| {
             let elapsed = data.timed_effects["inhibitor"].seconds - a.seconds;
-            (elapsed * REFERENCE_HZ).clamp(0., 29.) as u8 + 1
+            crate::motion::control_phase(elapsed * REFERENCE_HZ, t).clamp(0., 29.) + 1.
         });
     for (entity, mut layer, mut sprite, mut pose, mut visible) in &mut layers {
-        let age = layer.age as u32;
+        let age = layer.age;
         let (clip, frame, origin, scale) = match layer.kind {
-            Kind::Blast(origin) => {
-                if age >= 7 {
+            Kind::Blast { origin, player } => {
+                if age >= 7. {
                     commands.entity(entity).despawn();
                     continue;
                 }
-                ("blast", age as u8 + 1, origin, 1.)
+                let phase = if player { age.min(6.) } else { age.floor() };
+                ("blast", phase + 1., origin, 1.)
             }
-            Kind::Shield { .. } if shield.shield > 0. => {
-                ("shield", age.min(19) as u8 + 1, center, 0.5)
-            }
+            Kind::Shield { .. } if shield.shield > 0. => ("shield", age.min(19.) + 1., center, 0.5),
             Kind::Fetter if actor.fetter.is_some() => {
                 let pin = actor.fetter.unwrap();
                 let start = feet + Vec2::Y * (30. / TILE);
                 let delta = pin - start;
                 pose.rotation = Quat::from_rotation_z(delta.to_angle());
                 pose.scale.x = delta.length() * TILE / 100.;
-                ("fetter", 1, start, 0.5)
+                ("fetter", 1., start, 0.5)
             }
-            Kind::Inhibitor if inhibitor > 0 => (
+            Kind::Inhibitor if inhibitor > 0. => (
                 "inhibitor",
                 inhibitor,
                 feet + vec2(-1., 32.5) / TILE,
@@ -115,9 +122,9 @@ fn draw(
                 let remaining = shield.crystal * REFERENCE_HZ;
                 // UnitPlayer.actions starts the release on t_cryst == 4.
                 let frame = if remaining <= 4. {
-                    14 - remaining.ceil() as u8
+                    14. - remaining.ceil()
                 } else {
-                    age.min(4) as u8 + 1
+                    age.floor().min(4.) + 1.
                 };
                 ("crystal", frame, center, 0.5)
             }
@@ -134,9 +141,27 @@ fn draw(
             sprite.flip_x = actor.facing < 0;
         }
         if layer.frame != frame {
-            let key = format!("spells/{clip}/{frame}");
-            sprite.image = art.load(&key);
-            sprite.custom_size = art.canvas_size(&key).map(|size| size * scale / TILE);
+            let key = format!("spells/{clip}/{}", frame as u8);
+            let pixels = art.canvas_size(&key).expect("compiled spell frame");
+            let size = pixels * scale / TILE;
+            // Both Hard Light passes use the same drawing. Only moving
+            // placements need a canvas; crystal facets swap on whole keys.
+            let canvas = match layer.kind {
+                Kind::Shield { .. } => Some(&mut *shield_canvas),
+                Kind::Inhibitor | Kind::Blast { player: true, .. } => Some(&mut layer.canvas),
+                _ => None,
+            };
+            let drawn = canvas.is_some_and(|canvas| {
+                let next = art.node(&format!("spells/{clip}/{}", frame.ceil() as u8));
+                let sample = art.motion_sample(art.node(&key), next, frame.fract());
+                canvas
+                    .get_or_insert_with(|| PoseCanvas::new(&art, pixels.as_uvec2()))
+                    .show(&art, &mut sprite, sample, size)
+            });
+            if !drawn {
+                sprite.image = art.load(&key);
+                sprite.custom_size = Some(size);
+            }
             layer.frame = frame;
         }
         // VisualPlayer puts the inhibitor behind the body. Its shield,
@@ -147,9 +172,33 @@ fn draw(
             Kind::Shield { dark } => avatar.shield(dark),
             Kind::Fetter => avatar.fetter(),
             Kind::Crystal => avatar.crystal(),
-            Kind::Blast(_) => 7.1,
+            Kind::Blast { .. } => 7.1,
         };
         pose.translation = origin.extend(z);
         visible.set_if_neq(Visibility::Inherited);
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled player spell drawings"]
+fn spell_expansion_has_four_distinct_steps_per_source_frame() {
+    use crate::vector::scene::PoseSample;
+    use vello::kurbo::Affine;
+
+    let art = &crate::content::VECTOR;
+    // The shield finishes growing at frame ten. Its remaining keys only
+    // change the paint, so those don't need intermediate placements.
+    for (clip, last) in [("blast", 7), ("shield", 10), ("inhibitor", 30)] {
+        let node = |n| art.roots[&format!("spells/{clip}/{n}")];
+        for frame in 1..last {
+            let width = |t| {
+                let pose = art.pose(PoseSample::new(node(frame), node(frame + 1), t));
+                pose.bounds(art, Affine::IDENTITY, &default())
+                    .unwrap()
+                    .width()
+            };
+            let widths = [0., 0.25, 0.5, 0.75, 1.].map(width);
+            assert!(widths.windows(2).all(|w| w[0] < w[1]), "{clip}/{frame}");
+        }
     }
 }

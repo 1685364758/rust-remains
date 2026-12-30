@@ -12,12 +12,18 @@ use vello::{
 
 mod crouch_punch;
 mod style;
+mod tween;
 pub(crate) use crouch_punch::pitch as crouch_pitch;
 pub(crate) use style::{ActorStyle, BodyView};
 use style::{Part, Tint};
+pub(super) use tween::Pose;
+pub(crate) use tween::PoseSample;
 
 type Matrix = [f32; 6];
 type Stops = Vec<(f32, [u8; 4])>;
+
+// Head pivot in the horn light's local coordinates, in source pixels.
+pub(super) const HORN_PIVOT: vello::kurbo::Point = vello::kurbo::Point::new(-0.1, 11.05);
 
 #[derive(Deserialize)]
 enum Segment {
@@ -287,21 +293,12 @@ impl Library {
                 Op::Child(n, m) | Op::Screen(n, m) | Op::Overlay(n, m) | Op::HardLight(n, m) => {
                     self.bounds(n, tr * self.matrices[m as usize], look)
                 }
-                Op::Part(ref part) => self.bounds(
-                    part.select(look)?,
-                    part.transform(look, tr),
-                    &part.nested(look),
-                ),
+                Op::Part(ref part) => {
+                    let (n, matrix) = part.placement(self, look, tr)?;
+                    self.bounds(n, matrix, &part.nested(look))
+                }
                 Op::Image(i, m) => {
-                    let image = &self.images[i as usize];
-                    Some(
-                        (tr * self.matrices[m as usize]).transform_rect_bbox(Rect::new(
-                            0.,
-                            0.,
-                            image.width as f64,
-                            image.height as f64,
-                        )),
-                    )
+                    Some((tr * self.matrices[m as usize]).transform_rect_bbox(self.image_rect(i)))
                 }
                 Op::Clip(..) | Op::Pop => None,
             })
@@ -310,6 +307,27 @@ impl Library {
 
     pub fn draw(&self, scene: &mut Scene, node: u32, tr: Affine) {
         self.draw_styled(scene, node, tr, &ActorStyle::default());
+    }
+
+    fn image_rect(&self, i: u32) -> Rect {
+        let image = &self.images[i as usize];
+        Rect::new(0., 0., image.width as f64, image.height as f64)
+    }
+
+    fn draw_layer(
+        &self,
+        scene: &mut Scene,
+        n: u32,
+        matrix: Affine,
+        look: &ActorStyle,
+        tint: Option<Tint>,
+        mix: Mix,
+    ) {
+        if let Some(rect) = self.bounds(n, matrix, look) {
+            scene.push_layer(Fill::NonZero, mix, 1., Affine::IDENTITY, &rect.expand());
+            self.draw_node(scene, n, matrix, look, tint);
+            scene.pop_layer();
+        }
     }
 
     pub(super) fn draw_styled(&self, scene: &mut Scene, node: u32, tr: Affine, look: &ActorStyle) {
@@ -324,14 +342,6 @@ impl Library {
         look: &ActorStyle,
         tint: Option<Tint>,
     ) {
-        let draw_layer = |scene: &mut Scene, n: u32, m: u32, mix: Mix| {
-            let matrix = tr * self.matrices[m as usize];
-            if let Some(rect) = self.bounds(n, matrix, look) {
-                scene.push_layer(Fill::NonZero, mix, 1., Affine::IDENTITY, &rect.expand());
-                self.draw_node(scene, n, matrix, look, tint);
-                scene.pop_layer();
-            }
-        };
         for op in &self.nodes[node as usize] {
             match *op {
                 Op::Draw(..) | Op::Image(..) if look.view == BodyView::Stand => continue,
@@ -364,22 +374,21 @@ impl Library {
                     }
                 }
                 Op::Part(ref part) => {
-                    if let Some(n) = part.select(look) {
-                        self.draw_node(
-                            scene,
-                            n,
-                            part.transform(look, tr),
-                            &part.nested(look),
-                            part.tint(look),
-                        );
+                    if let Some((n, matrix)) = part.placement(self, look, tr) {
+                        self.draw_node(scene, n, matrix, &part.nested(look), part.tint(look));
                     }
                 }
                 Op::Child(n, m) => {
                     self.draw_node(scene, n, tr * self.matrices[m as usize], look, tint)
                 }
-                Op::Screen(n, m) => draw_layer(scene, n, m, Mix::Screen),
-                Op::Overlay(n, m) => draw_layer(scene, n, m, Mix::Overlay),
-                Op::HardLight(n, m) => draw_layer(scene, n, m, Mix::HardLight),
+                Op::Screen(n, m) | Op::Overlay(n, m) | Op::HardLight(n, m) => {
+                    let mix = match op {
+                        Op::Screen(..) => Mix::Screen,
+                        Op::Overlay(..) => Mix::Overlay,
+                        _ => Mix::HardLight,
+                    };
+                    self.draw_layer(scene, n, tr * self.matrices[m as usize], look, tint, mix);
+                }
                 Op::Clip(p, m) => scene.push_clip_layer(
                     Fill::EvenOdd,
                     tr * self.matrices[m as usize],

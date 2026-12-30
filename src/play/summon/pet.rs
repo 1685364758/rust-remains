@@ -63,6 +63,8 @@ pub(crate) struct Pet {
     rush: Rush,
     contact_immunity: f32,
     pub(super) age: f32,
+    pub(super) previous_center: Vec2,
+    pub(super) previous_rotation: f32,
     pub(super) rotation: f32,
     pub(super) facing: i8,
     pub(super) fighting: bool,
@@ -169,7 +171,8 @@ impl Pet {
         }
     }
 
-    fn new(kind: Kind, room: Option<crate::room::RoomKey>) -> Self {
+    fn new(kind: Kind, room: Option<crate::room::RoomKey>, center: Vec2) -> Self {
+        let rotation = -30_f32.to_radians();
         Self {
             kind,
             room,
@@ -181,7 +184,9 @@ impl Pet {
             rush: Rush::Idle,
             contact_immunity: 0.,
             age: 0.,
-            rotation: -30_f32.to_radians(),
+            previous_center: center,
+            previous_rotation: rotation,
+            rotation,
             facing: 1,
             fighting: false,
             perched: false,
@@ -341,15 +346,14 @@ pub(super) fn sync(
     let Some(kind) = live else {
         return;
     };
-    let mut pet = Pet::new(kind, (!room.pet_off).then_some(journey.at));
-    let feet = if let Some(perch) = stats.pets.tame_at.take() {
-        pet.age = 60.;
-        perch
-    } else {
-        actor.feet + Vec2::Y * (20. / TILE)
-    };
+    let perch = stats.pets.tame_at.take();
+    let feet = perch.unwrap_or(actor.feet + Vec2::Y * (20. / TILE));
     let half = Vec2::splat(19. / TILE);
     let center = feet + Vec2::Y * half.y;
+    let mut pet = Pet::new(kind, (!room.pet_off).then_some(journey.at), center);
+    if perch.is_some() {
+        pet.age = 60.;
+    }
     pet.station = Some(Station::hover(center, 0.));
     commands.spawn((
         pet,
@@ -387,7 +391,7 @@ pub(super) fn enter(
     }
     body.center = feet + Vec2::Y * body.half.y;
     let weapon = std::mem::take(&mut pet.weapon);
-    **pet = Pet::new(pet.kind, destination);
+    **pet = Pet::new(pet.kind, destination, body.center);
     pet.weapon = weapon;
 }
 
@@ -402,6 +406,8 @@ pub(super) fn advance(
 ) {
     let (actor, mut stats) = owner.into_inner();
     let (owner_id, pet, body) = &mut *pet;
+    pet.previous_center = body.center;
+    pet.previous_rotation = pet.rotation;
     if room.pet_off || stats.health <= 0. {
         return;
     }
@@ -570,12 +576,12 @@ fn companion_armor_blocks_damage_but_not_impulse() {
     let room = Room::test_grid(5, 5);
     let mut stats = Vitals::new(default());
     stats.pets.selected = Some(Kind::Owl);
-    let mut pet = Pet::new(Kind::Owl, Some([0, 0, 0]));
     let shield = Shield {
         center: Vec2::splat(2.),
         half: Vec2::splat(19. / TILE),
         power: None,
     };
+    let mut pet = Pet::new(Kind::Owl, Some([0, 0, 0]), shield.center);
     let id = world.spawn_empty().id();
     pet.hurt(
         &mut world.commands(),
@@ -608,7 +614,7 @@ fn moon_acquires_on_battle_and_reaches_the_far_side_of_its_attack_range() {
         obj.actor = None;
         let center = vec2(2., 3.);
         world.get_mut::<Position>(enemy).unwrap().0 = center + Vec2::X * (380. / TILE);
-        let mut moon = Pet::new(Kind::Moon, Some([0, 0, 0]));
+        let mut moon = Pet::new(Kind::Moon, Some([0, 0, 0]), center);
         moon.age = 60.;
         moon.scan = 30.;
         let blade = world

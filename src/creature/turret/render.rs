@@ -1,5 +1,6 @@
 use super::*;
-use crate::creature::view::PictureFilter;
+use crate::{client::PreviousPose, creature::view::PictureFilter, play::GunBarrel};
+use avian2d::prelude::Rotation;
 
 #[derive(Component)]
 struct Part {
@@ -133,15 +134,21 @@ fn draw(
         &Prop,
         &Position,
         &Health,
-        Option<&avian2d::prelude::Rotation>,
+        Option<&Rotation>,
+        Option<&PreviousPose>,
+        Option<&GunBarrel>,
         Option<&crate::play::Depth>,
         Option<&crate::play::Falling>,
     )>,
+    barrels: Query<(&Rotation, Option<&PreviousPose>)>,
     mut parts: Query<DrawPart<'static>>,
 ) {
     let tick = (clock.elapsed_secs_f64() * f64::from(REFERENCE_HZ)) as u64;
+    let t = clock.overstep_fraction();
     for (entity, mut part, mut sprite, mut transform, mut visible, filtered) in &mut parts {
-        let Ok((turret, prop, pos, hp, chassis, depth, falling)) = sources.get(part.source) else {
+        let Ok((turret, prop, pos, hp, chassis, prev, barrel, depth, falling)) =
+            sources.get(part.source)
+        else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -197,17 +204,21 @@ fn draw(
         } else {
             Quat::IDENTITY
         };
-        let body_rotation = chassis.copied().map_or(Quat::IDENTITY, Quat::from);
-        let mut origin = pos.0 - (body_rotation * Vec3::Y).truncate() * obj.size[1] * 0.5;
+        let (center, body) =
+            PreviousPose::sample(prev, pos.0, chassis.copied().unwrap_or_default(), t);
+        let body_rotation = Quat::from(body);
+        let mut origin = center - (body_rotation * Vec3::Y).truncate() * obj.size[1] * 0.5;
         rotation = body_rotation * rotation;
         if arm {
             origin += (rotation * spec.pivot().extend(0.)).truncate();
-            let bearing = if turret.chassis.rigid {
-                obj.barrel_angle()
+            // Keep the pin on the sampled base. A loose barrel's angle is
+            // already in world space, independent of the chassis rotation.
+            if let Some(barrel) = barrel {
+                let (angle, previous) = barrels.get(barrel.entity()).unwrap();
+                rotation = PreviousPose::rotation(previous, *angle, t).into();
             } else {
-                turret.display_angle()
-            };
-            rotation *= Quat::from_rotation_z(bearing);
+                rotation *= Quat::from_rotation_z(turret.display_angle(t));
+            }
         }
         // UnitTurret is one clip in the Unit layer; its parts are local to it.
         let z = crate::client::unit_layer(

@@ -1,5 +1,6 @@
 //! Index animation tracks once. Every pose is in source pixels relative to the feet.
 //! The same cached image serves the body and the glow pass.
+pub(crate) use super::scene::PoseSample;
 use super::{
     Artwork, gpu,
     scene::{ActorStyle, Library},
@@ -47,8 +48,7 @@ impl Motion {
         &self,
         library: &Library,
     ) -> Result<crate::play::CastOrigins, String> {
-        // Head pivot in the horn light's local coordinates, in source pixels.
-        let pivot = vello::kurbo::Point::new(-0.1, 11.05);
+        let pivot = super::scene::HORN_PIVOT;
         let tip = vello::kurbo::Point::new(-54.5, -64.1);
         let mut origins = crate::play::CastOrigins::default();
         for (&clip, nodes) in &self.horn {
@@ -232,22 +232,34 @@ fn portrait_filters_and_magic_follow_the_host_dialog() {
 
 #[derive(Default)]
 struct Cache {
-    frames: BTreeMap<(u32, u32, ActorStyle), Frame>,
+    frames: BTreeMap<(PoseSample, u32, ActorStyle), Frame>,
     clock: u64,
     bytes: usize,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct Frames<'w, 's> {
+pub(crate) struct Frames<'w, 's, const MIB: usize = 64> {
     art: Res<'w, Artwork>,
     images: Res<'w, Assets<Image>>,
     commands: Commands<'w, 's>,
     cache: Local<'s, Cache>,
 }
 
-impl Frames<'_, '_> {
-    // Limit the working set to the cost of one 4096-square RGBA atlas.
-    const BUDGET: usize = 4096 * 4096 * 4;
+impl<const MIB: usize> Frames<'_, '_, MIB> {
+    pub(crate) fn cycle(
+        &mut self,
+        track: &[u32],
+        index: usize,
+        phase: f32,
+        density: u32,
+    ) -> &Frame {
+        let sample = self.art.library.cycle_sample(
+            track[index % track.len()],
+            track[(index + 1) % track.len()],
+            phase,
+        );
+        self.animated(sample, density, ActorStyle::default())
+    }
 
     /// Release a finished sequence or a dismissed editor. Any sprite
     /// still on screen retains its own handle until it is replaced.
@@ -289,6 +301,15 @@ impl Frames<'_, '_> {
     }
 
     pub(crate) fn styled(&mut self, node: u32, density: u32, style: ActorStyle) -> &Frame {
+        self.animated(node.into(), density, style)
+    }
+
+    pub(crate) fn animated(
+        &mut self,
+        sample: PoseSample,
+        density: u32,
+        style: ActorStyle,
+    ) -> &Frame {
         let Self {
             art,
             images,
@@ -297,26 +318,26 @@ impl Frames<'_, '_> {
         } = self;
         let cache: &mut Cache = cache;
         cache.clock += 1;
-        let key = (node, density, style);
+        let key = (sample, density, style);
         if !cache.frames.contains_key(&key) {
             let scale = density as f64;
-            let bounds = art
-                .library
-                .bounds(node, Affine::scale(scale), &style)
+            let pose = art.library.pose(sample);
+            let bounds = pose
+                .bounds(&art.library, Affine::scale(scale), &style)
                 .unwrap_or_default()
                 .expand();
             // Retain the whole outer glow plus a transparent texel for filtering.
             let pad = 1 + art
                 .library
                 .glows
-                .get(&node)
+                .get(&pose.root)
                 .map_or(0, |fx| (f64::from(fx.blur) * scale * 0.5).ceil() as u32);
             let left = bounds.x0 - f64::from(pad);
             let top = bounds.y0 - f64::from(pad);
             let w = bounds.width() as u32 + pad * 2;
             let h = bounds.height() as u32 + pad * 2;
             let bytes = w as usize * h as usize * 4;
-            while cache.bytes + bytes > Self::BUDGET && !cache.frames.is_empty() {
+            while cache.bytes + bytes > MIB * 1024 * 1024 && !cache.frames.is_empty() {
                 let oldest = *cache.frames.iter().min_by_key(|(_, f)| f.used).unwrap().0;
                 cache.bytes -= cache.frames.remove(&oldest).unwrap().bytes;
             }
@@ -332,7 +353,7 @@ impl Frames<'_, '_> {
             });
             art.requests.styled(
                 &image,
-                node,
+                pose,
                 UVec2::new(w, h),
                 Affine::translate((-left, -top)) * Affine::scale(scale),
                 style,

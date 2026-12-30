@@ -335,7 +335,7 @@ impl Exertion {
 
 #[derive(Clone, Copy, Debug)]
 struct LedgePose {
-    frame: u8,
+    frame: f32,
     past_center: bool,
 }
 
@@ -362,6 +362,8 @@ struct Gaze {
     aim: f32,
     target: f32,
     angle: f32,
+    #[cfg(feature = "client")]
+    history: crate::motion::ControlHistory<f32>,
     still: f32,
     elapsed: f32,
 }
@@ -372,6 +374,8 @@ impl Gaze {
         let aim = aim.clamp(-85., 85.);
         while self.elapsed >= 1. {
             self.elapsed -= 1.;
+            #[cfg(feature = "client")]
+            self.history.push(self.angle);
             let mut divisor = 3.;
             if cover {
                 self.target = 25.;
@@ -409,6 +413,11 @@ impl Player {
 }
 
 impl Pose {
+    // Entry points in body_levit_484 (zero based).
+    const HOVER_LOOP: f32 = 16.;
+    const HOVER_FROM_FALL: f32 = 50.;
+    const HOVER_RELEASE: f32 = 66.;
+
     pub(crate) fn pitch(&self) -> i8 {
         if matches!(self.clip, Clip::Die | Clip::Res) {
             return 0;
@@ -420,24 +429,52 @@ impl Pose {
         self.eye
     }
 
-    /// One-based frame used by both the animation and the transition into levit.
-    fn air_frame(&self, velocity: Vec2, facing: i8) -> usize {
+    #[cfg(feature = "client")]
+    pub(crate) fn display_pitch(&self, t: f32) -> i8 {
+        let phase = crate::motion::control_phase(self.gaze.elapsed, t);
+        let (a, b, f) = self.gaze.history.segment(self.gaze.angle, phase);
+        (a + (b - a) * f).round() as i8
+    }
+
+    /// One-based, with separate ranges for drifting and dropping straight down.
+    fn air_phase(&self, velocity: Vec2, facing: i8) -> f32 {
         let step = velocity / SOURCE_SPEED;
         let flash_dy = -step.y;
         if self.clip == Clip::Jump {
-            (16.0 + flash_dy).round().clamp(1.0, 32.0) as usize
+            (16.0 + flash_dy).clamp(1.0, 32.0)
         } else if flash_dy > 2.0 && step.x.abs() < 6.0 {
-            (31.0 + flash_dy).round().clamp(33.0, 42.0) as usize
+            (31.0 + flash_dy).clamp(33.0, 42.0)
         } else {
-            (16.0 + step.x * f32::from(facing)).round().clamp(1.0, 32.0) as usize
+            (16.0 + step.x * f32::from(facing)).clamp(1.0, 32.0)
+        }
+    }
+
+    fn air_frame(&self, velocity: Vec2, facing: i8) -> usize {
+        self.air_phase(velocity, facing).round() as usize
+    }
+
+    fn next_rung(frame: u32, up: bool) -> u32 {
+        match (up, frame) {
+            (true, 0 | 12) => 1,
+            (true, n) => n + 1,
+            (false, 0 | 1) => 12,
+            (false, n) => n - 1,
         }
     }
 
     pub fn frame(&self, velocity: Vec2, facing: i8, length: usize) -> usize {
-        let frame = (self.elapsed * REFERENCE_HZ) as usize;
+        self.frame_at(
+            velocity,
+            facing,
+            length,
+            (self.elapsed * REFERENCE_HZ) as usize,
+        )
+    }
+
+    fn frame_at(&self, velocity: Vec2, facing: i8, length: usize, frame: usize) -> usize {
         let selected = match self.clip {
             Clip::Climb => self.climb_frame as usize,
-            Clip::Balance => self.balance.map_or(0, |p| usize::from(p.frame)),
+            Clip::Balance => self.balance.map_or(0, |p| p.frame.round() as usize),
             Clip::Jump | Clip::Fall => self.air_frame(velocity, facing) - 1,
             Clip::TrotUp | Clip::TrotDown if velocity.x == 0. => 0,
             Clip::Walk | Clip::Trot | Clip::TrotUp | Clip::TrotDown if frame > 0 && length > 1 => {
@@ -447,6 +484,60 @@ impl Pose {
             _ => frame,
         };
         selected.min(length - 1)
+    }
+
+    /// Advance within the current take only. Air and ledge poses follow the
+    /// player's motion rather than the elapsed time of the clip.
+    #[cfg(feature = "client")]
+    pub(crate) fn display_frames(
+        &self,
+        velocity: Vec2,
+        facing: i8,
+        length: usize,
+        t: f32,
+    ) -> (usize, usize, f32) {
+        use Clip::*;
+        let tick = self.elapsed * REFERENCE_HZ;
+        let mut clock = crate::motion::control_phase(tick, t).max(0.);
+        // A timeline jump must not look back into an unrelated take.
+        if self.clip == Levitate {
+            for entry in [Self::HOVER_LOOP, Self::HOVER_FROM_FALL, Self::HOVER_RELEASE] {
+                if tick >= entry {
+                    clock = clock.max(entry);
+                }
+            }
+        }
+        let i = clock as usize;
+        let at = |n| self.frame_at(velocity, facing, length, n);
+        match self.clip {
+            Jump | Fall | Balance => {
+                let phase = if self.clip == Balance {
+                    self.balance.map_or(0., |p| p.frame)
+                } else {
+                    self.air_phase(velocity, facing) - 1.
+                };
+                (phase as usize, phase.ceil() as usize, phase.fract())
+            }
+            // The cover clock can stop on an interior key. Looking back
+            // while stopped would replay the last quarter on every tick.
+            CoverRecess | CoverEdge | CoverCenter => {
+                (at(tick as usize), at(tick.ceil() as usize), tick.fract())
+            }
+            Climb if self.climb_frame != 0 => {
+                let up = velocity.y > 0.;
+                let from = if i < tick as usize {
+                    Self::next_rung(self.climb_frame, !up)
+                } else {
+                    self.climb_frame
+                };
+                (
+                    from as usize,
+                    Self::next_rung(from, up) as usize,
+                    clock.fract(),
+                )
+            }
+            _ => (at(i), at(i + 1), clock.fract()),
+        }
     }
 
     // UnitPlayer.getStayFrame maps overhang to four sequences of eleven poses.
@@ -473,7 +564,7 @@ impl Pose {
         for (amount, offset) in [(front, 0), (back, 11)] {
             if amount > threshold && amount < 1. {
                 return Some(LedgePose {
-                    frame: base + offset + ((amount - threshold) * scale).round() as u8,
+                    frame: (base + offset) as f32 + (amount - threshold) * scale,
                     past_center: amount > 0.5,
                 });
             }
@@ -550,11 +641,11 @@ impl Pose {
             // to 17, release at 67 and stop at 75 (last exported sample).
             let frame = self.elapsed * REFERENCE_HZ;
             if !hovering {
-                self.elapsed = self.elapsed.max(66. / REFERENCE_HZ);
+                self.elapsed = self.elapsed.max(Self::HOVER_RELEASE / REFERENCE_HZ);
             } else if old == Clip::Fall {
-                self.elapsed = 50. / REFERENCE_HZ;
+                self.elapsed = Self::HOVER_FROM_FALL / REFERENCE_HZ;
             } else if before < 49 && frame >= 49. || frame >= 64. {
-                self.elapsed = (16. + frame.fract()) / REFERENCE_HZ;
+                self.elapsed = (Self::HOVER_LOOP + frame.fract()) / REFERENCE_HZ;
             }
         }
         if clip == Clip::Climb {
@@ -562,12 +653,7 @@ impl Pose {
                 self.climb_frame = 0;
                 self.elapsed = 0.;
             } else if self.climb_frame == 0 || (self.elapsed * REFERENCE_HZ) as u32 != before {
-                self.climb_frame = match (dy > 0., self.climb_frame) {
-                    (true, 0 | 12) => 1,
-                    (true, n) => n + 1,
-                    (false, 0 | 1) => 12,
-                    (false, n) => n - 1,
-                }
+                self.climb_frame = Self::next_rung(self.climb_frame, dy > 0.);
             }
         }
     }
@@ -1148,16 +1234,16 @@ impl Player {
     // Both wing timelines fold on 1 and loop frames 2..9 independently of
     // the body. They remain visible between flights until the effect ends.
     #[cfg(any(feature = "client", test))]
-    pub(crate) fn wing_frame(&self) -> u8 {
+    pub(crate) fn wing_frame(&self) -> f32 {
         if !self.exertion.can_fly {
-            return 0;
+            return 0.;
         }
         if let Aerial::Flight { phase, .. } = self.aerial
             && self.airborne()
         {
-            return 2 + ((phase * 10.).floor() as u32 % 8) as u8;
+            return 2. + phase * 10.;
         }
-        1
+        1.
     }
 
     fn toggle_wings(&mut self) {
@@ -3316,25 +3402,25 @@ mod tests {
         let room = platform_room();
         let mut player = Player::new(vec2(3., 3.));
         player.exertion.can_fly = true;
-        assert_eq!(player.wing_frame(), 1);
+        assert_eq!(player.wing_frame(), 1.);
         player.aerial = Aerial::Flight {
             phase: 0.,
             boosting: true,
         };
-        assert_eq!(player.wing_frame(), 2);
+        assert_eq!(player.wing_frame(), 2.);
         player.velocity.x = SOURCE_SPEED;
         let dt = 1. / REFERENCE_HZ;
         let controls = Controls::default();
         player.advance(&room, &controls, dt, |_| {});
         assert!(player.flying() && !player.boosting_flight());
-        assert_eq!(player.wing_frame(), 3);
+        assert_eq!(player.wing_frame(), 3.);
         assert_eq!(player.hovering(), None);
         assert!((player.velocity.x - 0.9 * SOURCE_SPEED).abs() < 1e-5);
         assert!(player.velocity.y.abs() < GRAVITY * dt);
         player.exertion.can_fly = false;
         player.advance(&room, &controls, dt, |_| {});
         assert!(!player.flying());
-        assert_eq!(player.wing_frame(), 0);
+        assert_eq!(player.wing_frame(), 0.);
         assert!(player.velocity.y <= -GRAVITY * dt);
 
         let mut player = Player::new(vec2(3., 3.));
@@ -3610,6 +3696,52 @@ mod tests {
         assert_eq!(hits, [(true, -1)]);
         assert_eq!(player.pose.clip, Clip::Jump);
         assert!(player.strike.is_some());
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn display_looks_back_across_strides_but_not_timeline_jumps() {
+        let mut pose = Player::new(Vec2::ZERO).pose;
+        let down = Vec2::NEG_Y;
+        // The simulation just wrapped; the displayed feet are still one step behind.
+        for (clip, length, end, start) in [
+            (Clip::Run, 8, 7, 0),
+            (Clip::Walk, 25, 24, 1),
+            (Clip::Climb, 13, 1, 12),
+        ] {
+            pose.clip = clip;
+            pose.elapsed = length as f32 / REFERENCE_HZ;
+            pose.climb_frame = 12;
+            let (from, to, t) = pose.display_frames(down, -1, length, 0.);
+            assert_eq!((from, to), (end, start));
+            assert_eq!(t, 1. - REFERENCE_HZ / crate::SIMULATION_HZ as f32);
+            assert_eq!(pose.frame(down, -1, length), start);
+        }
+        pose.clip = Clip::Fall;
+        pose.sample(
+            Clip::Levitate,
+            0.,
+            1. / crate::SIMULATION_HZ as f32,
+            true,
+            false,
+        );
+        let (from, _, t) = pose.display_frames(Vec2::ZERO, 1, 75, 0.);
+        assert_eq!((from, t), (50, 0.));
+        for clip in [
+            Clip::Punch,
+            Clip::CrouchPunch,
+            Clip::Kick,
+            Clip::Roll,
+            Clip::CoverEdge,
+        ] {
+            pose.clip = clip;
+            for phase in [0.25, 0.5, 0.75] {
+                pose.elapsed = (4. + phase) / REFERENCE_HZ;
+                let (a, b, f) = pose.display_frames(Vec2::ZERO, 1, 13, 1.);
+                assert_eq!((a, b), (4, 5));
+                assert!((f - phase).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

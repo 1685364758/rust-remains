@@ -11,10 +11,10 @@ use crate::{
     story::StoryState,
     vector::{
         Artwork,
-        actor::{Frames, Motion},
+        actor::{Frames, Motion, PoseSample},
     },
 };
-use avian2d::prelude::Position;
+use avian2d::prelude::{Position, Rotation};
 use bevy::{
     prelude::*,
     window::{MonitorSelection, PrimaryWindow, WindowMode},
@@ -29,6 +29,7 @@ mod hazards;
 mod lift;
 mod paint;
 pub(crate) mod particles;
+mod prop_motion;
 mod refraction;
 mod revisit;
 mod scene_filter;
@@ -44,6 +45,7 @@ mod host;
 mod water;
 pub use crate::hud::{Observation, ThrowArrow, ThrowTrail};
 pub(crate) use camera::Projected;
+pub(crate) use prop_motion::PreviousPose;
 pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend};
 pub(crate) use target::TargetPart;
 pub(crate) use typography::{InkOutline, UiFont};
@@ -517,6 +519,7 @@ pub fn application_at(
             .after(crate::breakable::enter)
             .run_if(on_message::<crate::play::save::Loaded>),
     );
+    prop_motion::install(&mut app);
     UiFont::install(&mut app)?;
     console::install(&mut app);
     let graphics = app
@@ -775,7 +778,7 @@ struct AvatarArt<'w, 's> {
     catalog: Res<'w, Catalog>,
     motion: Res<'w, Motion>,
     light: Res<'w, HornLight>,
-    cache: Frames<'w, 's>,
+    cache: Frames<'w, 's, 256>,
     window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
     camera: Single<'w, 's, &'static Projection, With<Camera2d>>,
 }
@@ -823,11 +826,19 @@ fn animate(
     } else {
         bag.worn().map(|id| catalog.get(id).name.as_ref())
     };
+    let t = time.overstep_fraction();
     let wings = if outfit == Some("ali") {
         let speed = player.velocity.x.abs() * TILE / REFERENCE_HZ;
-        10 + speed.round().min(40.) as u8
+        (10 + speed.round().min(40.) as u8, 0)
     } else {
-        player.wing_frame()
+        let frame = player.wing_frame();
+        if frame < 2. {
+            (frame as u8, 0)
+        } else {
+            let phase = crate::motion::control_phase(frame - 2., t).max(0.);
+            let step = (phase * 4.).round() as u32 % 32;
+            (2 + step as u8 / 4, step as u8 % 4)
+        }
     };
     // Quantize density, never the animation's registration point. The
     // guard for initial camera setup avoids allocating at an invalid scale.
@@ -838,10 +849,10 @@ fn animate(
             .clamp(1., 8.) as u32,
         _ => 1,
     };
-    let feet = player.previous.lerp(player.feet, time.overstep_fraction());
+    let feet = player.previous.lerp(player.feet, t);
     let left = player.facing < 0;
     let (story, journey) = state;
-    let timeline = story.pose();
+    let timeline = story.pose_at(t);
     let clip = timeline.map_or(player.pose.clip, |t| t.0);
     let eye = if timeline.is_some() {
         1
@@ -850,14 +861,22 @@ fn animate(
     };
     let (frames, horns) = motion.tracks(clip, left, eye);
     let outfit = cache.outfit(outfit);
-    let index = timeline.map_or_else(
+    let (index, next, fraction) = timeline.map_or_else(
         || {
             player
                 .pose
-                .frame(player.velocity, player.facing, frames.len())
+                .display_frames(player.velocity, player.facing, frames.len(), t)
         },
-        |t| t.1,
+        |(_, frame)| (frame as usize, frame.ceil() as usize, frame.fract()),
     );
+    let pitch = if clip == Clip::CrouchPunch {
+        let pitch = |i| f32::from(crate::vector::scene::crouch_pitch(i));
+        pitch(index).lerp(pitch(next), fraction).round() as i8
+    } else if timeline.is_none() {
+        player.pose.display_pitch(t)
+    } else {
+        0
+    };
     let layers = AvatarLayers::new(player, &story);
     let rotation = if !rat && timeline.is_none() && clip == Clip::Punch {
         Quat::from_rotation_z(player.strike.map_or(0., |s| s.pitch()))
@@ -880,8 +899,9 @@ fn animate(
         let frame = if rat {
             cache.frame(motion.rat, density)
         } else {
-            cache.styled(
-                if horn { horns[index] } else { frames[index] },
+            let track = if horn { horns } else { frames };
+            cache.animated(
+                PoseSample::new(track[index], track[next], fraction),
                 density,
                 crate::vector::scene::ActorStyle {
                     appearance: stats.appearance,
@@ -890,15 +910,9 @@ fn animate(
                     } else {
                         player.pose.iris_shift
                     },
-                    pitch: if clip == Clip::CrouchPunch {
-                        crate::vector::scene::crouch_pitch(index)
-                    } else if timeline.is_none() {
-                        player.pose.pitch()
-                    } else {
-                        0
-                    },
+                    pitch,
                     outfit: if horn { 0 } else { outfit },
-                    wings: if horn { 0 } else { wings },
+                    wings: if horn { (0, 0) } else { wings },
                     face: stats.bonuses.value("mordaN", 1.).clamp(1., 3.) as u8,
                     view: default(),
                 },
@@ -1000,7 +1014,7 @@ fn show_props(
             let view = commands.spawn((View { source, shadow }, sprite)).id();
             if !shadow && obj.kind == Kind::Training && !obj.body {
                 // A low welded seam under the hoof span, in double-resolution pixels.
-                let foot = obj.body_bounds(avian2d::prelude::Rotation::IDENTITY).min.y * TILE * 2.;
+                let foot = obj.body_bounds(Rotation::IDENTITY).min.y * TILE * 2.;
                 let x = if mirrored { 15. } else { -15. };
                 for (i, (width, height, y, rgb)) in [
                     (90., 6., 1., [37, 34, 32]),
@@ -1041,7 +1055,8 @@ fn show_props(
 type PropPose = (
     &'static Prop,
     &'static Position,
-    Option<&'static avian2d::prelude::Rotation>,
+    Option<&'static Rotation>,
+    Option<&'static PreviousPose>,
     Option<&'static crate::play::Entering>,
     Option<&'static crate::play::Depth>,
     Option<&'static crate::play::Falling>,
@@ -1068,7 +1083,8 @@ fn move_props(
     let cover = actor.behind_cover().and_then(|_| actor.cover_prop());
     let tint = journey.tint();
     for (entity, view, images, mut sprite, mut transform, mut visibility) in &mut views {
-        let Ok((prop, pos, rotation, entering, depth, falling, clock)) = props.get(view.source)
+        let Ok((prop, pos, rotation, previous, entering, depth, falling, clock)) =
+            props.get(view.source)
         else {
             commands.entity(entity).despawn();
             continue;
@@ -1128,19 +1144,24 @@ fn move_props(
         }
         // The sprite and its shadow rotate together. The shadow's downward
         // displacement is in world space and does not rotate with the box.
-        let rotation = rotation.copied().map_or(Quat::IDENTITY, Quat::from);
+        let (at, angle) = PreviousPose::sample(
+            previous,
+            pos.0,
+            rotation.copied().unwrap_or_default(),
+            time.overstep_fraction(),
+        );
+        let rotation = Quat::from(angle);
         let mut translation = if view.shadow {
             // Box.addVisual appends every shadow on layer zero immediately
             // before adding its owner to the owner's own layer.
-            (pos.0 - Vec2::Y * obj.shadow_offset / TILE).extend(actor_layer(1., prop.0, 0))
+            (at - Vec2::Y * obj.shadow_offset / TILE).extend(actor_layer(1., prop.0, 0))
         } else {
             let (layer, rank) = prop.draw_order(&room, depth);
-            pos.0
-                .extend(if let Some(plane) = foreground_plane(carried, falling) {
-                    actor_layer(plane, rank, 0)
-                } else {
-                    prop_layer(layer, rank, cover == Some(view.source))
-                })
+            at.extend(if let Some(plane) = foreground_plane(carried, falling) {
+                actor_layer(plane, rank, 0)
+            } else {
+                prop_layer(layer, rank, cover == Some(view.source))
+            })
         };
         if obj.kind == Kind::Mine {
             // vector_art.fixtures centered the canvas on the AS hit box,
@@ -1169,7 +1190,8 @@ fn show_loot(
     (server, data): (Res<Artwork>, Res<crate::pip_data::PipData>),
     flash: Res<FlashSprites>,
     (focus, journey): (Res<Focus>, Res<Journey>),
-    drops: Query<(Entity, &Drop, &Position)>,
+    time: Res<Time<Fixed>>,
+    drops: Query<(Entity, &Drop, &Position, &Rotation, &PreviousPose)>,
     added: Query<(), Added<Drop>>,
     mut cache: Local<FloorViews>,
     mut views: Query<(&mut Transform, &mut Sprite), With<Drop>>,
@@ -1180,7 +1202,7 @@ fn show_loot(
     }
     if order.len() != drops.iter().len() || !added.is_empty() || data.is_changed() {
         order.clear();
-        order.extend(drops.iter().map(|(entity, drop, _)| {
+        order.extend(drops.iter().map(|(entity, drop, ..)| {
             // Loot.addVisual keeps artifacts luminous in dark rooms.
             let artifact = data
                 .entries
@@ -1193,7 +1215,7 @@ fn show_loot(
     }
     let tint = journey.tint();
     for (index, &(_, entity, artifact)) in order.iter().enumerate() {
-        let (_, drop, position) = drops.get(entity).unwrap();
+        let (_, drop, position, rotation, previous) = drops.get(entity).unwrap();
         let carried = focus.carried == Some(entity);
         let color = if carried || artifact {
             Color::WHITE
@@ -1212,9 +1234,15 @@ fn show_loot(
         let z = actor_layer(plane, index, 0);
         // Avian already has the drawing origin. Reprojecting the complete
         // pickup outline from its saved bottom repeats the physics work.
+        let (at, angle) = PreviousPose::sample(
+            Some(previous),
+            position.0,
+            *rotation,
+            time.overstep_fraction(),
+        );
         let pose = Transform {
-            translation: position.0.extend(z),
-            rotation: drop.rotation.into(),
+            translation: at.extend(z),
+            rotation: angle.into(),
             scale: Vec2::ONE.extend(part_step(z)),
         };
         if let Ok((mut transform, mut sprite)) = views.get_mut(entity) {
@@ -1325,10 +1353,11 @@ struct Sign(f32);
 fn signs(
     mut commands: Commands,
     time: Res<Time<Virtual>>,
+    fixed: Res<Time<Fixed>>,
     server: Res<Artwork>,
     (room, options): (Res<Room>, Res<crate::options::GameOptions>),
     art: Res<crate::room::HudArt>,
-    props: Query<(&Prop, &Position)>,
+    props: Query<(&Prop, &Position, Option<&PreviousPose>)>,
     unmarked: Query<(Entity, &Prop), (With<Position>, Without<Hint>)>,
     mut visible: Query<(
         Entity,
@@ -1348,7 +1377,7 @@ fn signs(
         return;
     }
     for (view, owner, mut sign, mut sprite, mut transform, mut visibility) in &mut visible {
-        let Ok((prop, pos)) = props.get(owner.0) else {
+        let Ok((prop, pos, previous)) = props.get(owner.0) else {
             commands.entity(view).despawn();
             continue;
         };
@@ -1368,7 +1397,8 @@ fn signs(
         let corner = vec2((i % 5) as f32, (i / 5) as f32) * size * 2.;
         sprite.rect = Some(Rect::from_corners(corner, corner + size * 2.));
         sprite.custom_size = Some(size / TILE);
-        transform.translation = (pos.0 + vec2(x + w * 0.5, -y - h * 0.5) / TILE).extend(8.5);
+        let at = PreviousPose::position(previous, pos.0, fixed.overstep_fraction());
+        transform.translation = (at + vec2(x + w * 0.5, -y - h * 0.5) / TILE).extend(8.5);
     }
     for (entity, prop) in &unmarked {
         if room.objects[prop.0].sign {

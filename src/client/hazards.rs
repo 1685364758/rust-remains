@@ -86,6 +86,7 @@ pub(super) fn animate(
     props: Query<(
         &Prop,
         &Position,
+        Option<&PreviousPose>,
         Option<&crate::play::Depth>,
         Option<&crate::play::Falling>,
     )>,
@@ -93,6 +94,7 @@ pub(super) fn animate(
     (journey, focus): (Res<Journey>, Res<Focus>),
     art: Res<HazardArt>,
     time: Res<Time<Virtual>>,
+    fixed: Res<Time<Fixed>>,
     mut views: Query<(
         Entity,
         &View,
@@ -104,7 +106,7 @@ pub(super) fn animate(
 ) {
     let step = time.delta_secs() * REFERENCE_HZ;
     for (entity, view, mut hazard, mut sprite, mut pose, mut visible) in &mut views {
-        let Ok((prop, position, depth, falling)) = props.get(view.source) else {
+        let Ok((prop, position, previous, depth, falling)) = props.get(view.source) else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -113,10 +115,11 @@ pub(super) fn animate(
         let (layer, rank) = prop.draw_order(&room, depth);
         let mirror = obj.device.is_some() && obj.actor.as_ref().is_some_and(|a| a.facing < 0);
         let facing = if mirror { -1. } else { 1. };
+        let at = PreviousPose::position(previous, position.0, fixed.overstep_fraction());
         let feet = if obj.kind == Kind::Bonus {
-            position.0
+            at
         } else {
-            position.0 - Vec2::Y * obj.size[1] * 0.5
+            at - Vec2::Y * obj.size[1] * 0.5
         };
         let mut place = |sample: Frame| {
             let frame = sample.placement(facing);
@@ -145,10 +148,7 @@ pub(super) fn animate(
             }
             // Weapon keeps its own layer and a centered grip, independent
             // of the fixture registered at the feet.
-            Hazard::Gun(offset) => (
-                position.0 + *offset * vec2(facing, 1.),
-                actor_layer(3., rank, 1),
-            ),
+            Hazard::Gun(offset) => (at + *offset * vec2(facing, 1.), actor_layer(3., rank, 1)),
             Hazard::Snare { closed, frame } => {
                 if *closed != obj.opened {
                     *closed = obj.opened;

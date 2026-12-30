@@ -47,6 +47,12 @@ pub(super) struct Animation {
 }
 
 const RINGS: [&str; 3] = ["horn_ring", "pistol_ring", "pistol_ring2"];
+
+fn wave_step(i: usize) -> Vec4 {
+    let speed = 1. + i as f32 * 0.5;
+    vec4(-speed, speed * 0.3, 0., 0.)
+}
+
 impl Animation {
     fn new(art: &Artwork) -> Self {
         Self {
@@ -89,9 +95,7 @@ impl Animation {
                 self.eye = (self.eye + 1) % 5
             }
             for (i, w) in self.waves.iter_mut().enumerate() {
-                let speed = 1. + i as f32 * 0.5;
-                w.x -= speed;
-                w.y += speed * 0.3;
+                *w += wave_step(i);
                 if w.x < -400. {
                     w.x = 200.;
                     w.z = 2. + fastrand::f32();
@@ -124,6 +128,7 @@ impl Animation {
 type Piece = (
     &'static Layer,
     &'static mut Node,
+    &'static mut UiTransform,
     Option<&'static mut ImageNode>,
     Option<&'static MaterialNode<Wind>>,
 );
@@ -206,23 +211,32 @@ pub(super) fn draw(
             });
         return;
     }
-    let changed = matches!(t.page, Page::Home | Page::About)
-        && window.focused
-        && a.advance(time.delta_secs());
-    if !changed && !window.is_changed() {
+    let playing = matches!(t.page, Page::Home | Page::About) && window.focused;
+    if !playing && !window.is_changed() {
         return;
     }
+    let tick = playing && a.advance(time.delta_secs());
     let frame = a.frame as f32;
-    let drift = vec2((frame / 100.).sin() * 2., (1. - (frame / 100.).cos()) * 8.);
-    for (layer, mut node, image, material) in &mut layers {
+    // Sample motion between the authored ticks. Blinks, lightning and wave
+    // resets still advance on the original timeline.
+    let phase = (frame + a.elapsed) / 100.;
+    let drift = vec2(phase.sin() * 2., (1. - phase.cos()) * 8.) * stage.scale;
+    let waves = std::array::from_fn(|i| a.waves[i] + wave_step(i) * a.elapsed);
+    for (layer, mut node, mut transform, image, material) in &mut layers {
         let key = layer.0;
-        let mut rect = stage.area(key, layout.layout[key]);
+        if key.starts_with("pistol") {
+            transform.set_if_neq(UiTransform::from_translation(Val2::px(drift.x, drift.y)));
+        }
         if let Some(material) = material
-            && changed
+            && playing
             && let Some(mut w) = materials.get_mut(&material.0)
         {
-            w.waves = a.waves;
+            w.waves = waves;
         }
+        if !tick && !window.is_changed() {
+            continue;
+        }
+        let mut rect = stage.area(key, layout.layout[key]);
         if let Some(mut img) = image {
             let texture = if key == "eye1" {
                 Some(&a.eyes[usize::from(a.eye)])
@@ -247,10 +261,6 @@ pub(super) fn draw(
             {
                 img.image = texture.clone();
             }
-        }
-        if key.starts_with("pistol") {
-            rect.min += drift;
-            rect.max += drift;
         }
         node.set_if_neq(stage.node(rect));
     }

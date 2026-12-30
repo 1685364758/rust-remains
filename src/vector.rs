@@ -7,7 +7,7 @@ pub mod scene;
 pub(crate) mod snapshot;
 
 use bevy::{asset::RenderAssetUsages, image::ImageLoaderSettings, prelude::*};
-use scene::Library;
+use scene::{Library, PoseSample};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Bound::{Included, Unbounded},
@@ -50,6 +50,56 @@ pub(crate) struct Artwork {
     aliases: HashMap<String, String>,
 }
 
+/// A single animation target, reused across pose changes and repeated frames.
+pub(crate) struct PoseCanvas {
+    image: Handle<Image>,
+    pixels: UVec2,
+    drawn: Option<PoseSample>,
+}
+
+impl PoseCanvas {
+    pub(crate) fn new(art: &Artwork, pixels: UVec2) -> Self {
+        Self {
+            image: art.animation_canvas(pixels),
+            pixels,
+            drawn: None,
+        }
+    }
+
+    pub(crate) fn size(&self) -> Vec2 {
+        self.pixels.as_vec2()
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        art: &Artwork,
+        sprite: &mut Sprite,
+        sample: PoseSample,
+        size: Vec2,
+    ) -> bool {
+        // AssetServer::add queues registration. Keep the previous sprite
+        // and its matching mask until the first pose can draw.
+        if self.drawn.is_none() && !art.canvas_ready(&self.image) {
+            return false;
+        }
+        if self.drawn != Some(sample) {
+            art.requests.styled(
+                &self.image,
+                art.library.pose(sample),
+                self.pixels,
+                Affine::IDENTITY,
+                default(),
+            );
+            self.drawn = Some(sample);
+        }
+        if sprite.image != self.image {
+            sprite.image.clone_from(&self.image);
+            sprite.custom_size = Some(size);
+        }
+        true
+    }
+}
+
 fn prefixed<'a, T>(
     map: &'a BTreeMap<String, T>,
     prefix: &'a str,
@@ -59,6 +109,27 @@ fn prefixed<'a, T>(
 }
 
 impl Artwork {
+    pub(crate) fn node(&self, path: &str) -> u32 {
+        self.library.roots[path]
+    }
+
+    pub(crate) fn moving_track(&self, frames: &[u32]) -> bool {
+        frames
+            .windows(2)
+            .any(|pair| self.library.moves(pair[0], pair[1]))
+    }
+
+    /// Keep artwork swaps on their authored key. Only moving placements
+    /// need the intermediate poses.
+    pub(crate) fn motion_sample(&self, a: u32, b: u32, t: f32) -> PoseSample {
+        let sample = PoseSample::new(a, b, t);
+        if sample != a.into() && self.library.moves(a, b) {
+            sample
+        } else {
+            a.into()
+        }
+    }
+
     /// Zero-padded frame numbers sort in playback order.
     pub(crate) fn frames<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = u32> {
         prefixed(&self.library.roots, prefix).map(|(_, &node)| node)
@@ -96,7 +167,7 @@ impl Artwork {
             Affine::translate((offset.x as f64, offset.y as f64)) * Affine::scale(scale as f64);
         self.requests.styled(
             canvas,
-            node,
+            node.into(),
             size,
             transform,
             scene::ActorStyle {

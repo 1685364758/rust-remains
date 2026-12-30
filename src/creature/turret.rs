@@ -1,6 +1,7 @@
 //! A turret retains its weapon and targeting state when lifted. The mount
 //! and terminal determine power independently of the current faction.
 use super::*;
+use crate::motion::{ControlHistory, angle_delta, control_phase};
 use crate::room::TurretSweep;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -43,7 +44,7 @@ pub(crate) struct Turret {
     check: u8,
     notice_delay: u8,
     angle: f32,
-    previous: f32,
+    bearings: ControlHistory<f32>,
     home: f32,
     sweep: Option<TurretSweep>,
     corner: u8,
@@ -114,10 +115,6 @@ fn poses(body: u8, left: bool, sweep: Option<TurretSweep>) -> &'static [f32] {
         3 if left => &[165., -165.],
         _ => &[15., -15.],
     }
-}
-
-fn angle_delta(from: f32, to: f32) -> f32 {
-    (to - from + PI).rem_euclid(TAU) - PI
 }
 
 fn turn(from: f32, to: f32, step: f32) -> f32 {
@@ -228,7 +225,7 @@ impl Turret {
     /// cooldown. Recheck targets against the entities of the new visit.
     pub(crate) fn for_return(&self) -> Self {
         let mut mount = self.clone();
-        mount.previous = mount.angle;
+        mount.bearings = ControlHistory::new(mount.angle);
         mount.retaliating = false;
         mount.chassis.held = false;
         if mount.mine.is_some() {
@@ -384,7 +381,7 @@ impl Turret {
             corner,
             watch: 0,
             angle,
-            previous: angle,
+            bearings: ControlHistory::new(angle),
             phase: 0.,
             cooldown: 0,
             spent: 0,
@@ -792,13 +789,35 @@ impl Turret {
         true
     }
 
-    fn display_angle(&self) -> f32 {
-        self.previous + self.phase * angle_delta(self.previous, self.angle)
+    fn advance_clock(&mut self, dt: f32, active: bool) -> bool {
+        self.phase += dt * REFERENCE_HZ;
+        if self.phase < 1. {
+            return false;
+        }
+        if !active {
+            self.phase = 1.;
+            self.bearings = ControlHistory::new(self.angle);
+            return false;
+        }
+        self.phase -= 1.;
+        self.bearings.push(self.angle);
+        true
+    }
+
+    fn display_angle(&self, t: f32) -> f32 {
+        self.bearings
+            .angle(self.angle, control_phase(self.phase, t))
     }
 
     #[cfg(feature = "client")]
-    pub(super) fn visible_muzzle(&self, spec: &TurretSpec, room: &Room, feet: Vec2) -> Vec2 {
-        spec.muzzle(room, feet, self.variant, self.display_angle())
+    pub(super) fn visible_muzzle(
+        &self,
+        spec: &TurretSpec,
+        room: &Room,
+        feet: Vec2,
+        t: f32,
+    ) -> Vec2 {
+        spec.muzzle(room, feet, self.variant, self.display_angle(t))
     }
 
     pub(crate) fn resident_action(
@@ -816,7 +835,7 @@ impl Turret {
         let sleeping = obj.turret_sleeping();
         self.notice_damage(obj.hp, !sleeping, hostile);
         self.notice_delay = self.notice_delay.saturating_sub(1);
-        self.previous = self.angle;
+        self.bearings.push(self.angle);
         let stunned = self.step_timers();
         let origin = Self::origin(center, obj.size[1], spec);
         let hidden = obj
@@ -896,7 +915,7 @@ impl Turret {
         self.recoil = shot.recoil - 1;
         let spec = &data.turrets[&scene.objects[source].id];
         // The barrel and the ray must use the same bearing on the firing tick.
-        self.previous = self.angle;
+        self.bearings = ControlHistory::new(self.angle);
         let origin = spec.muzzle(scene, feet, self.variant, self.angle);
         let spread = (fastrand::f32() - 0.5) * shot.spread.to_radians();
         let speed = crate::pulse::launch_speed(shot.speed, shot.gravity, shot.wave) * SPEED;
@@ -1043,16 +1062,12 @@ pub(super) fn update(
         if scripted && obj.enabled && !room.base {
             fire(&mut turret, &mut commands, None);
         }
-        turret.phase += time.delta_secs() * REFERENCE_HZ;
-        if turret.phase < 1. || !story.control && !sleeping && !room.base {
-            turret.phase = turret.phase.min(1.);
+        if !turret.advance_clock(time.delta_secs(), story.control || sleeping || room.base) {
             continue;
         }
-        turret.phase -= 1.;
         if obj.enabled {
             turret.notice_delay = turret.notice_delay.saturating_sub(1);
         }
-        turret.previous = turret.angle;
         let stunned = turret.step_timers();
         #[cfg(feature = "client")]
         if stunned && turret.stun.is_multiple_of(10) {
@@ -1227,6 +1242,29 @@ pub(super) fn update(
 mod render;
 #[cfg(feature = "client")]
 pub(super) use render::install_view;
+
+#[test]
+fn patrol_sweep_stays_uniform_across_physics_and_control_steps() {
+    let start = 15_f32.to_radians();
+    let mut gun = Turret {
+        angle: start,
+        bearings: ControlHistory::new(start),
+        ..default()
+    };
+    let hz = crate::SIMULATION_HZ as f32;
+    let mut step = 0;
+    for frame in 0..200 {
+        let time = frame as f32 / 240.;
+        while step < (time * hz) as u32 {
+            if gun.advance_clock(1. / hz, true) {
+                gun.scan(1);
+            }
+            step += 1;
+        }
+        let expected = start + 0.1 * ((time - 1. / hz) * REFERENCE_HZ - 1.).max(0.);
+        assert!((gun.display_angle((time * hz).fract()) - expected).abs() < 1e-5);
+    }
+}
 
 #[test]
 fn blocked_shot_wakes_a_powered_mount_without_a_lock_or_blind_return_fire() {

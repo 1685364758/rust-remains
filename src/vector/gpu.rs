@@ -1,6 +1,6 @@
 //! Render vector cache misses on Bevy's existing wgpu device. Vello writes
 //! straight RGBA bytes. Only the sampling view decodes sRGB in the sprite pass.
-use super::scene::ActorStyle;
+use super::scene::{ActorStyle, Pose};
 use super::{outline::Outline, scene::Library};
 use bevy::{
     asset::RenderAssetUsages,
@@ -42,7 +42,7 @@ pub(super) fn target([width, height]: [u32; 2]) -> Image {
 
 struct Request {
     dst: Handle<Image>,
-    node: u32,
+    pose: Pose,
     size: UVec2,
     transform: Affine,
     style: ActorStyle,
@@ -53,20 +53,20 @@ pub(super) struct Requests(Mutex<Vec<Request>>);
 
 impl Requests {
     pub(super) fn push(&self, target: &Handle<Image>, node: u32, size: UVec2, transform: Affine) {
-        self.styled(target, node, size, transform, ActorStyle::default());
+        self.styled(target, node.into(), size, transform, ActorStyle::default());
     }
 
     pub(super) fn styled(
         &self,
         target: &Handle<Image>,
-        node: u32,
+        pose: Pose,
         size: UVec2,
         transform: Affine,
         style: ActorStyle,
     ) {
         self.0.lock().unwrap().push(Request {
             dst: target.clone(),
-            node,
+            pose,
             size,
             transform,
             style,
@@ -222,9 +222,11 @@ impl Draw {
             antialiasing_method: AaConfig::Area,
         };
         scene.reset();
-        library.draw_styled(scene, request.node, request.transform, &request.style);
+        request
+            .pose
+            .draw(library, scene, request.transform, &request.style);
         let device = device.wgpu_device();
-        let filter = library.glows.get(&request.node);
+        let filter = library.glows.get(&request.pose.root);
         let intermediate = filter.map(|_| {
             device
                 .create_texture(&image.texture_descriptor)

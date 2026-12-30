@@ -3,6 +3,7 @@ use super::{Action, ActorAction, Content, StoryCommand, StoryState, StoryStep};
 use crate::{
     catalog::Kind as GoodKind,
     creature::{Brain, Group, Level, LowProfile},
+    motion::ControlHistory,
     pip_data::PipData,
     play::{
         Cue, Health, Journey, Prop, SpatialCue,
@@ -29,6 +30,8 @@ pub(super) fn install(app: &mut App) {
     );
     #[cfg(feature = "client")]
     if app.world().contains_resource::<AssetServer>() {
+        app.register_required_components::<Flight, crate::client::PreviousPose>()
+            .register_required_components::<Ally, crate::client::PreviousPose>();
         app.add_systems(
             Update,
             (
@@ -136,6 +139,7 @@ pub(crate) fn actor_present(id: &str, journey: &crate::play::Journey) -> Option<
 struct Ally {
     target: Option<Entity>,
     weapons: [AlliedCycle; 2],
+    aim: ControlHistory<f32>,
     phase: f32,
     hover: f32,
     descent: f32,
@@ -148,8 +152,10 @@ impl Ally {
             left: obj.actor.as_ref().is_some_and(|spec| spec.facing < 0),
             ..default()
         };
+        let angle = Self::resting_aim(obj, ally.left).to_angle();
+        ally.aim = ControlHistory::new(angle);
         for weapon in &mut ally.weapons {
-            weapon.angle = Self::resting_aim(obj, ally.left).to_angle();
+            weapon.angle = angle;
         }
         ally
     }
@@ -528,6 +534,7 @@ fn assist(
         let dt = fixed.delta_secs() * REFERENCE_HZ;
         ally.phase += dt;
         if ally.phase >= 1. {
+            let ally = &mut *ally;
             ally.phase -= 1.;
             let origin = at.0;
             let eye = origin + size * vec2(if ally.left { -0.25 } else { 0.25 }, 0.25);
@@ -553,6 +560,7 @@ fn assist(
                 .and_then(visible)
                 .or_else(|| others.iter().filter_map(visible).min_by_key(|c| c.1));
             let target = contact.map(|(id, _, point)| (id, point - origin));
+            let was_left = ally.left;
             let acquired = ally.plan(target);
             if !airborne
                 && target.is_none()
@@ -561,6 +569,7 @@ fn assist(
                 ally.left = greeting.0 < 0;
             }
             let direction = target.map_or_else(|| Ally::resting_aim(obj, ally.left), |(_, d)| d);
+            ally.aim.push(ally.weapons[0].angle);
             // Both attachments advance even while their owner changes targets.
             for (slot, action) in profiles.iter().enumerate() {
                 let spec = &actions.profiles.ranged[&action.action][action.tier];
@@ -568,6 +577,9 @@ fn assist(
                 let weapon = &mut ally.weapons[slot];
                 weapon.track(spec, direction);
                 let status = weapon.support(acquired, spec, entry, action.tier);
+                if slot == 0 && (was_left != ally.left || status == Discharge::Fired) {
+                    ally.aim = ControlHistory::new(weapon.angle);
+                }
                 if status == Discharge::Reload && !entry.reload_sound.is_empty() {
                     commands.write_message(SpatialCue(Cue(entry.reload_sound.clone(), 1.), origin));
                 }
@@ -657,7 +669,9 @@ mod view {
     use super::*;
     use crate::{
         catalog::Catalog,
+        client::PreviousPose,
         inventory::Inventory,
+        motion::control_phase,
         options::GameOptions,
         play::{Journey, Vitals},
         pulse::{Gunner, PulseOrigin},
@@ -887,7 +901,7 @@ mod view {
 
     pub(super) fn draw(
         mut commands: Commands,
-        mut frames: Frames,
+        mut frames: Frames<512>,
         title: Option<Res<crate::client::title::Title>>,
         (room, journey, fixed): (Res<Room>, Res<Journey>, Res<Time<Fixed>>),
         screen: Screen,
@@ -895,6 +909,7 @@ mod view {
         actors: Query<(
             &Prop,
             &Position,
+            Option<&PreviousPose>,
             Option<&Ally>,
             Option<&Revealed>,
             Option<&Greeting>,
@@ -912,8 +927,13 @@ mod view {
                 .clamp(1., 8.) as u32,
             _ => 1,
         };
+        let t = fixed.overstep_fraction();
+        // Match the interpolated body position, including frames between physics steps.
+        let display_time =
+            fixed.elapsed_secs_f64() - f64::from(1. - t) * fixed.timestep().as_secs_f64();
         for (entity, picture, mut sprite, mut pose, mut visible, muzzle) in &mut pictures {
-            let Ok((prop, position, ally, reveal, greeting)) = actors.get(picture.source) else {
+            let Ok((prop, position, previous, ally, reveal, greeting)) = actors.get(picture.source)
+            else {
                 commands.entity(entity).despawn();
                 continue;
             };
@@ -923,8 +943,7 @@ mod view {
                 visible.set_if_neq(Visibility::Hidden);
                 continue;
             }
-            let elapsed = fixed.elapsed_secs_f64() - picture.start;
-            let step = (elapsed * f64::from(REFERENCE_HZ)) as usize;
+            let center = PreviousPose::position(previous, position.0, t);
             // The actor profile comes from the original room on a reload.
             // A landed ally's restored interaction state wins over its
             // initial flying flag. Other airborne speakers keep hovering.
@@ -940,36 +959,37 @@ mod view {
                 obj.actor.as_ref().is_some_and(|actor| actor.facing < 0)
             };
             let depth = |held| crate::client::npc_layer(picture.behind_units, prop.0, held);
-            let (node, left, density, height, z) = match &picture.layer {
+            let (frame, left, height, z) = match &picture.layer {
                 Layer::Body {
                     idle,
                     idle_phase,
                     flight,
                     native,
                 } => {
-                    let node = if airborne && !flight.is_empty() {
-                        flight[step % flight.len()]
+                    let clock = (display_time - picture.start).max(0.) * f64::from(REFERENCE_HZ);
+                    let scale = if *native { 1 } else { density };
+                    let step = clock as usize;
+                    let phase = clock.fract() as f32;
+                    let frame = if airborne && !flight.is_empty() {
+                        frames.cycle(flight, step, phase, scale)
                     } else if obj.all_action == "patient" {
                         // Two stopped eye poses. This is not a blink loop.
-                        idle.get(usize::from(obj.opened))
-                            .copied()
-                            .unwrap_or(idle[0])
+                        frames.frame(
+                            idle.get(usize::from(obj.opened))
+                                .copied()
+                                .unwrap_or(idle[0]),
+                            scale,
+                        )
                     } else {
-                        idle[(step + idle_phase) % idle.len()]
+                        frames.cycle(idle, step + idle_phase, phase, scale)
                     };
-                    (
-                        node,
-                        left,
-                        if *native { 1 } else { density },
-                        0.,
-                        depth(false),
-                    )
+                    (frame, left, 0., depth(false))
                 }
                 Layer::Held(node) => {
                     let hand = obj.size[1] * 0.5;
                     let angle = ally.map_or_else(
                         || Ally::resting_aim(obj, left).to_angle(),
-                        |a| a.weapons[0].angle,
+                        |a| a.aim.angle(a.weapons[0].angle, control_phase(a.phase, t)),
                     );
                     pose.rotation = Quat::from_rotation_z(if left {
                         angle + std::f32::consts::PI
@@ -977,11 +997,11 @@ mod view {
                         angle
                     });
                     if let Some(mut muzzle) = muzzle {
-                        muzzle.origin = position.0;
+                        muzzle.origin = center;
                         muzzle.angle = angle;
                         muzzle.left = left;
                     }
-                    (*node, left, density, hand, depth(true))
+                    (frames.frame(*node, density), left, hand, depth(true))
                 }
                 Layer::Badge {
                     idle,
@@ -1000,6 +1020,8 @@ mod view {
                         _ if !obj.interactive => None,
                         Some(c) if !c.important => Some(*dialogue),
                         Some(_) if screen.options.training => {
+                            let elapsed = fixed.elapsed_secs_f64() - picture.start;
+                            let step = (elapsed * f64::from(REFERENCE_HZ)) as usize;
                             Some(important[step % important.len()])
                         }
                         Some(_) => Some(*quiet),
@@ -1009,11 +1031,10 @@ mod view {
                         visible.set_if_neq(Visibility::Hidden);
                         continue;
                     };
-                    (node, false, density, 140. / TILE, 3.6)
+                    (frames.frame(node, density), false, 140. / TILE, 3.6)
                 }
             };
-            let frame = frames.frame(node, density);
-            let anchor = position.0 + Vec2::Y * (height - obj.size[1] * 0.5);
+            let anchor = center + Vec2::Y * (height - obj.size[1] * 0.5);
             let offset = frame.offset * vec2(if left { -1. } else { 1. }, 1.);
             sprite.image = frame.image.clone();
             sprite.custom_size = Some(frame.size);

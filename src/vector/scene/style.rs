@@ -10,7 +10,7 @@ use vello::peniko::Brush;
 pub(crate) struct ActorStyle {
     pub appearance: Appearance,
     pub outfit: u8,
-    pub wings: u8,
+    pub wings: (u8, u8), // one-based drawing and quarter of the flap
     pub face: u8,
     pub pitch: i8,
     pub iris_shift: [i8; 2],
@@ -48,6 +48,40 @@ pub(super) struct Part {
 }
 
 impl Part {
+    pub(super) fn placement(
+        &self,
+        lib: &super::Library,
+        look: &ActorStyle,
+        tr: super::Affine,
+    ) -> Option<(u32, super::Affine)> {
+        use super::Affine;
+        let node = self.select(look)?;
+        let (frame, quarter) = look.wings;
+        if !matches!(self.slot, Slot::Wings) || quarter == 0 {
+            return Some((node, self.transform(look, tr)));
+        }
+        // The feathers are separate drawings, pivoted at the shoulder. The
+        // far wing sweeps vertically, the near wing also extends backwards.
+        let far = lib.nodes[self.frames[0] as usize].is_empty();
+        let tip = |n| {
+            let r = lib.bounds(n, Affine::IDENTITY, look)?;
+            let y = if -r.y0 > r.y1 { r.y0 } else { r.y1 };
+            Some(vello::kurbo::Vec2::new(if far { 0. } else { r.x0 }, y))
+        };
+        let next = self.frames[1 + (frame as usize - 1) % 8];
+        let (a, b) = (tip(node)?, tip(next)?);
+        let t = f64::from(quarter) * 0.25;
+        let target = a * (1. - t) + b * t;
+        let (source, base) = if t < 0.5 { (node, a) } else { (next, b) };
+        let transform = if far {
+            Affine::scale_non_uniform(1., target.y / base.y)
+        } else {
+            Affine::rotate(target.atan2() - base.atan2())
+                * Affine::scale(target.hypot() / base.hypot())
+        };
+        Some((source, tr * transform))
+    }
+
     pub(super) fn nested(&self, style: &ActorStyle) -> ActorStyle {
         let mut next = *style;
         if style.view == BodyView::Stand && matches!(self.slot, Slot::Outfit) {
@@ -56,23 +90,25 @@ impl Part {
         next
     }
 
-    pub(super) fn transform(&self, style: &ActorStyle, tr: super::Affine) -> super::Affine {
+    pub(super) fn pivot(&self) -> Option<vello::kurbo::Point> {
+        match self.slot {
+            Slot::Magic => Some(super::HORN_PIVOT),
+            Slot::Head => Some(vello::kurbo::Point::ORIGIN),
+            _ => None,
+        }
+    }
+
+    fn transform(&self, style: &ActorStyle, tr: super::Affine) -> super::Affine {
         if matches!(self.slot, Slot::Iris) {
             let [x, y] = style.iris_shift.map(f64::from);
             return tr * super::Affine::translate((x, y));
         }
-        if style.pitch == 0 || !matches!(self.slot, Slot::Head | Slot::Magic) {
-            return tr;
+        if style.pitch != 0
+            && let Some(pivot) = self.pivot()
+        {
+            return tr * super::Affine::rotate_about(f64::from(style.pitch).to_radians(), pivot);
         }
-        let rotation = super::Affine::rotate(f64::from(style.pitch).to_radians());
-        match self.slot {
-            Slot::Magic => {
-                tr * super::Affine::translate((-0.1, 11.05))
-                    * rotation
-                    * super::Affine::translate((0.1, -11.05))
-            }
-            _ => tr * rotation,
-        }
+        tr
     }
 
     pub(super) fn depth(&self, depths: &[usize], outfits: usize) -> Option<usize> {
@@ -101,7 +137,7 @@ impl Part {
             Slot::Streak if !look.streak => return None,
             Slot::Hair | Slot::Streak => look.hair,
             Slot::EyeShape => look.eyes,
-            Slot::Wings => style.wings,
+            Slot::Wings => style.wings.0,
             Slot::Face => style.face.max(1),
             Slot::Outfit => return self.frames.get(usize::from(style.outfit)).copied(),
             _ => 1,
@@ -151,6 +187,32 @@ impl Tint {
         }
         brush
     }
+}
+
+#[test]
+#[ignore = "requires the compiled player drawings"]
+fn both_wings_keep_their_shoulders_fixed_across_the_full_flap() {
+    use super::{Affine, Op};
+    let lib = &crate::content::VECTOR;
+    let mut wings = 0;
+    for op in lib.nodes.iter().flatten() {
+        let Op::Part(part) = op else { continue };
+        if !matches!(part.slot, Slot::Wings) {
+            continue;
+        }
+        wings += 1;
+        for step in 0..32 {
+            let look = ActorStyle {
+                wings: (2 + step / 4, step % 4),
+                ..Default::default()
+            };
+            let (node, tr) = part.placement(lib, &look, Affine::IDENTITY).unwrap();
+            assert_eq!(tr.translation(), vello::kurbo::Vec2::ZERO);
+            let bounds = lib.bounds(node, tr, &look).unwrap();
+            assert!(bounds.is_finite() && bounds.width() > 0. && bounds.height() > 0.);
+        }
+    }
+    assert_eq!(wings, 2);
 }
 
 #[test]
@@ -213,7 +275,7 @@ fn appearance_selects_independent_frames_and_preserves_alpha() {
     );
     let wings = part(Slot::Wings, 50);
     assert_eq!(wings.select(&look), None);
-    look.wings = 9;
+    look.wings = (9, 0);
     assert_eq!(wings.select(&look), Some(9));
     assert!(wings.tint(&look).is_none());
     let source = super::color([255, 255, 255, 100]);
