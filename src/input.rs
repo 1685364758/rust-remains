@@ -681,6 +681,8 @@ pub(crate) fn reset_session(world: &mut World) {
 #[derive(Resource, Default)]
 pub(crate) struct UiCapture {
     pub through: Option<usize>,
+    /// A room download stops time without taking ownership of held controls.
+    pub streaming: bool,
     pub selecting: bool,
     pub selector_through: Option<usize>,
     /// Suppress global shortcuts while the player assigns the next button.
@@ -710,7 +712,7 @@ fn collect(
     capture: Capture,
     #[cfg(feature = "client")] camera: Query<(&Camera, &GlobalTransform)>,
 ) {
-    let paused = time.is_paused() && !capture.ui.selecting;
+    let paused = time.is_paused() && !capture.ui.selecting && !capture.ui.streaming;
     #[cfg(feature = "physics")]
     pending.gate_story(&mut controls, capture.story.as_deref());
     if bindings.is_changed() {
@@ -770,6 +772,9 @@ fn collect(
         let Some((button, state)) = InputButton::event(event) else {
             continue;
         };
+        if capture.ui.streaming && state.is_pressed() {
+            continue;
+        }
         let selecting =
             capture.ui.selecting || capture.ui.selector_through.is_some_and(|end| id.id <= end);
         if selecting && state.is_pressed() && bindings.0.get(&button) != Some(&Action::Run) {
@@ -1096,6 +1101,37 @@ fn control_lock_resumes_new_movement_without_replaying_buttons() {
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
     assert_eq!(world.resource::<Controls>().held, 0);
+}
+
+#[test]
+fn streaming_keeps_held_controls_and_releases_but_never_queues_an_attack() {
+    use ButtonState::{Pressed, Released};
+    let mut app = App::new();
+    app.init_resource::<Time<Virtual>>()
+        .add_plugins(ControlsPlugin);
+    let world = app.world_mut();
+    world
+        .resource_mut::<Bindings>()
+        .0
+        .insert(InputButton::Mouse(MouseButton::Back), Action::Right);
+    world.write_message(mouse(MouseButton::Back, Pressed));
+    world.write_message(mouse(MouseButton::Right, Pressed));
+    world.run_schedule(PreUpdate);
+    world.run_schedule(FixedUpdate);
+
+    world.resource_mut::<Time<Virtual>>().pause();
+    world.resource_mut::<UiCapture>().streaming = true;
+    world.write_message(mouse(MouseButton::Right, Released));
+    world.write_message(mouse(MouseButton::Left, Pressed));
+    world.run_schedule(PreUpdate);
+    world.resource_mut::<UiCapture>().streaming = false;
+    world.resource_mut::<Time<Virtual>>().unpause();
+    world.run_schedule(PreUpdate);
+    world.run_schedule(FixedUpdate);
+    let controls = world.resource::<Controls>();
+    assert!(controls.held(Action::Right) && !controls.pressed(Action::Right));
+    assert!(controls.released(Action::Telekinesis));
+    assert!(!controls.held(Action::Attack) && !controls.pressed(Action::Attack));
 }
 
 #[test]

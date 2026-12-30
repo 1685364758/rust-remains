@@ -497,6 +497,7 @@ pub(super) fn refresh(
                 match t.page {
                     Page::Home | Page::Settings => {}
                     Page::Prologue => {
+                        crate::client::show_together(c.parent);
                         let frame = c.area("prologue");
                         c.solid(Rect::new(0., 0., stage.width, stage.height), Color::BLACK);
                         c.picture("prologue", frame);

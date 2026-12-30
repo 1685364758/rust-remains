@@ -2,7 +2,7 @@
 use crate::{
     SimulationPlugin,
     catalog::Catalog,
-    content::{Pack, RoomImages},
+    content::{Pack, RoomImages, STREAMED},
     inventory::Inventory,
     motor::Player,
     play::{Drop, Focus, Journey, PlayPlugin, Prop},
@@ -39,9 +39,9 @@ pub(crate) mod title;
 mod typography;
 pub use crate::profile::Settings;
 pub use title::{check_startup, enable_title};
+#[cfg_attr(target_arch = "wasm32", path = "client/web.rs")]
+mod host;
 mod water;
-#[cfg(target_arch = "wasm32")]
-mod web;
 pub use crate::hud::{Observation, ThrowArrow, ThrowTrail};
 pub(crate) use camera::Projected;
 pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend};
@@ -366,11 +366,7 @@ pub fn application_at(
     start: Option<[i32; 2]>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
-    #[cfg(target_arch = "wasm32")]
-    app.register_asset_source(
-        "extra",
-        bevy::asset::io::AssetSourceBuilder::platform_default("data/extra", None),
-    );
+    app.add_plugins(host::HostPlugin);
     let game = Pack::game(root)?;
     let language = Pack::language(root, lang)?;
     let region = crate::play::save::install(&mut app, &game)?;
@@ -415,9 +411,7 @@ pub fn application_at(
                     title: "Remains".into(),
                     visible,
                     resolution: (1280, 720).into(),
-                    #[cfg(target_arch = "wasm32")]
                     canvas: Some("#game".into()),
-                    #[cfg(target_arch = "wasm32")]
                     fit_canvas_to_parent: true,
                     ..default()
                 }),
@@ -497,7 +491,8 @@ pub fn application_at(
         RunFixedMainLoop,
         // The initial simulation room is a placeholder until the title
         // commits a new game or save. Don't upload its planes behind the menu.
-        backdrop
+        (backdrop, revisit::predict)
+            .chain_ignore_deferred()
             .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop)
             .run_if(not(resource_exists::<title::Title>)),
     )
@@ -514,18 +509,14 @@ pub fn application_at(
             signs,
         ),
     );
-    // A save commits in PreUpdate and travel commits in FixedFirst before
-    // breakable::enter. Native workers can draw that exact destination while
-    // the first simulation steps run. A paused frame goes straight to backdrop.
-    #[cfg(not(target_arch = "wasm32"))]
+    // A committed destination takes priority over exit predictions.
+    // A paused frame goes straight to backdrop.
     app.add_systems(
         FixedFirst,
         revisit::prepare_land
             .after(crate::breakable::enter)
             .run_if(on_message::<crate::play::save::Loaded>),
     );
-    #[cfg(target_arch = "wasm32")]
-    web::prepare_sprites(&mut app);
     UiFont::install(&mut app)?;
     console::install(&mut app);
     let graphics = app
@@ -536,8 +527,6 @@ pub fn application_at(
     crate::vector::install(&mut app, &graphics)?;
     crate::story::load(&mut app, &game, &language)?;
     app.insert_resource(crate::sound::Music(music));
-    #[cfg(windows)]
-    app.add_systems(PreUpdate, window_icons);
     Ok(app)
 }
 
@@ -580,42 +569,6 @@ fn land_change_trims_once_after_outgoing_sprite_materials_retire() {
     assert_eq!(app.world().resource::<MaterialsAtTrim>().0, [0]);
 }
 
-#[cfg(windows)]
-fn window_icons(
-    _: bevy::ecs::system::NonSendMarker,
-    mut created: MessageReader<bevy::window::WindowCreated>,
-    mut scaled: MessageReader<bevy::window::WindowScaleFactorChanged>,
-) {
-    use winit::{
-        dpi::PhysicalSize,
-        platform::windows::{IconExtWindows, WindowExtWindows},
-        window::Icon,
-    };
-    let windows = created
-        .read()
-        .map(|e| e.window)
-        .chain(scaled.read().map(|e| e.window));
-    for entity in windows {
-        bevy::winit::WINIT_WINDOWS.with_borrow(|all| {
-            let Some(window) = all.get_window(entity) else {
-                return;
-            };
-            // Resource 1 is the multi-size ICO already linked by build.rs.
-            let load = |size: f64| {
-                let px = (size * window.scale_factor()).round() as u32;
-                Icon::from_resource(1, Some(PhysicalSize::new(px, px)))
-            };
-            match (load(16.), load(32.)) {
-                (Ok(small), Ok(large)) => {
-                    window.set_window_icon(Some(small));
-                    window.set_taskbar_icon(Some(large));
-                }
-                (Err(err), _) | (_, Err(err)) => warn!("Cannot load window icon: {err}"),
-            }
-        });
-    }
-}
-
 /// Both room layers and damage patches depend on the same undamaged terrain.
 #[derive(Default)]
 pub(crate) struct ArtKey {
@@ -644,6 +597,16 @@ impl ArtKey {
     }
 }
 
+#[derive(Component)]
+struct WaitingPanel;
+
+pub(crate) fn show_together(panel: &mut ChildSpawnerCommands) {
+    if STREAMED {
+        let root = panel.target_entity();
+        panel.commands().entity(root).insert(WaitingPanel);
+    }
+}
+
 /// Active between the last simulation step and all presentation systems.
 /// Keeping the roots alive also keeps the generated sub-assets available.
 #[derive(Resource, Default)]
@@ -653,7 +616,6 @@ pub(crate) struct RoomArt {
     pub(crate) active: Handle<RoomImages>,
     recent: revisit::Recent,
     pending: bool,
-    #[cfg(target_arch = "wasm32")]
     entering: bool,
     water: water::Strips,
 }
@@ -683,7 +645,6 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<glow::Dash>>) {
 fn backdrop(
     mut commands: Commands,
     room: Res<Room>,
-    journey: Res<Journey>,
     (server, images): (Res<AssetServer>, Res<Assets<RoomImages>>),
     mut loaded: MessageReader<crate::play::save::Loaded>,
     mut art: ResMut<RoomArt>,
@@ -707,11 +668,6 @@ fn backdrop(
     {
         art.water.update(&mut commands, &room, &ready.water);
         art.pending = false;
-    }
-    if let Some(next) = visit.approaching(&room, &journey, &art, &server) {
-        #[cfg(target_arch = "wasm32")]
-        visit.prefetch_sheets(next, &journey);
-        art.prefetch(next, &server);
     }
 }
 

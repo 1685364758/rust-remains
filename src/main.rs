@@ -1,10 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(not(target_arch = "wasm32"))]
-use bevy::prelude::AppExit;
 use rust_remains::client::Settings;
-#[cfg(not(target_arch = "wasm32"))]
-use std::env;
 use std::{error::Error, path::Path};
 
 /// A startup check uses the same menu but never reads or writes user preferences.
@@ -48,7 +44,9 @@ fn main() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> Result<AppExit, Box<dyn Error>> {
+fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
+    use std::env;
+
     let started = std::time::Instant::now();
     let probe = env::args().any(|arg| arg == "--check-startup");
     let exe = env::current_exe()?;

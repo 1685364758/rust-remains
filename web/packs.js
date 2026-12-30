@@ -9,7 +9,7 @@ const capacity = 48 * 1024 * 1024;
 let used = 0;
 let retry;
 
-function reconnect(path, error) {
+export function reconnect(path, error) {
     console.warn(path, error);
     if (retry) return retry;
     retry = new Promise(resolve => {
@@ -26,11 +26,11 @@ function reconnect(path, error) {
     return retry;
 }
 
-export async function download(path, size, advance) {
+export async function download(path, size, advance, speculative = false) {
     for (;;) {
         let offset = 0;
         try {
-            const response = await fetch(path);
+            const response = await fetch(path, { priority: speculative ? "low" : "auto" });
             if (!response.ok) throw Error("HTTP " + response.status);
             const reader = response.body.getReader();
             const bytes = new Uint8Array(size);
@@ -44,13 +44,14 @@ export async function download(path, size, advance) {
             if (offset !== size) throw Error("incomplete file");
             return bytes;
         } catch (error) {
+            if (speculative) return;
             advance?.(-offset);
             await reconnect(path, error);
         }
     }
 }
 
-function request(page) {
+function request(page, speculative = false) {
     if (recent.has(page)) {
         const bytes = recent.get(page);
         recent.delete(page);
@@ -58,8 +59,8 @@ function request(page) {
         return bytes;
     }
     if (!pending.has(page)) {
-        const job = download(page.url, page.size).then(bytes => {
-            pending.delete(page);
+        const job = download(page.url, page.size, undefined, speculative).then(bytes => {
+            if (!bytes) return;
             recent.set(page, bytes);
             used += bytes.length;
             while (used > capacity) {
@@ -68,7 +69,7 @@ function request(page) {
                 used -= oldest.size;
             }
             return bytes;
-        });
+        }).finally(() => pending.delete(page));
         pending.set(page, job);
     }
     return pending.get(page);
@@ -86,12 +87,24 @@ class Pages {
         return this.pages.findLast(p => p.start <= offset);
     }
 
-    async select(offsets) {
+    covering(offsets) {
         // Copy offset information before an await can invalidate the WASM view.
-        const pages = new Set(Array.from(offsets, at => this.page(at)));
+        return new Set(Array.from(offsets, at => this.page(at)));
+    }
+
+    prefetch(offsets) {
+        for (const page of this.covering(offsets)) {
+            if (!this.data.has(page)) request(page, true);
+        }
+    }
+
+    async select(offsets) {
         const selected = new Map();
-        await Promise.all(Array.from(pages, async page => {
-            selected.set(page, this.data.get(page) ?? await request(page));
+        await Promise.all(Array.from(this.covering(offsets), async page => {
+            let bytes = this.data.get(page);
+            // A joined prefetch can fail silently. Retry it as a required read.
+            while (!bytes) bytes = await request(page);
+            selected.set(page, bytes);
         }));
         return new Pages(this.pages, selected);
     }
@@ -103,7 +116,7 @@ class Pages {
 }
 
 export const bootSize = Object.values(manifest).flat()
-    .reduce((sum, p) => sum + (p.boot ? p.size : 0), 0);
+    .reduce((sum, p) => sum + (p.group === "boot" ? p.size : 0), 0);
 
 export async function openPacks(advance) {
     const jobs = [];
@@ -111,7 +124,7 @@ export async function openPacks(advance) {
         const pack = new Pages(pages);
         packs.set(path, pack);
         for (const page of pages) {
-            if (page.boot) jobs.push(download(page.url, page.size, advance)
+            if (page.group === "boot") jobs.push(download(page.url, page.size, advance)
                 .then(bytes => pack.data.set(page, bytes)));
         }
     }

@@ -1,7 +1,8 @@
 #requires -Version 7.4
 param(
     [Parameter(Mandatory)][string] $Packs,
-    [Parameter(Mandatory)][string] $Output
+    [Parameter(Mandatory)][string] $Output,
+    [Parameter(Mandatory)][string] $Compiler
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,5 +77,5 @@ try {
     $archive.Dispose()
 }
 
-cargo run --locked --release -p rr-web-fonts -- $Packs $cache $Output
+& $Compiler $Packs $cache $Output
 Copy-Item -Path "$cache/*-OFL.txt", "$cache/FusionPixel-*.txt", "$cache/WenQuanYi-*.txt" -Destination $Output -Force

@@ -64,8 +64,6 @@ pub fn enable_title(app: &mut App, directory: &Path, lang: &str) -> io::Result<(
                 .run_if(resource_exists::<Title>),
         );
     background::install(app);
-    #[cfg(target_arch = "wasm32")]
-    app.add_systems(Last, super::web::reveal.run_if(resource_exists::<Title>));
     Ok(())
 }
 

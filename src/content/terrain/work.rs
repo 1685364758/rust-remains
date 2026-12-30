@@ -1,34 +1,28 @@
 //! The asset loader may run on the browser's event loop. Give input and
 //! rendering a turn at boundaries where no cache lock or worker is held.
 //! Native and synchronous tools use the same pipeline without yielding.
+use crate::content::reader;
+use bevy::platform::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Budget {
-    #[cfg(all(target_arch = "wasm32", feature = "client"))]
-    started: Option<web_time::Instant>,
+    started: Option<Instant>,
 }
 
 impl Budget {
     #[cfg(feature = "client")]
     pub(super) fn interactive() -> Self {
         Self {
-            #[cfg(all(target_arch = "wasm32", feature = "client"))]
-            started: Some(web_time::Instant::now()),
+            started: crate::content::STREAMED.then(Instant::now),
         }
     }
 
     pub(super) async fn checkpoint(&mut self) {
-        #[cfg(all(target_arch = "wasm32", feature = "client"))]
         if let Some(start) = &mut self.started
             && start.elapsed().as_millis() >= 5
         {
-            #[wasm_bindgen::prelude::wasm_bindgen]
-            extern "C" {
-                #[wasm_bindgen(js_name = remainsYield)]
-                fn yield_to_browser() -> js_sys::Promise;
-            }
-            let _ = yield_to_browser().await;
-            *start = web_time::Instant::now();
+            reader::yield_to_host().await;
+            *start = Instant::now();
         }
     }
 

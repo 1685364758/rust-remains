@@ -107,9 +107,7 @@ fn show(
     keys: Res<ButtonInput<KeyCode>>,
     font: Res<UiFont>,
     lang: Res<Language>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))] mut clipboard: ResMut<
-        bevy::clipboard::Clipboard,
-    >,
+    #[cfg(target_os = "linux")] mut clipboard: ResMut<Clipboard>,
 ) {
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     let reports = reports.0.lock().unwrap();
@@ -123,15 +121,16 @@ fn show(
         }
         return;
     }
-    #[cfg(windows)]
-    if panel.visible.is_some() && ctrl && keys.just_pressed(KeyCode::Insert) {
-        let _ = clipboard_win::set_clipboard_string(&panel.last);
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if panel.visible.is_some() && ctrl && keys.just_pressed(KeyCode::Insert) {
-        let _ = clipboard.set_text(panel.last.as_str());
-    }
     if panel.visible.is_some() {
+        #[cfg(any(windows, target_os = "linux"))]
+        if ctrl && keys.just_pressed(KeyCode::Insert) {
+            #[cfg(windows)]
+            let _ = clipboard_win::set_clipboard_string(&panel.last);
+            #[cfg(target_os = "linux")]
+            if let Err(error) = clipboard.set_text(panel.last.as_str()) {
+                warn!("Cannot copy diagnostic report: {error}");
+            }
+        }
         return;
     }
     let Some(next) = reports.try_iter().find(|s| s != &panel.last) else {
@@ -164,7 +163,7 @@ fn show(
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn recovery_reaches_the_new_focus_once_even_with_the_debug_panel_disabled() {
     use bevy::log::{tracing::subscriber, tracing_subscriber::layer::SubscriberExt};
@@ -172,6 +171,8 @@ fn recovery_reaches_the_new_focus_once_even_with_the_debug_panel_disabled() {
     // No save Storage is installed, so this exercises the client path without
     // opening the user's recovery log.
     let mut app = App::new();
+    #[cfg(target_os = "linux")]
+    app.add_plugins(ClipboardPlugin);
     app.init_resource::<GameOptions>()
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<Language>()

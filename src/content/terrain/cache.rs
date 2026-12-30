@@ -87,7 +87,6 @@ impl Cache {
         budget.checkpoint().await;
         if !jobs.is_empty() {
             jobs.sort_unstable_by_key(|s| std::cmp::Reverse(s.width.saturating_mul(s.height)));
-            #[cfg(target_arch = "wasm32")]
             let pack = pack
                 .resident(jobs.iter().map(|s| format!("terrain/stamp/{}", s.index)))
                 .await?;

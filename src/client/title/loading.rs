@@ -7,10 +7,17 @@ use crate::{
 };
 use std::time::Duration;
 
+#[derive(Default)]
+pub(super) struct Display {
+    cover: Option<(Entity, Duration)>,
+    waiting: Option<Duration>,
+    hint: Option<Entity>,
+}
+
 pub(super) fn update(
     mut commands: Commands,
     mut screen: ResMut<LoadScreen>,
-    mut shown: Local<Option<(Entity, Duration)>>,
+    mut shown: Local<Display>,
     time: Res<Time<Real>>,
     title: Option<Res<Title>>,
     menu: Res<Menu>,
@@ -18,6 +25,7 @@ pub(super) fn update(
     story: Res<StoryState>,
     room: Res<RoomArt>,
     server: Res<AssetServer>,
+    capture: Res<crate::input::UiCapture>,
     (data, art, font, language): (Res<PipData>, Res<Artwork>, Res<UiFont>, Res<Language>),
 ) {
     let requested = match &title {
@@ -27,23 +35,56 @@ pub(super) fn update(
                 || (journey.travel.is_some() && story.departed())
         }
     };
-    #[cfg(target_arch = "wasm32")]
-    let arriving = room.entering && title.is_none() && (room.pending || shown.is_some());
-    #[cfg(not(target_arch = "wasm32"))]
-    let arriving = false;
+    let arriving = {
+        // Entry begins in the fixed step, before the first sprite check in Last.
+        let waiting = room.entering || capture.streaming;
+        let elapsed = if waiting {
+            time.elapsed() - *shown.waiting.get_or_insert(time.elapsed())
+        } else {
+            shown.waiting = None;
+            Duration::ZERO
+        };
+        // Short waits should not flash a full-screen curtain. When a load
+        // already has one, keep it through the final sprite and dialogue frame.
+        let cover = waiting
+            && (shown.cover.is_some() || room.entering && elapsed >= Duration::from_millis(500));
+        if !requested && !cover && elapsed >= Duration::from_millis(150) {
+            shown.hint.get_or_insert_with(|| {
+                commands
+                    .spawn((
+                        GlobalZIndex(500),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            bottom: px(36.),
+                            right: px(18.),
+                            padding: UiRect::axes(px(10.), px(4.)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::BLACK.with_alpha(0.75)),
+                        Text::new(tr(&language, "gui/loading")),
+                        font.text(16.),
+                        TextColor(Color::srgb_u8(0, 255, 153)),
+                    ))
+                    .id()
+            });
+        } else if let Some(hint) = shown.hint.take() {
+            commands.entity(hint).despawn();
+        }
+        cover
+    };
     if requested || arriving {
-        let (_, since) = shown.get_or_insert_with(|| {
+        let (_, since) = shown.cover.get_or_insert_with(|| {
             (
                 draw(&mut commands, &data, &art, &font, &language),
                 time.elapsed(),
             )
         });
         screen.ready = requested && time.elapsed() - *since >= Duration::from_millis(100);
-    } else if let Some((root, _)) = *shown {
+    } else if let Some((root, _)) = shown.cover {
         screen.ready = false;
         if title.is_some() || !room.pending || server.load_state(room.active.id()).is_failed() {
             commands.entity(root).despawn();
-            *shown = None;
+            shown.cover = None;
         }
     }
 }

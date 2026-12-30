@@ -3,18 +3,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rust Remains</title>
+<link rel="modulepreload" href="./packs.js">
+<link rel="modulepreload" href="./pages.js">
+<link rel="modulepreload" href="./saves.js">
+<link rel="modulepreload" href="./audio.js">
+<link rel="modulepreload" href="./files.js">
+<link rel="modulepreload" href="./remains.js">
 <link rel="icon" href="./remains.ico">
 <style>
     :root { background: #000; color: #00ff99; font: 16px Consolas, monospace; }
     body { margin: 0; width: 100vw; height: 100dvh; overflow: hidden; }
     canvas { display: block; outline: none; }
     #boot { position: fixed; inset: 0; display: grid; place-items: center; background: #000; }
-    #panel { width: min(70vw, 420px); }
+    #panel { width: min(86vw, 420px); }
     #line { display: flex; justify-content: space-between; align-items: baseline; }
     #label { font: 18px SimSun, serif; }
     #track { border: 1px solid #00cf83; padding: 2px; margin: 10px 0; }
-    #bar { height: 12px; width: 0; background: linear-gradient(#007646, #00ffa4);
-           mask: repeating-linear-gradient(90deg, black 0 6px, transparent 6px 8px); }
+    #segments { background: #002a1b; mask: repeating-linear-gradient(90deg, black 0 6px, transparent 6px 8px); }
+    #bar { height: 12px; background: linear-gradient(#007646, #00ffa4);
+           transform: scaleX(0); transform-origin: left; overflow: hidden; }
+    #bytes { min-height: 1.4em; color: #7abca3; font-size: 14px; }
+    @media (prefers-reduced-motion: no-preference) {
+        #bar::after { content: ""; display: block; height: 100%;
+            background: linear-gradient(90deg, transparent 35%, #aaffcc8c, transparent 65%);
+            animation: scan 1.6s linear infinite; }
+    }
+    @keyframes scan { from { transform: translateX(-70%) } to { transform: translateX(70%) } }
+    #boot.done #bar::after { display: none }
     #message { overflow-wrap: anywhere; color: #ffb43c; }
     #retry { position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
         padding: 10px 18px; background: #00190f; color: #00ff99; border: 1px solid; cursor: pointer; }
@@ -26,7 +41,8 @@
 <div id="boot" role="status">
     <div id="panel">
         <div id="line"><span id="label">Rust Remains</span><span id="amount"></span></div>
-        <div id="track"><div id="bar"></div></div>
+        <div id="track"><div id="segments"><div id="bar"></div></div></div>
+        <div id="bytes" aria-hidden="true"></div>
         <div id="message"></div>
     </div>
 </div>

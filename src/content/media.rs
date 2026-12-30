@@ -163,7 +163,6 @@ impl AssetReader for Media {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<VecReader, AssetReaderError> {
         let name = asset_path(path);
         let (pack, key) = self.resolve(&name);
-        #[cfg(target_arch = "wasm32")]
         let pack = pack.resident([key.as_ref()]).await?;
         pack.read(&key).map(VecReader::new).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {

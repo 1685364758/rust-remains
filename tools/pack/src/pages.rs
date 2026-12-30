@@ -4,7 +4,8 @@ use super::{Pack, Result, content};
 use content::terrain::format::Recipe;
 use std::{collections::BTreeMap, fs, path::Path};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Group {
     Boot,
     Ui,
@@ -82,8 +83,7 @@ struct Page {
     start: u64,
     size: usize,
     url: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    boot: bool,
+    group: Group,
 }
 
 fn split(input: &Path, root: &Path) -> Result<Vec<Page>> {
@@ -128,7 +128,7 @@ fn split(input: &Path, root: &Path) -> Result<Vec<Page>> {
             start: range.start,
             size: data.len(),
             url,
-            boot: class == Group::Boot,
+            group: class,
         });
     }
     println!(
@@ -136,7 +136,7 @@ fn split(input: &Path, root: &Path) -> Result<Vec<Page>> {
         pages.len(),
         pages
             .iter()
-            .filter(|p| p.boot)
+            .filter(|p| p.group == Group::Boot)
             .map(|p| p.size)
             .sum::<usize>(),
         bytes.len()

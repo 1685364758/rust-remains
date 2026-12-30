@@ -1,5 +1,6 @@
 // Both the Web Audio device and the first media element can need a gesture.
-// Use capture so game input handlers can still consume the same event.
+// The game canvas cancels pointerdown, suppressing the compatibility mousedown.
+// Mouse input activates on press, touch and pen input on release.
 function nextGesture(run) {
     const controller = new AbortController();
     const activate = event => {
@@ -7,7 +8,7 @@ function nextGesture(run) {
         controller.abort();
         run();
     };
-    for (const type of ["keydown", "mousedown", "touchend"]) {
+    for (const type of ["keydown", "pointerdown", "pointerup"]) {
         window.addEventListener(type, activate, { capture: true, signal: controller.signal });
     }
     return controller;
@@ -54,8 +55,7 @@ globalThis.rrAudio = {
             if (--plays > 0) play();
             else stop();
         };
-        if (navigator.userActivation?.hasBeenActive) play();
-        else gesture = nextGesture(play);
+        play();
 
         return {
             set volume(value) { audio.volume = value; },

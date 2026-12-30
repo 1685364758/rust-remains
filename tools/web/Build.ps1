@@ -3,7 +3,8 @@
 param(
     [string] $Packs = '.build/play',
     [string] $Bindgen = '.tool/wasm-bindgen.exe',
-    [string] $Site = '.build/site'
+    [string] $Site = '.build/site',
+    [switch] $Optimized
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -22,16 +23,20 @@ try {
     $env:CC_wasm32_unknown_unknown = 'clang'
     $env:AR_wasm32_unknown_unknown = 'llvm-ar'
     $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = '-C target-feature=+simd128 -C link-arg=-zstack-size=8388608'
-    cargo build --locked --release --bin rust-remains --target wasm32-unknown-unknown
+    $target = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
+    $profileArgs = @()
+    if ($Optimized) { $profileArgs = @('--config', 'profile.release.codegen-units=1') }
+    cargo build --locked --release @profileArgs --bin rust-remains --target wasm32-unknown-unknown
+    cargo build --locked --release -p rr-pack -p rr-web-fonts
 
     New-Item -ItemType Directory -Force "$data/lang" | Out-Null
     if (Test-Path -LiteralPath "$data/pages") {
         Get-ChildItem -LiteralPath "$data/pages" -Filter '*.rrpart' -File | Remove-Item
     }
-    cargo run --locked --release -p rr-pack -- web $Packs $Site
-    & "$PSScriptRoot/Fonts.ps1" -Packs $Packs -Output $data
+    & "$target/release/rr-pack.exe" web $Packs $Site
+    & "$PSScriptRoot/Fonts.ps1" -Packs $Packs -Output $data -Compiler "$target/release/rr-web-fonts.exe"
     & $Bindgen --target web --remove-name-section --no-typescript --out-dir $site --out-name remains `
-        .build/target/wasm32-unknown-unknown/release/rust-remains.wasm
+        "$target/wasm32-unknown-unknown/release/rust-remains.wasm"
     Copy-Item web/*.js,web/index.html,content/remains.ico -Destination $site -Force
     $files = [ordered]@{}
     foreach ($name in $names) {
@@ -40,6 +45,7 @@ try {
     }
     foreach ($font in Get-ChildItem "$data/*.ttf","$data/*.strike") { $files["data/$($font.Name)"] = $font.Length }
     # Exact decoded sizes also work when a server compresses the response.
+    "export const wasmSize = $((Get-Item "$site/remains_bg.wasm").Length);",
     "export default $($files | ConvertTo-Json);" | Set-Content "$site/files.js" -Encoding utf8NoBOM
     Write-Host "Web build ready in $site"
 } finally {

@@ -189,44 +189,7 @@ fn visit(url: &str) {
     {
         return;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        #[wasm_bindgen::prelude::wasm_bindgen]
-        extern "C" {
-            #[wasm_bindgen(js_namespace = window, js_name = open)]
-            fn open(url: &str, target: &str, options: &str);
-        }
-        open(url, "_blank", "noopener,noreferrer");
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let path: Vec<u16> = url.encode_utf16().chain([0]).collect();
-        // Only an explicit click can open an HTTP(S) URL. The string remains
-        // live and terminated for the duration of the Windows API call.
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                path.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        // Pass the validated URL as one argument without going through a shell.
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        if let Err(error) = std::process::Command::new(opener).arg(url).spawn() {
-            warn!("Open link: {error}");
-        }
-    }
+    crate::client::host::open_url(url);
 }
 
 pub(super) fn read(
@@ -245,6 +208,7 @@ pub(super) fn read(
     ),
     (layout, time): (Res<TitleData>, Res<Time<Real>>),
     (keys, bindings): (Res<ButtonInput<KeyCode>>, Res<Bindings>),
+    capture: Res<crate::input::UiCapture>,
 ) {
     let Some(mut title) = title else {
         // A single-life death keeps the room on screen. Ignore held keys and
@@ -287,6 +251,12 @@ pub(super) fn read(
         events.clear();
         return;
     }
+    // A second press in the batch that opens the prologue predates its first frame.
+    let prologue_open = t.page == Page::Prologue;
+    if prologue_open && capture.streaming {
+        events.clear();
+        return;
+    }
     #[cfg(target_arch = "wasm32")]
     if t.page == Page::Load && t.pending.is_none() {
         t.open_file(LoadSource::selected());
@@ -320,6 +290,7 @@ pub(super) fn read(
                     ),
                     state,
                 )) = InputButton::event(event)
+                    && prologue_open
                     && state.is_pressed()
                 {
                     t.choose(Target::Confirm, false, &mut menu, &lang);

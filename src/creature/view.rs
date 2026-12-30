@@ -1,6 +1,7 @@
 //! Original creature motion, particles and S.A.T.S. presentation.
 use super::*;
 use crate::{client::ScreenBlend, story::StoryState};
+use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
 
 mod captive;
@@ -213,7 +214,8 @@ pub(super) fn install(app: &mut App) {
             dissolve::step,
             electric::spawn.run_if(on_message::<ElectricArc>),
             electric::advance.run_if(any_with_component::<electric::Bolt>),
-            emit.after(crate::pulse::RenderPulse),
+            emit.after(crate::pulse::RenderPulse)
+                .run_if(not(resource_exists::<crate::client::title::Title>)),
             machines::finish,
             crate::client::particles::admit_clouds.after(crate::pulse::RenderPulse),
             advance,
@@ -948,23 +950,22 @@ impl Default for Cast {
 
 fn emit(
     mut commands: Commands,
-    #[cfg(target_arch = "wasm32")] title: Option<Res<crate::client::title::Title>>,
     (server, blend, flash_art): (
         Res<crate::vector::Artwork>,
         Res<ScreenBlend>,
         Res<crate::client::FlashSprites>,
     ),
-    (mut sheets, mut last_defeat): (Local<BTreeMap<String, Handle<Image>>>, Local<u8>),
-    (room, journey): (Res<Room>, Res<crate::play::Journey>),
+    (mut sheets, mut last_defeat): (Local<HashMap<String, Handle<Image>>>, Local<u8>),
+    (room, journey, visit): (
+        Res<Room>,
+        Res<crate::play::Journey>,
+        Res<crate::play::RoomVisit>,
+    ),
     data: Res<CreatureData>,
     (actor, story): (Single<(&Player, &Vitals)>, Res<StoryState>),
     messages: Emissions,
     mut flashes: MessageWriter<Flash>,
 ) {
-    #[cfg(target_arch = "wasm32")]
-    if title.is_some() {
-        return;
-    }
     let (player, vitals) = *actor;
     let Emissions {
         mut events,
@@ -983,22 +984,24 @@ fn emit(
         props,
         creatures,
     } = messages;
-    // Keep the short-lived effects ready before the first contact. In
-    // particular the largest frame of visualBum is its first one.
-    if sheets.is_empty() {
-        // Fixed arms use the same file format, but live with the actor
-        // through machines::draw. Do not pin all regions' arms at startup.
-        let arms: BTreeSet<_> = data
-            .entries
-            .values()
-            .map(|s| s.stats.arm.as_str())
-            .collect();
-        for name in data
-            .effects
-            .keys()
-            .filter(|name| !arms.contains(name.as_str()))
-        {
-            sheets.insert(name.clone(), server.load(format!("creatures/{name}")));
+    let load = |name: &str| server.load(format!("creatures/{name}"));
+    if sheets.is_empty() || visit.is_changed() {
+        // Warm short-lived sprays before contact. Arms and shields share the
+        // same table but are loaded by their actors. The curse alone is 26 MiB.
+        let curse = creatures.iter().any(|(_, brain)| brain.necr.is_some());
+        if !curse {
+            sheets.remove("magsymbol");
+        }
+        for name in data.effects.keys().map(String::as_str) {
+            let warm = match name {
+                "magsymbol" => curse,
+                "moln_len" => false,
+                "tele" | "teleport" | "impexpl" => true,
+                _ => !room.base && !name.starts_with("vis"),
+            };
+            if warm {
+                sheets.entry_ref(name).or_insert_with(|| load(name));
+            }
         }
     }
     use crate::client::particles;
@@ -1008,7 +1011,7 @@ fn emit(
             return;
         }
         let e = &data.effects[name];
-        let image = &sheets[name];
+        let image = sheets.entry_ref(name).or_insert_with(|| load(name));
         let color = if e.tint { journey.tint() } else { Color::WHITE };
         let flash_material = match name {
             "tele" | "telered" => Some(&flash_art.departure),

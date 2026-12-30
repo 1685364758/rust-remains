@@ -2301,7 +2301,8 @@ fn process(
         input.console.close();
     }
     input.capture.console = input.console.open;
-    if !m.unfocused && !input.console.open {
+    let waiting = input.capture.streaming;
+    if !waiting && !m.unfocused && !input.console.open {
         input.lessons.tick(io.real.delta_secs());
     }
     if (input.story.input_blocked() && !m.open) || input.lessons.active() {
@@ -2351,6 +2352,13 @@ fn process(
                 m.pressed = None;
             }
             _ if m.unfocused || input.title.is_some() && !m.open => continue,
+            _ if waiting && let Some((button, state)) = InputButton::event(event) => {
+                if !state.is_pressed() {
+                    m.keys.remove(&button);
+                    m.pressed = None;
+                }
+                continue;
+            }
             _ if input.console.open
                 || (input.title.is_none() && crate::client::console::toggle(event)) =>
             {
@@ -2660,15 +2668,13 @@ fn process(
             .confirm(&c.catalog, &c.data, bag, weapon_rules(stats));
     }
     input.capture.selecting = input.selector.active();
-    m.pause(
-        &mut input.clock,
-        input.title.is_some()
-            || input.console.open
-            || input.story.can_reopen_load()
-            || input.sats.active()
-            || input.lessons.active()
-            || input.selector.active(),
-    );
+    let overlay = input.title.is_some()
+        || input.console.open
+        || input.story.can_reopen_load()
+        || input.sats.active()
+        || input.lessons.active()
+        || input.selector.active();
+    m.pause(&mut input.clock, waiting || overlay);
 }
 
 #[test]

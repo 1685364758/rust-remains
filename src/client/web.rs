@@ -1,118 +1,164 @@
+use super::WaitingPanel;
 use bevy::prelude::*;
 
-pub(super) fn prepare_sprites(app: &mut App) {
-    app.add_systems(Last, check_entry).add_systems(
-        First,
-        pause_entry
-            .after(crate::pip::PipInput)
-            .before(bevy::time::TimeSystems),
-    );
-    use bevy::{
-        asset::io::embedded::EmbeddedAssetRegistry,
-        ecs::schedule::ScheduleCleanupPolicy,
-        render::{
-            Render, RenderApp, RenderSystems, render_asset::prepare_assets, texture::GpuImage,
-        },
-        shader::ShaderRef,
-        sprite_render::{Material2d, SpriteMeshMaterial},
-    };
-
-    // Firefox 162 on Windows adds firstInstance twice when a let aliases
-    // the vertex builtin. A function-local var keeps the full index intact.
-    // Limit this to Bevy's embedded sprite vertex shader, before its first load.
-    let ShaderRef::Path(path) = SpriteMeshMaterial::vertex_shader() else {
-        unreachable!("expected Bevy's embedded sprite shader");
-    };
-    let shaders = app.world().resource::<EmbeddedAssetRegistry>();
-    let shader = shaders.remove_asset(path.path()).expect("sprite shader");
-    let source = std::str::from_utf8(shader.value()).unwrap();
-    let (before, after) = source
-        .split_once("let instance_index = vertex.instance_index;")
-        .expect("recheck sprite indexing after changing Bevy");
-    let source = format!("{before}var instance_index = vertex.instance_index;{after}");
-    shaders.insert_asset(path.path().to_owned(), path.path(), source.into_bytes());
-
-    // Upload new poses before their sprite materials bind them. Otherwise
-    // the first frame of each new pose can disappear on WebGPU.
-    let render = app.sub_app_mut(RenderApp);
-    render
-        .remove_systems_in_set(
-            Render,
-            prepare_assets::<GpuImage>,
-            ScheduleCleanupPolicy::RemoveSystemsOnly,
-        )
-        .expect("image preparation system");
-    render.add_systems(
-        Render,
-        prepare_assets::<GpuImage>
-            .after(RenderSystems::ExtractCommands)
-            .before(RenderSystems::PrepareAssets),
-    );
+pub(super) fn open_url(url: &str) {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = window, js_name = open)]
+        fn open(url: &str, target: &str, options: &str);
+    }
+    open(url, "_blank", "noopener,noreferrer");
 }
 
-// Only the room transition is a barrier. Lighting changes, particles and
-// speculative requests must never stall the simulation.
+fn extra_assets() -> bevy::asset::io::AssetSourceBuilder {
+    use bevy::asset::io::{AssetSourceBuilder, wasm::HttpWasmAssetReader};
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = remainsUrl)]
+        fn url(path: &str) -> String;
+    }
+    AssetSourceBuilder::new(|| {
+        Box::new(
+            HttpWasmAssetReader::new("data/extra").with_request_mapper(|path| url(path).into()),
+        )
+    })
+}
+
+pub(super) struct HostPlugin;
+
+impl Plugin for HostPlugin {
+    fn build(&self, app: &mut App) {
+        app.register_asset_source("extra", extra_assets());
+        app.add_systems(
+            PostUpdate,
+            reveal_panels.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+        );
+        app.add_systems(Last, check_entry);
+        app.add_systems(
+            Last,
+            (reveal, super::revisit::prepare_land)
+                .run_if(resource_exists::<super::title::Title>)
+                .run_if(title_ready),
+        );
+    }
+
+    // RenderApp and the embedded shaders are installed by DefaultPlugins.
+    fn finish(&self, app: &mut App) {
+        use bevy::{
+            asset::io::embedded::EmbeddedAssetRegistry,
+            ecs::schedule::ScheduleCleanupPolicy,
+            render::{
+                Render, RenderApp, RenderSystems, render_asset::prepare_assets, texture::GpuImage,
+            },
+            shader::ShaderRef,
+            sprite_render::{Material2d, SpriteMeshMaterial},
+        };
+
+        // Firefox 162 on Windows adds firstInstance twice when a let aliases
+        // the vertex builtin. A function-local var keeps the full index intact.
+        // Limit this to Bevy's embedded sprite vertex shader, before its first load.
+        let ShaderRef::Path(path) = SpriteMeshMaterial::vertex_shader() else {
+            unreachable!("expected Bevy's embedded sprite shader");
+        };
+        let shaders = app.world().resource::<EmbeddedAssetRegistry>();
+        let shader = shaders.remove_asset(path.path()).expect("sprite shader");
+        let source = std::str::from_utf8(shader.value()).unwrap();
+        let (before, after) = source
+            .split_once("let instance_index = vertex.instance_index;")
+            .expect("recheck sprite indexing after changing Bevy");
+        let source = format!("{before}var instance_index = vertex.instance_index;{after}");
+        shaders.insert_asset(path.path().to_owned(), path.path(), source.into_bytes());
+
+        // Upload new poses before their sprite materials bind them. Otherwise
+        // the first frame of each new pose can disappear on WebGPU.
+        let render = app.sub_app_mut(RenderApp);
+        render
+            .remove_systems_in_set(
+                Render,
+                prepare_assets::<GpuImage>,
+                ScheduleCleanupPolicy::RemoveSystemsOnly,
+            )
+            .expect("image preparation system");
+        render.add_systems(
+            Render,
+            prepare_assets::<GpuImage>
+                .after(RenderSystems::ExtractCommands)
+                .before(RenderSystems::PrepareAssets),
+        );
+    }
+}
+
+/// The picture, frame and text share a lifetime. Wait for their actual
+/// handles, including aliased bitmaps, without blocking on unrelated downloads.
+fn reveal_panels(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut panels: Query<(Entity, &mut Visibility), With<WaitingPanel>>,
+    children: Query<&Children>,
+    images: Query<&ImageNode>,
+) {
+    for (root, mut visible) in &mut panels {
+        let loading = children.iter_descendants(root).any(|child| {
+            images
+                .get(child)
+                .is_ok_and(|node| server.load_state(node.image.id()).is_loading())
+        });
+        if loading {
+            visible.set_if_neq(Visibility::Hidden);
+        } else {
+            visible.set_if_neq(Visibility::Inherited);
+            commands.entity(root).remove::<WaitingPanel>();
+        }
+    }
+}
+
+// Lighting changes, particles and speculative requests must never stall the simulation.
 fn check_entry(
     mut room: ResMut<super::RoomArt>,
     server: Res<AssetServer>,
-    sprites: Query<&Sprite>,
-    ui: Query<&ImageNode>,
+    sprites: Query<&Sprite, Without<super::particles::Particle>>,
     title: Option<Res<super::title::Title>>,
+    panels: Query<(), With<WaitingPanel>>,
+    mut input: ResMut<crate::input::UiCapture>,
 ) {
-    if !room.entering {
-        return;
-    }
     let loading = |image: &Handle<Image>| {
         image.path().is_some_and(|p| {
             ["room", "creatures", "skies", "story"]
                 .iter()
                 .any(|dir| p.path().starts_with(dir))
-                && matches!(
-                    server.load_state(image.id()),
-                    bevy::asset::LoadState::Loading
-                )
+                && server.load_state(image.id()).is_loading()
         })
     };
-    room.entering = title.is_none()
-        && ((room.pending && !server.load_state(room.active.id()).is_failed())
-            || sprites.iter().any(|sprite| loading(&sprite.image))
-            || ui.iter().any(|node| loading(&node.image)));
-}
-
-fn pause_entry(
-    room: Res<super::RoomArt>,
-    mut menu: ResMut<crate::pip::Menu>,
-    mut time: ResMut<Time<Virtual>>,
-) {
     if room.entering {
-        menu.pause_title(&mut time);
+        room.entering = title.is_none()
+            && ((room.pending && !server.load_state(room.active.id()).is_failed())
+                || sprites.iter().any(|sprite| loading(&sprite.image)));
     }
+    // Publish once after panel visibility settles. Input and the cover use
+    // the same answer for the next frame, even if the download finishes in between.
+    input.streaming = room.entering || !panels.is_empty();
 }
 
 /// The browser covers the canvas while packs and title textures load.
-pub(super) fn reveal(
+fn title_ready(
     mut shown: Local<bool>,
     art: Res<crate::vector::Artwork>,
     assets: Res<AssetServer>,
-    first: Res<crate::room::Room>,
-    mut rooms: ResMut<super::RoomArt>,
-) {
+) -> bool {
     if *shown {
-        return;
+        return false;
     }
+    *shown = ["title/sky", "title/city", "title/logo"]
+        .into_iter()
+        .all(|id| assets.is_loaded_with_dependencies(art.load(id).id()));
+    *shown
+}
+
+fn reveal() {
     #[wasm_bindgen::prelude::wasm_bindgen]
     extern "C" {
         #[wasm_bindgen(js_name = remainsReady)]
         fn ready();
     }
-    if ["title/sky", "title/city", "title/logo"]
-        .into_iter()
-        .all(|id| assets.is_loaded_with_dependencies(art.load(id).id()))
-    {
-        *shown = true;
-        ready();
-        // The title starts with the tutorial entrance already resolved.
-        // Use the same single prediction slot as an approaching exit.
-        rooms.prefetch(&first, &assets);
-    }
+    ready();
 }

@@ -8,7 +8,6 @@ use bevy::window::{PrimaryWindow, WindowEvent};
 pub(in crate::story) struct HelpButton<'w, 's> {
     window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     button: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<Help>>,
-    cursor: Local<'s, Option<Vec2>>,
 }
 
 #[derive(Component)]
@@ -16,13 +15,14 @@ struct Help;
 
 impl HelpButton<'_, '_> {
     pub(in crate::story) fn consume(
-        &mut self,
+        &self,
         state: &mut StoryState,
         event: &WindowEvent,
+        cursor: &mut Option<Vec2>,
     ) -> bool {
         match event {
-            WindowEvent::CursorMoved(p) => *self.cursor = Some(p.position),
-            WindowEvent::CursorLeft(_) | WindowEvent::KeyboardFocusLost(_) => *self.cursor = None,
+            WindowEvent::CursorMoved(p) => *cursor = Some(p.position),
+            WindowEvent::CursorLeft(_) | WindowEvent::KeyboardFocusLost(_) => *cursor = None,
             WindowEvent::MouseButtonInput(b)
                 if b.button == MouseButton::Left && b.state.is_pressed() =>
             {
@@ -30,7 +30,7 @@ impl HelpButton<'_, '_> {
                     && matches!(c.wait, Wait::Trial { revealed: false })
                     && let Ok((button, transform)) = self.button.single()
                     && let Ok(window) = self.window.single()
-                    && let Some(position) = self.cursor.or_else(|| window.cursor_position())
+                    && let Some(position) = cursor.or_else(|| window.cursor_position())
                     && button.contains_point(*transform, position * window.scale_factor())
                 {
                     c.wait = Wait::Trial { revealed: true };

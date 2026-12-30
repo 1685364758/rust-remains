@@ -1034,7 +1034,7 @@ impl Journey {
         Color::srgb(r, g, b)
     }
 
-    fn other_floor(&self) -> RoomKey {
+    pub(crate) fn other_floor(&self) -> RoomKey {
         let [x, y, z] = self.at;
         [x, y, 1 - z]
     }

@@ -34,10 +34,12 @@ struct Entry {
 
 type Index = BTreeMap<String, Entry>;
 
+#[cfg_attr(target_arch = "wasm32", path = "content/pages.rs")]
 mod reader;
 use reader::PackReader;
-#[cfg(target_arch = "wasm32")]
-pub(crate) use reader::web_asset;
+
+#[cfg(feature = "client")]
+pub(crate) const STREAMED: bool = cfg!(target_arch = "wasm32");
 
 pub struct Pack {
     file: PackReader,

@@ -101,7 +101,7 @@ fn room_borders(
 }
 
 #[derive(Component, Default)]
-pub(super) struct Sky(String);
+pub(super) struct Sky(pub(super) String);
 
 fn sky(
     window: Single<&Window, With<PrimaryWindow>>,

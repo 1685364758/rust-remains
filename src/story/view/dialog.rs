@@ -104,6 +104,7 @@ impl Dialog {
                 ..default()
             })
             .with_children(|dialog| {
+                crate::client::show_together(dialog);
                 let frame = match self.kind {
                     Kind::Speech => {
                         let key = "dial_shade";

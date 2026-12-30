@@ -642,7 +642,7 @@ fn mouse(
     mut events: MessageReader<WindowEvent>,
     mut state: ResMut<StoryState>,
     clock: Res<Time<Virtual>>,
-    #[cfg(feature = "client")] mut help: view::trial::HelpButton,
+    #[cfg(feature = "client")] help: view::trial::HelpButton,
 ) {
     let listening = state
         .caption
@@ -656,9 +656,13 @@ fn mouse(
         state.click = None;
         return;
     }
+    // Mouse motion during loading or between dialogues is discarded above.
+    // Preserve event order only within this batch.
+    #[cfg(feature = "client")]
+    let mut cursor = None;
     for event in events.read() {
         #[cfg(feature = "client")]
-        if help.consume(&mut state, event) {
+        if help.consume(&mut state, event, &mut cursor) {
             continue;
         }
         match event {
