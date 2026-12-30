@@ -29,9 +29,16 @@ pub(super) fn group(key: &str) -> Group {
         "story" => Group::Story,
         "music" => Group::Music,
         "sounds"
-            if ["footstep", "metalstep", "lazstep", "fall_water", "button"]
-                .iter()
-                .any(|name| key[7..].starts_with(name)) =>
+            if [
+                "footstep",
+                "metalstep",
+                "lazstep",
+                "fall_water",
+                "button",
+                "pip3",
+            ]
+            .iter()
+            .any(|name| key[7..].starts_with(name)) =>
         {
             Group::Boot
         }

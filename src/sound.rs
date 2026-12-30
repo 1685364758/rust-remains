@@ -365,7 +365,7 @@ fn preload(mut commands: Commands, server: Res<AssetServer>) {
         metal: steps("metalstep"),
         ladder: [1, 2, 3, 4].map(|i| server.load(format!("sounds/lazstep{i}.wav"))),
         splash: [1, 2].map(|i| server.load(format!("sounds/fall_water{i}.wav"))),
-        effects: HashMap::new(),
+        effects: HashMap::from([("pip3".into(), server.load("sounds/pip3.wav"))]),
     });
 }
 

@@ -137,7 +137,7 @@ impl Treatment {
         catalog: &Catalog,
         bag: &mut Inventory,
         v: &mut Vitals,
-    ) -> u32 {
+    ) -> (u32, Option<(NumberKind, f32)>) {
         let id = catalog
             .find(Kind::Item, service.currency(), 0)
             .expect("clinic currency");
@@ -150,24 +150,45 @@ impl Treatment {
             && self.reading(v).0 <= 127.;
         let amount = if first_aid { 49. } else { bill / self.rate(v) };
         if amount <= 0. {
-            return 0;
+            return (0, None);
         }
+        // Report the applied change, independently of the rounded bill.
+        let mut recovery = None;
         match self {
-            Health => {
-                v.recover_health(amount);
-            }
+            Health => recovery = Some((NumberKind::Regeneration, v.recover_health(amount))),
             Organ(i) => v.organs[i] = (v.organs[i] + amount).min(v.organ_hp),
             Blood => v.blood = (v.blood + amount).min(v.organ_hp),
-            Magic => {
-                v.recover_magic(amount);
-            }
+            Magic => recovery = Some((NumberKind::MagicHealth, v.recover_magic(amount))),
             Radiation => v.radiation = (v.radiation - amount).max(0.),
             Wound => v.bleeding = (v.bleeding - amount).max(0.),
             Poison => v.poison = (v.poison - amount).max(0.),
         }
-        v.update_trauma();
-        bag.remove_up_to(id, bill.round() as u32)
+        if matches!(self, Organ(_) | Blood) {
+            v.update_trauma();
+        }
+        (bag.remove_up_to(id, bill.round() as u32), recovery)
     }
+}
+
+#[test]
+fn clinic_reports_only_the_health_and_magic_actually_restored() {
+    let catalog = Catalog::fixture(&[("money", Role::Stack)]);
+    let caps = catalog.find(Kind::Item, "money", 0).unwrap();
+    let mut bag = Inventory::default();
+    bag.add_stack(caps, 10);
+    let mut v = Vitals::new(default());
+    v.radiation = 10.;
+    v.health = v.max_health - 18.;
+    v.healing = 5.;
+    v.magic_health -= 3.;
+    let mut treat = |item: Treatment| item.treat(Service::Doctor, &catalog, &mut bag, &mut v);
+    assert_eq!(treat(Health), (4, Some((NumberKind::Regeneration, 8.))));
+    assert_eq!(treat(Health), (0, None));
+    assert_eq!(treat(Magic), (3, Some((NumberKind::MagicHealth, 3.))));
+    assert_eq!(treat(Magic), (0, None));
+    assert_eq!(bag.quantity(caps), 3);
+    assert_eq!((v.health, v.healing), (v.max_health - 10., 0.));
+    assert_eq!(v.magic_health, v.max_magic_health);
 }
 
 #[test]
@@ -200,7 +221,7 @@ fn velvet_obeys_clinic_restrictions_and_charges_only_kindness() {
     v.health = v.max_health - 40.;
     assert_eq!(
         Health.treat(Service::Charity, catalog, &mut bag, &mut v),
-        10
+        (10, Some((NumberKind::Regeneration, 20.)))
     );
     assert_eq!(v.health, v.max_health - 20.);
     assert_eq!((bag.quantity(kindness), bag.quantity(caps)), (0, 35));
@@ -208,7 +229,7 @@ fn velvet_obeys_clinic_restrictions_and_charges_only_kindness() {
     for _ in 0..2 {
         assert_eq!(
             Organ(0).treat(Service::Charity, catalog, &mut bag, &mut v),
-            0
+            (0, None)
         );
     }
     assert_eq!(v.organs[0], 169.);

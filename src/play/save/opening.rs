@@ -392,6 +392,7 @@ fn return_to_title_pauses_the_session_and_discards_pending_saves() {
     world.init_resource::<StoryState>();
     world.init_resource::<Opening>();
     world.init_resource::<Messages<Loaded>>();
+    world.init_resource::<Messages<Cue>>();
     world.init_resource::<Messages<LevelUp>>();
     world.init_resource::<Messages<StoryRequest>>();
     world.insert_resource(Atlas(default(), default()));

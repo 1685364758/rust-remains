@@ -91,14 +91,16 @@ fn title_continue_and_single_life_are_distinct_start_requests() {
         Target::Options,
         Target::About
     ]));
-    title.choose(Target::New, false, &mut menu, &lang);
+    assert!(!title.choose(Target::Outside, false, &mut menu, &lang));
+    assert!(!title.choose(Target::New, true, &mut menu, &lang));
+    assert!(title.choose(Target::New, false, &mut menu, &lang));
     assert!(title.page == Page::New && title.game.difficulty == 2);
     title.choose(Target::Option(1), false, &mut menu, &lang);
     title.choose(Target::Confirm, false, &mut menu, &lang);
     assert!(title.page == Page::Hardcore && title.pending.is_none());
-    title.choose(Target::Slot(0), false, &mut menu, &lang);
+    assert!(!title.choose(Target::Slot(0), false, &mut menu, &lang));
     assert!(title.pending.is_none());
-    title.choose(Target::Slot(10), false, &mut menu, &lang);
+    assert!(title.choose(Target::Slot(10), false, &mut menu, &lang));
     assert!(title.page == Page::Prologue && title.pending.is_none());
     title.choose(Target::Confirm, false, &mut menu, &lang);
     assert!(matches!(
@@ -125,7 +127,7 @@ fn title_editor_has_reversible_changes_and_wrapping_styles() {
                 Target::Back
             },
         ] {
-            title.choose(target, false, &mut menu, &lang)
+            title.choose(target, false, &mut menu, &lang);
         }
         assert!(title.page == Page::New);
         assert_eq!(title.game.appearance != initial, commit);

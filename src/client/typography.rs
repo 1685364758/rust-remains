@@ -5,16 +5,11 @@ use bevy::{
 };
 
 #[derive(Resource)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(Default))]
 pub(crate) struct UiFont {
     body: FontSource,
     console: FontSource,
     prompt: FontSource,
-    cjk: Option<Handle<Font>>,
-    #[cfg(windows)]
-    families: HashMap<u32, &'static str>,
-    #[cfg(target_arch = "wasm32")]
-    web: web::WebFonts,
+    faces: faces::Faces,
 }
 
 impl UiFont {
@@ -23,113 +18,8 @@ impl UiFont {
     pub(crate) const LINE: f32 = 1.12;
     pub(crate) const DENSE: LineHeight = LineHeight::RelativeToFont(Self::LINE);
 
-    #[cfg(windows)]
-    fn install_windows_faces(app: &mut App) {
-        use std::{env, fs, path::PathBuf};
-
-        let dir =
-            PathBuf::from(env::var_os("WINDIR").expect("Windows system folder")).join("Fonts");
-        let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
-        let mut families = HashMap::new();
-        let mut load = |names: &[&str]| {
-            names.iter().find_map(|name| {
-                let data = fs::read(dir.join(name)).ok()?;
-                let font = Font::from_bytes(data);
-                let family = match *name {
-                    "arial.ttf" => Some("Arial"),
-                    "tahoma.ttf" => Some("Tahoma"),
-                    "segoeui.ttf" => Some("Segoe UI"),
-                    "lucon.ttf" => Some("Lucida Console"),
-                    "consola.ttf" => Some("Consolas"),
-                    _ => None,
-                };
-                if let Some(family) = family {
-                    families.insert(font.data.id() as u32, family);
-                }
-                Some(fonts.add(font))
-            })
-        };
-        // Keep Latin, Cyrillic and counters on the same face even in mixed labels.
-        let sans = load(&["arial.ttf", "tahoma.ttf", "segoeui.ttf"]).unwrap_or_default();
-        let mut body = vec![sans];
-        // The device fields have no embedded CJK. Follow the Windows
-        // simplified-Chinese font link order for the sans-serif face.
-        let cjk = load(&["simsun.ttc", "msyh.ttc", "simhei.ttf", "Deng.ttf"]);
-        body.extend(cjk.iter().cloned());
-        body.extend(load(&["seguisym.ttf"]));
-        body.extend(load(&["ebrima.ttf"]));
-        let body = FontSource::list(body);
-        // The menu buttons and advice in MainMenu use Lucida Console.
-        // Keep the normal fallback chain for Chinese and missing faces.
-        let console = FontSource::list(
-            load(&["lucon.ttf"])
-                .map(FontSource::Handle)
-                .into_iter()
-                .chain([body.clone()]),
-        );
-        let prompt = load(&["consola.ttf"])
-            .map(FontSource::Handle)
-            .unwrap_or_else(|| console.clone());
-        app.insert_resource(Self {
-            body,
-            console,
-            prompt,
-            cjk,
-            families,
-        });
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn install_web_faces(app: &mut App) -> std::io::Result<()> {
-        let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
-        let mut load = |path| -> std::io::Result<_> {
-            Ok(fonts.add(Font::from_bytes(crate::content::web_asset(path)?.to_vec())))
-        };
-        let sans = load("data/Arimo.ttf")?;
-        let cjk = load("data/NotoSerifSC.ttf")?;
-        let symbols = load("data/NotoSansSymbols.ttf")?;
-        let extra = load("data/NotoSansEthiopic.ttf")?;
-        let web = web::WebFonts::new(app, &sans, &cjk)?;
-        let body = FontSource::list([sans, cjk.clone(), symbols, extra]);
-        let console = FontSource::list([FontSource::default(), body.clone()]);
-        app.insert_resource(Self {
-            body,
-            console,
-            prompt: default(),
-            cjk: Some(cjk),
-            web,
-        });
-        Ok(())
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn install_system_faces(app: &mut App) {
-        // System font discovery resolves these families through the platform
-        // font database and supplies the CJK fallback.
-        let body = FontSource::sans_serif();
-        let console = FontSource::list([FontSource::monospace(), body.clone()]);
-        app.insert_resource(Self {
-            body,
-            console: console.clone(),
-            prompt: console,
-            cjk: None,
-        });
-    }
-
     pub(super) fn install(app: &mut App) -> std::io::Result<()> {
-        #[cfg(windows)]
-        Self::install_windows_faces(app);
-        #[cfg(target_arch = "wasm32")]
-        Self::install_web_faces(app)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Self::install_system_faces(app);
-        #[cfg(not(any(
-            windows,
-            target_arch = "wasm32",
-            target_os = "linux",
-            target_os = "macos"
-        )))]
-        app.init_resource::<Self>();
+        Self::install_faces(app)?;
         app.init_resource::<GlyphPages>()
             .add_systems(
                 PostUpdate,
@@ -171,10 +61,10 @@ impl UiFont {
 
 // Preserve Bevy shaping, wrapping, span colors and advances. Only replace
 // glyph ink, using hinted Latin masks and native Chinese bitmap strikes.
+#[cfg_attr(target_arch = "wasm32", path = "typography/web.rs")]
+mod faces;
 #[cfg(windows)]
 mod gdi;
-#[cfg(target_arch = "wasm32")]
-mod web;
 
 struct Ink {
     width: u32,
@@ -188,10 +78,6 @@ use bevy::{
         FontAtlas, FontAtlasSet, FontSmoothing, GlyphAtlasInfo, TextLayoutInfo,
         get_glyph_atlas_info,
     },
-};
-use skrifa::{
-    FontRef, GlyphId,
-    bitmap::{BitmapData, BitmapFormat, BitmapGlyph, BitmapStrikes},
 };
 use std::collections::HashMap;
 use vello::wgpu::{Extent3d, TextureDimension, TextureFormat};
@@ -345,44 +231,6 @@ impl Page {
     }
 }
 
-// A strike can contain a blank, zero-width entry. Keep Bevy's glyph
-// and advance if there is no ink or the strike is truncated.
-fn glyph_mask(glyph: &BitmapGlyph<'_>) -> Option<Vec<u8>> {
-    let BitmapData::Mask(mask) = &glyph.data else {
-        return None;
-    };
-    if glyph.width == 0 || glyph.height == 0 {
-        return None;
-    }
-    mask.decode(glyph.width, glyph.height).ok()
-}
-
-#[test]
-fn glyph_mask_ignores_blank_bitmap_entries() {
-    use skrifa::bitmap::{MaskData, Origin};
-    let mut glyph = BitmapGlyph {
-        data: BitmapData::Mask(MaskData {
-            bpp: 1,
-            is_packed: false,
-            data: &[],
-        }),
-        width: 0,
-        height: 12,
-        bearing_x: 0.,
-        bearing_y: 0.,
-        inner_bearing_x: 0.,
-        inner_bearing_y: 0.,
-        ppem_x: 12.,
-        ppem_y: 12.,
-        advance: None,
-        placement_origin: Origin::TopLeft,
-    };
-    assert!(glyph_mask(&glyph).is_none());
-    glyph.width = 12;
-    glyph.height = 0;
-    assert!(glyph_mask(&glyph).is_none());
-}
-
 fn align_glyphs(
     face: Res<UiFont>,
     fonts: Res<Assets<Font>>,
@@ -402,7 +250,6 @@ fn align_glyphs(
     if text.is_empty() {
         return;
     }
-    let cjk = face.cjk.as_ref().and_then(|id| fonts.get(id));
     if atlases.is_changed() || cache.is_empty() {
         for (font_key, pages) in atlases.iter() {
             for page in pages {
@@ -418,42 +265,19 @@ fn align_glyphs(
                 }
                 entry.seen = page.glyph_to_atlas_index.len();
                 let size = f32::from_bits(font_key.font_size_bits).round().max(1.);
-                #[cfg(windows)]
-                let native = face
-                    .families
-                    .get(&font_key.id)
-                    .and_then(|family| gdi::Face::new(family, size as i32));
-                let reference = cjk
-                    .filter(|f| f.data.id() as u32 == font_key.id)
-                    .and_then(|font| FontRef::from_index(font.data.as_ref(), font_key.index).ok());
-                let strike = reference
-                    .as_ref()
-                    .and_then(|r| BitmapStrikes::with_format(r, BitmapFormat::Ebdt))
-                    .and_then(|strikes| strikes.iter().find(|s| s.ppem() == size));
-                let ink = |id: u16| {
-                    #[cfg(windows)]
-                    if let Some(native) = &native {
-                        return native.glyph(id);
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    if let Some(bitmap) = face.web.ink(font_key.id, size, id) {
-                        return Some(bitmap);
-                    }
-                    let p = strike.as_ref()?.get(GlyphId::new(id.into()))?;
-                    Some(Ink {
-                        width: p.width,
-                        height: p.height,
-                        coverage: glyph_mask(&p)?,
-                        offset: vec2(p.inner_bearing_x, -p.inner_bearing_y),
-                    })
-                };
+                let ink = face.rasterizer(&fonts, *font_key, size, id);
                 for (&key, where_) in &page.glyph_to_atlas_index {
                     let rect = page.texture_atlas.textures[where_.glyph_index];
                     let at = rect.min;
                     if entry.glyphs.contains_key(&at) {
                         continue;
                     }
-                    let info = ink(key.glyph_id).and_then(|p| {
+                    let info = ink(
+                        key.glyph_id,
+                        where_.is_alpha_mask.then_some(rect),
+                        &mut images,
+                    )
+                    .and_then(|p| {
                         let tile = Image::new(
                             Extent3d {
                                 width: p.width,
@@ -479,16 +303,6 @@ fn align_glyphs(
                         }
                         get_glyph_atlas_info(&mut entry.strikes, key)
                     });
-                    #[cfg(target_arch = "wasm32")]
-                    if info.is_none() && where_.is_alpha_mask {
-                        face.web.prepare(
-                            &mut images.get_mut(&page.texture).unwrap(),
-                            rect,
-                            font_key.id,
-                            size,
-                            key.glyph_id,
-                        );
-                    }
                     entry.glyphs.insert(at, info);
                 }
             }

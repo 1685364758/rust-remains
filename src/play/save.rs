@@ -1146,6 +1146,7 @@ fn process(
                 *focus = default();
                 *session.story = default();
                 *opening = Opening::title();
+                commands.write_message(crate::pip::button_cue(3));
                 commands.insert_resource(crate::client::title::Title::new(&session.language));
                 return;
             }

@@ -18,20 +18,26 @@ impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, |mut commands: Commands| {
             commands.spawn((Camera2d, Tracking::default()));
-            commands.spawn((
-                BottomBar,
-                Sprite::from_color(Color::BLACK, Vec2::ONE),
-                Visibility::Hidden,
-            ));
+            for edge in [Border::Left, Border::Right, Border::Floor, Border::Ceiling] {
+                commands.spawn((
+                    edge,
+                    Sprite::from_color(Color::BLACK, Vec2::ONE),
+                    Visibility::Hidden,
+                ));
+            }
             commands.spawn((Sky::default(), Sprite::default(), Visibility::Hidden));
         })
+        .add_systems(
+            FixedFirst,
+            aim_on_entry.run_if(resource_exists_and_changed::<crate::play::RoomVisit>),
+        )
         .add_systems(
             Update,
             (
                 shake.before(follow),
                 follow,
                 sky.after(follow),
-                bottom_bar.after(follow),
+                room_borders.after(follow),
                 super::animate.after(follow),
             ),
         )
@@ -53,32 +59,45 @@ impl Plugin for CameraPlugin {
     }
 }
 
-// Clip the world at the floor line while the rescue animation continues
-// below it. HUD text stays in the separate UI pass.
+// Mask the world once, including sprites crossing an exit and the player
+// falling below a cliff. The HUD stays in the separate UI pass.
 #[derive(Component)]
-struct BottomBar;
+enum Border {
+    Left,
+    Right,
+    Floor,
+    Ceiling,
+}
 
-fn bottom_bar(
+fn room_borders(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Projection, &Transform), With<Tracking>>,
-    bar: Single<(&mut Transform, &mut Visibility), (With<BottomBar>, Without<Tracking>)>,
+    room: Res<Room>,
+    mut bars: Query<(&Border, &mut Transform, &mut Visibility), Without<Tracking>>,
 ) {
     let (projection, camera) = camera.into_inner();
     let Projection::Orthographic(view) = projection else {
         return;
     };
-    let extent = window.size() * view.scale;
-    let depth = extent.y * 0.5 - camera.translation.y;
-    let (mut pose, mut visibility) = bar.into_inner();
-    if depth <= 0. {
-        visibility.set_if_neq(Visibility::Hidden);
-        return;
+    let view = Rect::from_center_size(camera.translation.truncate(), window.size() * view.scale);
+    for (edge, mut pose, mut visibility) in &mut bars {
+        let mut bar = view;
+        match edge {
+            Border::Left => bar.max.x = 0.,
+            Border::Right => bar.min.x = room.columns as f32,
+            Border::Floor => bar.max.y = 0.,
+            Border::Ceiling => bar.min.y = room.rows as f32,
+        }
+        if bar.size().min_element() <= 0. {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        pose.set_if_neq(
+            Transform::from_translation(bar.center().extend(100.))
+                .with_scale(bar.size().extend(1.)),
+        );
+        visibility.set_if_neq(Visibility::Inherited);
     }
-    pose.set_if_neq(
-        Transform::from_xyz(camera.translation.x, -depth * 0.5, 100.)
-            .with_scale(vec3(extent.x, depth, 1.)),
-    );
-    visibility.set_if_neq(Visibility::Inherited);
 }
 
 #[derive(Component, Default)]
@@ -310,6 +329,32 @@ impl Tracking {
     }
 }
 
+// Several simulation steps can run between cursor samples. On entry use
+// the destination viewport before a burst can aim at old room coordinates.
+fn aim_on_entry(
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<&Tracking>,
+    options: Res<crate::options::GameOptions>,
+    player: Single<&Player>,
+    input: Res<Pending>,
+    room: Res<Room>,
+    mut pointer: ResMut<crate::play::Pointer>,
+) {
+    let screen = window.size();
+    let Some(cursor) = input.cursor else { return };
+    if screen.min_element() <= 0. {
+        return;
+    }
+    let extent = vec2(room.columns as f32, room.rows as f32);
+    let tile = options.zoom.tile(&window, extent, room.open_sky);
+    let mut entry = Tracking {
+        look: camera.look,
+        ..default()
+    };
+    let center = entry.center(player.feet, Some(&input), screen, extent, tile, 0.);
+    pointer.0 = Some(center + (cursor - screen * 0.5) * vec2(1., -1.) / tile);
+}
+
 fn follow(
     (window, mut options): (
         Single<&Window, With<PrimaryWindow>>,
@@ -370,6 +415,32 @@ fn follow(
     let center = center + tracking.shake * vec2(-scale, scale);
     if transform.translation.truncate() != center {
         transform.translation = center.extend(transform.translation.z);
+    }
+}
+
+#[test]
+fn entering_a_scrolled_room_reprojects_the_pointer_before_the_next_shot() {
+    use crate::{options::GameOptions, play::Pointer};
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    world.spawn((
+        Window {
+            resolution: (1920, 1080).into(),
+            ..default()
+        },
+        PrimaryWindow,
+    ));
+    world.spawn(Tracking::default());
+    world.spawn(Player::new(vec2(1., 4.)));
+    world.insert_resource(Room::test_grid(48, 25));
+    world.init_resource::<Pending>();
+    world.resource_mut::<Pending>().cursor = Some(vec2(60., 540.));
+    world.insert_resource(Pointer(Some(vec2(17., 4.))));
+    world.init_resource::<GameOptions>();
+    for (mode, x) in [(Zoom::Magnified, 1.), (Zoom::Fit, 1.5)] {
+        world.resource_mut::<GameOptions>().zoom = mode;
+        world.run_system_once(aim_on_entry).unwrap();
+        assert!((world.resource::<Pointer>().0.unwrap().x - x).abs() < 0.001);
     }
 }
 

@@ -60,10 +60,16 @@ impl Title {
         }
     }
 
-    pub(super) fn choose(&mut self, target: Target, right: bool, menu: &mut Menu, lang: &Language) {
+    pub(super) fn choose(
+        &mut self,
+        target: Target,
+        right: bool,
+        menu: &mut Menu,
+        lang: &Language,
+    ) -> bool {
         use Target::*;
         if right && target != Advice {
-            return;
+            return false;
         }
         self.changed = true;
         self.error = None;
@@ -115,7 +121,7 @@ impl Title {
             File if self.page == Page::Load => self.open_file(LoadSource::choose(lang)),
             Slot(i) => {
                 let Some(slot) = menu.saves.as_ref().and_then(|s| s.slots.get(i)) else {
-                    return;
+                    return false;
                 };
                 match self.page {
                     Page::Hardcore if i != 0 && matches!(slot, crate::play::save::Slot::Empty) => {
@@ -125,7 +131,7 @@ impl Title {
                     Page::Home | Page::Load if slot.playable().is_some() => {
                         self.queue(Start::Load(LoadSource::Slot(i)))
                     }
-                    _ => {}
+                    _ => return false,
                 }
             }
             Edit(control) if self.page == Page::Appearance => {
@@ -140,8 +146,9 @@ impl Title {
                 usize::MAX => "https://creativecommons.org/licenses/by-nc/4.0/legalcode",
                 _ => tr(lang, &format!("url/{i}")),
             }),
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn browse(&mut self, menu: &mut Menu, page: Page) {
@@ -159,9 +166,6 @@ fn switch_language(
     story: &mut crate::story::Content,
     code: &str,
 ) -> io::Result<()> {
-    if files.language == code {
-        return Ok(());
-    }
     let pack = Pack::language(&files.directory, code)?;
     let translated: Language = pack.decode("ui")?;
     let lines = pack.decode("story")?;
@@ -352,16 +356,23 @@ pub(super) fn read(
                     }
                     t.point(t.cursor, &layout);
                 } else if t.pressed.take() == Some((t.hover, m.button)) {
-                    match t.hover {
-                        Target::Language(code) if m.button == MouseButton::Left => {
+                    let accepted = match t.hover {
+                        Target::Language(code)
+                            if m.button == MouseButton::Left && files.language != code =>
+                        {
                             if let Err(error) =
                                 switch_language(&mut files, t, &mut lang, &mut story, code)
                             {
                                 warn!("Language pack: {error}");
                                 t.report("info/noLoadGame");
+                                continue;
                             }
+                            true
                         }
                         hit => t.choose(hit, m.button == MouseButton::Right, &mut menu, &lang),
+                    };
+                    if accepted {
+                        commands.write_message(crate::pip::button_cue(3));
                     }
                 }
             }
@@ -393,7 +404,7 @@ pub(super) fn read(
                         KeyCode::Enter | KeyCode::NumpadEnter
                             if matches!(t.page, Page::New | Page::Appearance) =>
                         {
-                            t.choose(Target::Confirm, false, &mut menu, &lang)
+                            t.choose(Target::Confirm, false, &mut menu, &lang);
                         }
                         _ => {}
                     }

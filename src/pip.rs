@@ -1399,6 +1399,10 @@ fn confirming_a_cleared_slot_cannot_open_the_file_dialog() {
     assert!(browser.loading());
 }
 
+pub(crate) fn button_cue(n: u8) -> Cue {
+    Cue(format!("pip{n}"), 0.25)
+}
+
 #[derive(SystemParam)]
 struct Interaction<'w, 's> {
     commands: Commands<'w, 's>,
@@ -1422,7 +1426,7 @@ impl Interaction<'_, '_> {
     }
 
     fn cue(&mut self, n: u8) {
-        self.sound.write(Cue(format!("pip{n}"), 0.25));
+        self.sound.write(button_cue(n));
     }
     fn activate(
         &mut self,
@@ -1673,17 +1677,21 @@ impl Interaction<'_, '_> {
             (NumberKind::Radiation, -recovery.radiation),
             (NumberKind::MagicHealth, recovery.magic),
         ] {
-            if amount.abs() >= 0.5 {
-                self.numbers.write(CombatNumber {
-                    kind,
-                    center,
-                    amount,
-                    time: self.fixed.elapsed_secs_f64(),
-                });
-            }
+            self.recovery_number(center, kind, amount);
         }
         if !it.sound.is_empty() {
             self.sound.write(Cue(it.sound.clone(), 1.));
+        }
+    }
+
+    fn recovery_number(&mut self, center: Vec2, kind: NumberKind, amount: f32) {
+        if amount.abs() >= 0.5 {
+            self.numbers.write(CombatNumber {
+                kind,
+                center,
+                amount,
+                time: self.fixed.elapsed_secs_f64(),
+            });
         }
     }
 
@@ -1842,8 +1850,12 @@ impl Interaction<'_, '_> {
             }
             Target::Clinic(service, treatment) => {
                 if button == MouseButton::Left {
-                    let paid = treatment.treat(service, &c.catalog, bag, stats);
+                    let (paid, recovery) = treatment.treat(service, &c.catalog, bag, stats);
                     m.trade.collect(paid, &mut self.commands);
+                    if let Some((kind, amount)) = recovery {
+                        let center = player.feet + Vec2::Y * player.height(&c.room) * 0.5;
+                        self.recovery_number(center, kind, amount);
+                    }
                     self.cue(1);
                 }
             }

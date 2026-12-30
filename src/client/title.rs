@@ -126,13 +126,15 @@ pub fn check_startup(
                         title.queue(Start::Load(LoadSource::File(path)));
                     }
                     _ if debug_save => {}
-                    1 => title.choose(Target::New, false, &mut menu, &language),
+                    1 => {
+                        title.choose(Target::New, false, &mut menu, &language);
+                    }
                     2 => {
                         title.game.options[0] = skip_tutorial;
                         title.choose(Target::Confirm, false, &mut menu, &language);
                     }
                     3 if title.page == Page::Prologue => {
-                        title.choose(Target::Confirm, false, &mut menu, &language)
+                        title.choose(Target::Confirm, false, &mut menu, &language);
                     }
                     _ => {}
                 }
