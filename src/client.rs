@@ -288,6 +288,14 @@ impl crate::room::Frame {
 }
 
 impl FramePlacement {
+    pub(crate) fn body(pose: &crate::vector::actor::Frame, facing: f32, density: u32) -> Self {
+        Self {
+            rect: Rect::from_corners(Vec2::ZERO, (pose.size * (TILE * density as f32)).round()),
+            size: pose.size,
+            offset: pose.offset * vec2(facing, 1.),
+        }
+    }
+
     pub(crate) fn apply(&self, sprite: &mut Sprite) {
         sprite.rect = Some(self.rect);
         sprite.custom_size = Some(self.size);

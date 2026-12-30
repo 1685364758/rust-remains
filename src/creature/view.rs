@@ -3,6 +3,7 @@ use super::*;
 use crate::{client::ScreenBlend, motion::ControlHistory, story::StoryState};
 use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
+use std::sync::Arc;
 
 mod captive;
 pub(super) mod dissolve;
@@ -28,6 +29,44 @@ pub(super) struct Flash(pub &'static str, pub Vec2);
 
 #[derive(Component)]
 pub(crate) struct Picture(pub Entity);
+
+#[derive(Component, Clone)]
+struct BodyTracks(Arc<BTreeMap<Clip, Box<[u32]>>>);
+
+impl BodyTracks {
+    fn index(art: &crate::vector::Artwork, id: &str, species: &Species) -> Option<Self> {
+        let mut tracks = BTreeMap::new();
+        for (&clip, animation) in &species.clips {
+            let nodes = animation
+                .frames
+                .iter()
+                .map(|f| {
+                    let [x, y, ..] = f.rect;
+                    art.find_node(&format!("motion/{id}/{x}/{y}"))
+                })
+                .collect::<Option<Box<[_]>>>()?;
+            tracks.insert(clip, nodes);
+        }
+        tracks
+            .values()
+            .any(|nodes| art.moving_track(nodes))
+            .then(|| Self(Arc::new(tracks)))
+    }
+
+    // Use the same pair of control ticks as rotation. A clip change is
+    // immediate, even if the two clips happen to have matching layers.
+    fn live(&self, brain: &Brain, index: usize, phase: f32) -> (u32, u32, f32) {
+        let nodes = &self.0[&brain.clip];
+        let key = Some((brain.clip, index as u16));
+        let (a, b, t) = brain.poses.segment(key, phase);
+        match (a, b) {
+            (Some((from, a)), Some((to, b))) if from == brain.clip && to == from => {
+                (nodes[a as usize], nodes[b as usize], t)
+            }
+            _ => (nodes[index], nodes[index], 0.),
+        }
+    }
+}
 
 #[derive(Component)]
 struct RadiationLight(Entity);
@@ -96,7 +135,7 @@ struct Corpse {
 }
 
 impl Corpse {
-    fn sample(self, species: &Species, now: f64) -> Frame {
+    fn pose(self, species: &Species, now: f64) -> (Clip, usize, f32) {
         let clips = &species.clips;
         let clip = if self.landing { Clip::Fall } else { Clip::Die };
         let action = &clips[&clip];
@@ -104,13 +143,18 @@ impl Corpse {
         // A stopped Die timeline holds its last drawing until lifted again.
         if self.grounded {
             let last = action.frames.len() - 1;
-            let frame = self.since.map_or(last, |since| {
-                ((now - since) as f32 * REFERENCE_HZ * action.rate) as usize
+            let frame = self.since.map_or(last as f32, |since| {
+                ((now - since) as f32 * REFERENCE_HZ * action.rate).min(last as f32)
             });
-            action.frames[frame.min(last)]
+            (clip, frame as usize, frame.fract())
         } else {
-            clips[&Clip::Death].frames[0]
+            (Clip::Death, 0, 0.)
         }
+    }
+
+    fn sample(self, species: &Species, now: f64) -> Frame {
+        let (clip, index, _) = self.pose(species, now);
+        species.clips[&clip].frames[index]
     }
 }
 
@@ -348,6 +392,7 @@ fn show_droplets(
 fn spawn(
     mut commands: Commands,
     server: Res<crate::vector::Artwork>,
+    mut bodies: Local<HashMap<String, Option<BodyTracks>>>,
     blend: Res<ScreenBlend>,
     flash: Res<crate::client::FlashSprites>,
     mut mask: Local<Option<Handle<Image>>>,
@@ -442,10 +487,15 @@ fn spawn(
                 commands.entity(weapon).insert(action);
             }
         }
-        let mut picture = commands.spawn((
-            Picture(source),
-            Sprite::from_image(server.load(format!("creatures/{id}"))),
-        ));
+        let body = bodies
+            .entry(id.clone())
+            .or_insert_with(|| BodyTracks::index(&server, id, &species.entries[id]));
+        let mut picture = commands.spawn(Picture(source));
+        if let Some(body) = body {
+            picture.insert((body.clone(), Sprite::default()));
+        } else {
+            picture.insert(Sprite::from_image(server.load(format!("creatures/{id}"))));
+        }
         if obj.hp == 0. {
             picture.insert(Corpse {
                 since: None,
@@ -775,6 +825,7 @@ fn carry(
 type Drawable<'a> = (
     Entity,
     &'a Picture,
+    Option<&'a BodyTracks>,
     &'a mut Sprite,
     &'a mut Transform,
     Option<&'a Corpse>,
@@ -792,6 +843,7 @@ fn creature_layer(rig: Rig, carried: bool, rank: usize, part: usize) -> f32 {
 
 fn draw(
     mut commands: Commands,
+    mut frames: crate::vector::actor::Frames<128>,
     (room, journey, focus): (
         Res<Room>,
         Res<crate::play::Journey>,
@@ -812,7 +864,7 @@ fn draw(
     mut lights: Query<(&mut Sprite, &mut Transform), Without<Picture>>,
 ) {
     let phase = control_phase(&senses, &fixed);
-    for (entity, picture, mut sprite, mut transform, corpse, form, light) in &mut views {
+    for (entity, picture, tracks, mut sprite, mut transform, corpse, form, light) in &mut views {
         let Ok((prop, position, brain, hp, remains, depth)) = creatures.get(picture.0) else {
             commands.entity(entity).despawn();
             continue;
@@ -820,37 +872,52 @@ fn draw(
         let obj = &room.objects[prop.0];
         let species = &data.entries[&obj.id];
         let clips = &species.clips;
-        let sample = if hp.alive() || matches!(species.stats.rig, Rig::Thunderhead | Rig::Destr1) {
-            if corpse.is_some() {
-                commands.entity(entity).remove::<Corpse>();
-            }
-            clips[&brain.clip].frames[brain.pose_frame(species)]
-        } else if let Some(body) = remains.filter(|r| r.reforming() && r.revival < 20) {
-            // UnitZombie.animate runs the original death poses in reverse.
-            clips[&Clip::Die].frames[usize::from(body.revival)]
-        } else if clips.contains_key(&Clip::Die) && remains.is_some() {
-            let now = fixed.elapsed_secs_f64();
-            // A species with no separate landing clip plays its die strip
-            // exactly once, including while it is falling or being carried.
-            let grounded = brain.standing() || !clips.contains_key(&Clip::Fall);
-            let landing =
-                clips.contains_key(&Clip::Fall) && (!grounded || corpse.is_some_and(|c| c.landing));
-            let pose = if let Some(state) = corpse.filter(|state| state.grounded == grounded) {
-                *state
-            } else {
-                let state = Corpse {
-                    since: Some(now),
-                    landing,
-                    grounded,
+        let (sample, motion) =
+            if hp.alive() || matches!(species.stats.rig, Rig::Thunderhead | Rig::Destr1) {
+                if corpse.is_some() {
+                    commands.entity(entity).remove::<Corpse>();
+                }
+                let i = brain.pose_frame(species);
+                (
+                    clips[&brain.clip].frames[i],
+                    tracks.map(|body| body.live(brain, i, phase)),
+                )
+            } else if let Some(body) = remains.filter(|r| r.reforming() && r.revival < 20) {
+                // UnitZombie.animate runs the original death poses in reverse.
+                let i = usize::from(body.revival);
+                let motion = tracks.map(|body| {
+                    let node = body.0[&Clip::Die][i];
+                    (node, node, 0.)
+                });
+                (clips[&Clip::Die].frames[i], motion)
+            } else if clips.contains_key(&Clip::Die) && remains.is_some() {
+                let now = fixed.elapsed_secs_f64() + fixed.overstep().as_secs_f64();
+                // A species with no separate landing clip plays its die strip
+                // exactly once, including while it is falling or being carried.
+                let grounded = brain.standing() || !clips.contains_key(&Clip::Fall);
+                let landing = clips.contains_key(&Clip::Fall)
+                    && (!grounded || corpse.is_some_and(|c| c.landing));
+                let pose = if let Some(state) = corpse.filter(|state| state.grounded == grounded) {
+                    *state
+                } else {
+                    let state = Corpse {
+                        since: Some(now),
+                        landing,
+                        grounded,
+                    };
+                    commands.entity(entity).insert(state);
+                    state
                 };
-                commands.entity(entity).insert(state);
-                state
+                let (clip, i, t) = pose.pose(species, now);
+                let motion = tracks.map(|body| {
+                    let nodes = &body.0[&clip];
+                    (nodes[i], nodes[(i + 1).min(nodes.len() - 1)], t)
+                });
+                (clips[&clip].frames[i], motion)
+            } else {
+                commands.entity(entity).despawn();
+                continue;
             };
-            pose.sample(species, now)
-        } else {
-            commands.entity(entity).despawn();
-            continue;
-        };
         // Rotation through 180 degrees mirrors the registration point as
         // well as the image, independently of the patrol direction.
         let upended = brain.anchor == Some(Anchor::Slime);
@@ -871,7 +938,16 @@ fn draw(
         } else {
             brain.look_direction()
         };
-        let mut frame = sample.placement(facing);
+        let mut frame = if let Some((a, b, t)) = motion {
+            let density = sample.scale.recip().round().max(2.) as u32;
+            let pose = frames.pair(a, b, t, density);
+            if sprite.image != pose.image {
+                sprite.image.clone_from(&pose.image);
+            }
+            crate::client::FramePlacement::body(pose, facing, density)
+        } else {
+            sample.placement(facing)
+        };
         let mut offset = frame.offset;
         if upended {
             offset.y = 40. / TILE - offset.y;

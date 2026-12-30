@@ -9,6 +9,7 @@ mod mount;
 pub(super) use mount::move_turrets;
 
 const DOWN: f32 = -FRAC_PI_2;
+const LAST_FOLD: u8 = 12;
 
 /// UnitTurret.command("shoot") uses the current bearing, without first
 /// acquiring a target or putting the room into combat.
@@ -719,15 +720,15 @@ impl Turret {
         }
     }
 
-    fn fold_step(&mut self) {
+    fn next_fold(&self) -> u8 {
         // visualTurret0.osn stops on the deployed frame (drawn as separate
         // layers) and on frame 6. The return motion has its own keyframes.
-        self.fold = match self.fold {
+        match self.fold {
             0 if self.state == 0 => 2,
             6 if self.state == 0 => 6,
-            2..=11 => self.fold + 1,
+            2..LAST_FOLD => self.fold + 1,
             _ => 0,
-        };
+        }
     }
 
     fn aim(&mut self, direction: f32, speed: f32) {
@@ -890,7 +891,7 @@ impl Turret {
             self.sleep();
         }
         if spec.body == 0 && hidden != 0 {
-            self.fold_step();
+            self.fold = self.next_fold();
         }
         if sleeping || spec.body == 5 {
             return;
@@ -1140,7 +1141,7 @@ pub(super) fn update(
             turret.sleep();
         }
         if spec.body == 0 && hidden != 0 {
-            turret.fold_step();
+            turret.fold = turret.next_fold();
         }
         if sleeping {
             continue;
@@ -1631,12 +1632,12 @@ fn turret_turns_across_the_wrap_and_stops_on_its_pose() {
 fn hidden_mount_finishes_each_animation_and_waits_in_cover() {
     let mut mount = Turret::default();
     for frame in [2, 3, 4, 5, 6, 6] {
-        mount.fold_step();
+        mount.fold = mount.next_fold();
         assert_eq!(mount.fold, frame);
     }
     mount.alarm(None);
     for frame in [7, 8, 9, 10, 11, 12, 0, 0] {
-        mount.fold_step();
+        mount.fold = mount.next_fold();
         assert_eq!(mount.fold, frame);
     }
 }

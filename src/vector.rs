@@ -113,6 +113,17 @@ impl Artwork {
         self.library.roots[path]
     }
 
+    pub(crate) fn find_node(&self, path: &str) -> Option<u32> {
+        self.library.roots.get(path).copied()
+    }
+
+    pub(crate) fn centered_node(&self, path: &str) -> u32 {
+        self.library
+            .child(self.node(path))
+            .expect("centered artwork")
+            .0
+    }
+
     pub(crate) fn moving_track(&self, frames: &[u32]) -> bool {
         frames
             .windows(2)

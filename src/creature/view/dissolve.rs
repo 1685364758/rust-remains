@@ -108,6 +108,7 @@ pub(super) fn start(
         let mut frozen = sprite.clone();
         let mut transform = *pose;
         if frozen.rect.is_none() {
+            frozen.image = art.load(format!("creatures/{}", room.objects[prop.0].id));
             let sample = corpse.map_or_else(
                 || species.clips[&brain.clip].frames[brain.pose_frame(species)],
                 |pose| pose.sample(species, fixed.elapsed_secs_f64()),

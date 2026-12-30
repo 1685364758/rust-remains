@@ -253,11 +253,16 @@ impl<const MIB: usize> Frames<'_, '_, MIB> {
         phase: f32,
         density: u32,
     ) -> &Frame {
-        let sample = self.art.library.cycle_sample(
+        self.pair(
             track[index % track.len()],
             track[(index + 1) % track.len()],
             phase,
-        );
+            density,
+        )
+    }
+
+    pub(crate) fn pair(&mut self, a: u32, b: u32, phase: f32, density: u32) -> &Frame {
+        let sample = self.art.library.cycle_sample(a, b, phase);
         self.animated(sample, density, ActorStyle::default())
     }
 
@@ -346,9 +351,11 @@ impl<const MIB: usize> Frames<'_, '_, MIB> {
             let image = images.reserve_handle();
             let id = image.id();
             commands.queue(move |world: &mut World| {
+                let mut target = gpu::target([w, h]);
+                target.texture_descriptor.usage |= vello::wgpu::TextureUsages::COPY_DST;
                 world
                     .resource_mut::<Assets<Image>>()
-                    .insert(id, gpu::target([w, h]))
+                    .insert(id, target)
                     .expect("reserved pose image");
             });
             art.requests.styled(

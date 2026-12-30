@@ -42,7 +42,7 @@ pub(crate) struct Pose {
 
 enum Placement {
     Child(u32, Affine),
-    Screen(u32, Affine),
+    Layer(u32, Affine, Mix),
     Image(u32, Affine),
     Clip(u32, Affine),
     Pop,
@@ -65,7 +65,7 @@ impl Pose {
         self.parts
             .iter()
             .filter_map(|part| match *part {
-                Placement::Child(n, m) | Placement::Screen(n, m) => lib.bounds(n, tr * m, style),
+                Placement::Child(n, m) | Placement::Layer(n, m, _) => lib.bounds(n, tr * m, style),
                 Placement::Image(i, m) if style.view != BodyView::Stand => {
                     Some((tr * m).transform_rect_bbox(lib.image_rect(i)))
                 }
@@ -81,8 +81,8 @@ impl Pose {
         for part in &self.parts {
             match *part {
                 Placement::Child(n, m) => lib.draw_styled(scene, n, tr * m, style),
-                Placement::Screen(n, m) => {
-                    lib.draw_layer(scene, n, tr * m, style, None, Mix::Screen)
+                Placement::Layer(n, m, blend) => {
+                    lib.draw_layer(scene, n, tr * m, style, None, blend)
                 }
                 Placement::Image(i, m) => {
                     if style.view != BodyView::Stand {
@@ -99,7 +99,7 @@ impl Pose {
 }
 
 impl Library {
-    // NPC loops use one midpoint per 30 Hz interval. A blink alone keeps
+    // Non-player rigs use one midpoint per 30 Hz interval. A blink alone keeps
     // its authored timing and needs no extra texture.
     pub(crate) fn cycle_sample(&self, a: u32, b: u32, t: f32) -> PoseSample {
         if t < 0.25 || !self.moves(a, b) {
@@ -121,6 +121,8 @@ impl Library {
                     (&Op::Child(i, m), &Op::Child(j, n)) => m != n || self.moves(i, j),
                     (&Op::Clip(_, m), &Op::Clip(_, n))
                     | (&Op::Screen(_, m), &Op::Screen(_, n))
+                    | (&Op::HardLight(_, m), &Op::HardLight(_, n))
+                    | (&Op::Overlay(_, m), &Op::Overlay(_, n))
                     | (&Op::Image(_, m), &Op::Image(_, n)) => m != n,
                     _ => false,
                 })
@@ -143,6 +145,8 @@ impl Library {
         l.iter().zip(r).all(|pair| match pair {
             (Op::Child(..), Op::Child(..))
             | (Op::Screen(..), Op::Screen(..))
+            | (Op::HardLight(..), Op::HardLight(..))
+            | (Op::Overlay(..), Op::Overlay(..))
             | (Op::Pop, Op::Pop) => true,
             (Op::Image(i, _), Op::Image(j, _)) => i == j,
             (Op::Clip(p, _), Op::Clip(q, _)) => p == q,
@@ -208,7 +212,13 @@ impl Library {
                     out.push(Placement::Clip(p, matrix(m, n)));
                 }
                 (&Op::Screen(i, m), &Op::Screen(_, n)) => {
-                    out.push(Placement::Screen(i, matrix(m, n)));
+                    out.push(Placement::Layer(i, matrix(m, n), Mix::Screen));
+                }
+                (&Op::HardLight(i, m), &Op::HardLight(_, n)) => {
+                    out.push(Placement::Layer(i, matrix(m, n), Mix::HardLight));
+                }
+                (&Op::Overlay(i, m), &Op::Overlay(_, n)) => {
+                    out.push(Placement::Layer(i, matrix(m, n), Mix::Overlay));
                 }
                 (&Op::Image(i, m), &Op::Image(_, n)) => {
                     let center = self.image_rect(i).center().to_vec2();
@@ -221,6 +231,53 @@ impl Library {
         if let Some(&Op::Child(i, m)) = left.get(right.len()) {
             out.push(Placement::Child(i, parent * self.matrices[m as usize]));
         }
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled creature drawings"]
+fn layered_flights_and_landings_keep_their_registration() {
+    use crate::creature::Clip;
+    let lib = &crate::content::VECTOR;
+    for (id, clip) in [
+        ("bloodwing", Clip::Fly),
+        ("bossencl1", Clip::Fly),
+        ("sentinel", Clip::Jump),
+        ("bossraider", Clip::Run),
+    ] {
+        let track = &crate::content::CREATURES.entries[id].clips[&clip];
+        let nodes: Vec<_> = track
+            .frames
+            .iter()
+            .map(|frame| {
+                let [x, y, ..] = frame.rect;
+                lib.roots[&format!("motion/{id}/{x}/{y}")]
+            })
+            .collect();
+        let mut tweened = false;
+        for pair in nodes.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            let mid = lib.cycle_sample(a, b, 0.5);
+            if mid == a.into() {
+                continue;
+            }
+            tweened = true;
+            let bounds = |key| {
+                lib.pose(key)
+                    .bounds(lib, Affine::IDENTITY, &ActorStyle::default())
+                    .unwrap()
+            };
+            let area = bounds(mid);
+            assert!(
+                area.area() > 0.
+                    && area
+                        .intersect(bounds(a.into()).union(bounds(b.into())))
+                        .area()
+                        > 0.,
+                "{id}"
+            );
+        }
+        assert!(tweened, "{id}");
     }
 }
 

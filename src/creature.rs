@@ -972,6 +972,8 @@ pub(crate) struct Brain {
     rotation: f32,
     #[cfg(feature = "client")]
     turns: crate::motion::ControlHistory<f32>,
+    #[cfg(feature = "client")]
+    poses: crate::motion::ControlHistory<Option<(Clip, u16)>>,
     awake: bool,
     projectile: Option<usize>,
     quiet: bool,
@@ -1169,6 +1171,7 @@ impl Brain {
         #[cfg(feature = "client")]
         {
             self.turns = crate::motion::ControlHistory::new(self.rotation);
+            self.poses = default();
         }
         self.combat.recovery = 0;
     }
@@ -3677,7 +3680,11 @@ fn simulate(
         brain.allegiance = Some(group);
         if pulse {
             #[cfg(feature = "client")]
-            brain.turns.push(brain.rotation);
+            {
+                brain.turns.push(brain.rotation);
+                let key = (brain.clip, brain.pose_frame(species) as u16);
+                brain.poses.push(Some(key));
+            }
             avatar
                 .senses
                 .population

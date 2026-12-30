@@ -164,11 +164,15 @@ impl Library {
             .unwrap_or(0) as u8
     }
 
-    pub(super) fn placement(&self, node: u32) -> Option<Affine> {
-        let [Op::Child(_, matrix)] = self.nodes[node as usize].as_slice() else {
+    pub(super) fn child(&self, node: u32) -> Option<(u32, Affine)> {
+        let [Op::Child(child, matrix)] = self.nodes[node as usize].as_slice() else {
             return None;
         };
-        Some(self.matrices[*matrix as usize])
+        Some((*child, self.matrices[*matrix as usize]))
+    }
+
+    pub(super) fn placement(&self, node: u32) -> Option<Affine> {
+        self.child(node).map(|(_, matrix)| matrix)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
