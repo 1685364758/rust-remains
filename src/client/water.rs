@@ -57,7 +57,7 @@ impl Strips {
                 return;
             }
             let size = vec2(length as f32, 1.);
-            let origin = vec2(0., if surface { TILE } else { 0. });
+            let origin = vec2(0., if surface { 0. } else { TILE });
             let position = vec2(x as f32, y as f32) + size * 0.5;
             let strip = (
                 Sprite {
