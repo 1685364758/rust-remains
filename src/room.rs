@@ -311,7 +311,7 @@ pub struct Object {
     pub size: [f32; 2],
     pub overhang: Option<Box<Overhang>>,
     pub shadow_offset: f32,
-    /// Box.sloy after wall, prototype and placement overrides.
+    /// Display layer for boxes and trap devices after placement overrides.
     pub box_layer: u8,
     /// Box.prior before the area tie-break. Zero identifies a non-box.
     pub box_priority: u8,

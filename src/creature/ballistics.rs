@@ -218,7 +218,7 @@ impl Shot {
         if let Some(group) = self.group
             && !obj.mechanical_trap()
         {
-            return Group::of(obj).is_some_and(|target| {
+            return Group::assigned(obj).is_some_and(|target| {
                 group.can_attack(target, rival == Some(obj.offender(index)))
             });
         }

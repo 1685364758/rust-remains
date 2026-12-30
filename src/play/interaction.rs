@@ -40,20 +40,14 @@ impl Object {
     fn activates_after_unlock(&self) -> bool {
         self.unlock_activates && !matches!(self.kind, Kind::Terminal | Kind::Checkpoint)
     }
-    fn cursor_priority(&self) -> f32 {
-        // Box adds the inverse area after constructing Interact. A pokr
-        // placement replaces the entire result, including the area bonus.
-        let base = match self.box_priority {
-            3 => return 3.,
-            0 => match self.kind {
-                Kind::Snare | Kind::Mine => return 3.,
-                Kind::Checkpoint => return 2.,
-                Kind::Creature | Kind::Training | Kind::Npc => return 1.,
-                _ => 1 + u8::from(self.interactive),
-            },
-            n => n,
-        };
-        f32::from(base) + (self.size[0] * self.size[1] * TILE * TILE).recip()
+    fn cursor_priority(&self, remains: bool, journey: &Journey) -> Priority {
+        match self.kind {
+            Kind::Snare | Kind::Mine => Priority::Device,
+            Kind::Creature if !remains => Priority::Creature,
+            _ if !self.offers_action(journey) => Priority::Scenery,
+            _ if self.box_priority == 3 => Priority::Device,
+            _ => Priority::Action,
+        }
     }
 
     pub(super) fn toggle(&mut self, center: Vec2, spatial: &mut MessageWriter<SpatialCue>) {
@@ -128,6 +122,7 @@ impl Object {
 
     pub(crate) fn offers_action(&self, journey: &Journey) -> bool {
         match self.kind {
+            Kind::Creature | Kind::Training => false,
             Kind::Checkpoint if !self.visible_checkpoint() => false,
             // Saved checkpoints can retain interactive=false after another
             // room replaces them. Older points must be reactivated first.
@@ -277,6 +272,26 @@ impl Vitals {
 }
 
 #[test]
+#[ignore = "requires compiled base encounters"]
+fn a_living_hound_covers_the_entrance_but_its_body_does_not() {
+    let land = crate::content::test_land("stable_pi_surf");
+    let object = |name: &str| {
+        land.rooms
+            .values()
+            .flat_map(|r| &r.objects)
+            .find(|o| o.id == name)
+            .unwrap()
+    };
+    let hound = object("hellhound1");
+    let journey = Journey::default();
+    let door = object("instdoor").cursor_priority(false, &journey);
+    assert!(
+        hound.cursor_priority(false, &journey) > door
+            && hound.cursor_priority(true, &journey) < door
+    );
+}
+
+#[test]
 #[ignore = "requires compiled room objects"]
 fn box_layers_keep_wooden_doors_behind_ammo_crates_for_drawing_and_picking() {
     let region: crate::room::Region = crate::content::test_game().decode("region").unwrap();
@@ -285,7 +300,30 @@ fn box_layers_keep_wooden_doors_behind_ammo_crates_for_drawing_and_picking() {
     let door = room.objects.iter().rposition(|o| o.id == "door1").unwrap();
     assert!(door > ammo);
     assert!(Prop(door).draw_order(room, None) < Prop(ammo).draw_order(room, None));
-    assert!(room.objects[door].cursor_priority() < room.objects[ammo].cursor_priority());
+    let journey = Journey::default();
+    let target = |index: usize| {
+        let obj = &room.objects[index];
+        Target {
+            entity: Entity::PLACEHOLDER,
+            center: obj.center.into(),
+            feet: Vec2::ZERO,
+            selection: Rect::from_center_size(Vec2::ZERO, obj.size.into()),
+            rotation: Rotation::IDENTITY,
+            prop: Some(index),
+            order: Prop(index).pick_order(room, None, None),
+            priority: obj.cursor_priority(false, &journey),
+            lift_mass: None,
+        }
+    };
+    let mut front = target(ammo);
+    let back = target(door);
+    assert!(front.rank(false) > back.rank(false));
+    let mut opened = room.objects[ammo].clone();
+    opened.opened = true;
+    front.priority = opened.cursor_priority(false, &journey);
+    assert!(front.rank(false) < back.rank(false));
+    front.lift_mass = Some(opened.mass);
+    assert!(front.rank(false) > back.rank(false));
     let next = room
         .objects
         .iter()
@@ -341,7 +379,8 @@ fn camp_restock_is_reachable_behind_the_crate_and_shuts_off_in_place() {
                     .all()
         })
         .unwrap();
-    assert!(panel.cursor_priority() > cover.cursor_priority());
+    let journey = Journey::default();
+    assert!(panel.cursor_priority(false, &journey) > cover.cursor_priority(false, &journey));
     assert!(panel.interactive && !panel.script.is_empty());
     let disable = StoryCommand::SetActive(panel.code.clone(), false);
     let mut world = events::switch_world(game, room, center);
@@ -356,6 +395,15 @@ fn camp_restock_is_reachable_behind_the_crate_and_shuts_off_in_place() {
     assert!(panel.enabled && !panel.offers_action(journey));
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum Priority {
+    Scenery,
+    Action,
+    Creature,
+    Device,
+    Pickup,
+}
+
 #[derive(Clone, Copy)]
 struct Target {
     entity: Entity,
@@ -366,11 +414,36 @@ struct Target {
     rotation: Rotation,
     prop: Option<usize>,
     lift_mass: Option<f32>,
-    priority: f32,
+    priority: Priority,
     order: (u8, u64),
 }
 
 impl Target {
+    // Resolve an overlap using what can be done now, then the visible layer.
+    // Box.as favors the smaller control on a shared plane.
+    fn rank(&self, lift: bool) -> (bool, Priority, bool, u8, f32, u64) {
+        let (layer, order) = self.order;
+        let can_lift = self.lift_mass.is_some();
+        let priority = if can_lift {
+            self.priority.max(Priority::Action)
+        } else {
+            self.priority
+        };
+        let area = if priority == Priority::Action {
+            self.selection.area()
+        } else {
+            0.
+        };
+        (
+            lift && can_lift,
+            priority,
+            self.prop.is_some(),
+            layer,
+            -area,
+            order,
+        )
+    }
+
     fn contains(self, room: &Room, loose: &LooseItems, point: Vec2) -> bool {
         let local = self.rotation.inverse() * (point - self.center);
         let in_box = local.cmpgt(self.selection.min).all() && local.cmplt(self.selection.max).all();
@@ -420,7 +493,7 @@ fn picking_uses_the_rotated_outline_including_parts_beyond_the_hull() {
         feet: center - Vec2::Y,
         prop: None,
         lift_mass: None,
-        priority: 4.,
+        priority: Priority::Pickup,
         order: (3, 0),
     };
     world.spawn((
@@ -559,7 +632,7 @@ fn pick(
     cursor: Vec2,
     lift: bool,
     vision: &vision::Vision,
-    room: &Room,
+    (room, journey): (&Room, &Journey),
     stats: &Vitals,
     props: &Props<'_, '_>,
     loose: &LooseItems,
@@ -580,6 +653,7 @@ fn pick(
         return None;
     }
     let reach = if lift { 50. / TILE } else { 0. };
+    let lift_mass = |mass: f32| (!room.base && mass <= stats.lift_limit).then_some(mass);
     let candidates = drops
         .iter()
         .filter(|(_, drop)| drop.selectable() && drop.near(cursor, reach))
@@ -590,9 +664,8 @@ fn pick(
             selection: Rect::from_center_size(Vec2::ZERO, drop.size),
             rotation: drop.rotation,
             prop: None,
-            lift_mass: (drop.available_for_lift() && Drop::LIFT_MASS <= stats.lift_limit)
-                .then_some(Drop::LIFT_MASS),
-            priority: 4.,
+            lift_mass: lift_mass(Drop::LIFT_MASS).filter(|_| drop.available_for_lift()),
+            priority: Priority::Pickup,
             order: (2 + u8::from(drop.foreground), drop.stack),
         })
         .chain(
@@ -608,10 +681,14 @@ fn pick(
                         selection: Rect::from_center_size(Vec2::ZERO, size),
                         rotation: Rotation::IDENTITY,
                         prop: None,
-                        lift_mass: (item.mass() <= stats.lift_limit).then_some(item.mass()),
+                        lift_mass: lift_mass(item.mass()),
                         // A charge stuck to a safe must win over the safe
                         // or a loose pickup under its small footprint.
-                        priority: if item.deployed() { 4. } else { 3. },
+                        priority: if item.deployed() {
+                            Priority::Pickup
+                        } else {
+                            Priority::Device
+                        },
                         order: (4, entity.to_bits()),
                     }
                 }),
@@ -631,7 +708,7 @@ fn pick(
                         rotation: Rotation::IDENTITY,
                         prop: None,
                         lift_mass: None,
-                        priority: 3.,
+                        priority: Priority::Device,
                         order: (3, entity.to_bits()),
                     }
                 }),
@@ -665,13 +742,10 @@ fn pick(
                 rotation: body.rotation.copied().unwrap_or_default(),
                 prop: Some(body.prop.0),
                 order: body.prop.pick_order(room, depth, falling),
-                priority: obj.cursor_priority(),
-                lift_mass: (!obj.caption_only() && available && mass <= stats.lift_limit)
-                    .then_some(mass),
+                priority: obj.cursor_priority(body.remains.is_some(), journey),
+                lift_mass: lift_mass(mass).filter(|_| available && !obj.caption_only()),
             })
         }));
-    // Location.step takes the last object on equal priority. Honor layer
-    // and temporary Depth before breaking a tie by source order.
     let mut caption: Option<Target> = None;
     let mut direct: Option<Target> = None;
     let mut near: Option<Target> = None;
@@ -691,11 +765,7 @@ fn pick(
             } else {
                 &mut direct
             };
-            if slot.is_none_or(|prev| {
-                target.priority > prev.priority
-                    || target.priority == prev.priority
-                        && (target.prop.is_some(), target.order) > (prev.prop.is_some(), prev.order)
-            }) {
+            if slot.is_none_or(|prev| target.rank(lift) > prev.rank(lift)) {
                 *slot = Some(target);
             }
         } else if lift && target.lift_mass.is_some() {
@@ -773,12 +843,23 @@ pub(super) fn interact(
     if sats.queued() > 0 && (lift || request && focus.carried.is_none()) {
         sats.clear();
     }
+    let pick_at = |room: &Room, cursor, lift| {
+        pick(
+            cursor,
+            lift,
+            &vision,
+            (room, &journey),
+            stats,
+            &props,
+            &loose,
+        )
+    };
     // Crack is a single direct hit at the key edge. E takes precedence, and
     // the nearest-object fallback for telekinesis must never spend an item.
     if !using
         && let Some(edge) = press(Action::Crack).filter(|e| !e.held(Action::Interact))
         && let Some(cursor) = edge.cursor.or(pointer.0)
-        && let Some((hit, _)) = pick(cursor, false, &vision, &room, stats, &props, &loose)
+        && let Some((hit, _)) = pick_at(&room, cursor, false)
         && let Some(i) = hit.prop
         && let Some(shortcut) = room.objects[i].bypass(
             hit.feet.distance(actor.feet),
@@ -854,8 +935,7 @@ pub(super) fn interact(
         let distance = hit.feet.distance_squared(actor.feet);
         let reachable = distance <= REACH * REACH;
         focus.selected = Some(hit.entity);
-        focus.can_lift =
-            !room.base && hit.lift_mass.is_some() && distance <= stats.tele_range_squared();
+        focus.can_lift = hit.lift_mass.is_some() && distance <= stats.tele_range_squared();
         focus.can_use = reachable
             && !bag.rat_form()
             && loose
@@ -863,10 +943,9 @@ pub(super) fn interact(
                 .get(hit.entity)
                 .ok()
                 .is_none_or(|(_, item, hp)| item.mechanism(hp).is_some())
-            && hit.prop.is_none_or(|i| {
-                let obj = &room.objects[i];
-                !matches!(obj.kind, Kind::Creature | Kind::Training) && obj.offers_action(&journey)
-            });
+            && hit
+                .prop
+                .is_none_or(|i| room.objects[i].offers_action(&journey));
         reachable
     };
     let (entity, index, operation, center, foot) = if let Some(work) = focus.working.take() {
@@ -882,7 +961,7 @@ pub(super) fn interact(
         // Return to the current pointer on this tick, even if E is still
         // held. The original subject alone can receive the completed action.
         if let Some(cursor) = pointer.0
-            && let Some((hit, _)) = pick(cursor, false, &vision, &room, stats, &props, &loose)
+            && let Some((hit, _)) = pick_at(&room, cursor, false)
         {
             hover(focus, hit);
         }
@@ -936,7 +1015,7 @@ pub(super) fn interact(
         // A second press can always put an object down. The mana threshold
         // applies only to starting a new lift, including the nearby search.
         let attempt = lift && !room.base && stats.mana >= 200.;
-        let Some((hit, near)) = pick(cursor, attempt, &vision, &room, stats, &props, &loose) else {
+        let Some((hit, near)) = pick_at(&room, cursor, attempt) else {
             return;
         };
         let range_squared = stats.tele_range_squared();
@@ -1244,8 +1323,8 @@ pub(super) fn sustain(
     stats.strain(strain, time.delta_secs(), journey.in_battle());
 }
 
-// UnitTurret.hack(0) cuts power without changing allegiance. A successful
-// takeover can change allegiance without restoring power or paying twice.
+// UnitTurret.hack(0) cuts power. An expert can bring the same gun back
+// online later. Only the first transfer pays XP.
 fn claim_turret(
     ai: &mut String,
     mount: &mut crate::room::TurretMount,
@@ -1256,16 +1335,20 @@ fn claim_turret(
     if !health.is_some_and(Health::alive) {
         return None;
     }
-    mount.powered_down |= !security;
-    if !security || ai == "ally" {
+    if !security {
+        mount.powered_down = true;
         return None;
+    }
+    let waking = std::mem::take(&mut mount.powered_down);
+    if ai == "ally" {
+        return waking.then_some(0);
     }
     *ai = "ally".into();
     Some(xp)
 }
 
 #[test]
-fn destroyed_and_already_claimed_turrets_grant_no_takeover_experience() {
+fn security_takeover_wakes_shutdown_mounts_and_pays_only_once() {
     let mut ai = String::new();
     let mut mount = crate::room::TurretMount::default();
     let mut claim = |health, security| claim_turret(&mut ai, &mut mount, health, security, 20);
@@ -1275,7 +1358,9 @@ fn destroyed_and_already_claimed_turrets_grant_no_takeover_experience() {
     assert_eq!(claim(living, false), None);
     assert_eq!(claim(living, true), Some(20));
     assert_eq!(claim(living, true), None);
-    assert!(mount.powered_down);
+    assert_eq!(claim(living, false), None);
+    assert_eq!(claim(living, true), Some(0));
+    assert!(!mount.powered_down);
     assert_eq!(ai, "ally");
 }
 
@@ -1473,7 +1558,12 @@ fn activate(
                     }
                 }
             }
-            focus.notify("info/term1Act").at = Some(foot);
+            let message = if security {
+                "info/term1Control"
+            } else {
+                "info/term1Act"
+            };
+            focus.notify(message).at = Some(foot);
         }
         (Kind::Terminal, "hack_lock") => {
             for index in 0..room.objects.len() {

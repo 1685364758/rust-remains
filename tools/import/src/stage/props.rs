@@ -797,6 +797,8 @@ impl Placements<'_> {
             }
             "UnitTrigger" | "UnitDamager" => {
                 *inter = 1;
+                // Both constructors set sloy to zero after loading the unit.
+                p.box_layer = 0;
                 let settings = unit.sub("un");
                 let kind = if unit.named("un").any(|u| u.tip() == "3") {
                     p.terrain = Some(TerrainEffect {

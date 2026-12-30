@@ -110,7 +110,7 @@ pub(super) fn animate(
         };
         let obj = &room.objects[prop.0];
         let carried = focus.carried == Some(view.source);
-        let rank = prop.draw_order(&room, depth).1;
+        let (layer, rank) = prop.draw_order(&room, depth);
         let mirror = obj.device.is_some() && obj.actor.as_ref().is_some_and(|a| a.facing < 0);
         let facing = if mirror { -1. } else { 1. };
         let feet = if obj.kind == Kind::Bonus {
@@ -141,10 +141,10 @@ pub(super) fn animate(
                 // The beam animates in the ready state. The cans only
                 // animate while occupied. The other two states are stills.
                 let index = device_frame(kind, obj, clip.len(), frame, step);
-                (place(clip[index]), actor_layer(3., rank, 0))
+                (place(clip[index]), prop_layer(layer, rank, false))
             }
-            // Unit.setWeaponPos puts the grip at the body's center. The
-            // fixture's own crop is registered to the feet instead.
+            // Weapon keeps its own layer and a centered grip, independent
+            // of the fixture registered at the feet.
             Hazard::Gun(offset) => (
                 position.0 + *offset * vec2(facing, 1.),
                 actor_layer(3., rank, 1),
@@ -247,4 +247,32 @@ fn device_frame(kind: DeviceKind, obj: &Object, count: usize, frame: &mut f32, s
     } else {
         count - 1
     }
+}
+
+#[test]
+#[ignore = "requires the compiled laser trial"]
+fn lasers_draw_behind_the_moving_platform_even_when_placed_later() {
+    let room = &crate::content::LIBRARIES["random_stable"]
+        .templates
+        .iter()
+        .find(|t| t.name == "lasertag")
+        .unwrap()
+        .room;
+    let objects = &room.objects;
+    let deck = objects
+        .iter()
+        .position(|o| o.kind == Kind::Platform)
+        .unwrap();
+    let platform = &objects[deck];
+    let laser = objects
+        .iter()
+        .rposition(|o| {
+            o.id == "triglaser" && (o.center[0] - platform.center[0]).abs() < platform.size[0] * 0.5
+        })
+        .unwrap();
+    let z = |i| {
+        let (layer, rank) = Prop(i).draw_order(room, None);
+        prop_layer(layer, rank, false)
+    };
+    assert!(laser > deck && z(laser) < z(deck));
 }

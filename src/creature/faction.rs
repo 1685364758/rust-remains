@@ -50,6 +50,12 @@ pub(crate) struct Hostility {
 }
 
 impl Object {
+    // Direct fire, weapon strokes and targeting use the same allegiance.
+    // Blasts and environmental hazards resolve their own area effects.
+    pub(crate) fn direct_player_target(&self) -> bool {
+        self.combat_target() && Group::assigned(self) != Some(Group::Player)
+    }
+
     pub(crate) fn generation(&self) -> u32 {
         self.actor.as_ref().map_or(0, |a| a.generation)
     }
@@ -229,6 +235,15 @@ impl Group {
     }
 
     pub fn of(obj: &Object) -> Option<Self> {
+        if obj.turret_sleeping() {
+            return None;
+        }
+        Self::assigned(obj)
+    }
+
+    // Power cuts remove a mount from AI targeting and communication.
+    // Retain its owner for hit filtering, physical contact and XP.
+    pub(super) fn assigned(obj: &Object) -> Option<Self> {
         if obj.kind.resident() {
             return Some(Self::Residents);
         }
@@ -295,7 +310,7 @@ impl super::CreatureData {
             Kind::Mine => obj.revealed || obj.rearmed,
             Kind::Snare => !obj.rearmed && obj.revealed,
             Kind::Fixture if obj.is_turret() => {
-                !obj.turret_sleeping() && Group::of(obj).is_some_and(|g| g.rival(Group::Player))
+                Group::of(obj).is_some_and(|g| g.rival(Group::Player))
             }
             Kind::Fixture => obj.device.is_some(),
             Kind::Creature => {
@@ -378,6 +393,8 @@ fn faction_relationships_preserve_the_original_allegiance() {
         .clone();
     let soldier = &data.entries[&guard.id].stats;
     assert!(!soldier.combat_warning(&guard));
+    assert!(!guard.direct_player_target());
     guard.actor.as_mut().unwrap().player_guard = false;
     assert!(soldier.combat_warning(&guard));
+    assert!(guard.direct_player_target());
 }

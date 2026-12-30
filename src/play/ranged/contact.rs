@@ -116,11 +116,7 @@ impl Flight {
     }
 
     pub(in crate::play) fn targetable(obj: &crate::room::Object) -> bool {
-        // Direct player-side fire passes through captured mounts. Splash
-        // resolves separately and can still damage the entire blast area.
-        obj.combat_target()
-            && (!obj.is_turret() || obj.turret_faction() != Some(100))
-            && (!obj.opened || obj.mechanical_trap())
+        obj.direct_player_target() && (!obj.opened || obj.mechanical_trap())
     }
 
     pub(in crate::play) fn direction(&self) -> Vec2 {

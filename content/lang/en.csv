@@ -51,6 +51,7 @@ info,saveRecovery,Some saved data needed repair. See recovery.log for details.
 info,settingsWriteFailed,Cannot save settings. Check write access to the user folder.
 info,travelFailed,Could not enter the area. You remain in the current area.
 info,noRotate,Cannot rotate
+info,term1Control,Security systems under your control
 info,created2,Made @1. In inventory @2
 info,needSkill,Requires @1 @2
 info,frameSync,VSync

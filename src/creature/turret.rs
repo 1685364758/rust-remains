@@ -808,7 +808,9 @@ impl Turret {
         field: &mut ResidentField,
     ) {
         let obj = &field.room.objects[index];
-        let Some(group) = Group::of(obj) else { return };
+        let Some(group) = Group::assigned(obj) else {
+            return;
+        };
         let spec = &field.species.turrets[&obj.id];
         let hostile = group.rival(Group::Player);
         let sleeping = obj.turret_sleeping();
@@ -966,7 +968,7 @@ pub(super) fn update(
         }
         let obj = &room.objects[prop.0];
         let spec = &data.turrets[&obj.id];
-        let group = Group::of(obj);
+        let group = Group::assigned(obj);
         let hostile = group.is_some_and(|side| side.rival(Group::Player));
         let neutral = hostile && senses.pacifies(turret.hostility.player());
         let targets_player = hostile && !neutral;
@@ -1560,6 +1562,9 @@ fn reprogrammed_mount_retains_a_hostile_device_but_never_a_new_ally() {
     assert_eq!(detect(&npc, &room), None);
     room.tiles[2 * 8 + 3].solid = false;
     assert_eq!(detect(&npc, &room), Some(ids[0]));
+    npc.unit_target = Some(ids[0]);
+    room.objects[0].power_down_turret();
+    assert_eq!(detect(&npc, &room), None);
 }
 
 #[test]

@@ -237,7 +237,7 @@ impl Planner<'_, '_> {
                     object.kind,
                     Kind::Creature | Kind::Training | Kind::Snare | Kind::Mine
                 ))
-                || !object.enabled
+                || !object.direct_player_target()
             {
                 continue;
             }

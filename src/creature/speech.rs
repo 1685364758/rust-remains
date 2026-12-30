@@ -192,3 +192,36 @@ fn guard_speech_distinguishes_hearing_reaction_and_loss_of_contact() {
     assert_eq!(voice.transition(Calm, true), Some("vse"));
     assert_eq!(voice.transition(Calm, true), None);
 }
+
+#[test]
+#[ignore = "requires compiled rooms and creature data"]
+fn placed_bodies_never_acquire_a_living_voice() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    let data: CreatureData = crate::content::test_game().decode("creatures").unwrap();
+    let mut room = crate::content::test_land("stable_pi_surf")
+        .rooms
+        .into_values()
+        .find(|r| r.objects.iter().any(crate::room::Object::starts_dead))
+        .unwrap();
+    let soldier = room
+        .objects
+        .iter()
+        .find(|o| o.starts_dead())
+        .unwrap()
+        .clone();
+    room.objects = vec![soldier.clone(), soldier];
+    room.objects[1].actor.as_mut().unwrap().start_dead = false;
+    let [body, living] = [0, 1].map(|i| {
+        let obj = &room.objects[i];
+        world
+            .spawn((Prop(i), Position(obj.center.into()), Health(obj.hp)))
+            .id()
+    });
+    world.insert_resource(room);
+    world.insert_resource(data);
+    world.run_system_once(attach).unwrap();
+    assert!(world.entity(living).contains::<Speaker>());
+    assert!(world.entity(body).contains::<Remains>());
+    assert!(!world.entity(body).contains::<Speaker>());
+}

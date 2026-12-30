@@ -836,10 +836,7 @@ impl Turret {
         let feet = position - Vec2::Y * obj.size[1] * 0.5;
         if obj.enabled
             && !obj.broken
-            && obj
-                .actor
-                .as_ref()
-                .is_some_and(|actor| !actor.unres && !obj.turret_sleeping() && !obj.reprogrammed())
+            && obj.actor.as_ref().is_some_and(|actor| !actor.unres)
             && Group::of(obj).is_some_and(|receiver| {
                 group.shares_sight_with(receiver) && receiver.rival(Group::Player)
             })

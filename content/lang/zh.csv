@@ -617,6 +617,7 @@ info,takeMed,获得药剂：@1
 info,takeStack,获得：@1（@2）
 info,takeWeapon,获得武器：@1（耐久@2%）
 info,term1Act,安保系统已关闭
+info,term1Control,已接管安保系统
 info,term2Act,已解锁
 info,tmana2,出现轻度魔法衰竭
 info,tmana3,警告！严重魔法衰竭

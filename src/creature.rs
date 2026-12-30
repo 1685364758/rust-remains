@@ -3041,6 +3041,19 @@ fn attach(
             continue;
         }
         let stats = &data.entries[&obj.id].stats;
+        // Unit.postDie places a body. Never give it a living speaker, an
+        // attack controller or a transition from positive health to zero.
+        if returning.is_none() && obj.starts_dead() {
+            hp.0 = 0.;
+            let (mut brain, _) = data.resident(&room, obj, &mut position, *hp, highest_difficulty);
+            let feet = Brain::feet_at(position.0, obj.size.into());
+            if let Some(parts) =
+                Death::Physical.body_parts(feet, &data.entries[&obj.id], &mut brain, 0.)
+            {
+                commands.entity(entity).insert((brain, parts));
+            }
+            continue;
+        }
         if stats.rig == Rig::Thunderhead {
             let hull = thunder::Carrier::new(obj, &room);
             position.0 = hull.position();
@@ -3088,18 +3101,6 @@ fn attach(
         }
         let (mut brain, resistance) =
             data.resident(&room, obj, &mut position, *hp, highest_difficulty);
-        // Unit.postDie is scenery with a physical corpse, never a kill.
-        if obj.starts_dead() {
-            hp.0 = 0.;
-            brain.last_hp = 0.;
-            let feet = Brain::feet_at(position.0, obj.size.into());
-            if let Some(parts) =
-                Death::Physical.body_parts(feet, &data.entries[&obj.id], &mut brain, 0.)
-            {
-                commands.entity(entity).insert((brain, parts));
-            }
-            continue;
-        }
         brain.notice_delay = brain.notice_delay.min(grace);
         if brain.veil.underground() {
             commands.entity(entity).insert(Intangible);

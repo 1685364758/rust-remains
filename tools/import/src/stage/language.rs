@@ -40,7 +40,7 @@ fn native() -> HashMap<Key, (&'static str, usize)> {
         ),
         ("obj", "reactor"),
         ("map", "debug_quests"),
-        ("info", "zoom3 frameSync frameFree noRotate"),
+        ("info", "zoom3 frameSync frameFree noRotate term1Control"),
         ("info", WARNINGS),
         ("controls", "conflict"),
     ] {

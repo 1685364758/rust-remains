@@ -27,6 +27,7 @@ info,saveRecovery,Часть данных сохранения восстано�
 info,settingsWriteFailed,Не удалось сохранить настройки. Проверьте права на запись в папку user.
 info,travelFailed,Не удалось перейти в другую локацию. Вы остались на месте.
 info,noRotate,Нельзя повернуть
+info,term1Control,Управление системами безопасности перехвачено
 info,frameSync,VSync
 info,frameFree,Без лимита
 info,zoom0,Исходный

@@ -978,18 +978,10 @@ fn attach_trial(
     // Trials also load directly from templates, without expedition carving.
     // Seal the authored perimeter before it becomes the save baseline.
     r.protect_rim();
-    match name {
-        "moln" => {
-            for tile in r.tiles.iter_mut().filter(|t| t.door.is_none()) {
-                tile.hp = 0.;
-            }
+    if name == "moln" {
+        for tile in r.tiles.iter_mut().filter(|t| t.door.is_none()) {
+            tile.hp = 0.;
         }
-        "lasertag" => {
-            for platform in r.objects.iter_mut().filter(|o| o.kind == Kind::Platform) {
-                platform.box_layer = 0;
-            }
-        }
-        _ => {}
     }
     r.trial = Some(Box::new(expedition::Trial {
         id: name.to_owned(),

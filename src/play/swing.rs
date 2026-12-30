@@ -295,7 +295,7 @@ impl Trace {
                         contact(point, Some(Impact::Container(entity, point)), wear);
                         continue;
                     }
-                    if !obj.combat_target() {
+                    if !candidate.melee_target(obj) {
                         continue;
                     }
                     let reaction = candidate.remains.is_none().then(|| {

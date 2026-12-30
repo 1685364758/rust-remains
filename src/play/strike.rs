@@ -69,6 +69,10 @@ impl HitArea {
 }
 
 impl ContactTargetReadOnlyItem<'_, '_> {
+    pub(super) fn melee_target(&self, obj: &Object) -> bool {
+        self.health.is_some() && (self.remains.is_some() || obj.direct_player_target())
+    }
+
     pub(super) fn bounds(&self, obj: &Object, area: HitArea) -> Option<(Vec2, Vec2)> {
         area.bounds(obj, (self.position, self.low), self.health, self.remains)
     }
@@ -492,7 +496,7 @@ pub(super) fn aim_front(actor: &mut Player, room: &Room, props: &Contacts) {
     let mut closest = None;
     for target in props {
         let obj = &room.objects[target.prop.0];
-        if !obj.combat_target() || target.health.is_none() {
+        if !target.melee_target(obj) {
             continue;
         }
         let Some((center, size)) = target.bounds(obj, HitArea::Silhouette) else {
@@ -622,7 +626,7 @@ fn contact<'a>(
         for target in props {
             let obj = &room.objects[target.prop.0];
             let switch = target.activates(obj, 2);
-            if !switch && !(obj.combat_target() && target.health.is_some()) {
+            if !switch && !target.melee_target(obj) {
                 continue;
             }
             if let Some((center, size)) = target.bounds(obj, HitArea::Silhouette) {

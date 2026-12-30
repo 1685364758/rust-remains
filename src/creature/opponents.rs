@@ -285,7 +285,7 @@ impl Population {
                         vx: 0.,
                     },
                 );
-            } else {
+            } else if obj.severed() {
                 self.fallen.push((
                     entity,
                     MeleeTarget::Detached {
