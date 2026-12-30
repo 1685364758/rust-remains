@@ -583,7 +583,6 @@ impl Vitals {
         }
     }
 
-    #[cfg(any(feature = "client", test))]
     pub(super) fn emergency(&self) -> bool {
         self.emergency.is_some()
     }

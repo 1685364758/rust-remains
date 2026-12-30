@@ -1038,17 +1038,8 @@ struct EncounterSource {
 }
 
 impl JourneySave {
-    /// Flash has one receipt for the entire source. A partially claimed
-    /// group must replay rather than losing its remaining quest item.
-    pub(in crate::play) fn unclaimed_rewards(&self) -> BTreeSet<&str> {
-        self.rooms
-            .iter()
-            .flat_map(|room| &room.drops)
-            .filter_map(|drop| match &drop.origin {
-                LootOrigin::Important(code) => Some(code.as_str()),
-                _ => None,
-            })
-            .collect()
+    pub(in crate::play) fn floor_drops(&self) -> impl Iterator<Item = &DropSave> {
+        self.rooms.iter().flat_map(|room| &room.drops)
     }
 
     pub(in crate::play) fn clear_campaign_flags(&mut self) {

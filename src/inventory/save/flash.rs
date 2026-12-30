@@ -146,6 +146,7 @@ impl InventorySave {
         vault: &[(ItemKey, u32)],
         armor: &[(ItemKey, u8)],
         previous_armor: Option<&str>,
+        deliveries: &[(&str, u32)],
     ) -> Result<V, String> {
         let mut v = V::object();
         v.put("prevArmor", previous_armor.unwrap_or_default());
@@ -163,6 +164,10 @@ impl InventorySave {
         }
         for s in &self.stacks {
             items.put(&s.key.name, s.count);
+        }
+        for &(id, count) in deliveries {
+            let held = items.get(id).num() as u32;
+            items.put(id, held.saturating_add(count).min(MAX_STACK));
         }
         // Invent.addLoad only copies item counts. PipPageWork also needs an
         // unbuilt equipment record. Actual gear below replaces its placeholder.
@@ -275,7 +280,7 @@ fn flash_distinguishes_plans_owned_gear_and_empty_throwable_slots() {
         }
         let v = bag
             .snapshot(&c)
-            .export_flash(&c, &d, &vault, &[], None)
+            .export_flash(&c, &d, &vault, &[], None, &[])
             .unwrap();
         assert_eq!(
             v.get("weapons").get("hsword").get("respect").num() == 3.,

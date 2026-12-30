@@ -346,9 +346,9 @@ impl StoryState {
         !owner.is_empty() && self.running.as_ref().is_some_and(|r| r.owner == owner)
     }
 
-    // A line can leave movement enabled while a second speaker waits.
-    // The topic's one-shot flag is only set when its script executes.
-    pub(crate) fn speaker_busy(&self, code: &str) -> bool {
+    // Movement can continue before a script disables its area or marks
+    // a conversation complete. Don't enqueue its owner again in that gap.
+    pub(crate) fn owner_busy(&self, code: &str) -> bool {
         self.running_for(code) || self.queue.iter().any(|request| {
             matches!(request, StoryRequest::Script { owner, .. } if !code.is_empty() && owner == code)
         })

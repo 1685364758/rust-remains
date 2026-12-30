@@ -1,7 +1,8 @@
 //! External save interchange. All gameplay restoration stays in Session.
 use super::*;
+use crate::progression::{GrowthData, Rules};
 use crate::room::{DeviceKind, Object};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 pub(crate) mod amf;
 use amf::Value as V;
 #[path = "flash/quests.rs"]
@@ -184,6 +185,43 @@ fn import_object(
     Ok(())
 }
 
+fn import_progress(p: &V, rules: Rules, data: &GrowthData) -> Result<Progress, &'static str> {
+    let read = |key| {
+        p.get(key)
+            .unsigned(i32::MAX as u32)
+            .ok_or("invalid Flash progress")
+    };
+    let mut progress = Progress {
+        rules,
+        skill_points: read("skillPoint")?,
+        perk_points: read("perkPoint")?,
+        ..default()
+    };
+    if !progress.set_level(read("level")?) {
+        return Err("invalid Flash level");
+    }
+    let gained = u64::from(read("xp")?)
+        .checked_sub(progress.xp)
+        .ok_or("Flash XP below saved level")?;
+    for (key, tree, perk) in [
+        ("skills", &mut progress.skills, false),
+        ("perks", &mut progress.perks, true),
+    ] {
+        for (id, v) in p.get(key).fields()? {
+            if let Some(a) = data.find(id)
+                && a.perk == perk
+                && v.yes()
+            {
+                tree.insert(id.clone(), (v.num() as u16).min(a.limit));
+            }
+        }
+    }
+    // Pers.expa grants at most one level per reward. Resolve any further
+    // levels against the saved skills, without re-awarding earlier points.
+    progress.gain_with(gained as u32, Some(data));
+    Ok(progress)
+}
+
 pub(super) fn import(
     bytes: &[u8],
     c: &Catalog,
@@ -220,33 +258,8 @@ pub(super) fn import(
     if !campaign.valid() || campaign.name.len() > 256 {
         return Err("invalid Flash campaign".into());
     }
-    let mut progress = Progress {
-        rules: campaign.rules,
-        skill_points: p.get("skillPoint").num() as u32,
-        perk_points: p.get("perkPoint").num() as u32,
-        ..default()
-    };
-    let level = p.get("level").num() as u32;
-    if !progress.set_level(level) {
-        return Err("invalid Flash level".into());
-    }
-    let xp = p.get("xp").num() as u64;
-    if xp >= progress.xp && xp - progress.xp < progress.remaining() {
-        progress.xp = xp
-    }
-    for (key, tree, perk) in [
-        ("skills", &mut progress.skills, false),
-        ("perks", &mut progress.perks, true),
-    ] {
-        for (id, v) in p.get(key).fields()? {
-            if let Some(a) = d.progression.find(id)
-                && a.perk == perk
-                && v.yes()
-            {
-                tree.insert(id.clone(), (v.num() as u16).min(a.limit));
-            }
-        }
-    }
+    let progress = import_progress(p, campaign.rules, &d.progression)?;
+    let level = progress.level;
     let fraction = |k| match p.get(k) {
         V::Number(n) => *n as f32,
         _ => 1.,
@@ -538,6 +551,16 @@ pub(super) fn encode(
         current
     };
     game.put("land", source);
+    let delivery_items: BTreeSet<_> = d
+        .quests
+        .iter()
+        .filter(|q| q.vendor.is_some())
+        .flat_map(|q| &q.stages)
+        .filter(|s| s.pay.is_some())
+        .filter_map(|s| s.collection_item())
+        .filter(|id| d.entries[&GoodKind::Item][*id].category == "spec")
+        .collect();
+    let mut deliveries = Vec::new();
     for id in atlas.0.keys().chain(atlas.1.keys()) {
         let mut land = V::object();
         let flags = &save.world.triggers;
@@ -568,7 +591,19 @@ pub(super) fn encode(
             let base = atlas
                 .region(id, &default(), None)?
                 .for_campaign(campaign.difficulty);
-            let pending = world.unclaimed_rewards();
+            let mut pending = BTreeSet::new();
+            for drop in world.floor_drops() {
+                if let crate::room::LootOrigin::Important(code) = &drop.origin {
+                    // Flash has one receipt for the whole group, even after a partial pickup.
+                    pending.insert(code.as_str());
+                } else if let Some((id, count)) = drop.ordinary_stack()
+                    && delivery_items.contains(id)
+                {
+                    // Interact.loot(true) cannot replay deliveries without @imp.
+                    // Carry them only in the exported inventory, still unpaid.
+                    deliveries.push((id, count));
+                }
+            }
             let (journey, room) = world.clone().flash_objects(base, d)?;
             // Land.saveObjs traverses locs only. The lobby doors live there,
             // while challenge enemies and prizes belong to separate interiors.
@@ -717,6 +752,7 @@ pub(super) fn encode(
             &save.memory.vault,
             &save.growth.armor,
             campaign.armor.as_deref(),
+            &deliveries,
         )?,
     );
     Ok(root.encode())
@@ -735,6 +771,33 @@ mod tests {
         } = resources();
         let bytes = encode(save, catalog, data, atlas).unwrap();
         import(&bytes, catalog, data, atlas).unwrap()
+    }
+
+    #[test]
+    fn flash_resolves_only_levels_still_owed_by_saved_xp() {
+        let data = GrowthData::default();
+        let rules = Rules {
+            fast_xp: true,
+            slow_learning: true,
+            ..default()
+        };
+        let mut p = V::object();
+        p.put("skills", V::array());
+        p.put("perks", V::array());
+        p.put("skillPoint", 2);
+        p.put("perkPoint", 1);
+        p.put("level", 7);
+        p.put("xp", 95_000);
+        let progress = import_progress(&p, rules, &data).unwrap();
+        assert_eq!((progress.level, progress.xp), (8, 95_000));
+        assert_eq!((progress.skill_points, progress.perk_points), (5, 2));
+
+        p.put("xp", 62_999);
+        assert!(import_progress(&p, rules, &data).is_err());
+        p.put("xp", i32::MAX);
+        assert_eq!(import_progress(&p, rules, &data).unwrap().level, 180);
+        p.put("xp", i32::MAX as u32 + 1);
+        assert!(import_progress(&p, rules, &data).is_err());
     }
 
     #[test]
@@ -1073,6 +1136,52 @@ mod tests {
                 assert_eq!(names, if status == 2. { group.as_slice() } else { &[] });
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires compiled gameplay.rrpack"]
+    fn flash_carries_unmarked_deliveries_once_from_a_visited_land() {
+        let mut save = campaign();
+        let SaveData {
+            catalog,
+            data,
+            atlas,
+        } = resources();
+        let nio = || atlas.region("nio", &default(), None).unwrap();
+        let (mut journey, entry) = Journey::enter(nio(), None).unwrap();
+        let at = [1, 0, 1];
+        let mut rng = fastrand::Rng::with_seed(5);
+        let mut floor = Vec::new();
+        // Two magazines, a bottle and an ordinary motor share this room.
+        for source in &mut journey.region.rooms.get_mut(&at).unwrap().objects {
+            if !source.is_loot_container() || source.contents.is_empty() {
+                continue;
+            }
+            source.opened = true;
+            source.interactive = false;
+            source.clear_security();
+            let center = source.center.into();
+            for spec in source.take_loot().0 {
+                if spec.id == "col2" {
+                    floor.push((at, Drop::discarded(spec.clone(), center, &mut rng)));
+                }
+                floor.push((at, Drop::spill(spec, center, &mut rng)));
+            }
+        }
+        let past = JourneySave::from_flash(&nio(), journey, entry, floor).unwrap();
+        save.memory.visited.insert("nio".into(), past);
+        let item = |name| catalog.find(GoodKind::Item, name, 0).unwrap();
+        let mut bag = Inventory::default();
+        bag.add_stack(item("col2"), 1);
+        save.inventory = bag.snapshot(catalog);
+        let imported = flash_copy(&flash_copy(&save));
+        let loaded = imported.inventory.restore(catalog, data).unwrap();
+        assert_eq!(loaded.quantity(item("col2")), 3);
+        assert_eq!(loaded.quantity(item("alc2")), 1);
+        assert_eq!(loaded.quantity(item("motor")), 0);
+        assert!(imported.memory.objectives.counts.is_empty());
+        let original = save.inventory.restore(catalog, data).unwrap();
+        assert_eq!(original.quantity(item("col2")), 1);
     }
 
     #[test]

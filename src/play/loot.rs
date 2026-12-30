@@ -1468,8 +1468,9 @@ pub(super) fn collect(
         line.value = Some(count);
     }
     let sweep = journey.sweeping_prizes(&room);
-    // During a map fade the arrival owns the payout, including any pickup
-    // script. Don't start it on the old story clock just before replacing it.
+    // Evacuation starts before travel is queued. Don't consume a one-time
+    // pickup script just before the new land replaces the story clock.
+    let defer_scripts = journey.travel.is_some() || stats.emergency();
     let settling = journey.travel.is_some() && room.cleared_trial();
     let mut collector = Collector {
         rolls: &mut rolls,
@@ -1487,7 +1488,10 @@ pub(super) fn collect(
             room.standing_size.is_some(),
             sweep && !drop.prize,
         );
-        let Some(action) = action.filter(|_| !settling || !drop.prize) else {
+        let Some(action) = action.filter(|_| {
+            !(settling && drop.prize
+                || defer_scripts && journey.region.on_take.contains_key(&drop.id))
+        }) else {
             if drop.manual || drop.attraction > 0. {
                 drop.cancel_pickup();
             }

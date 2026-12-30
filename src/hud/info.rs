@@ -253,6 +253,7 @@ pub(super) fn update(
     mut feed: Local<Feed>,
     mut history: ResMut<History>,
     mut loaded: MessageReader<crate::play::save::Loaded>,
+    new_player: Query<(), Added<Player>>,
     panel: Single<(Entity, &TextFont, &mut Visibility), With<Panel>>,
     mut ink: Query<&mut TextColor, With<Ink>>,
 ) {
@@ -260,7 +261,10 @@ pub(super) fn update(
     let mut changed = loaded.read().count() > 0;
     if changed {
         *feed = default();
-        history.0.clear();
+        // World.loadGame clears the log. Changing lands only clears the HUD.
+        if !new_player.is_empty() {
+            history.0.clear();
+        }
     }
     let frames = screen.time.delta_secs() * REFERENCE_HZ;
     // GUI.step still runs over the Pip-Buck while simulation is paused.

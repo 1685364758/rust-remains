@@ -433,6 +433,16 @@ fn saving_a_cleared_trial_collects_only_the_copy_until_departure() {
             interaction::take_trial_drop(&mut world, reward);
             assert!(!owned(world.get::<Inventory>(actor).unwrap()));
             world.resource_mut::<Journey>().travel = None;
+
+            // A manual pickup can still be in flight when an injury sends
+            // the player home, before the blackout queues the transfer.
+            let mut stats = world.get_mut::<Vitals>(actor).unwrap();
+            stats.medical = true;
+            stats.apply_injury(10_000., 7);
+            assert!(stats.emergency());
+            interaction::take_trial_drop(&mut world, reward);
+            assert!(!owned(world.get::<Inventory>(actor).unwrap()));
+            world.get_mut::<Vitals>(actor).unwrap().resurrect();
         }
         interaction::activate_trial_object(&mut world, exit);
         world.run_system_once(journey::cross).unwrap();

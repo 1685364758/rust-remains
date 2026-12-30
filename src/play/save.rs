@@ -338,6 +338,12 @@ impl Storage {
         self.folder.join(format!("slot-{slot:02}.rrsav"))
     }
 
+    fn autosave_ready(&self, elapsed: f64, single_life: bool) -> bool {
+        // World.saveGame exempts single-life slots from the normal interval.
+        // A failed write still needs a delay before the next attempt.
+        elapsed >= 100. || (single_life && self.last_auto_error.is_none())
+    }
+
     // A native Save As dialog can also point back to a numbered slot.
     #[cfg(not(target_arch = "wasm32"))]
     fn numbered_slot(&self, path: &std::path::Path) -> Option<usize> {
@@ -1179,7 +1185,7 @@ fn process(
         let background_save = !session.actor.2.alicorn && (lost_focus || elapsed > 5000.);
         if blocked
             || landing
-            || elapsed < 100.
+            || !storage.autosave_ready(elapsed, browser.hardcore.is_some())
             || (!browser.auto_requested
                 && !background_save
                 && storage.region == session.room.region
@@ -1290,4 +1296,14 @@ fn process(
             menu.report(key, now);
         }
     }
+}
+
+#[test]
+fn single_life_skips_the_autosave_interval_but_delays_retries() {
+    let mut storage = Storage::new(default(), default());
+    assert!(!storage.autosave_ready(1., false));
+    assert!(storage.autosave_ready(1., true));
+    storage.last_auto_error = Some("disk full".into());
+    assert!(!storage.autosave_ready(1., true));
+    assert!(storage.autosave_ready(100., true));
 }

@@ -84,6 +84,14 @@ fn encounter_gear_restores_in_an_empty_room_and_throwables_replenish_stacks() {
 }
 
 impl DropSave {
+    // Discarded stacks and display items are not unclaimed container loot.
+    pub(in crate::play) fn ordinary_stack(&self) -> Option<(&str, u32)> {
+        (self.policy == PickupPolicy::Automatic
+            && self.kind == GoodKind::Item
+            && matches!(self.origin, LootOrigin::Ordinary))
+        .then_some((self.id.as_str(), self.count))
+    }
+
     pub(in crate::play) fn snapshot(drop: &Drop) -> Self {
         Self {
             kind: drop.kind,

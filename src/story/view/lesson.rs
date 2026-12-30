@@ -4,9 +4,10 @@
 use super::{Canvas, Dialog, StoryState, UiFont, dialog};
 use crate::{
     catalog::{Catalog, Detail, Id},
+    motor::Player,
     options::GameOptions,
     pip_data::{Align, Field, PipData},
-    play::{Cue, ItemTaken, Journey, save::Loaded},
+    play::{Cue, ItemTaken, Journey},
     room::{Language, REFERENCE_HZ},
 };
 use bevy::prelude::*;
@@ -53,19 +54,19 @@ impl Lessons {
 pub(super) fn collect(
     mut lessons: ResMut<Lessons>,
     mut items: MessageReader<ItemTaken>,
-    mut loaded: MessageReader<Loaded>,
+    new_player: Query<(), Added<Player>>,
     mut journey: ResMut<Journey>,
     (catalog, data): (Res<Catalog>, Res<PipData>),
     options: Res<GameOptions>,
     mut commands: Commands,
 ) {
-    if loaded.read().count() > 0 {
+    // Leaving a trial can award the first copy of an artifact on arrival.
+    // Only replacing the character discards pending discoveries.
+    if !new_player.is_empty() {
         if let Some(panel) = lessons.panel {
             commands.entity(panel.entity).despawn();
         }
         *lessons = default();
-        items.clear();
-        return;
     }
     for item in items.read() {
         let entry = data.entry(catalog.get(item.id));
@@ -266,6 +267,7 @@ fn text(
 #[ignore = "requires the compiled inventory and pickup metadata"]
 fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
     use crate::catalog::Kind;
+    use crate::play::save::Loaded;
     let (catalog, data) = crate::content::test_game().test_inventory();
     let tool = catalog.find(Kind::Item, "screwdriver", 0).unwrap();
     let artifact = catalog.find(Kind::Item, "stat_tw", 0).unwrap();
@@ -285,7 +287,12 @@ fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
         count: 1,
         feet: Some(Vec2::ZERO),
     };
+    let actor = app.world_mut().spawn(Player::new(Vec2::ZERO)).id();
+    app.update();
     app.world_mut().resource_mut::<GameOptions>().training = false;
+    // A return rune replaces the player's position on the same entity.
+    app.world_mut().entity_mut(actor).insert(Player::new(Vec2::X));
+    app.world_mut().write_message(Loaded);
     app.world_mut().write_message(pickup(tool));
     app.world_mut().write_message(pickup(artifact));
     app.update();
@@ -296,4 +303,9 @@ fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
     }
     app.update();
     assert_eq!(app.world().resource::<Lessons>().queue, [artifact, tool]);
+    app.world_mut().despawn(actor);
+    app.world_mut().spawn(Player::new(Vec2::ZERO));
+    app.world_mut().write_message(Loaded);
+    app.update();
+    assert!(app.world().resource::<Lessons>().queue.is_empty());
 }

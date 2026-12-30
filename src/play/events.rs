@@ -249,14 +249,28 @@ fn village_terminal_registers_the_return_room_without_replaying_activation_rewar
     }
 }
 
+#[cfg(test)]
+fn story_app(room: Room) -> App {
+    use crate::content::{Pack, TEST_ROOT};
+    let game = crate::content::test_game();
+    let lang = Pack::language(TEST_ROOT, "zh").unwrap();
+    let mut app = App::new();
+    init_switch_world(app.world_mut(), game, room, Vec2::ZERO);
+    crate::story::load(&mut app, game, &lang).unwrap();
+    let world = app.world_mut();
+    world.init_resource::<vision::Vision>();
+    world.resource_mut::<crate::options::GameOptions>().dialogue = false;
+    world
+        .resource_mut::<Time<Fixed>>()
+        .advance_by(std::time::Duration::from_secs_f64(1. / 30.));
+    app
+}
+
 #[cfg(feature = "client")]
 #[test]
 #[ignore = "requires compiled Steel Rangers conversations"]
 fn a_queued_conversation_can_only_offer_its_reward_once() {
-    use crate::content::{Pack, TEST_ROOT};
     use bevy::ecs::system::RunSystemOnce;
-    let game = crate::content::test_game();
-    let lang = Pack::language(TEST_ROOT, "zh").unwrap();
     let base = crate::content::test_land("src");
     let (mut journey, room) = Journey::enter(base, None).unwrap();
     let npc = |id: &str| room.objects.iter().position(|o| o.id == id).unwrap();
@@ -265,16 +279,9 @@ fn a_queued_conversation_can_only_offer_its_reward_once() {
     journey
         .triggers
         .extend(["dial_vendor_sr_hi".into(), "encl_armor".into()]);
-    let mut app = App::new();
-    init_switch_world(app.world_mut(), game, room, Vec2::ZERO);
-    crate::story::load(&mut app, game, &lang).unwrap();
+    let mut app = story_app(room);
     let world = app.world_mut();
     world.insert_resource(journey);
-    world.init_resource::<vision::Vision>();
-    world.resource_mut::<crate::options::GameOptions>().dialogue = false;
-    world
-        .resource_mut::<Time<Fixed>>()
-        .advance_by(std::time::Duration::from_secs_f64(1. / 30.));
     // The final line waits for a click but still allows player movement.
     world.write_message(StoryRequest::Script {
         id: "npc/steel/dialStorm2".into(),
@@ -306,18 +313,59 @@ fn portal_world(room: Room, entry: Vec2) -> (World, Entity, Schedule) {
             Inventory::default(),
         ))
         .id();
+    world.insert_resource(room);
+    let step = area_schedule(&mut world);
+    (world, player, step)
+}
+
+#[cfg(test)]
+fn area_schedule(world: &mut World) -> Schedule {
     world.init_resource::<Pointer>();
     world.init_resource::<ranged::Aim>();
     world.init_resource::<swing::Swing>();
     world.init_resource::<sats::Sats>();
     world.init_resource::<Journey>();
+    world.init_resource::<StoryState>();
     world.init_resource::<Messages<AreaContact>>();
     world.init_resource::<Messages<StoryRequest>>();
     world.init_resource::<Messages<Trigger>>();
-    world.insert_resource(room);
     let mut step = Schedule::default();
     step.add_systems((scan_areas, areas).chain());
-    (world, player, step)
+    step
+}
+
+#[test]
+#[ignore = "requires compiled command center and dialogue"]
+fn reentering_the_colonels_area_during_dialogue_grants_one_key() {
+    let mut room = crate::content::test_land("comm")
+        .rooms
+        .remove(&[2, 0, 0])
+        .unwrap();
+    room.apply_rat_size(true);
+    let floor = room.rows as f32 - 16.;
+    let mut app = story_app(room);
+    app.add_systems(FixedUpdate, commands.after(StoryStep));
+    let world = app.world_mut();
+    world.init_resource::<Time<Real>>();
+    world.init_resource::<Messages<Cue>>();
+    let mut step = area_schedule(world);
+    let player = world
+        .query_filtered::<Entity, With<Player>>()
+        .single(world)
+        .unwrap();
+    world.entity_mut(player).insert(Position::default());
+
+    // The 30 px rat enters commStory2 when its center passes x = 25 px.
+    for x in [26., 24., 26.] {
+        world.get_mut::<Player>(player).unwrap().feet = vec2(x / TILE, floor);
+        step.run(world);
+        world.run_schedule(FixedUpdate);
+    }
+    for _ in 0..20 {
+        world.run_schedule(FixedUpdate);
+    }
+    let key = world.resource::<Catalog>().grant_id("key_encl").unwrap();
+    assert_eq!(world.get::<Inventory>(player).unwrap().quantity(key), 1);
 }
 
 #[test]
@@ -421,6 +469,7 @@ fn necromancer_portals_ignore_the_player_and_rearm_only_after_exit() {
 
 pub(super) fn areas(
     mut contacts: MessageReader<AreaContact>,
+    state: Res<StoryState>,
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
     player: Single<(Entity, &mut Player, &mut Position, &mut Inventory)>,
@@ -471,7 +520,7 @@ pub(super) fn areas(
                 }
             }
             if !obj.opened && (!obj.triggered || journey.triggers.insert(obj.uid.clone())) {
-                if !obj.script.is_empty() {
+                if !obj.script.is_empty() && !state.owner_busy(&obj.code) {
                     story.write(StoryRequest::Script {
                         id: obj.script.clone(),
                         owner: obj.code.clone(),
@@ -770,7 +819,7 @@ pub(super) fn resolve(
                 let obj = &mut room.objects[*index];
                 // Consuming the first topic can expose the travel menu
                 // while this speaker still has dialogue or rewards pending.
-                if obj.kind == Kind::Npc && state.speaker_busy(&obj.code) {
+                if obj.kind == Kind::Npc && state.owner_busy(&obj.code) {
                     continue;
                 }
                 if !matches!(obj.kind, Kind::Area | Kind::Checkpoint)

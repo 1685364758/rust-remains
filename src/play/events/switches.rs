@@ -437,11 +437,21 @@ pub(super) mod tests {
         bags.single_mut(&mut world).unwrap().add_stack(id, 1);
         let mut pickup = Schedule::default();
         pickup.add_systems((collect, resolve).chain());
-        for _ in 0..2 {
+        for i in 0..2 {
             let mut drop = Drop::spill(item.clone(), torso, &mut fastrand::Rng::new());
             drop.feet.y -= drop.radius();
             drop.take();
-            world.spawn(drop);
+            let item = world.spawn(drop).id();
+            if i == 0 {
+                // A return rune can interrupt attraction. Never consume
+                // the one-off script while its dialogue would be lost.
+                world.resource_mut::<Journey>().travel =
+                    Some((Journey::HOME.into(), LandEntry::ReturnRune));
+                pickup.run(&mut world);
+                assert!(world.resource::<Messages<StoryRequest>>().is_empty());
+                world.resource_mut::<Journey>().travel = None;
+                world.get_mut::<Drop>(item).unwrap().take();
+            }
             pickup.run(&mut world);
         }
         assert_eq!(bags.single_mut(&mut world).unwrap().quantity(id), 3);
