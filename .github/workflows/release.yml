@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp .build/target/x86_64-pc-windows-msvc/release/rust-remains.exe \
+          cp .build/target/release/rust-remains.exe \
             "dist/rust-remains-v${VERSION}-windows-x86_64.exe"
 
       - name: Upload artifact
