@@ -1041,9 +1041,7 @@ mod view {
             sprite.flip_x = left;
             sprite.color = journey.tint();
             if let Some(reveal) = reveal.filter(|_| !badge) {
-                sprite
-                    .color
-                    .set_alpha(reveal.alpha(fixed.elapsed_secs_f64()));
+                sprite.color.set_alpha(reveal.alpha(display_time));
             }
             pose.translation = anchor.extend(z) + pose.rotation * offset.extend(0.);
             visible.set_if_neq(Visibility::Inherited);

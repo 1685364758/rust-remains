@@ -1368,10 +1368,10 @@ impl LootShine {
 struct ShineCanvas {
     frames: Vec<u32>,
     image: Handle<Image>,
-    drawn: Option<u32>,
+    drawn: Option<PoseSample>,
 }
 
-/// Every variant shares the same 30 Hz timeline and one reusable canvas.
+/// All visible variants share one animated canvas.
 fn animate_loot_shine(
     server: Res<Artwork>,
     time: Res<Time>,
@@ -1388,11 +1388,16 @@ fn animate_loot_shine(
     if shine.frames.is_empty() || !server.canvas_ready(&shine.image) {
         return;
     }
-    let tick = (time.elapsed_secs_f64() * f64::from(REFERENCE_HZ)) as usize;
-    let node = shine.frames[tick % shine.frames.len()];
+    let tick = time.elapsed_secs_f64() * f64::from(REFERENCE_HZ);
+    let i = tick as usize % shine.frames.len();
+    let sample = server.cycle_sample(
+        shine.frames[i],
+        shine.frames[(i + 1) % shine.frames.len()],
+        tick.fract() as f32,
+    );
     let stage = SIZE.as_vec2() * 0.5;
-    if shine.drawn.replace(node) != Some(node) {
-        server.draw_frame(&shine.image, node, SIZE, stage);
+    if shine.drawn.replace(sample) != Some(sample) {
+        server.draw_frame(&shine.image, sample, SIZE, stage);
     }
     for (parent, mut sprite, mut visibility) in &mut passes {
         let Ok(owner) = owners.get(parent.parent()) else {

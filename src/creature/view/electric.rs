@@ -74,11 +74,12 @@ pub(super) fn advance(
                 // Authored 120px column: root y=-116.7, rotated +90 in
                 // Flash coordinates. Six tweened samples shrink to 29.45%.
                 let top = center + vec2(0.55 / TILE, height * 0.5 - 3.3 / TILE);
+                let phase = bolt.age.min(5.);
                 (
                     top,
                     -std::f32::consts::FRAC_PI_2,
-                    vec2(1.13513, 1. - 0.1411 * frame),
-                    1. - 0.16 * frame,
+                    vec2(1.13513, 1. - 0.1411 * phase),
+                    1. - 0.16 * phase,
                 )
             }
         };

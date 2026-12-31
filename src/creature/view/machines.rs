@@ -300,8 +300,9 @@ pub(super) struct Sequence {
 
 pub(super) fn finish(
     mut commands: Commands,
-    (room, fixed): (Res<Room>, Res<Time<Fixed>>),
-    (art, mut frames): (Res<Artwork>, Frames),
+    (room, clock): (Res<Room>, Res<Time>),
+    // Blasts play once. Only overlapping bursts reuse recent poses.
+    (art, mut frames): (Res<Artwork>, Frames<16>),
     (mut events, mut waves): (MessageReader<Burst>, MessageReader<ghoul::Wave>),
     mut flashes: MessageReader<Flash>,
     camera: Single<&Projection, With<Camera2d>>,
@@ -309,7 +310,7 @@ pub(super) fn finish(
     actors: Query<&Prop, With<Brain>>,
     mut parts: Query<(Entity, &Sequence, &mut Sprite, &mut Transform)>,
 ) {
-    let now = fixed.elapsed_secs_f64();
+    let now = clock.elapsed_secs_f64();
     let mut spawn = |feet: Vec2, name: &str| {
         commands.spawn((
             Sequence {
@@ -350,12 +351,14 @@ pub(super) fn finish(
         _ => 1,
     };
     for (entity, state, mut sprite, mut pose) in &mut parts {
-        let age = ((now - state.start) * f64::from(REFERENCE_HZ)) as usize;
-        let Some(&node) = state.blast.get(age) else {
+        let age = ((now - state.start) * f64::from(REFERENCE_HZ)) as f32;
+        let i = age as usize;
+        let Some(&node) = state.blast.get(i) else {
             commands.entity(entity).despawn();
             continue;
         };
-        let frame = frames.frame(node, density);
+        let next = state.blast.get(i + 1).copied().unwrap_or(node);
+        let frame = frames.pair(node, next, age.fract(), density);
         sprite.image = frame.image.clone();
         sprite.custom_size = Some(frame.size);
         pose.translation = (state.feet + frame.offset).extend(4.5);
@@ -378,12 +381,23 @@ fn boss_poses_stop_at_their_script_cues_and_bursts_keep_individual_frames() {
         ("bloodblast2", 120),
         ("necrblast", 30),
         ("necrblast2", 120),
+        ("necrblast3", 30),
+        ("radioblast", 30),
+        ("baleblast", 30),
+        ("sparkleexpl", 25),
     ] {
         assert!(!data.effects.contains_key(effect));
-        for frame in 1..=length {
-            let key = format!("creatures/{effect}/{frame:03}");
-            let mut scene = vello::Scene::new();
-            art.draw(&mut scene, art.roots[&key], vello::kurbo::Affine::IDENTITY);
+        let frame = |i| art.roots[&format!("creatures/{effect}/{i:03}")];
+        let mut scene = vello::Scene::new();
+        let mut moving = false;
+        for i in 1..=length {
+            let a = frame(i);
+            let sample = art.cycle_sample(a, frame((i + 1).min(length)), 0.5);
+            moving |= sample != a.into();
+            scene.reset();
+            art.pose(sample)
+                .draw(art, &mut scene, vello::kurbo::Affine::IDENTITY, &default());
         }
+        assert!(moving, "{effect}");
     }
 }

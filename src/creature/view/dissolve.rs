@@ -216,7 +216,6 @@ pub(super) fn step(
         let size = body.size;
         let frame = 1 + body.age as usize;
         let phase = body.age.fract();
-        let advance = body.frame != frame;
         body.age += time.delta_secs() * REFERENCE_HZ;
         // Emit every crossed reference frame, even on a slow render frame.
         while body.frame < frame.min(LIGHT + FADE) {
@@ -280,15 +279,14 @@ pub(super) fn step(
             let center = motion.display_center(body.center, phase);
             transform.translation = (center + body.offset).extend(transform.translation.z);
         }
-        if advance
-            && let PictureFilter::Dissolve {
-                transform,
-                intensity,
-                ..
-            } = &mut *filter
+        if let PictureFilter::Dissolve {
+            transform,
+            intensity,
+            ..
+        } = &mut *filter
         {
-            *intensity = frame.min(LIGHT) as f32 / LIGHT as f32;
-            *transform = body.tint.at(frame);
+            *intensity = ((frame as f32 + phase) / LIGHT as f32).min(1.);
+            *transform = body.tint.at(frame).lerp(body.tint.at(frame + 1), phase);
         }
     }
 }

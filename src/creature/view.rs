@@ -1112,7 +1112,7 @@ fn draw(
             let amount = if !hp.alive() {
                 0.
             } else if matches!(brain.veil, veil::Veil::Digging) {
-                (brain.frame as f32 * 0.05).min(1.)
+                ((brain.frame as f32 + phase) * 0.05).clamp(0., 1.)
             } else {
                 brain.opacity()
             };

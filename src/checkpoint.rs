@@ -198,7 +198,7 @@ fn return_light(
 }
 
 fn light_pose(frame: f32, tint: Color) -> (Color, Transform) {
-    let t = ((frame.floor() - 2.) / 23.).clamp(0., 1.);
+    let t = ((frame - 2.) / 23.).clamp(0., 1.);
     let alpha = if frame < 2. {
         0.
     } else {

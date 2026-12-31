@@ -198,6 +198,16 @@ struct Hint {
     alpha: u8,
 }
 
+impl Hint {
+    fn next_alpha(&self) -> u8 {
+        if self.remaining > 0 {
+            (self.alpha + 10).min(100)
+        } else {
+            self.alpha.saturating_sub(1)
+        }
+    }
+}
+
 struct Animation {
     motion: Motion,
     frame: usize,
@@ -264,6 +274,8 @@ impl Default for StoryState {
 }
 
 impl StoryState {
+    const DEPARTURE_STEP: f32 = 0.015;
+
     // The tutorial's first area script owns both the fade and the HUD unlock.
     // The title can disappear before the first fixed step runs that script.
     #[cfg(any(feature = "client", test))]
@@ -413,7 +425,7 @@ impl StoryState {
         if self.defeat >= 135. {
             0.
         } else {
-            (self.defeat.floor() - 35.).clamp(0., 49.)
+            (self.defeat - 35.).clamp(0., 49.)
         }
     }
 
@@ -427,9 +439,13 @@ impl StoryState {
         } else {
             1. - (self.defeat - 150.) * 0.04
         };
-        self.black
-            .max(self.departure.unwrap_or(0.))
-            .max(death_alpha.clamp(0., 1.))
+        let exit = self
+            .departure
+            .map_or(0., |a| a + Self::DEPARTURE_STEP * self.phase);
+        (self.black + self.fade * self.phase)
+            .max(exit)
+            .max(death_alpha)
+            .clamp(0., 1.)
     }
 
     pub(crate) fn countdown(&mut self, seconds: u16) {
@@ -576,7 +592,7 @@ impl StoryState {
         out: &mut MessageWriter<StoryCommand>,
     ) {
         if let Some(alpha) = &mut self.departure {
-            *alpha = (*alpha + 1.5 / 100.).min(1.);
+            *alpha = (*alpha + Self::DEPARTURE_STEP).min(1.);
         }
         if self.fade != 0. {
             self.black = (self.black + self.fade).clamp(0., 1.);
@@ -594,11 +610,9 @@ impl StoryState {
         }
         // GUI.messText refreshes while inside an area, then fades over 100 frames.
         let hint = &mut self.hint;
-        if hint.remaining > 0 {
-            hint.remaining -= 1;
-            hint.alpha = (hint.alpha + 10).min(100);
-        } else if hint.alpha > 0 {
-            hint.alpha -= 1;
+        if hint.remaining > 0 || hint.alpha > 0 {
+            hint.alpha = hint.next_alpha();
+            hint.remaining = hint.remaining.saturating_sub(1);
             if hint.alpha == 0 {
                 hint.id.clear();
                 hint.number = None;
@@ -872,6 +886,23 @@ mod tests {
         let state = world.resource::<StoryState>();
         assert!(state.running_for("speaker") && state.caption.is_some());
         assert!(state.queue.is_empty());
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn fades_between_script_ticks_do_not_advance_the_transfer() {
+        let mut state = StoryState {
+            phase: 0.5,
+            black: 1.,
+            fade: -0.25,
+            ..default()
+        };
+        assert_eq!(state.blackout(), 0.875);
+        assert!(state.input_blocked());
+
+        state.departure = Some(0.99);
+        assert!(state.blackout() > 0.99 && state.blackout() < 1.);
+        assert!(!state.departed());
     }
 
     #[cfg(feature = "client")]

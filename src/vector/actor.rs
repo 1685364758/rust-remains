@@ -262,7 +262,7 @@ impl<const MIB: usize> Frames<'_, '_, MIB> {
     }
 
     pub(crate) fn pair(&mut self, a: u32, b: u32, phase: f32, density: u32) -> &Frame {
-        let sample = self.art.library.cycle_sample(a, b, phase);
+        let sample = self.art.cycle_sample(a, b, phase);
         self.animated(sample, density, ActorStyle::default())
     }
 

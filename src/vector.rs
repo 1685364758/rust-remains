@@ -141,6 +141,10 @@ impl Artwork {
         }
     }
 
+    pub(crate) fn cycle_sample(&self, a: u32, b: u32, t: f32) -> PoseSample {
+        self.library.cycle_sample(a, b, t)
+    }
+
     /// Zero-padded frame numbers sort in playback order.
     pub(crate) fn frames<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = u32> {
         prefixed(&self.library.roots, prefix).map(|(_, &node)| node)
@@ -160,14 +164,20 @@ impl Artwork {
         self.server.is_loaded(canvas.id())
     }
 
-    pub(crate) fn draw_frame(&self, canvas: &Handle<Image>, node: u32, size: UVec2, stage: Vec2) {
-        self.draw_story_frame(canvas, node, size, stage, Default::default());
+    pub(crate) fn draw_frame(
+        &self,
+        canvas: &Handle<Image>,
+        sample: impl Into<PoseSample>,
+        size: UVec2,
+        stage: Vec2,
+    ) {
+        self.draw_story_frame(canvas, sample.into(), size, stage, Default::default());
     }
 
     pub(crate) fn draw_story_frame(
         &self,
         canvas: &Handle<Image>,
-        node: u32,
+        sample: PoseSample,
         size: UVec2,
         stage: Vec2,
         appearance: crate::room::Appearance,
@@ -178,7 +188,7 @@ impl Artwork {
             Affine::translate((offset.x as f64, offset.y as f64)) * Affine::scale(scale as f64);
         self.requests.styled(
             canvas,
-            node.into(),
+            self.library.pose(sample),
             size,
             transform,
             scene::ActorStyle {
