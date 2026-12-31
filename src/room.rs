@@ -1063,6 +1063,8 @@ impl Object {
 }
 
 impl Room {
+    pub(crate) const STOREROOM: &str = "rbl/room_-1_0";
+
     #[cfg(test)]
     pub(crate) fn test_grid(columns: i32, rows: i32) -> Self {
         Room {
@@ -1109,7 +1111,7 @@ impl Room {
     /// The storeroom shares practice costs, but keeps its own furniture
     /// and destructible interior when the player leaves.
     pub fn practice(&self) -> bool {
-        self.train || self.name == "rbl/room_-1_0"
+        self.train || self.name == Self::STOREROOM
     }
 
     pub fn player_only_exits(&self) -> bool {

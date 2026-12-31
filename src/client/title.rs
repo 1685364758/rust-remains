@@ -61,7 +61,7 @@ pub fn enable_title(app: &mut App, directory: &Path, lang: &str) -> io::Result<(
             glow::update
                 .after(bevy::ui::UiSystems::PostLayout)
                 .before(bevy::asset::AssetEventSystems)
-                .run_if(resource_exists::<Title>),
+                .run_if(any_with_component::<glow::Glow>),
         );
     background::install(app);
     Ok(())
@@ -277,7 +277,6 @@ pub(crate) struct Title {
     scroll: f32,
     scroll_limit: f32,
     hits: Vec<(Rect, Target)>,
-    glows: glow::Cache,
     fills: std::collections::HashMap<(&'static str, bool), Handle<FlashFill>>,
     changed: bool,
     stage: Option<Stage>,
@@ -310,7 +309,6 @@ impl Title {
             scroll: 0.,
             scroll_limit: 0.,
             hits: vec![],
-            glows: default(),
             fills: default(),
             changed: true,
             stage: None,

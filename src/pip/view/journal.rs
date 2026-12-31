@@ -236,7 +236,7 @@ impl Canvas<'_, '_, '_, '_> {
                 let id = &land.id;
                 let text = rich(c, &format!("info_map/{id}"));
                 let mut spans = Vec::new();
-                let passed = c.journey.triggers.contains(&format!("passed_{id}"));
+                let passed = c.journey.land_cleared(id);
                 if !visited {
                     spans.push((format!("\n\n{}", c.pip("ls1")), Color::srgb_u8(0, 255, 255)));
                 } else if passed || land.base {

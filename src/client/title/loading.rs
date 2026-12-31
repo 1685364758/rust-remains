@@ -117,26 +117,20 @@ pub(super) fn draw(
             .filter(|(key, rect)| key.starts_with("skill_") && rect[3] >= 200.);
         if let Some((key, &[x, y, w, h])) = fastrand::choice(frames.collect::<Vec<_>>()) {
             let [cx, cy, ..] = data.layout["skill_tele"];
-            parent.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: percent(50.),
-                    top: percent(50.),
-                    margin: UiRect::left(px(x - cx - 100.)).with_top(px(y - cy - 110.)),
-                    width: px(w),
-                    height: px(h),
-                    ..default()
-                },
-                ImageNode::new(art.load(format!("pip/{key}"))),
-            ));
+            let origin = vec2(x - cx - 100., y - cy - 110.);
+            let area = Rect::from_corners(origin, origin + vec2(w, h));
+            glow::waiting(parent, area, art.load(format!("pip/{key}")));
         }
+        let halo = glow::caption(parent);
         parent.spawn((
             Node {
                 top: px(114.),
                 ..default()
             },
             Text::new(tr(lang, "gui/loading")),
-            font.text(28.),
+            font.console(28.),
+            UiFont::DENSE,
+            halo,
             TextColor(Color::srgb_u8(0, 255, 153)),
         ));
     });

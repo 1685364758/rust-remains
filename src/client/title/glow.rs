@@ -1,5 +1,4 @@
-//! Device and embedded title labels share a single outer glow filter.
-//! Keep one halo per button while the title is open, across hover rebuilds.
+//! The main menu and visualWait share the same outer glow kernel.
 use super::*;
 use bevy::{
     asset::RenderAssetUsages,
@@ -9,9 +8,10 @@ use bevy::{
     text::TextLayoutInfo,
 };
 
-// Single outer GlowFilter on the main button's "glow" text field.
 const BLUR: Vec2 = vec2(10., 5.);
 const STRENGTH: f32 = 348. / 256.;
+const WAIT_STRENGTH: f32 = 391. / 256.;
+const WAIT_COLOR: Color = Color::srgb_u8(51, 204, 102);
 
 fn kernel_radius(padding: Vec2) -> UVec2 {
     // Quantize the full kernel before halving it. The exported 60%
@@ -24,7 +24,11 @@ pub(super) struct Glow {
     name: &'static str,
     image: Entity,
     padding: Vec2,
+    strength: f32,
 }
+
+#[derive(Component)]
+pub(super) struct Illustration(Handle<Image>);
 
 pub(super) struct Cached {
     text: String,
@@ -34,7 +38,7 @@ pub(super) struct Cached {
     handle: Handle<Image>,
 }
 
-pub(super) type Cache = std::collections::HashMap<&'static str, Cached>;
+type Cache = std::collections::HashMap<&'static str, Cached>;
 
 pub(super) fn spawn(
     parent: &mut ChildSpawnerCommands,
@@ -47,23 +51,63 @@ pub(super) fn spawn(
     let image = parent
         .spawn((
             stage.node(Rect::from_corners(bounds.min - pad, bounds.max + pad)),
-            ImageNode {
-                image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-                color: Color::srgb_u8(0, 255, 153),
-                ..default()
-            },
+            backlight(Color::srgb_u8(0, 255, 153)),
         ))
         .id();
     Glow {
         name,
         image,
         padding: pad * stage.scale,
+        strength: STRENGTH,
+    }
+}
+
+fn backlight(color: Color) -> ImageNode {
+    ImageNode {
+        image_mode: bevy::ui::widget::NodeImageMode::Stretch,
+        color,
+        ..default()
+    }
+}
+
+fn centered(area: Rect) -> Node {
+    Node {
+        position_type: PositionType::Absolute,
+        left: percent(50.),
+        top: percent(50.),
+        margin: UiRect::left(px(area.min.x)).with_top(px(area.min.y)),
+        width: px(area.width()),
+        height: px(area.height()),
+        ..default()
+    }
+}
+
+pub(super) fn waiting(parent: &mut ChildSpawnerCommands, area: Rect, image: Handle<Image>) {
+    let pad = kernel_radius(BLUR * 0.5).as_vec2();
+    parent.spawn((
+        centered(Rect::from_corners(area.min - pad, area.max + pad)),
+        backlight(WAIT_COLOR),
+        Illustration(image.clone()),
+    ));
+    parent.spawn((centered(area), ImageNode::new(image)));
+}
+
+pub(super) fn caption(parent: &mut ChildSpawnerCommands) -> Glow {
+    let area = Rect::from_center_size(vec2(0., 114.), vec2(232., 40.));
+    let image = parent.spawn((centered(area), backlight(WAIT_COLOR))).id();
+    Glow {
+        name: "loading",
+        image,
+        padding: BLUR * 0.5,
+        strength: WAIT_STRENGTH,
     }
 }
 
 pub(super) fn update(
-    mut title: ResMut<Title>,
+    mut cache: Local<Cache>,
+    mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
+    illustrations: Query<(Entity, &Illustration)>,
     labels: Query<
         (
             &Glow,
@@ -76,6 +120,30 @@ pub(super) fn update(
     >,
     mut halos: Query<(&mut ImageNode, &ComputedNode, &UiGlobalTransform)>,
 ) {
+    // Filter the illustration once when its pixels arrive. Its PipBuck
+    // counterpart keeps the original, unfiltered image.
+    for (entity, source) in &illustrations {
+        let Some(image) = images.get(&source.0) else {
+            continue;
+        };
+        let Some(data) = image.data.as_ref() else {
+            continue;
+        };
+        let radius = kernel_radius(BLUR * 0.5);
+        let size = image.size() + 2 * radius;
+        let stride = (size.x + 1) as usize;
+        let mut pixels = vec![0; stride * (size.y + 1) as usize];
+        for (y, row) in data.chunks_exact(image.width() as usize * 4).enumerate() {
+            let start = (y + radius.y as usize + 1) * stride + radius.x as usize + 1;
+            for (pixel, rgba) in pixels[start..].iter_mut().zip(row.chunks_exact(4)) {
+                *pixel = u32::from(rgba[3]);
+            }
+        }
+        if let Ok((mut halo, ..)) = halos.get_mut(entity) {
+            halo.image = images.add(blur(pixels, size, radius, WAIT_STRENGTH));
+        }
+        commands.entity(entity).remove::<Illustration>();
+    }
     for (glow, text, layout, label, pos) in &labels {
         let Ok((mut halo, node, at)) = halos.get_mut(glow.image) else {
             continue;
@@ -89,7 +157,7 @@ pub(super) fn update(
                 .round()
                 .as_ivec2();
         let radius = kernel_radius(glow.padding / node.inverse_scale_factor());
-        if let Some(entry) = title.glows.get(glow.name)
+        if let Some(entry) = cache.get(glow.name)
             && entry.text == text.0
             && entry.size == size
             && entry.offset == offset
@@ -101,15 +169,9 @@ pub(super) fn update(
         let Some(pixels) = mask(&images, layout, size, offset) else {
             continue;
         };
-        let handle = images.add(Image::new(
-            size.to_extents(),
-            TextureDimension::D2,
-            blur(pixels, size, radius),
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD,
-        ));
+        let handle = images.add(blur(pixels, size, radius, glow.strength));
         halo.image = handle.clone();
-        title.glows.insert(
+        cache.insert(
             glow.name,
             Cached {
                 text: text.0.clone(),
@@ -150,11 +212,11 @@ fn mask(
     Some(pixels)
 }
 
-fn blur(mut sums: Vec<u32>, size: UVec2, radius: UVec2) -> Vec<u8> {
+fn blur(mut sums: Vec<u32>, size: UVec2, radius: UVec2, strength: f32) -> Image {
     let [w, h] = size.as_usizevec2().to_array();
     let [rx, ry] = radius.as_usizevec2().to_array();
     let stride = w + 1;
-    let gain = STRENGTH / (255. * ((2 * rx + 1) * (2 * ry + 1)) as f32);
+    let gain = strength / (255. * ((2 * rx + 1) * (2 * ry + 1)) as f32);
     for y in 1..=h {
         let mut row = 0;
         for x in 1..=w {
@@ -177,7 +239,13 @@ fn blur(mut sums: Vec<u32>, size: UVec2, radius: UVec2) -> Vec<u8> {
             rgba.extend([255, 255, 255, (alpha * 255.).round() as u8]);
         }
     }
-    rgba
+    Image::new(
+        size.to_extents(),
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    )
 }
 
 #[test]
@@ -211,7 +279,14 @@ fn title_button_glow_uses_the_glyph_mask_and_source_filter() {
     // A 60% menu button uses a 7 by 3 kernel. At this density a single
     // opaque ink pixel gives one display-corrected unit in the alpha mask.
     assert_eq!(kernel_radius(BLUR * 0.5), uvec2(5, 2));
-    let rgba = blur(pixels, size, kernel_radius(BLUR * 0.5 * (16.7997 / 28.)));
+    let rgba = blur(
+        pixels,
+        size,
+        kernel_radius(BLUR * 0.5 * (16.7997 / 28.)),
+        STRENGTH,
+    )
+    .data
+    .unwrap();
     let alpha = |x: usize, y: usize| rgba[(y * 13 + x) * 4 + 3];
     assert_eq!(alpha(6, 3), 1);
     assert_eq!((alpha(3, 3), alpha(9, 3), alpha(2, 3)), (1, 1, 0));

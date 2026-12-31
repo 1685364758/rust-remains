@@ -95,7 +95,7 @@ impl Preload<'_> {
             return;
         }
         let key = ArtKey::new(room);
-        let handle = key.load(&self.server);
+        let handle = key.load(&self.server, self.art.alternate_mural);
         let graphics = &self.media.graphics;
         let mut sheets: Vec<_> = entry_sheets(room, graphics)
             .into_iter()
@@ -167,6 +167,7 @@ type RoomSprite = Or<(With<View>, With<Picture>)>;
 #[derive(SystemParam)]
 pub(super) struct Visit<'w, 's> {
     journey: Res<'w, Journey>,
+    new_player: Query<'w, 's, (), Added<Player>>,
     sky: Query<'w, 's, (&'static camera::Sky, &'static Sprite)>,
     sprites: Query<'w, 's, (&'static Sprite, Option<&'static PropImages>), RoomSprite>,
     images: Res<'w, Assets<Image>>,
@@ -181,12 +182,19 @@ impl Visit<'_, '_> {
         replaced: bool,
     ) {
         let key = ArtKey::new(room);
+        // Only starting or loading a game replaces the player. Travel also
+        // emits Loaded, but keeps the same mural throughout the session.
+        let new_session = !self.new_player.is_empty();
+        if new_session {
+            art.alternate_mural = fastrand::bool();
+        }
         // A committed land can already have an in-flight root. Keep that
         // handle across the reset, never any of the outgoing attachments.
         let active = art
             .cached(room)
+            .filter(|_| !new_session || key.template != Room::STOREROOM)
             .cloned()
-            .unwrap_or_else(|| key.load(server));
+            .unwrap_or_else(|| key.load(server, art.alternate_mural));
         let recent = &mut art.recent;
         let ahead = recent.ahead.take();
         if replaced {

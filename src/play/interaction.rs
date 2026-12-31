@@ -100,7 +100,6 @@ impl Object {
 
     pub(crate) fn checkpoint_destination<'a>(&self, journey: &'a Journey) -> Option<&'a str> {
         if !self.visible_checkpoint()
-            || !self.teleporter
             || self.triggered
             || !self.opened
             || !self.enabled
@@ -108,6 +107,7 @@ impl Object {
             || self.lock.level > 0
             || self.active_trap().is_some()
             || self.checkpoint_is_old(journey)
+            || !self.teleporter && !journey.current_land_cleared()
         {
             return None;
         }

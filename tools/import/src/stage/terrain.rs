@@ -201,6 +201,12 @@ pub fn art_variants(land: &Node, room: &Node) -> Vec<&'static str> {
             vec!["right"]
         }
         "10" => vec!["home"],
+        _ if room
+            .find("back", "qgraff")
+            .is_some_and(|obj| !obj.has("fr")) =>
+        {
+            vec!["mural"]
+        }
         _ => vec![],
     }
 }

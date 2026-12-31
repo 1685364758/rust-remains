@@ -683,8 +683,13 @@ impl ArtKey {
             && self.apertures.as_ref() == room.apertures.as_slice()
     }
 
-    fn load(&self, server: &AssetServer) -> Handle<RoomImages> {
-        RoomImages::load(server, &self.template, self.mirrored, &self.apertures)
+    fn load(&self, server: &AssetServer, alternate_mural: bool) -> Handle<RoomImages> {
+        let template = if alternate_mural && self.template == Room::STOREROOM {
+            &format!("{}@mural", self.template)
+        } else {
+            &self.template
+        };
+        RoomImages::load(server, template, self.mirrored, &self.apertures)
     }
 }
 
@@ -703,6 +708,7 @@ pub(crate) fn show_together(panel: &mut ChildSpawnerCommands) {
 #[derive(Resource, Default)]
 pub(crate) struct RoomArt {
     name: String,
+    alternate_mural: bool,
     artwork: ArtKey,
     pub(crate) active: Handle<RoomImages>,
     recent: revisit::Recent,
@@ -751,7 +757,7 @@ fn backdrop(
         // Same geometry. Existing sprites retain their image handles while
         // the loader composites the new lighting in the background.
         art.artwork = ArtKey::new(&room);
-        art.active = art.artwork.load(&server);
+        art.active = art.artwork.load(&server, art.alternate_mural);
         art.pending = true;
     }
     if (art.pending || art.water.revision != room.sight.revision)

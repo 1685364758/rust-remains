@@ -715,6 +715,15 @@ impl Journey {
             || self.triggers.contains(&format!("{id}_visited"))
     }
 
+    /// The world map tracks the whole location, independent of individual floor exits.
+    pub(crate) fn land_cleared(&self, id: &str) -> bool {
+        self.triggers.contains(&format!("passed_{id}"))
+    }
+
+    pub(super) fn current_land_cleared(&self) -> bool {
+        self.land_cleared(&self.region_id)
+    }
+
     pub(super) fn reach_home(&mut self) {
         self.base = Some(Self::HOME.into());
         self.triggers.insert("rbl_visited".into());

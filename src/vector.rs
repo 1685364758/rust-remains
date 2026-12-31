@@ -246,7 +246,13 @@ impl Artwork {
         let Some(&size) = self.library.sizes.get(path) else {
             // Bevy keeps size and sampler metadata after moving pixels to the GPU.
             let key = self.aliases.get(path).map_or(path, String::as_str);
-            return self.bitmap(key, RenderAssetUsages::RENDER_WORLD);
+            // The loading screen also reads the alpha mask of the active PipBuck illustration.
+            let usage = if key.starts_with("pip/skill_") {
+                RenderAssetUsages::default()
+            } else {
+                RenderAssetUsages::RENDER_WORLD
+            };
+            return self.bitmap(key, usage);
         };
         let mut canvases = self.canvases.lock().unwrap();
         if let Some(handle) = canvases.handles.get(path) {

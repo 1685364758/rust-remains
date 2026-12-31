@@ -238,6 +238,14 @@ fn fixed_entrance_checkpoints_offer_return_after_activation() {
         point.opened = true;
         journey.checkpoint = Some((journey.at, point.checkpoint_feet()));
         assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
+
+        // A regular save point gains the same return action as soon as the map clears.
+        point.teleporter = false;
+        assert!(!point.offers_action(&journey));
+        journey.triggers.insert(format!("passed_{id}"));
+        assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
+        journey.triggers.insert("noreturn".into());
+        assert!(!point.offers_action(&journey));
     }
 }
 

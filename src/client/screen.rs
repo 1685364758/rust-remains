@@ -160,7 +160,7 @@ impl MaterialExtension2d for FlashBlend {
 #[derive(Resource)]
 pub(crate) struct FlashSprites {
     pub arrival: Handle<FlashBlend>,
-    pub departure: Handle<FlashBlend>,
+    pub screen: Handle<FlashBlend>,
     /// Multiply dark channels first, then screen the highlights.
     pub hard_light: [Handle<FlashBlend>; 2],
     pub elite: [Handle<FlashBlend>; 4],
@@ -186,7 +186,7 @@ impl FlashSprites {
         };
         Self {
             arrival: add(Mode::Normal, Vec3::ZERO),
-            departure: add(Mode::Screen, Vec3::ZERO),
+            screen: add(Mode::Screen, Vec3::ZERO),
             hard_light: [
                 add(Mode::HardDark, Vec3::ZERO),
                 add(Mode::HardLight, Vec3::ZERO),

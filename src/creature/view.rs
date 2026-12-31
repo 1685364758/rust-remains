@@ -1260,10 +1260,11 @@ fn emit(
         let e = &data.effects[name];
         let image = sheets.entry_ref(name).or_insert_with(|| load(name));
         let color = if e.tint { journey.tint() } else { Color::WHITE };
-        let flash_material = match name {
-            "tele" | "telered" => Some(&flash_art.departure),
-            "teleport" => Some(&flash_art.arrival),
-            _ => None,
+        let (flash_material, alpha) = match name {
+            // Only the teleport departure spray needs the softer intensity.
+            "tele" | "telered" => (Some(&flash_art.screen), cast.alpha * 0.78),
+            "teleport" => (Some(&flash_art.arrival), cast.alpha),
+            _ => (None, cast.alpha),
         };
         let material = match (e.blend, flash_material.is_none()) {
             (ParticleBlend::Screen, true) => Some(&blend.0),
@@ -1305,7 +1306,7 @@ fn emit(
                 },
                 rotation,
                 Particle {
-                    alpha: cast.alpha,
+                    alpha,
                     fade: e.alph != 0,
                     fade_in: e.fade_in,
                     premultiplied_tint,
