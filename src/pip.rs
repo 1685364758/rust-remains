@@ -309,6 +309,10 @@ const CLOSE: Vec2 = vec2(13., 557.95);
 // PipPage.setStyle also styles journal notes and the S.A.T.S. command strip.
 pub(crate) const YELLOW: Color = Color::srgb_u8(255, 255, 51);
 
+fn batch_size(ctrl: bool, shift: bool) -> Option<u32> {
+    ctrl.then_some(if shift { 100 } else { 10 })
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Section {
     #[default]
@@ -1934,7 +1938,7 @@ impl Interaction<'_, '_> {
                 }
             }
             Target::Row(Line::Vault(id)) => {
-                bag.set_stored(id, if right { 0 } else { u32::MAX });
+                m.vault_transfer(bag, id, button);
                 m.dirty = true;
                 self.cue(1);
                 return;
@@ -2026,7 +2030,8 @@ impl Interaction<'_, '_> {
                 }
             }
             Target::VaultCount(id, part) => {
-                m.vault.step(bag, id, part);
+                let count = batch_size(m.control(), m.shift()).unwrap_or(1);
+                m.vault.step(bag, id, part, count);
                 if part == vault::Part::Value {
                     m.changed_items.insert(id);
                 } else {

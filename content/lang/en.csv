@@ -109,6 +109,7 @@ pip,confirmOverwrite,This file already exists. Replace the saved game?
 pip,flashRead,Loading a Flash save leaves it unchanged. Progress may differ.
 pip,flashWrite,Exporting to .sav keeps only progress supported by Flash.
 pip,infotrade,[Left click] Add  [Right click] Remove@[Ctrl] 10  [Ctrl+Shift] 100@[Shift] All
+pip,vaultupr,[Left click] Store stack@[Right click] Take stack@[Ctrl] 10  [Ctrl+Shift] 100
 gui,loadwarn,Loading updates autosave.
 advice,100,"When moving something with telekinesis, stand still and hold [Shift] for finer control."
 advice,101,Hold [Q] or [E] to turn a crate you're holding with telekinesis. Sometimes it takes just the right angle to fit it through a gap.
