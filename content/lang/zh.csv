@@ -514,7 +514,7 @@ info,brokenArmor,护甲损坏
 info,brokenWeapon,@1已损坏
 info,changeDif,游戏难度已改为：“@1”
 info,checkPoint,记录点
-info,closeProb,已通过试炼：“@1”
+info,closeProb,通过试炼：“@1”
 info,collect,@1
 info,created,已制成@1
 info,created2,已制成@1（库存：@2）
@@ -523,7 +523,7 @@ info,created4,已安装@1
 info,cut,警告！你正在流血
 info,disSpell,法术不可用
 info,disWeapon,武器不可用
-info,doneStage,已完成任务目标：“@1”
+info,doneStage,完成任务目标：“@1”
 info,doneTask,任务“@1”已完成
 info,electroOff,电击防御已关闭
 info,electroOn,电击防御已开启
@@ -535,7 +535,7 @@ info,inUse,已选用@1
 info,itemDestr,物品损毁：（@1，@2个）
 info,itemLose,掉出背包：（@1，@2个）
 info,itsEmpty,里面是空的！
-info,killHero,已击败精英敌人：@1
+info,killHero,击败精英敌人：@1
 info,misfire,哑火！
 info,needCons,缺少：@1
 info,needSkill,需要“@1”达到@2级
@@ -1435,7 +1435,7 @@ info_map,buttons7,让六个移动靶同时亮起。
 info_map,comm,指挥所位于最高处，在云幕之上。基地指挥官应该就在这里。
 info_map,core,这里有监督办公室、安保总部、主服务器，以及为整座避难厩供能的反应堆核心。
 info_map,covert,一小群斑马在这个小村庄找到了容身之所。
-info_map,data,数据室和服务器机房。仅限监督、技术部门主管和系统管理员进入。如有人擅闯，安保系统将不经警告直接开火。
+info_map,data,数据室和服务器机房。仅限监督、技术部门主管和系统管理员进入。若发现擅闯，安保系统将不经警告直接开火。
 info_map,digger,某处有一个保险箱。找到它！
 info_map,director,取走保险箱里的贵重物品。
 info_map,doors,按下相应的按钮，打开所有装甲门。
@@ -1620,7 +1620,7 @@ info_unit,dron1,小巧却危险的飞行机器人，配有坚固的复合材料�
 info_unit,dron2,由安保无人机改装而来，耐久性稍差，速度和灵活性却大幅提高。它配有高压放电器和等离子发生器，专门随作战部队行动，提供支援。
 info_unit,dron3,英克雷突击兵常用的轻型高速无人机。凭借出色的机动性和先进的行为算法，它能躲开近战攻击、飞行缓慢的弹体，甚至是子弹
 info_unit,eant,地下蚁穴的众多出口之一。除非摧毁它，否则蚂蚁会接连不断地爬出来。
-info_unit,ebloat,一团恶心的东西，不停地搏动，往外淌着黏液。只要不摧毁它，就会不断有新的肉食灵冒出来。有人怀疑它本身也是只肉食灵，只因发生了可怕的变异才长得如此巨大。
+info_unit,ebloat,一团恶心的东西，不停地搏动，往外淌着黏液。只要不摧毁它，就会不断有新的肉食灵冒出来。据说它本身也是只肉食灵，只因发生了可怕的变异才长得如此巨大。
 info_unit,encl,英克雷是由原小马国空军残部组成的天马军事组织。大战期间，空军曾为其他小马提供空中掩护。战事临近尾声时，天马领袖拒绝继续与斑马作战，用厚厚的云层封死了天空，从此与其他小马隔绝。英克雷高层大多敌视废土居民，视他们为天马社会和自身统治地位的威胁。如今，英克雷掌握着全小马国最先进的技术，包括战斗飞艇、最新一代魔能武器和天马专用动力装甲。
 info_unit,encl1,英克雷军官很少离开设防区、军事基地或飞艇。他们不穿动力装甲，因而相对容易对付。
 info_unit,encl2,英克雷侦察兵常被派往主力部队前方。他们穿着轻型动力装甲，双翼没有防护，但头盔内置了一整套探测器，连伪装得很好的敌人也能发现。
@@ -1686,7 +1686,7 @@ info_unit,slaver3,看守者负责看管奴隶、防止逃跑、维持秩序和�
 info_unit,slaver4,守卫是奴隶贩子的主力，负责在突袭时提供掩护和支援，平时则保护营地免遭外敌侵犯。他们还监督其他奴隶贩子，严厉镇压闹事者。他们的武器五花八门，护甲也很结实。
 info_unit,slaver5,精英守卫都是行家，身强力壮、经验丰富、装备精良。他们通常保护帮派头目或参加风险最大的突袭，极其危险。
 info_unit,slaver6,奴隶贩子里最狡猾、最走运也最无情的，往往会成为头领。他们经常率领大批猎捕者、看守者和守卫，外出猎捕“活货”。
-info_unit,slime,这种会爬行的奇异黏液来历不明。有人推测，它是受腐质影响而变异的微生物群落。它含有腐蚀性酸液和其他有害物质，好在不会主动攻击，别踩上去就行。
+info_unit,slime,这种会爬行的奇异黏液来历不明。据推测，它是受腐质影响而变异的微生物群落。它含有腐蚀性酸液和其他有害物质，好在不会主动攻击，别踩上去就行。
 info_unit,smallrobot,这些小型机器人专为特定任务而设计，没有先进的人工智能，只会按预设程序行动。
 info_unit,spritebot,机械精灵是士气部研制的小型飞行机器人。它们曾充当移动无线电发射台，一边不停地播送爱国节目，一边暗中监视公民。如今废土上仍有许多机械精灵。它们通常无害，只有受旧时禁区内的安保系统控制时，才可能用低功率武器攻击闯入者。
 info_unit,tarakan,普通蟑螂受辐射变异，个头大了不少。没什么危险，咬一口倒是挺疼。
@@ -1852,7 +1852,7 @@ info_weapon,pp127mm,重型大口径冲锋枪，伤害可观，击退效果出色
 info_weapon,pp127mm^1,这把枪和标准12.7毫米冲锋枪有显著区别。得益于几处特殊设计，它的子弹散布更小，有效射程更远。
 info_weapon,prism,原理类似激光步枪，但采用了不同的聚焦技术。每次发射多道彩色光束，近距离效果更好。
 info_weapon,prism^1,改良型棱镜枪，威力比标准款更大。它的彩虹光束能在烧穿目标的同时将其击退。
-info_weapon,psc,由12.7毫米手枪改装而成，可发射威力极大的.50 MG弹。杀伤力只比大口径步枪略逊一筹，枪身却小得多，射速也不错。代价是射击精度较低。
+info_weapon,psc,由12.7毫米手枪改装而成，可发射威力极大的.50 BMG弹。杀伤力只比大口径步枪略逊一筹，枪身却小得多，射速也不错。代价是射击精度较低。
 info_weapon,psc^1,恐惧手枪的改装版。加长的枪管提高了精度和威力，涂着黑漆的枪身也着实威风。
 info_weapon,pshot,战前执法部门使用的霰弹枪，射速快，弹匣能装12发霰弹。出色的实战表现让它至今仍很受欢迎。
 info_weapon,pshot^1,品质出众的警用霰弹枪，显然是专门定制的。枪身上刻着“谨赠反恐警长，感谢您救出人质”。
@@ -2156,9 +2156,9 @@ item,p44,.44口径手枪弹
 item,p44_1,.44口径手枪弹（穿甲）
 item,p44_2,.44口径手枪弹（空尖）
 item,p5,5毫米子弹
-item,p50mg,.50 MG弹
-item,p50mg_1,.50 MG弹（穿甲）
-item,p50mg_4,.50 MG弹（燃烧）
+item,p50mg,.50 BMG弹
+item,p50mg_1,.50 BMG弹（穿甲）
+item,p50mg_4,.50 BMG弹（燃烧）
 item,p556,5.56毫米步枪弹
 item,p556_1,5.56毫米步枪弹（穿甲）
 item,p556_2,5.56毫米步枪弹（空尖）
@@ -2535,7 +2535,7 @@ map,biblio,图书馆
 map,blaster,危险
 map,bloat_breeding,肉食灵巢穴
 map,bloatking,肉食灵王
-map,bossalicorn,天角兽（首领）
+map,bossalicorn,天角兽（Boss）
 map,bossalicorn1,马哈顿废墟首领
 map,bossdron1,军事基地首领
 map,bossencl,英克雷基地首领
@@ -2731,9 +2731,9 @@ pip,actGive,点击交付物品。
 pip,actSurr,点击交任务并领取报酬。
 pip,actTake,点击接受任务。
 pip,ad0,尚未成瘾
-pip,ad1,1级·轻度
-pip,ad2,2级·中度
-pip,ad3,3级·重度
+pip,ad1,1级 - 轻度
+pip,ad2,2级 - 中度
+pip,ad3,3级 - 重度
 pip,add_maxm1,装备携带上限
 pip,add_maxm2,弹药携带上限
 pip,add_maxm3,杂物携带上限
@@ -3252,7 +3252,7 @@ quest_info,freeCaptive,奴隶贩子把抓来的小马关在笼子里。想办法
 quest_info,hydroPon,需要避难厩科技公司坎特洛特分部的水培农场资料。
 quest_info,killAnthills,我再说一遍，照这样下去，那群蚂蚁迟早会给大家惹上大麻烦。既然没人肯管，我自己出钱。谁把所有蚁巢都找出来炸掉，我就付谁报酬。炸药可以来找我领。
 quest_info,killBloats,工厂废墟里的肉食灵繁殖得太快了。够了！谁能找到老巢，一把火烧干净，我就付钱。
-quest_info,killLucerne,大家大概还记得紫苜蓿吧。她从前是个善良正派的尸鬼，可如今，腐烂看来终究蔓延到了脑子里，她成了狂尸鬼。听说有人在下水道一处叫“坑井”的地方见过她，和一大群狂尸鬼在一起。要是有谁肯送她走完最后一程就好了。她现在这样，对我们大家都很危险。
+quest_info,killLucerne,大家大概还记得紫苜蓿吧。她从前是个善良正派的尸鬼，可如今，腐烂看来终究蔓延到了脑子里，她成了狂尸鬼。据说她曾在下水道里现身，在一个叫“坑井”的地方，和一大群狂尸鬼在一起。要是有谁肯送她走完最后一程就好了。她现在这样，对我们大家都很危险。
 quest_info,killMadfox,听说过疯狐狸那伙匪徒吗？据说他们的老巢就藏在旧工厂里。谁能找出这帮败类，把他们全收拾掉，我这辈子都感激他。
 quest_info,patientHeal,一匹叫泽拉的斑马病得很重，连薇薇也束手无策。你的医学知识正好能派上用场。
 quest_info,repairAutoDoc,自动医疗器这下怕是彻底坏了。谁来修一修啊！修好了你们自己也用得上！
@@ -3369,7 +3369,7 @@ trial_info,buttons4,激活所有按钮。每个按钮只对一种伤害有反应
 trial_info,buttons5,激活所有按钮。
 trial_info,buttons6,让六个按钮同时亮起。射击要又快又准！
 trial_info,buttons7,让六个移动靶同时亮起。
-trial_info,data,数据室和服务器机房。仅限监督、技术部门主管和系统管理员进入。如有人擅闯，安保系统将不经警告直接开火。
+trial_info,data,数据室和服务器机房。仅限监督、技术部门主管和系统管理员进入。若发现擅闯，安保系统将不经警告直接开火。
 trial_info,digger,找出藏起来的保险箱！
 trial_info,director,取走保险箱里的贵重物品。
 trial_info,doors,按下相应的按钮，打开所有装甲门。
@@ -4499,13 +4499,13 @@ weapon,zknife,锯齿刀
 weapon,zknife^1,“献祭之刃”
 weapon,zsword,斑马剑
 weapon,zsword^1,“破晓者”
-unfiltered,quest_info/killAnthills,我再说一遍。再不管，那群蚂蚁迟早要给我们所有人惹上大麻烦。既然谁都懒得理，我自己出钱。谁能把那些该死的蚁巢全找出来炸个干净，谁就拿钱。炸药来找我领。
+unfiltered,quest_info/killAnthills,我再说一遍。再不管，那群蚂蚁迟早要给我们所有小马惹上大麻烦。既然谁都懒得理，我自己出钱。谁能把那些该死的蚁巢全找出来炸个干净，谁就拿钱。炸药来找我领。
 unfiltered,weapon/bfg,"""Big Fucking Gun"""
 remark,captive/neutral/001,救救我……
 remark,captive/neutral/002,救命啊！
 remark,captive/neutral/003,放我出去！
 remark,captive/neutral/004,拜托了，救救我……
-remark,captive/neutral/005,有人在吗……
+remark,captive/neutral/005,有小马在吗……
 remark,captive/neutral/006,给我点水……
 remark,captive/neutral/007,我会落到什么下场？
 remark,captive/neutral/008,水……水……
@@ -4662,7 +4662,7 @@ remark,encl/nope/005,未发现危险
 remark,encl/nope/006,无重要发现
 remark,encl/vse/001,停止搜索
 remark,encl/vse/002,警报解除
-remark,encl/vse/003,所有人都别松懈！
+remark,encl/vse/003,全体保持警惕！
 remark,encl/vse/004,敌人逃掉了
 remark,encl/vse/005,一无所获
 remark,eqd/attack/001,来玩玩？
@@ -4755,7 +4755,7 @@ remark,gutsy/die/007,不！我们还能接着打……
 remark,gutsy/die/008,咱们地狱里见……
 remark,gutsy/ear/001,以为我听不见？
 remark,gutsy/ear/002,那边有人，去查！
-remark,gutsy/ear/003,那边准有人！
+remark,gutsy/ear/003,那边准有小马！
 remark,gutsy/ear/004,原地待命！我去查
 remark,gutsy/find/001,出来！报上姓名！
 remark,gutsy/find/002,畜生，你敢耍我？！
@@ -4837,19 +4837,19 @@ remark,merc/die/005,我没办到……
 remark,merc/die/006,我还能战……
 remark,merc/die/007,*临终喘鸣*
 remark,merc/die/008,*断气*
-remark,merc/dont/001,可刚才明明有人开枪！
-remark,merc/dont/002,不可能，那边肯定有人
+remark,merc/dont/001,可刚才明明有枪声！
+remark,merc/dont/002,不可能，那边肯定有谁在
 remark,merc/dont/003,晚点再派几支巡逻队出去
-remark,merc/dont/004,有人在开枪……
+remark,merc/dont/004,有枪声……
 remark,merc/ear/001,那是什么？
 remark,merc/ear/002,谁在那里？
-remark,merc/ear/003,这儿有人吗？
+remark,merc/ear/003,有谁在吗？
 remark,merc/ear/004,啊？什么？
 remark,merc/ear/005,这动静不对劲！
 remark,merc/ear/006,喂，去那边查一下
 remark,merc/ear/007,你听见了吗？
 remark,merc/ear/008,哪里？
-remark,merc/ear/009,是不是有人开枪？
+remark,merc/ear/009,是不是有谁在开枪？
 remark,merc/ear/010,什么东西掉了吧？
 remark,merc/ear/011,我好像听见了什么
 remark,merc/ear/012,唉，怎么又来！
@@ -4874,7 +4874,7 @@ remark,merc/neutral/002,还得在这儿耗多久？
 remark,merc/neutral/003,我饿得要命！
 remark,merc/neutral/004,她肯定不来了！
 remark,merc/neutral/005,咱们找错地方了
-remark,merc/neutral/006,这儿根本没人！
+remark,merc/neutral/006,这里根本没人！
 remark,merc/neutral/007,我说了，目标在那边露过面！
 remark,merc/neutral/008,还得等多久？
 remark,merc/neutral/009,你有烟吗？
@@ -4884,7 +4884,7 @@ remark,merc/neutral/012,这儿太危险了！
 remark,merc/neutral/013,干这活儿真值吗？
 remark,merc/neutral/014,我不喜欢这地方
 remark,merc/neutral/015,到此为止！
-remark,merc/neutral/016,有人想打牌吗？
+remark,merc/neutral/016,有谁想打牌吗？
 remark,merc/neutral/017,我真是受够了！
 remark,merc/neutral/018,这日子真他妈糟！
 remark,merc/neutral/019,算了，见鬼去吧！
@@ -4923,7 +4923,7 @@ remark,ponpon/neutral/005,小马们总有说不完的话……
 remark,ponpon/neutral/006,有什么新鲜事吗？
 remark,ponpon/neutral/007,你不是本地的吧？
 remark,ponpon/neutral/008,你怎么看？
-remark,ponpon/neutral/009,总有人需要帮忙……
+remark,ponpon/neutral/009,总有小马需要帮忙……
 remark,ponpon/neutral/010,这不关我的事……
 remark,ponpon/neutral/011,这事儿可跟我无关……
 remark,ponpon/neutral/012,得，又要重来了……
@@ -4964,8 +4964,8 @@ remark,protect/die/004,所有系统：百分之零
 remark,protect/die/005,安全无法保……
 remark,protect/die/006,无法恢复秩……
 remark,protect/ear/001,启动搜索协议
-remark,protect/ear/002,疑似有人扰乱秩序
-remark,protect/ear/003,疑似有人非法闯入
+remark,protect/ear/002,疑似有扰乱秩序行为
+remark,protect/ear/003,疑似非法闯入
 remark,protect/find/001,正在搜寻敌人
 remark,protect/find/002,从掩体后出来，表明身份
 remark,protect/find/003,搜寻违法者
@@ -4993,7 +4993,7 @@ remark,protect/neutral/015,周界安全
 remark,protect/neutral/016,秉公执法
 remark,protect/neutral/017,一切正常
 remark,protect/neutral/018,依据战时法规
-remark,protect/neutral/019,请各位返回工作岗位
+remark,protect/neutral/019,全体返回工作岗位
 remark,protect/neutral/020,请继续
 remark,protect/neutral/021,这里没什么可看的
 remark,protect/neutral/022,禁止入内
@@ -5044,12 +5044,12 @@ remark,raider/die/003,我完了
 remark,raider/die/004,*临终喘鸣*
 remark,raider/die/005,*断气*
 remark,raider/dont/001,刚才是谁来着？
-remark,raider/dont/002,操！那边绝对有人
+remark,raider/dont/002,操！那边绝对有小马
 remark,raider/dont/003,给我等着……
 remark,raider/dont/004,我要慢慢弄死你！
 remark,raider/ear/001,那是什么？
 remark,raider/ear/002,谁在这里？
-remark,raider/ear/003,这儿有人吗？
+remark,raider/ear/003,有谁在吗？
 remark,raider/ear/004,哈？什么？
 remark,raider/ear/005,嗯——？
 remark,raider/ear/006,那他妈是什么？
@@ -5315,7 +5315,7 @@ remark,robobrain/vse/003,取消搜索程序
 remark,robobrain/vse/004,那就下次吧
 remark,robobrain/vse/005,您回来！我们还没结束呢
 remark,robobrain/vse/006,我该回去工作了
-remark,robobrain/vse/007,一个人也没有，真可惜
+remark,robobrain/vse/007,空落落的，真可惜
 remark,robobrain/vse/008,也好，留到下次再认识吧
 remark,sentinel/attack/001,威胁等级：红色
 remark,sentinel/attack/002,已将目标加入队列
@@ -5506,7 +5506,7 @@ story,end_good/3,"守望者在别处总有忙不完的事，却从未忘记废�
 @lp绝不会承认，或许她甚至从未想过，大家命运的转折，正是由她而起。她完成了导师的任务，影响了这一带的政局，可她所做的远不止这些。她像一颗流星，划过许多小马的生命，让他们的人生从此转向。要不是一心想报答她往日的帮助，“腾飞小马”的居民绝不会花那么多心力重建她的家乡π避难厩。要不是见过她那股不顾一切的勇气，隐秘村庄的斑马也鼓不起勇气走出藏身之地。要不是她面对废土的恐怖与堕落仍能挺身抗争，让铁蹄看到了希望，他也不会伸手去抓那一线渺茫的机会，试着找回昔日的小马国。"
 story,end_good/4,"可@lp自己丝毫不觉得骄傲。她想帮朋友，也想为自己卷入的每一场流血冲突赎罪，无论那份罪责确实在她，还是只存在于她心里。她不知疲倦地与英克雷作战。胜利之后，她又去对付那些小些的威胁。也许@lp觉得，这是她最拿手的事。也许她只是不习惯过太平日子。有一点倒是可以肯定，废土教会了@lp许多事。头一课，就是永远别忘了小马和怪物究竟有何分别。
 
-同情心。"
+那就是怜悯之心。"
 story,alicornArmor/0,"π避难厩将魔法与科技融为一体，研制出了“天角兽护甲”。穿上它，你就能飞行，获得强大的防护，提升武器和魔法的威力，还能自动恢复生命值。
 你的技能会影响护甲的效能，还能赋予它新的特性（详见哔哔小马的“技能”页）。
 护甲配有几件无需弹药的专用武器（详见哔哔小马的“武器”页）。
@@ -5665,7 +5665,7 @@ story,dialCalam5/3,他让手下到处抓人，抓了就往吠城送。可他还�
 story,dialCalam5/4,他在吠城有个基地。说是基地，其实是整整一座城。奴隶们在那儿建工厂，建完了又得在厂里给红眼的军队造武器，一直干到死。听说那城如今大得很，咱没去过。
 story,dialCalam5/5,红眼天天在吠城登台演说，说什么为了儿女的将来，大伙儿现在就该吃苦受罪。
 story,dialCalam5/6,全是鬼扯，@lp。拿白骨当根基，能有什么将来？小马们为他的理想送命，他手底下那群奴隶贩子就是拦路的强盗。哪有这么给大伙儿谋将来的。
-story,dialCalam5/7,还真有人信他那一套。他就这么招新兵，还得不停地招。正常小马见了他那帮蠢货，打招呼都是照着脑门赏一枪。
+story,dialCalam5/7,信他那一套的还真不少。他就这么招新兵，还得不停地招。正常小马见了他那帮蠢货，打招呼都是照着脑门赏一枪。
 story,dialCalam5/8,嗯，这下我明白多了。谢谢你，灾厄。
 story,dialCalam5/9,我会好好教训红眼的追随者。
 story,dialCalam5/10,可别逞强啊，@lp。咱不想看你丢了命，或是被抓去当奴隶。
@@ -6428,7 +6428,7 @@ story,dialRanger7/title,“腾飞小马”营地告急
 story,dialRanger7/1,嗯，我该办的事都办妥了。不过现在，我们可有得忙了。
 story,dialRanger7/2,“我们”？
 story,dialRanger7/3,"戴奎里，我带来的消息不太好。往后的日子可不好过了。
-铁骑卫鸣马分部和斑马军团结了盟。有人不肯接受，北方已经打起了内战。照这个势头，咱们的营地多半也躲不过。"
+铁骑卫鸣马分部和斑马军团结了盟。有的不肯接受，北方已经打起了内战。照这个势头，咱们的营地多半也躲不过。"
 story,dialRanger7/4,“咱们的营地”啊……
 story,dialRanger7/5,看来苦日子真要来了。@lp，事态要是不严重，你不会特意来报信。是得好好准备了。
 story,dialRanger7/6,老板，咱这就加派巡逻队，往后咱自己也多飞几趟。敌人别想过去。
@@ -6488,7 +6488,7 @@ story,dialSc2/2,那边忙得很，“彩虹”护甲眼看就要完工了。只�
 story,dialSc2/3,真有这么特别？地表上什么稀奇事我没见过，想让我眼前一亮可难了。
 story,dialSc2/4,我敢保证，这身护甲绝对特别。首先，穿上它就有了翅膀，能飞。其次，有你找来的魔法神器加持，它的防御力会大幅提升。再者，它应该还能大大增强穿戴者的魔力，或是武器的威力。
 story,dialSc2/5,所以我们打算叫它“天角兽护甲”。穿上它，就连塞拉斯蒂娅和露娜两位女神，你也有实力与她们比肩。
-story,dialSc2/6,听着确实厉害。只希望不会有人用这样的力量作恶。在地表，我看了太多杀戮……有很大一部分，还是我亲手造成的。
+story,dialSc2/6,听着确实厉害。只希望不会有谁用这样的力量作恶。在地表，我看了太多杀戮……有很大一部分，还是我亲手造成的。
 story,dialSc2/7,一路上很不好过吧？上面……地表到底怎么样？很糟糕吗？
 story,dialSc2/8,该怎么说呢……很糟，也不全是。地表的日子难过，很残酷。往往你不杀人，就得死在别人手里。可那种生活……又真真切切的。我也说不清……
 story,dialSc2/9,我想我懂了。这就是我们研制“天角兽护甲”的原因啊。
@@ -6594,7 +6594,7 @@ story,dialStorm1/25,"我没变。可要是得在开战和送死之间选……@l
 还有，灾厄说营地里许多小马以你为榜样。真的，在这里也一样。"
 story,dialStorm1/26,@lp，你朋友说得在理。要咱说，废土上多几个像你俩这样的小马，日子准能好过不少。
 story,dialStorm1/27,@lp，咱这就飞过去，跟大伙儿一起开会。橡树跟咱们讲过铁蹄的事。要是他说的都是真的，铁蹄有什么打算，值得好好听听。你最好也来。
-story,dialStorm1/28,你的身手，铁蹄兴许正用得上。别担心，@lp，这儿有人能把一切安排好。
+story,dialStorm1/28,你的身手，铁蹄兴许正用得上。别担心，@lp，这里的小马能把一切安排好。
 story,dialStorm1/29,薇薇，关于导师……
 story,dialStorm1/30,他拒绝了，对吧？又想关起门来，指望π避难厩能置身事外？@lp，我一点也不意外。他从来就没勇气保护那些需要帮助的人。别怪自己。
 story,dialStorm1/31,好。那我就跟灾厄走一趟。铁蹄要用得上我，我一定帮忙。我保证。
@@ -6807,7 +6807,7 @@ story,dialZebra2/3,幸好不会。他们把我们当成叛徒和罪犯，一碰�
 story,dialZebra2/4,那你们要不要再往北走一点？
 story,dialZebra2/5,军团的探子和眼线遍地都是，躲不掉的。再往北，离我们平常找吃的、找补给的地方就更远了。躲在军团势力范围之外的斑马还有很多。可不管是我们，还是其他村子，至今都没在坎特洛特以北找到过什么有用的东西。我们总得知道该往哪儿去，才能动身。
 story,dialZebra2/6,那你们打算怎么过下去？
-story,dialZebra2/7,大概还和现在一样吧。至少在这里，没人要杀我们。能这样就很好了。
+story,dialZebra2/7,大概还和现在一样吧。至少在这里，没谁要杀我们。能这样就很好了。
 story,dialZebra2/8,你想见我们那位小马朋友吧。她这会儿应该在前面那栋楼里照顾泽拉。
 story,dialZebra2/9,对，谢谢你。呃……我们还没互相介绍过吧？
 story,dialZebra2/10,阿斯卡里。
@@ -7622,7 +7622,7 @@ story,termText5/2,哦，这儿有个音频文件！
 story,termText5/3,正在播放文件“避难厩科技副总裁致辞录音”。
 story,termText5/4,您好，我叫飞板璐，是避难厩科技公司的创始人兼副总裁。
 story,termText5/5,您已获任命，担任避难厩科技公司88号避难厩的监督。这座避难厩在各方面都很特殊。您之所以入选，是因为您对身边的小马和我们公司都忠诚尽责。尽管避难厩科技总部或许……不，极有可能已经化为废墟，公司的理想依然不可动摇。
-story,termText5/6,您的避难厩之所以特殊，是因为它或许是唯一还能继续运转的研究机构，在我们……在我们所有人都……
+story,termText5/6,您的避难厩之所以特殊，是因为它或许是唯一还能继续运转的研究机构，在我们……在我们所有小马都……
 story,termText5/7,如果这一切真的发生，如果真的已经……发生了……就别指望外界的援助了。据我们计算，我们与斑马互相发动的超聚魔法攻击将无比猛烈，没有一个指挥中心能挺过去。一个都没有。除了避难厩。
 story,termText5/8,所以我们给你们，给你们的避难厩，配齐了生存所需的一切，也让你们能独立自主地继续研究。从这一刻起，拯救所有小马的重担就落在你们身上了。所有留下的……留在……该死！
 story,termText5/9,对不起。
@@ -7745,7 +7745,7 @@ story,velvetDial3/title,和医生聊薇薇的事
 story,velvetDial3/1,要是性病，咱们到帘子后面谈。
 story,velvetDial3/2,不，跟那个没关系。我想打听一个从避难厩出来的姑娘。你认识她吗？听说她前阵子在诊所帮过你。
 story,velvetDial3/3,噢，当然记得。薇薇·莱米，她叫这个名字。她在我这儿帮过一阵子忙。挺有天分，靠自学就懂得不少医术。不过一眼就能看出全是书本上学的。临床经验不多，手术更是一次也没做过。
-story,velvetDial3/4,可她心地善良，甚至好过头了。她总想免费帮所有人。还不限于小马，什么生灵她都想救。她这一发善心，诊所就得亏本，我俩为这事吵过几回。不过每次都能商量出个折中的办法。
+story,velvetDial3/4,可她心地善良，甚至好过头了。谁病了都白给治。还不限于小马，什么生灵她都想救。她这一发善心，诊所就得亏本，我俩为这事吵过几回。不过每次都能商量出个折中的办法。
 story,velvetDial3/5,她问了不少我们日常生活的事，不过最感兴趣的还是尸鬼。她想弄清楚它们怎么能这样“不死不活”。我说这是斑马的黑魔法在作怪，她不信。最后她决定自己去查。依我看，这主意够傻的。尸鬼早就没法治了。
 story,velvetDial3/6,起初她在附近找尸鬼……我怎么劝也没用。后来有一天，她说她知道哪儿这种东西最多。我大概猜得到，准是哪条下水道，或是别的什么鬼地方。后来她就走了，再没人见过她。
 story,velvetDial3/7,可惜啊……她准是找到了尸鬼，多得她招架不住。你可别重蹈她的覆辙。
@@ -7837,7 +7837,7 @@ story,vendor_armor_paint/3,我在学画画。算是我的爱好吧。你要真�
 story,vendor_armor_paint/4,画得怎么样？
 story,vendor_armor_paint/5,还差得远呢。自学画画太难了，连星云的图书馆里也没有绘画教材。
 story,vendor_armor_paint/6,那我帮你找些有用的东西？
-story,vendor_armor_paint/7,你可真有意思，@lp。没人这么说过你吗？哪能谁缺什么，你就都在废墟里找着什么呢。算啦，不用找了。
+story,vendor_armor_paint/7,你可真有意思，@lp。没谁这么说过你吗？哪能谁缺什么，你就都在废墟里找着什么呢。算啦，不用找了。
 story,vendor_armor_power/0,你的动力装甲做好了。付清说好的那笔钱，就可以拿走。这可是专门给你做的，换一匹都穿不合身。所以我可指望着你付得起呢。
 story,vendor_armor_power/title,动力装甲完工了！
 story,vendor_armor_power/1,哇！是不是跟铁骑卫的一样帅？
@@ -8005,7 +8005,7 @@ story,vendor_mage_hi/9,哦，当然！这是我见过最好的水晶球。它能
 story,vendor_mage_hi/10,它也能预知未来。不过你还可以用它来改变自己的外貌。别担心，这只是你自己看得见的幻象，或者说，一种心理暗示。熟人根本察觉不到变化，照样认得出你。
 story,vendor_mage_quest1/0,你在这儿拥有一整座图书馆！
 story,vendor_mage_quest1/title,图书馆
-story,vendor_mage_quest1/1,哪儿算得上啊……就这么几架书。如今没人出书，也没地方出书。小马们光顾着活命，哪还有心思管别的。战前的书大多都烧了，或是受潮烂了。还有些年深日久，没人照看，渐渐散了架。这年头，知识要留存下来可真难，@lp。
+story,vendor_mage_quest1/1,哪儿算得上啊……就这么几架书。如今没小马出书，也没地方出书。小马们光顾着活命，哪还有心思管别的。战前的书大多都烧了，或是受潮烂了。还有些年深日久，没人照看，渐渐散了架。这年头，知识要留存下来可真难，@lp。
 story,vendor_mage_quest1/2,不过，老废墟里偶尔也能找到几乎完好的书。收集起来，好好保管，还能再用上好几百年。我觉得自己有义务这么做。咱们说好了，在哪儿碰到完好的战前书籍，都带来给我。我开的价一定比别人高。
 story,vendor_mage_quest1/3,好！我遇到的每个书柜、每张书桌都会仔细翻一遍。有什么是你特别想找的吗？
 story,vendor_mage_quest1/4,还真有。我早就想读那套五卷本的《天体力学》了。好书啊！关于天体如何运行，赤红闪耀把自己知道的全都亲笔写了下来。你都想不到这套书在战前有多珍贵，更别说现在了！可惜我也只是听人说起过，偶尔在别的书里见过这套书的名字。要是你能找到，每一卷我都给你开个特别的价。
@@ -8051,7 +8051,7 @@ story,vendor_mech_quest1/10,我明白。我自己也从没想过要去。没准�
 story,vendor_mech_quest1/11,知道，我们避难厩里就有一台。找到能用的示波器我就给你带来。
 story,vendor_mech_quest1/12,找到就马上带来，每件工具我都出好价钱。
 story,vendor_mech_quest2/0,@lp，问你个事，破解终端这活儿你有多拿手？
-story,vendor_mech_quest2/title,对机器人的兴趣
+story,vendor_mech_quest2/title,机器兴趣
 story,vendor_mech_quest2/1,我挺擅长的，怎么了？
 story,vendor_mech_quest2/2,我对机器人多少有些兴趣，尤其是机器小马。你听说过吗？它们是外形酷似真正小马的机器人。
 story,vendor_mech_quest2/3,继续
@@ -8143,9 +8143,9 @@ story,vendor_sr_quest1/3,我们定期派搜索队前往旧城废墟。潜行者�
 story,vendor_sr_quest1/4,你们拿这些东西做什么呢？
 story,vendor_sr_quest1/5,研究，登记造册，然后送进仓库。
 story,vendor_sr_quest1/6,就这样？你们连用都不用？也没试着仿制出来，找找能派上什么用场？说真的，我始终想不通。废土上能从这些技术中受益的小马，难道还少吗？
-story,vendor_sr_quest1/7,@lp，这个问题早就有人问过。铁骑卫里也有不少人赞同你。可大多数人认为，把技术交给“野蛮人”既不明智，还会危及所有人的安全。按他们的说法，眼前的世界已经无可挽救。与其费力去救它，我们更该为子孙后代保存这些技术。
+story,vendor_sr_quest1/7,@lp，这个问题早就有小马问过。铁骑卫里也有不少赞同你的。可他们大多数认为，把技术交给“野蛮马”既不明智，还会危及所有小马的安全。按他们的说法，眼前的世界已经无可挽救。与其费力去救它，我们更该为子孙后代保存这些技术。
 story,vendor_sr_quest1/8,先别急着生气。我知道这话听着有多冷酷……可没人问过我的意见，你的就更不用说了。
-story,vendor_sr_quest1/9,唔……好吧。你说有人带来值钱的东西，你们会给报酬。那你自己有没有特别想要的？
+story,vendor_sr_quest1/9,唔……好吧。你说有小马带来值钱的东西，你们会给报酬。那你自己有没有特别想要的？
 story,vendor_sr_quest1/10,有。英克雷的动力装甲。你见过这种装甲吗？
 story,vendor_sr_quest1/11,没有，我连英克雷的事都没听说过。他们是什么人？
 story,vendor_sr_quest1/12,英克雷是天马的军事组织。我们跟他们没有来往，了解得也很少。只知道他们掌握着许多战前和战后的技术，或许是世上最先进的技术。跟我们的骑士一样，他们的士兵也穿动力装甲。不过，我们至今没能弄到过一套完整的样品。
