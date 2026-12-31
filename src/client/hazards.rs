@@ -183,7 +183,7 @@ pub(super) fn animate(
             sprite.color = tint;
         }
         let at = center.extend(
-            foreground_plane(carried, falling).map_or(z, |plane| actor_layer(plane, rank, 0)),
+            raised_prop_plane(carried, falling).map_or(z, |plane| actor_layer(plane, rank, 0)),
         );
         pose.set_if_neq(Transform::from_translation(at));
         visible.set_if_neq(Visibility::Inherited);

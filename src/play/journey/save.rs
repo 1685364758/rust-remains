@@ -1821,6 +1821,7 @@ impl JourneySave {
                     continue;
                 }
                 if trial.closed {
+                    room.release_trial_abilities();
                     crate::play::trials::retire_prizes(room);
                 } else {
                     crate::play::trials::prepare(room, &self.triggers);
@@ -2713,6 +2714,7 @@ fn unfinished_trial_restores_the_original_floor_and_water() {
         .unwrap();
     let room = loaded.region.rooms.get_mut(&at).unwrap();
     assert!(!room.trial.as_ref().unwrap().closed);
+    assert!(room.port_off && room.levit_off && room.pet_off);
     assert_eq!(room.power(), Some(GridPower::Off));
     assert_eq!(count(room), initial_water);
     detonate(room);
@@ -2726,6 +2728,7 @@ fn unfinished_trial_restores_the_original_floor_and_water() {
     let completed = JourneySave::snapshot_on_entry(&base, &loaded, &home, &sight).unwrap();
     let (again, ..) = completed.resume_visit(base, catalog, pip).unwrap();
     let finished = &again.region.rooms[&at];
+    assert!(!finished.port_off && !finished.levit_off && !finished.pet_off);
     assert!(finished.objects[charge].broken);
     assert_eq!(count(finished), 0);
 }

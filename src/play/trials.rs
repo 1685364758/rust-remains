@@ -8,6 +8,14 @@ use std::collections::BTreeSet;
 pub(super) mod waves;
 
 impl Room {
+    // Only this completed instance releases its restrictions. A repeat
+    // attempt uses the original room rules even if its prizes were claimed.
+    pub(super) fn release_trial_abilities(&mut self) {
+        self.port_off = false;
+        self.levit_off = false;
+        self.pet_off = false;
+    }
+
     pub(super) fn trial_goal(&self, index: usize) -> bool {
         self.trial
             .as_ref()
@@ -306,6 +314,7 @@ pub(super) fn check(
             owner: String::new(),
         });
     }
+    room.release_trial_abilities();
 }
 
 /// Settle only what remains in the room. A save credits copies of the

@@ -5206,7 +5206,7 @@ dependencies = [
 
 [[package]]
 name = "rr-import"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "rr-pack"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "avian2d",
  "bevy",
@@ -5242,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "rr-web-fonts"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rust-remains",
  "skera",
@@ -5253,7 +5253,7 @@ dependencies = [
 
 [[package]]
 name = "rust-remains"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "avian2d",
  "bevy",
