@@ -692,7 +692,6 @@ impl Menu {
         self.section = default();
         self.status = default();
         self.journal = default();
-        self.frame_images.clear();
         self.work = default();
         self.trade = default();
         self.vault = default();

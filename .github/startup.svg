@@ -1,11 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="140" viewBox="0 0 880 140" role="img" aria-label="启动耗时。Rust Remains 1.34 秒，原版 1.04 用时 7.19 秒。">
-  <rect width="880" height="140" rx="8" fill="#0b1716"/>
-  <g font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" fill="#eef8f3">
-    <text x="28" y="50">Rust Remains</text>
-    <text x="28" y="105">原版 1.04</text>
-    <rect x="201" y="30" width="96.49" height="24" fill="#55efad"/>
-    <rect x="201" y="85" width="517.73" height="24" fill="#809a95"/>
-    <text x="852" y="50" text-anchor="end" fill="#55efad">1.34 秒</text>
-    <text x="852" y="105" text-anchor="end">7.19 秒</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="76" viewBox="0 0 800 76" role="img" aria-label="启动到主菜单的中位耗时。Rust Remains 0.1.3 为 0.99 秒，Steam 原版 1.04 为 7.38 秒。">
+  <rect width="800" height="76" rx="5" fill="#0b1716"/>
+  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, Segoe UI, sans-serif" font-size="18" font-weight="600" fill="#e6f2ee">
+    <text x="20" y="29">Rust Remains<tspan dx="9" font-size="16" font-weight="400" fill="#acc6bf">0.1.3</tspan></text>
+    <text x="20" y="59">Steam 原版<tspan dx="9" font-size="16" font-weight="400" fill="#acc6bf">1.04</tspan></text>
+    <rect x="208" y="19" width="60.87" height="7" rx="2" fill="#55efad"/>
+    <rect x="208" y="49" width="452" height="7" rx="2" fill="#849f99"/>
+    <g text-anchor="end">
+      <text x="780" y="29" fill="#55efad">0.99 秒</text>
+      <text x="780" y="59" fill="#c3d6d0">7.38 秒</text>
+    </g>
   </g>
 </svg>

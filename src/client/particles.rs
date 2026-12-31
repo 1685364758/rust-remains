@@ -175,12 +175,19 @@ pub(crate) fn advance(
     pulses: Res<crate::pulse::PulseData>,
     mut commands: Commands,
     time: Res<Time>,
+    mut last_sample: Local<u64>,
     room: Res<Room>,
     story: Res<StoryState>,
     mut particles: Query<(Entity, &mut Particle, &mut Sprite, &mut Transform)>,
 ) {
     let dt = time.delta_secs();
+    // Sprite color is part of Bevy's material key. Reuse it between samples
+    // while motion and animation continue at the display rate.
+    let sample = (time.elapsed_secs_f64() * 120.) as u64;
+    let refresh_color = sample != *last_sample;
+    *last_sample = sample;
     for (entity, mut particle, mut sprite, mut transform) in &mut particles {
+        let color_due = refresh_color || particle.is_added();
         let p = &mut *particle;
         if let Some(born) = p.defeat_frame {
             p.age = story.defeat - f32::from(born);
@@ -228,24 +235,78 @@ pub(crate) fn advance(
             transform.rotation = Quat::from_rotation_z(p.spin * (p.age + 1.));
         }
         transform.translation = position.extend(p.layer) + transform.rotation * p.offset.extend(0.);
-        let remaining = p.lifetime - p.age;
-        let fade = if p.fade && remaining < 9. {
-            remaining / 10.
-        } else if p.fade_in && p.age < 9. {
-            p.age / 10.
-        } else {
-            1.
-        };
-        let alpha = p.alpha * fade;
-        let color = if let Some(tint) = p.premultiplied_tint {
-            // Both custom blends use premultiplied RGB channels.
-            Color::LinearRgba(tint * alpha)
-        } else {
-            sprite.color.with_alpha(alpha)
-        };
-        sprite.map_unchanged(|s| &mut s.color).set_if_neq(color);
+        if color_due {
+            let remaining = p.lifetime - p.age;
+            let fade = if p.fade && remaining < 9. {
+                remaining / 10.
+            } else if p.fade_in && p.age < 9. {
+                p.age / 10.
+            } else {
+                1.
+            };
+            let alpha = p.alpha * fade;
+            let color = if let Some(tint) = p.premultiplied_tint {
+                // Both custom blends use premultiplied RGB channels.
+                Color::LinearRgba(tint * alpha)
+            } else {
+                sprite.color.with_alpha(alpha)
+            };
+            sprite.map_unchanged(|s| &mut s.color).set_if_neq(color);
+        }
         if p.defeat_frame.is_none() {
             p.age += dt * REFERENCE_HZ;
         }
     }
+}
+
+#[test]
+fn particles_move_between_color_samples_and_are_tinted_on_spawn() {
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<StoryState>()
+        .init_resource::<crate::pulse::PulseData>()
+        .insert_resource(Room::test_grid(2, 2))
+        .add_systems(Update, advance);
+    let id = app
+        .world_mut()
+        .spawn((
+            Sprite::default(),
+            Particle {
+                position: Vec2::ZERO,
+                offset: Vec2::ZERO,
+                velocity: Vec2::X,
+                gravity: 0.,
+                brake: 1.,
+                water: 0,
+                lifetime: 8.,
+                alpha: 1.,
+                fade: true,
+                fade_in: false,
+                premultiplied_tint: None,
+                defeat_frame: None,
+                animation: Animation::Still,
+                spin: 1.,
+                age: 0.,
+                layer: WORLD_Z,
+            },
+        ))
+        .id();
+    let mut step = || {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(3));
+        app.update();
+        let entity = app.world().entity(id);
+        (
+            entity.get::<Sprite>().unwrap().color.alpha(),
+            *entity.get::<Transform>().unwrap(),
+        )
+    };
+    let (initial, first) = step();
+    let (held, second) = step();
+    assert_eq!(initial, 0.8);
+    assert_eq!(held, initial);
+    assert!(second.translation.x > first.translation.x);
+    assert_ne!(second.rotation, first.rotation);
+    assert!(step().0 < initial);
 }
