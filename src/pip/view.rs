@@ -1489,6 +1489,8 @@ fn effect_text_key(c: &Content, effect: &str, rank: u8) -> String {
 pub(super) fn draw(
     mut commands: Commands,
     (mut m, preferences): (ResMut<Menu>, Res<crate::options::GameOptions>),
+    title: Option<Res<crate::client::title::Title>>,
+    mut preview: Local<Option<Entity>>,
     screens: Query<Entity, With<Screen>>,
     c: Content,
     (server, font, mut outlines): (Res<crate::vector::Artwork>, Res<UiFont>, stand::Outlines),
@@ -1498,6 +1500,44 @@ pub(super) fn draw(
     let (bag, stats) = actor.into_inner();
     let bag_changed = bag.is_changed();
     let bag = &*bag;
+    // Keep the hidden shell through one PostUpdate for layout, glyphs and
+    // vector sizing. It never owns input, menu state or inventory rows.
+    if let Some(root) = preview.take() {
+        commands.entity(root).despawn();
+    }
+    if title.is_none() && !m.open && m.frame_images.is_empty() {
+        let stage = m.stage;
+        let mut shell = Menu {
+            section: Section::Inventory,
+            tab: 1,
+            limited_weight: stats.progress.rules.limited_weight,
+            ..default()
+        };
+        let mut root = commands.spawn((
+            stage.rect(
+                [0., 0., Stage::SIZE.x, Stage::SIZE.y],
+                stage.origin / stage.scale,
+            ),
+            Visibility::Hidden,
+        ));
+        root.with_children(|parent| {
+            let mut canvas = Canvas {
+                portraits: &mut portraits,
+                stage,
+                parent,
+                server: &server,
+                font: &font,
+                data: &c.data,
+                clock: None,
+                footer_end: None,
+            };
+            canvas.frame(&c, &mut shell);
+            canvas.tabs(&c, &shell, *preferences);
+            canvas.stats(&mut shell, &c, bag, stats, None);
+        });
+        *preview = Some(root.id());
+        m.frame_images = shell.frame_images;
+    }
     // A deferred use can finish after the click has rebuilt the rows.
     if m.open
         && m.showing(Section::Inventory)

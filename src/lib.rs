@@ -57,8 +57,8 @@ impl Plugin for BodyPhysics {
 
 pub struct SimulationPlugin;
 
-// Most main-world systems do less work than a worker handoff costs.
-// Rendering and parallel work inside individual systems stay independent.
+// Small systems cost less than a worker handoff. The render thread and
+// parallel work inside individual systems stay independent.
 fn serial_executor(schedule: &mut Schedule) {
     schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
 }

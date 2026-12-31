@@ -16,7 +16,9 @@ use crate::{
 };
 use avian2d::prelude::{Position, Rotation};
 use bevy::{
+    core_pipeline::Core2d,
     prelude::*,
+    render::{ExtractSchedule, Render, RenderApp, renderer::RenderGraph},
     window::{MonitorSelection, PrimaryWindow, WindowMode},
 };
 use std::{error::Error, path::Path};
@@ -533,6 +535,16 @@ pub fn application_at(
             .run_if(on_message::<crate::play::save::Loaded>),
     );
     prop_motion::install(&mut app);
+    app.sub_app_mut(RenderApp)
+        .edit_schedule(First, crate::serial_executor)
+        .edit_schedule(ExtractSchedule, |schedule| {
+            crate::serial_executor(schedule);
+            // Bevy applies extraction commands at the start of Render.
+            schedule.set_apply_final_deferred(false);
+        })
+        .edit_schedule(Render, crate::serial_executor)
+        .edit_schedule(RenderGraph, crate::serial_executor)
+        .edit_schedule(Core2d, crate::serial_executor);
     UiFont::install(&mut app)?;
     console::install(&mut app);
     let graphics = app
