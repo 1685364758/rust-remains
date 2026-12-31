@@ -75,8 +75,8 @@ pub(super) fn draw(
     props: Query<(&Prop, &Position)>,
     mut layers: Query<(Entity, &mut Layer, &mut Sprite, &mut Transform)>,
 ) {
-    let now = clock.elapsed_secs_f64();
-    let ticks = |start: f64| ((now - start) * f64::from(REFERENCE_HZ)) as usize;
+    let now = clock.elapsed_secs_f64() + clock.overstep().as_secs_f64();
+    let ticks = |start: f64| (now - start) * f64::from(REFERENCE_HZ);
     let sheet = &data.captive;
     for Freed(source) in freed.read() {
         for (_, mut layer, _, _) in &mut layers {
@@ -94,12 +94,16 @@ pub(super) fn draw(
         let actor = obj.actor.as_ref().unwrap();
         let person = actor.captive.as_ref().unwrap();
         let last = sheet.opening.len() - 1;
-        let index = match layer.freed {
-            Some(start) => (1 + ticks(start)).min(last),
-            None if obj.opened => last,
-            None => 0,
+        let frame = match layer.freed {
+            Some(start) => (1. + ticks(start)).min(last as f64),
+            None if obj.opened => last as f64,
+            None => 0.,
         };
-        let (door, opacity, glow) = sheet.opening[index];
+        let (door, opacity, glow) = sheet.opening[frame as usize];
+        let (_, next_opacity, next_glow) = sheet.opening[frame.ceil() as usize];
+        let phase = frame.fract() as f32;
+        let opacity = opacity.lerp(next_opacity, phase);
+        let glow = glow.lerp(next_glow, phase);
         let poses = &sheet.portraits[usize::from(person.variant - 1)];
         let (frame, alpha) = match layer.part {
             Part::Back => (sheet.rear[usize::from(person.cage)], 1.),
@@ -109,7 +113,7 @@ pub(super) fn draw(
                 continue;
             }
             Part::Resident => {
-                let tick = ticks(layer.born) % usize::from(poses.last().unwrap().0);
+                let tick = ticks(layer.born) as usize % usize::from(poses.last().unwrap().0);
                 let i = poses.partition_point(|&(end, _)| usize::from(end) <= tick);
                 // The filtered layer contains the body too. Keep an opaque
                 // base beneath its growing halo until the crossfade ends.

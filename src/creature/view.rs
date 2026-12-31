@@ -31,7 +31,40 @@ pub(super) struct Flash(pub &'static str, pub Vec2);
 pub(crate) struct Picture(pub Entity);
 
 #[derive(Component, Clone)]
-struct BodyTracks(Arc<BTreeMap<Clip, Box<[u32]>>>);
+pub(crate) struct BodyTracks(Arc<BTreeMap<Clip, Box<[u32]>>>);
+
+// Prediction and spawn must agree on whether this species uses a sprite
+// sheet. Keep the clip lookup, never an image handle, across room changes.
+#[derive(Resource, Default)]
+pub(crate) struct Bodies(HashMap<String, BodyArt>);
+
+pub(crate) enum BodyArt {
+    Motion(BodyTracks),
+    Bitmap { pixels: u64 },
+}
+
+impl Bodies {
+    pub(crate) fn get(
+        &mut self,
+        art: &crate::vector::Artwork,
+        id: &str,
+        species: &Species,
+    ) -> &BodyArt {
+        self.0.entry_ref(id).or_insert_with(|| {
+            if let Some(body) = BodyTracks::index(art, id, species) {
+                return BodyArt::Motion(body);
+            }
+            let mut size = UVec2::ZERO;
+            for f in species.clips.values().flat_map(|clip| &clip.frames) {
+                let [x, y, w, h] = f.rect;
+                size = size.max(UVec2::new(x + w, y + h));
+            }
+            BodyArt::Bitmap {
+                pixels: u64::from(size.x) * u64::from(size.y),
+            }
+        })
+    }
+}
 
 impl BodyTracks {
     fn index(art: &crate::vector::Artwork, id: &str, species: &Species) -> Option<Self> {
@@ -232,6 +265,7 @@ pub(crate) fn clear_room_effects(world: &mut World) {
 }
 
 pub(super) fn install(app: &mut App) {
+    app.init_resource::<Bodies>();
     app.add_systems(
         FixedPreUpdate,
         remember_aim.run_if(any_with_component::<PreviousAim>),
@@ -392,7 +426,7 @@ fn show_droplets(
 fn spawn(
     mut commands: Commands,
     server: Res<crate::vector::Artwork>,
-    mut bodies: Local<HashMap<String, Option<BodyTracks>>>,
+    mut bodies: ResMut<Bodies>,
     blend: Res<ScreenBlend>,
     flash: Res<crate::client::FlashSprites>,
     mut mask: Local<Option<Handle<Image>>>,
@@ -487,11 +521,8 @@ fn spawn(
                 commands.entity(weapon).insert(action);
             }
         }
-        let body = bodies
-            .entry(id.clone())
-            .or_insert_with(|| BodyTracks::index(&server, id, &species.entries[id]));
         let mut picture = commands.spawn(Picture(source));
-        if let Some(body) = body {
+        if let BodyArt::Motion(body) = bodies.get(&server, id, &species.entries[id]) {
             picture.insert((body.clone(), Sprite::default()));
         } else {
             picture.insert(Sprite::from_image(server.load(format!("creatures/{id}"))));
@@ -1081,7 +1112,7 @@ fn draw(
             let amount = if !hp.alive() {
                 0.
             } else if matches!(brain.veil, veil::Veil::Digging) {
-                (brain.frame as f32 * 0.05).min(1.)
+                ((brain.frame as f32 + phase) * 0.05).clamp(0., 1.)
             } else {
                 brain.opacity()
             };
@@ -1229,10 +1260,11 @@ fn emit(
         let e = &data.effects[name];
         let image = sheets.entry_ref(name).or_insert_with(|| load(name));
         let color = if e.tint { journey.tint() } else { Color::WHITE };
-        let flash_material = match name {
-            "tele" | "telered" => Some(&flash_art.departure),
-            "teleport" => Some(&flash_art.arrival),
-            _ => None,
+        let (flash_material, alpha) = match name {
+            // Only the teleport departure spray needs the softer intensity.
+            "tele" | "telered" => (Some(&flash_art.screen), cast.alpha * 0.78),
+            "teleport" => (Some(&flash_art.arrival), cast.alpha),
+            _ => (None, cast.alpha),
         };
         let material = match (e.blend, flash_material.is_none()) {
             (ParticleBlend::Screen, true) => Some(&blend.0),
@@ -1274,7 +1306,7 @@ fn emit(
                 },
                 rotation,
                 Particle {
-                    alpha: cast.alpha,
+                    alpha,
                     fade: e.alph != 0,
                     fade_in: e.fade_in,
                     premultiplied_tint,

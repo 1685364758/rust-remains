@@ -722,6 +722,6 @@ fn vendor_armor_release_waits_for_the_next_stock_cycle() {
     let mut journey = world.resource_mut::<Journey>();
     assert!(journey.triggers.contains("quest/findProArmor/done"));
     assert!(!journey.triggers.contains(&key));
-    assert!(journey.restock(&room, &catalog, &data, &mut bag, &stats));
+    assert!(journey.restock(&room, [], &catalog, &data, &mut bag, &stats));
     assert!(journey.triggers.contains(&key));
 }

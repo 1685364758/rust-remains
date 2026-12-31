@@ -91,7 +91,6 @@ pub(in crate::play) fn prepare(
         }
         let mut velocity = body.velocity.0;
         if held {
-            item.foreground = true;
             let at = body.position.0;
             let drag = 0.8 + (0.7 - 0.8) * wet;
             let limit = vec2(room.columns as f32, room.rows as f32);

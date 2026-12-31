@@ -299,12 +299,7 @@ enum Selection {
 
 impl Selection {
     fn click(button: MouseButton, ctrl: bool, shift: bool) -> Self {
-        let step = match (ctrl, shift) {
-            (false, false) => 1,
-            (true, false) => 10,
-            (true, true) => 100,
-            (false, true) => u32::MAX,
-        };
+        let step = batch_size(ctrl, shift).unwrap_or(if shift { u32::MAX } else { 1 });
         if button == MouseButton::Right {
             Self::Remove(step)
         } else {

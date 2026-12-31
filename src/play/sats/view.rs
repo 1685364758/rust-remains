@@ -70,7 +70,7 @@ fn fade_help(
     let Ok((panel, mut background)) = panels.single_mut() else {
         return;
     };
-    let alpha = sight.opacity(panel.0, background.color.alpha(), 1.);
+    let alpha = sight.opacity(panel.0, background.color.alpha());
     if alpha == background.color.alpha() {
         return;
     }
@@ -404,7 +404,7 @@ fn paint_meter(
     if *visibility == Visibility::Hidden || size.min_element() == 0 {
         return;
     }
-    let alpha = sight.opacity(meter_bounds(root, transform), image.color.alpha(), 1.);
+    let alpha = sight.opacity(meter_bounds(root, transform), image.color.alpha());
     if alpha != image.color.alpha() {
         image.color.set_alpha(alpha);
         label.0.set_alpha(alpha);

@@ -331,7 +331,7 @@ impl Renderer<'_> {
         let mode = option("lon").unwrap_or("0").parse()?;
         let mut objects = self
             .cache
-            .draw(bank, self.scenery, room, self.decor, mode)?;
+            .draw(bank, self.scenery, room, self.decor, mode, 1)?;
         objects.extend(fog);
         let mut recipe = Recipe {
             width: grid::WIDTH * TILE as usize,
@@ -361,7 +361,15 @@ impl Renderer<'_> {
             bank.write_room(&r.key, "@right", &recipe)?;
             recipe.wallpaper = wallpaper;
         }
-        bank.write_room(&r.key, "", &recipe)
+        bank.write_room(&r.key, "", &recipe)?;
+        if variants.contains(&"mural") {
+            recipe.objects = self
+                .cache
+                .draw(bank, self.scenery, room, self.decor, mode, 2)?;
+            recipe.objects.extend(fog);
+            bank.write_room(&r.key, "@mural", &recipe)?;
+        }
+        Ok(())
     }
 }
 

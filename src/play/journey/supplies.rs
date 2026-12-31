@@ -32,9 +32,24 @@ impl Journey {
         triggers.retain(|k| !k.starts_with(&spotted));
     }
 
-    fn earned_refill(&self, active: &Room) -> bool {
+    fn earned_refill<'a, 's>(
+        &self,
+        active: &Room,
+        live: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
+    ) -> bool {
         if !self.runs.contains_key(&active.region) {
             return true;
+        }
+        // Live health is copied to Room only on departure. A floor exit
+        // can settle stock before that handoff, straight from combat.
+        let mut defeated: BTreeMap<_, _> =
+            self.reforming_slots().map(|slot| (slot, false)).collect();
+        for p in live {
+            let i = p.prop.0;
+            let obj = &active.objects[i];
+            if obj.resident_xp() > 0 {
+                defeated.insert((self.at, i), obj.progress_hp(p.health, p.remains) <= 0.);
+            }
         }
         // Land.allXp sums the primary rooms only. Defeats in attached rooms
         // and trials also contribute to Land.summXp. Late spawns only grant player XP.
@@ -46,12 +61,25 @@ impl Journey {
             .iter()
             .chain(std::iter::once((&self.at, active)))
         {
-            for unit in &room.objects {
+            for (index, unit) in room.objects.iter().enumerate() {
                 let xp = u64::from(unit.resident_xp());
-                if key[2] == 0 {
+                if xp == 0 {
+                    continue;
+                }
+                // Transfers leave the original budget in place. Only the
+                // current slot can report a defeat, even for a moved corpse.
+                if key[2] == 0 && !self.traffic.origins.contains_key(&(*key, index)) {
                     budget += xp;
                 }
-                if unit.hp <= 0. || unit.turret_xp_claimed() {
+                if unit.kind == Kind::Creature && matches!(unit.placement, BodyPlacement::Fallen) {
+                    continue;
+                }
+                if defeated
+                    .get(&(*key, index))
+                    .copied()
+                    .unwrap_or(unit.hp <= 0.)
+                    || unit.turret_xp_claimed()
+                {
                     earned += xp;
                 }
             }
@@ -59,16 +87,17 @@ impl Journey {
         earned * 10 > budget
     }
 
-    pub(in crate::play) fn restock(
+    pub(in crate::play) fn restock<'a, 's>(
         &mut self,
         room: &Room,
+        live: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
         catalog: &Catalog,
         data: &crate::pip_data::PipData,
         bag: &mut Inventory,
         stats: &Vitals,
     ) -> bool {
         let key = format!("refill/{}", room.region);
-        if self.triggers.contains(&key) || !self.earned_refill(room) {
+        if self.triggers.contains(&key) || !self.earned_refill(room, live) {
             return false;
         }
         self.triggers.insert(key);
@@ -112,18 +141,42 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     let enemy = journey.region.encounters["molerat"].clone();
     assert!(enemy.xp > 0 && enemy.hp > 0.);
     journey.region.rooms.clear();
-    room.objects = vec![enemy; 10];
-    room.objects[0].hp = 0.;
+    // One corpse and one live resident crossed into the current room.
+    let from = [journey.at[0] + 1, journey.at[1], 0];
+    let mut neighbor = room.clone();
+    neighbor.objects = vec![enemy.clone(); 2];
+    neighbor.objects[0].remember_corpse();
+    room.objects = vec![enemy; 8];
+    for (i, source) in neighbor.objects.iter_mut().enumerate() {
+        journey
+            .traffic
+            .install(&mut room, journey.at, (from, i), source.clone());
+        source.placement = BodyPlacement::Fallen;
+        source.enabled = false;
+    }
+    journey.region.rooms.insert(from, neighbor);
     journey.triggers.insert("pending=wait".into());
-    assert!(!journey.restock(&room, catalog, data, &mut bag, &stats));
+    assert!(!journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 0);
-    room.objects[1].hp = 0.;
-    assert!(journey.restock(&room, catalog, data, &mut bag, &stats));
+    // A late spawn leaves only nine residents in the budget.
+    room.objects[0].summoned = true;
+    assert!(journey.earned_refill(&room, []));
+    room.objects[0].summoned = false;
+    // The visitor dies here, before the next room snapshot.
+    let mut world = World::new();
+    world.spawn((
+        Prop(room.objects.len() - 1),
+        Position(Vec2::ZERO),
+        Health(0.),
+    ));
+    let mut props = world.query::<ActiveProp>();
+    assert!(journey.restock(&room, props.iter(&world), catalog, data, &mut bag, &stats));
+    room.objects.last_mut().unwrap().remember_corpse();
     assert_eq!(bag.remove_up_to(kindness, 400), 400);
-    assert!(!journey.restock(&room, catalog, data, &mut bag, &stats));
+    assert!(!journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 600);
     assert!(journey.triggers.contains("pending"));
     journey.reset_floor_stock(&room.region);
-    assert!(journey.restock(&room, catalog, data, &mut bag, &stats));
+    assert!(journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 1000);
 }

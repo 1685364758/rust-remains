@@ -100,7 +100,6 @@ impl Object {
 
     pub(crate) fn checkpoint_destination<'a>(&self, journey: &'a Journey) -> Option<&'a str> {
         if !self.visible_checkpoint()
-            || !self.teleporter
             || self.triggered
             || !self.opened
             || !self.enabled
@@ -108,6 +107,7 @@ impl Object {
             || self.lock.level > 0
             || self.active_trap().is_some()
             || self.checkpoint_is_old(journey)
+            || !self.teleporter && !journey.current_land_cleared()
         {
             return None;
         }
@@ -658,7 +658,7 @@ fn pick(
             prop: None,
             lift_mass: lift_mass(drop.mass).filter(|_| drop.available_for_lift()),
             priority: Priority::Pickup,
-            order: (2 + u8::from(drop.foreground), drop.stack),
+            order: (2, drop.stack),
         })
         .chain(
             flying
@@ -1717,9 +1717,11 @@ fn trial_goal_safe_drops_loot_and_leaves_the_second_box_for_manual_pickup() {
     trials::prepare(&mut replay, &world.resource::<Journey>().triggers);
     assert!(!replay.objects[goal].opened && !replay.objects[goal].has_loot());
     assert!(replay.objects[case].opened && !replay.objects[case].has_loot());
+    assert!(replay.port_off && replay.pet_off);
     world.insert_resource(replay);
     use_object(&mut world, goal);
-    assert!(world.resource::<Room>().trial.as_ref().unwrap().closed);
+    let cleared = world.resource::<Room>();
+    assert!(cleared.cleared_trial() && !cleared.port_off && !cleared.pet_off);
 }
 
 pub(super) fn push_door(

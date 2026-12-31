@@ -93,11 +93,10 @@ impl Veil {
 impl Brain {
     #[cfg(feature = "client")]
     pub(crate) fn cloak_distortion(&self) -> Option<f32> {
-        // An alicorn's spell leaves a readable silhouette even at rest.
-        // Keep the subtler refraction of zebra camouflage and boss fades.
+        // Boss fades keep a subtler outline than combat camouflage.
         let floor = match self.veil {
-            Veil::Cloaked(_) if self.wings.is_some() => 0.5,
-            Veil::Cloaked(_) | Veil::Zebra { .. } => 0.06,
+            Veil::Cloaked(_) if self.wings.is_none() => 0.06,
+            Veil::Cloaked(_) | Veil::Zebra { .. } => 0.5,
             _ => return None,
         };
         let alpha = self.veil.alpha();
@@ -185,7 +184,7 @@ fn spell_visibility_changes_before_the_fade_but_zebra_hover_tracks_opacity() {
     caster.veil = Veil::Cloaked(5);
     assert!(caster.can_point());
 
-    for alpha in [50, 51] {
+    for alpha in [0, 50, 51, 100] {
         let zebra = Brain {
             veil: Veil::Zebra {
                 shine: 100,
@@ -196,6 +195,11 @@ fn spell_visibility_changes_before_the_fade_but_zebra_hover_tracks_opacity() {
         };
         assert_eq!(zebra.can_point(), alpha > 50);
         assert!(zebra.visible_for_targeting());
+        #[cfg(feature = "client")]
+        {
+            caster.veil = Veil::Cloaked(alpha);
+            assert_eq!(zebra.cloak_distortion(), caster.cloak_distortion());
+        }
     }
 }
 

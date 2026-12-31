@@ -309,6 +309,10 @@ const CLOSE: Vec2 = vec2(13., 557.95);
 // PipPage.setStyle also styles journal notes and the S.A.T.S. command strip.
 pub(crate) const YELLOW: Color = Color::srgb_u8(255, 255, 51);
 
+fn batch_size(ctrl: bool, shift: bool) -> Option<u32> {
+    ctrl.then_some(if shift { 100 } else { 10 })
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Section {
     #[default]
@@ -1236,6 +1240,23 @@ impl Menu {
         Target::Outside
     }
 
+    fn queue_discard(&mut self, id: Id, available: u32) {
+        let count = if self.shift() { available } else { 1 };
+        let InventoryAction::Discard(items) = &mut self.inventory_action else {
+            self.inventory_action = InventoryAction::Discard(BTreeMap::from([(id, count)]));
+            self.dirty = true;
+            return;
+        };
+        // Using the last marked item can leave an empty list with no OK button.
+        self.dirty |= items.is_empty();
+        let n = items.entry(id).or_default();
+        let next = n.saturating_add(count).min(available);
+        if *n != next {
+            *n = next;
+            self.changed_items.insert(id);
+        }
+    }
+
     // A single OK button serves many actions. Resolve its target with its
     // label so a press cannot confirm a different action on release.
     fn confirmation(&self) -> Option<(Target, &'static str)> {
@@ -1831,15 +1852,7 @@ impl Interaction<'_, '_> {
             } else if !c.data.floor.contains_key(&c.entry(id).id) {
                 focus.notify("info/noDrop2");
             } else {
-                let available = bag.quantity(id);
-                let count = if m.shift() { available } else { 1 };
-                if let InventoryAction::Discard(items) = &mut m.inventory_action {
-                    let n = items.entry(id).or_default();
-                    *n = n.saturating_add(count).min(available);
-                } else {
-                    m.inventory_action = InventoryAction::Discard(BTreeMap::from([(id, count)]));
-                }
-                m.dirty = true;
+                m.queue_discard(id, bag.quantity(id));
             }
             return;
         }
@@ -1925,7 +1938,7 @@ impl Interaction<'_, '_> {
                 }
             }
             Target::Row(Line::Vault(id)) => {
-                bag.set_stored(id, if right { 0 } else { u32::MAX });
+                m.vault_transfer(bag, id, button);
                 m.dirty = true;
                 self.cue(1);
                 return;
@@ -2017,7 +2030,8 @@ impl Interaction<'_, '_> {
                 }
             }
             Target::VaultCount(id, part) => {
-                m.vault.step(bag, id, part);
+                let count = batch_size(m.control(), m.shift()).unwrap_or(1);
+                m.vault.step(bag, id, part, count);
                 if part == vault::Part::Value {
                     m.changed_items.insert(id);
                 } else {

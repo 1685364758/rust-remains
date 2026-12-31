@@ -2901,17 +2901,16 @@ pub(super) fn hit(
                     }
                     continue;
                 }
-                let incident = Provocation::new(prop.0, obj, center, source);
-                let offender = incident.map(|hit| hit.who);
-                let provoked =
-                    !postmortem && !collapsing && wound.alerts(effects, offender, brain.as_deref());
-                if provoked {
-                    if let Some(hit) = incident {
-                        commands.trigger(hit);
-                    }
-                    if effects.credits_player() && room.encounter_boss(prop.0) {
-                        out.journey.spotted(None);
-                    }
+                let threat = if postmortem || collapsing {
+                    default()
+                } else {
+                    attack.threat(wound, (prop.0, center), source, brain.as_deref())
+                };
+                if let Some(event) = threat.witnessed() {
+                    commands.trigger(event);
+                }
+                if threat.alert && effects.credits_player() && room.encounter_boss(prop.0) {
+                    out.journey.spotted(None);
                 }
                 if !postmortem
                     && wound.before_armor > 0.
@@ -3000,7 +2999,7 @@ pub(super) fn hit(
                         &mut health,
                         wound,
                         mount.as_deref_mut(),
-                        offender,
+                        threat.offender(),
                         blow.impulse,
                     );
                     if shorted {
@@ -3043,14 +3042,14 @@ pub(super) fn hit(
                         contact,
                     );
                 }
-                if !postmortem && let Some(brain) = brain.as_mut() {
-                    // Some bosses commit the death on a later frame.
-                    if amount >= health.0 {
-                        brain.killed_by_rival = effects.by_rival();
-                    }
-                    if brain.defer_collapse(&mut commands, *health, amount, center) {
-                        continue;
-                    }
+                // Only an active boss has a scripted collapse. Its death
+                // retains the source even though the wound is deferred.
+                if !postmortem
+                    && let Some(brain) = brain.as_mut()
+                    && brain.defer_collapse(&mut commands, *health, amount, center)
+                {
+                    brain.killed_by_rival = effects.by_rival();
+                    continue;
                 }
                 let feet = center - Vec2::Y * size.y * 0.5;
                 let pending = remains.as_deref().is_some_and(Remains::reforming);
@@ -3059,7 +3058,8 @@ pub(super) fn hit(
                     wound,
                     remains.map(Mut::into_inner),
                     brain.as_deref_mut(),
-                    blow.impulse,
+                    threat,
+                    (center, direction, blow.impulse),
                 );
                 if spider {
                     wear(explosive_wear(&health));
@@ -3067,12 +3067,6 @@ pub(super) fn hit(
                 #[cfg(feature = "client")]
                 out.bursts
                     .write(wound.burst((entity, center, size), (contact, direction), death));
-                if provoked
-                    && health.alive()
-                    && let Some(brain) = brain.as_deref_mut()
-                {
-                    wound.register_threat(brain, offender, center, direction);
-                }
                 if let Some(key) = label {
                     status_label(key);
                 }

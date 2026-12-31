@@ -1,8 +1,10 @@
 //! Presentation of vischeckpoint.osn. Activation and the saved position belong
 //! to the fixed-step game, so room entry never replays a completed animation.
 use crate::{
+    client::FlashSprites,
     play::{Journey, Prop},
     room::{Object, REFERENCE_HZ, Room, TILE},
+    vector::Artwork,
 };
 use bevy::prelude::*;
 
@@ -67,7 +69,7 @@ fn rect(frame: usize, size: Vec2, columns: usize) -> Rect {
 
 fn attach(
     mut commands: Commands,
-    server: Res<crate::vector::Artwork>,
+    server: Res<Artwork>,
     room: Res<Room>,
     journey: Res<Journey>,
     props: Query<(Entity, &Prop), Added<Prop>>,
@@ -156,7 +158,7 @@ fn return_light(
     room: Res<Room>,
     journey: Res<Journey>,
     time: Res<Time<Virtual>>,
-    art: Res<crate::vector::Artwork>,
+    (art, flash): (Res<Artwork>, Res<FlashSprites>),
     mut points: Query<(Entity, &Prop, &mut Checkpoint)>,
     mut lights: Query<(&mut ReturnLight, &mut Sprite, &mut Transform)>,
 ) {
@@ -183,6 +185,8 @@ fn return_light(
                     .spawn((
                         ChildOf(entity),
                         ReturnLight(frame),
+                        // vischeckpoint.fiol uses Flash's Screen blend over the terminal.
+                        SpriteMaterial(flash.screen.clone()),
                         Sprite {
                             image: art.load("room/checkpoint_return"),
                             custom_size: Some(vec2(74., 229.) / TILE),
@@ -198,7 +202,7 @@ fn return_light(
 }
 
 fn light_pose(frame: f32, tint: Color) -> (Color, Transform) {
-    let t = ((frame.floor() - 2.) / 23.).clamp(0., 1.);
+    let t = ((frame - 2.) / 23.).clamp(0., 1.);
     let alpha = if frame < 2. {
         0.
     } else {

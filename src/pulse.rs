@@ -1005,7 +1005,7 @@ mod view {
                 offset.y = -offset.y;
             }
             frame.update(&mut sprite);
-            let remaining = fx.lifetime - fx.age.floor();
+            let remaining = fx.lifetime - fx.age;
             if fx.fade && remaining < 9. {
                 alpha = Some(remaining / 10.);
             }

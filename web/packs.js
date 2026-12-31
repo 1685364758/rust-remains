@@ -9,8 +9,9 @@ const capacity = 48 * 1024 * 1024;
 let used = 0;
 let retry;
 
-export function reconnect(path, error) {
+export function reconnect(path, error, attempt) {
     console.warn(path, error);
+    if (attempt === 0) return new Promise(resolve => setTimeout(resolve, 500));
     if (retry) return retry;
     retry = new Promise(resolve => {
         const button = document.createElement("button");
@@ -19,6 +20,9 @@ export function reconnect(path, error) {
         button.onclick = () => {
             button.remove();
             retry = undefined;
+            if (!document.querySelector("dialog[open]")) {
+                document.getElementById("game").focus({preventScroll: true});
+            }
             resolve();
         };
         document.body.append(button);
@@ -27,7 +31,7 @@ export function reconnect(path, error) {
 }
 
 export async function download(path, size, advance, speculative = false) {
-    for (;;) {
+    for (let attempt = 0; ; attempt++) {
         let offset = 0;
         try {
             const response = await fetch(path, { priority: speculative ? "low" : "auto" });
@@ -46,7 +50,7 @@ export async function download(path, size, advance, speculative = false) {
         } catch (error) {
             if (speculative) return;
             advance?.(-offset);
-            await reconnect(path, error);
+            await reconnect(path, error, attempt);
         }
     }
 }
@@ -92,10 +96,11 @@ class Pages {
         return new Set(Array.from(offsets, at => this.page(at)));
     }
 
-    prefetch(offsets) {
-        for (const page of this.covering(offsets)) {
-            if (!this.data.has(page)) request(page, true);
-        }
+    prefetch(offset) {
+        const page = this.page(offset);
+        if (this.data.has(page) || recent.has(page)) return true;
+        request(page, true);
+        return false;
     }
 
     async select(offsets) {

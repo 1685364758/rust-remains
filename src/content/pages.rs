@@ -14,7 +14,7 @@ extern "C" {
     #[wasm_bindgen(method)]
     fn subarray(this: &Pages, start: u32, end: u32) -> js_sys::Uint8Array;
     #[wasm_bindgen(method)]
-    fn prefetch(this: &Pages, offsets: &[u32]);
+    fn prefetch(this: &Pages, offset: u32) -> bool;
     #[wasm_bindgen(method)]
     fn select(this: &Pages, offsets: &[u32]) -> js_sys::Promise;
 }
@@ -44,11 +44,12 @@ impl PackReader {
 }
 
 impl super::Pack {
-    pub(crate) fn prefetch(&self, keys: impl Iterator<Item = String>) {
-        let offsets: Vec<_> = keys
-            .filter_map(|key| self.entries.get(&key).map(|e| e.offset as u32))
-            .collect();
-        self.file.0.prefetch(&offsets);
+    // Missing pages stay speculative. Only already resident images may
+    // enter the normal loader while the player is still choosing an exit.
+    pub(crate) fn ready_or_prefetch(&self, path: &str) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|e| self.file.0.prefetch(e.offset as u32))
     }
 
     pub(super) async fn resident(

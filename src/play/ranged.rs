@@ -18,8 +18,9 @@ pub(crate) struct Aim {
     // UnitPlayer.actions advances the equipped weapon and both quick hands.
     // A weapon also bound to a shortcut has just one clock and one pose.
     hands: [WeaponAim; 3],
-    firing: Option<Id>,
-    quick: Option<(usize, Action)>,
+    // Only a new pull needs permission. A committed burst or swing
+    // keeps advancing when the primary hand is blocked.
+    pull: Option<(usize, Action)>,
 }
 
 #[derive(Default)]
@@ -407,54 +408,34 @@ impl Aim {
         });
     }
 
-    /// UnitPlayer.atkWeapon lets only the hand that started an attack
-    /// receive another pull until its recovery ends.
-    pub(super) fn permits(&self, id: Id) -> bool {
-        self.firing.is_none_or(|source| source == id)
+    pub(super) fn primary_pull(&self) -> bool {
+        self.pull == Some((0, Action::Attack))
     }
 
-    fn select(&self, keys: [Option<Id>; 3], active: impl Fn(Action) -> bool) -> (usize, Action) {
-        // A timed burst owns the trigger through its last projectile.
-        // A shortcut cannot move the burst to a different hand.
-        let primary_busy = self.firing.is_some() && self.firing == self.primary().id;
-        if !primary_busy && self.primary().cycle.series.is_none() && !active(Action::Attack) {
-            for (id, action) in [(keys[1], Action::Throw), (keys[2], Action::Magic)] {
-                if active(action)
-                    && let Some(id) = id
-                    && self.permits(id)
-                    && let Some(index) = self.hands.iter().position(|hand| hand.id == Some(id))
-                {
-                    return (index, action);
-                }
+    // A quick slot can alias the equipped weapon. Resolve the physical
+    // hand only after selecting G or T, so it keeps one pose and clock.
+    fn shortcut(
+        &self,
+        keys: [Option<Id>; 3],
+        owner: Option<Id>,
+        input: &Controls,
+    ) -> Option<(usize, Action)> {
+        if input.attacking()
+            || owner.is_some() && owner == self.primary().id
+            || self.primary().cycle.series.is_some()
+        {
+            return None;
+        }
+        for (id, action) in [(keys[1], Action::Throw), (keys[2], Action::Magic)] {
+            if let Some(id) = id
+                && input.active(action)
+                && owner.is_none_or(|source| source == id)
+                && let Some(hand) = self.hands.iter().position(|h| h.id == Some(id))
+            {
+                return Some((hand, action));
             }
         }
-        (0, Action::Attack)
-    }
-
-    /// UnitPlayer.control checks the main trigger after defense and all
-    /// independent spells. Only an order still queued here costs a click.
-    pub(super) fn primary_input(
-        &self,
-        input: &mut Controls,
-        sats: &mut sats::Sats,
-        actor: &Player,
-        bag: &Inventory,
-    ) {
-        if !input.attacking() {
-            return;
-        }
-        // Sats.step2 accepts cancellation even when the hand isn't ready.
-        if sats.queued() > 0 {
-            sats.clear();
-            input.consume_attack();
-            return;
-        }
-        if !bag.is_switching()
-            && actor.strike.is_none()
-            && bag.held().is_some_and(|id| self.permits(id))
-        {
-            input.consume_after_step(Action::Defend);
-        }
+        None
     }
 
     pub(super) fn translate(&mut self, delta: Vec2, sats: &mut sats::Sats) {
@@ -474,7 +455,7 @@ impl Aim {
     pub(super) fn stop_firing(&mut self) {
         // Weapon.setNull clears t_attack (and therefore pending dkol
         // shots), not t_auto, t_prep or WMagic.t_rel.
-        self.firing = None;
+        self.pull = None;
         for hand in &mut self.hands {
             hand.cycle.series = None;
         }
@@ -726,6 +707,10 @@ impl Flight {
     }
 }
 
+pub(super) fn primary_open(actor: &Player, bag: &Inventory) -> bool {
+    !bag.is_switching() && actor.strike.is_none()
+}
+
 /// Resolve the trigger once. UnitPlayer.control checks the quick hands
 /// before defense and the main weapon after it, including manual melee.
 pub(super) fn route(
@@ -739,8 +724,14 @@ pub(super) fn route(
 ) {
     let (actor, bag, vitals) = *player;
     let torso = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-    let keys = if vitals.health > 0. && !bag.rat_form() {
-        let primary = bag.held().filter(|&id| {
+    if vitals.health <= 0. || bag.rat_form() {
+        aim.equip([None; 3], torso);
+        aim.pull = None;
+        return;
+    }
+    let held = bag.held();
+    let keys = {
+        let primary = held.filter(|&id| {
             let name = catalog.get(id).name.as_ref();
             data.ranged.contains_key(name) || data.toss.contains_key(name)
         });
@@ -751,26 +742,28 @@ pub(super) fn route(
                 .filter(|&id| Inventory::accepts_slot(&catalog, &data, id, slot))
         };
         [primary, quick(29), quick(30)]
-    } else {
-        [None; 3]
     };
     aim.equip(keys, torso);
-    // WClub owns the main hand through wind-up, charge and recovery, even
-    // when it also spent magazine power. Switches update the held ID first.
-    let melee = swing.attacking().filter(|&id| bag.held() == Some(id));
-    aim.firing = melee.or_else(|| bag.firing_weapon());
-    // Weapon.attackPos keeps ownership with a reloading primary.
-    let reloading = bag.reload_progress().is_some();
-    let active = |action| match action {
-        Action::Attack => input.attacking(),
-        _ => !reloading && (input.held(action) || input.pressed(action)),
-    };
-    let (selected, action) = aim.select(keys, active);
-    aim.quick = (action != Action::Attack).then_some((selected, action));
-    if aim.quick.is_some() {
+
+    // UnitPlayer.atkWeapon lets a recovering hand keep its own input.
+    // WClub owns the hand until its stroke ends or the weapon detaches.
+    let owner = swing
+        .attacking()
+        .filter(|&id| held == Some(id))
+        .or_else(|| bag.firing_weapon());
+    // A reload locks G/T but leaves the primary available for preparation.
+    // A kick or a switch does the opposite. Empty shortcuts cancel nothing.
+    aim.pull = if !bag.reloading()
+        && let Some(quick) = aim.shortcut(keys, owner, &input)
+    {
         sats.clear();
         input.consume(&[Action::Defend]);
-    }
+        Some(quick)
+    } else if primary_open(actor, bag) && held.is_some() && (owner.is_none() || owner == held) {
+        Some((0, Action::Attack))
+    } else {
+        None
+    };
 }
 
 pub(super) fn advance(
@@ -791,7 +784,8 @@ pub(super) fn advance(
         .id
         .map_or(world_dt, |id| sats.weapon_frames(id, world_dt));
     let torso = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-    let (selected, action) = aim.quick.take().unwrap_or((0, Action::Attack));
+    let can_start = aim.pull.is_some();
+    let (selected, action) = aim.pull.unwrap_or((0, Action::Attack));
     let press = input.press_edge(action);
     let trigger =
         press.is_some() || input.held(action) || action == Action::Attack && input.automatic();
@@ -803,13 +797,13 @@ pub(super) fn advance(
         None
     };
     let queued = order.is_some();
-    let cursor = order
-        .and(sats.aiming_at())
-        .or(input.compulsion.map(|attack| attack.aim))
-        .or_else(|| press.and_then(|e| e.cursor))
-        .or(tick.pointer.0)
-        .unwrap_or(torso + Vec2::X * f32::from(actor.facing) * room.player.width);
-    let Aim { hands, firing, .. } = &mut *aim;
+    let cursor = tick.weapon_cursor(
+        &input,
+        press,
+        order.and(sats.aiming_at()),
+        torso + Vec2::X * f32::from(actor.facing) * room.player.width,
+    );
+    let hands = &mut aim.hands;
     let mut active = None;
     for (index, hand) in hands.iter_mut().enumerate() {
         let Some(id) = hand.id else { continue };
@@ -822,7 +816,7 @@ pub(super) fn advance(
             if casting {
                 hand.center = tick.origins.position(actor, &room);
             }
-            let turn = spec.turn_rate(hand.cycle.charge > 0. || *firing == Some(id));
+            let turn = spec.turn_rate(hand.cycle.charge > 0. || bag.firing_weapon() == Some(id));
             let handling = if casting {
                 1.
             } else {
@@ -865,11 +859,7 @@ pub(super) fn advance(
             aim.cycle.series = None;
         }
         let follow_up = aim.cycle.series.is_some();
-        // UnitPlayer.control checks t_work on the main trigger. Both G and
-        // T can keep casting through a kick or a primary weapon change.
         let quick_spell = casting && action != Action::Attack;
-        let blocked = !quick_spell && (bag.is_switching() || actor.strike.is_some())
-            || firing.is_some_and(|source| source != id);
         // A continuous semi-automatic pull cannot prepare another shot.
         let latched =
             !queued && !spec.repeat && !bag.alicorn() && trying && aim.release > 0. && !follow_up;
@@ -877,7 +867,7 @@ pub(super) fn advance(
             aim.release = 3.;
         }
         let holding = follow_up
-            || trying && !blocked && aim.cycle.accepts_pull(&mut input, action, latched, casting);
+            || trying && can_start && aim.cycle.accepts_pull(&mut input, action, latched, casting);
         let disabled = casting && spell::Cost::disabled(&vitals);
         let hidden = casting && bag.hidden(id);
         let restriction = if disabled {
@@ -908,7 +898,7 @@ pub(super) fn advance(
         // Weapon.attack checks the holder before t_reload. An empty
         // attempt releases the trigger, but a partial magazine can spool
         // up while waiting. Never retarget a pending ammunition swap.
-        if holding && empty && bag.reload_progress().is_some() {
+        if holding && empty && bag.reloading() {
             input.consume(&[action]);
         } else if holding && (ready || !preparing) {
             let wear = (1. - 2. * condition).max(0.);
@@ -933,17 +923,11 @@ pub(super) fn advance(
                 let attempt = if casting {
                     if bag.attack_cooldown() > 0. {
                         Err(AttackError::Busy)
-                    } else if !cost.can_fire(&vitals) {
+                    } else if let Some(reason) = cost.blocked(&vitals, spell::Cost::WEAPON_LIMIT) {
                         // WMagic.attack spends three frames of recovery per
                         // frame of accumulated charge after an exhausted cast.
                         aim.cycle.recovery = charge * 3.;
-                        tick.focus
-                            .notify(if cost.has_energy(&vitals) {
-                                "info/noMana"
-                            } else {
-                                "info/overMana"
-                            })
-                            .at = Some(aim.origin);
+                        tick.focus.notify(reason).at = Some(aim.origin);
                         sound_at(&mut tick.spatial, aim.origin, "nomagic", 1.);
                         Err(AttackError::Disabled)
                     } else {
@@ -1019,7 +1003,7 @@ pub(super) fn advance(
                             sats.used(
                                 order,
                                 !empty
-                                    && (series.is_some() || bag.reload_progress().is_none())
+                                    && (series.is_some() || !bag.reloading())
                                     && bag.durability(id) != Some(0.),
                             );
                         }
@@ -1077,9 +1061,7 @@ pub(super) fn advance(
         && let Some(stack) = catalog.find(GoodKind::Item, &def.name, 0)
     {
         let shortcut = action != Action::Attack;
-        let fire = if queued { sats.ready() } else { trigger }
-            && (shortcut || !bag.is_switching() && actor.strike.is_none())
-            && firing.is_none_or(|owner| owner == id);
+        let fire = can_start && if queued { sats.ready() } else { trigger };
         // UnitPlayer consumes a quick throw on the attempt, even while
         // WThrow is still recovering. It must not fire on a later tick.
         if fire && shortcut {

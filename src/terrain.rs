@@ -243,20 +243,24 @@ impl Room {
         (vec2(x, feet.y), Some((ivec2(column, row), tile.mat)))
     }
 
-    /// Unit.run probes the leading corner at standing head height, then
-    /// the tile immediately beneath it. The head row determines the reach
-    /// even when the furniture underfoot is between tile boundaries.
+    /// Keep Unit.run's standing reach, but take the lowest opening that
+    /// fits. Probing only the head row mistakes a low tunnel for a wall.
     pub(crate) fn climb_step(&self, feet: Vec2, dx: f32, crouch_height: f32) -> Option<Vec2> {
-        let edge = feet.x + dx + dx.signum() * self.player.width * 0.5;
-        let top = (feet.y + self.player.height).ceil() - 1.;
-        let step = self.tile(edge.floor() as i32, top as i32 - 1);
-        let target = vec2(feet.x + dx, top);
-        (step.solid
-            && step.cut == 0
-            && top > feet.y
-            && self.clear(vec2(feet.x, top), crouch_height)
-            && self.clear(target, crouch_height))
-        .then_some(target)
+        let next = feet.x + dx;
+        let column = leading_column(next, self.player.width, dx > 0.);
+        let head = feet.y + self.player.height;
+        for row in feet.y.ceil() as i32 - 1..head.ceil() as i32 {
+            let step = self.tile(column, row);
+            let top = step.surface_y(row);
+            if !step.solid || top < feet.y || top >= head {
+                continue;
+            }
+            let target = vec2(next, top);
+            if self.clear(feet, top - feet.y + crouch_height) && self.clear(target, crouch_height) {
+                return Some(target);
+            }
+        }
+        None
     }
 
     // A one-way beam does not stop a horizontal sweep. Probe its leading

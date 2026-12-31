@@ -325,9 +325,14 @@ impl Session<'_, '_> {
             player.feet,
         );
         let restocked = advance
-            && self
-                .journey
-                .restock(&self.room, &self.catalog, &self.data, bag, stats);
+            && self.journey.restock(
+                &self.room,
+                &self.props,
+                &self.catalog,
+                &self.data,
+                bag,
+                stats,
+            );
         journey.visited = std::mem::take(&mut self.journey.visited);
         if let Some(save) = evacuation {
             journey.visited.insert(save.region.clone(), save);
@@ -471,8 +476,12 @@ pub(super) fn departed(
     journey: Res<Journey>,
     story: Res<StoryState>,
     screen: Option<Res<LoadScreen>>,
+    triggers: Res<Messages<Trigger>>,
 ) -> bool {
+    // Pit pickups can enqueue take scripts and quotas in FixedLast. Settle
+    // them on the old land before replacing its scripts and recounting drops.
     journey.travel.is_some()
+        && triggers.is_empty()
         && (journey.respawn_pending || (story.departed() && screen.is_none_or(|s| s.ready)))
 }
 
@@ -525,6 +534,11 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
         let journey = world.resource::<Journey>();
         assert!(matches!(journey.travel, Some((_, LandEntry::Exit(None)))));
         assert!(!journey.triggers.contains(&flag));
+        world.resource_mut::<StoryState>().depart_in_blackout();
+        world.write_message(Trigger::LimitPicked("book_cm".into()));
+        assert!(!world.run_system_once(departed).unwrap());
+        world.run_system_once(events::resolve).unwrap();
+        assert!(world.run_system_once(departed).unwrap());
         world.run_system_once(travel).unwrap();
     };
     depart(&mut world);
@@ -536,6 +550,7 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
     depart(&mut world);
     assert_eq!(world.resource::<Room>().region, target);
     assert!(world.resource::<Journey>().triggers.contains(&flag));
+    assert_eq!(world.resource::<Journey>().trigger_value("book_cm"), 2);
 }
 
 #[test]

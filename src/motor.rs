@@ -2161,17 +2161,17 @@ impl Player {
                 rise,
             )
         };
-        // Unit.run allows Up + movement to enter a head-height opening.
-        // Ladder grip already had priority. Only a crouch may fit.
-        if horizontal.x != next
-            && up
-            && approaching
-            && !self.crouched
-            && !down
-            && let Some(at) = room.climb_step(self.feet, dx, room.player.height * CROUCH_RATIO)
-        {
-            horizontal = at;
-            self.crouched = room.standing_size.is_none() && !room.clear(at, room.player.height);
+        // Up + movement can tuck into a low opening after the ladder check.
+        if horizontal.x != next && up && approaching && !down {
+            let height = if room.standing_size.is_some() {
+                room.player.height
+            } else {
+                room.player.height * CROUCH_RATIO
+            };
+            if let Some(at) = room.climb_step(self.feet, dx, height) {
+                horizontal = at;
+                self.crouched = !room.clear(at, room.player.height);
+            }
         }
         let height = self.height(room);
         let x = horizontal.x;
@@ -3448,6 +3448,10 @@ mod tests {
             (2, &[Right, Down], false, true),
             (3, &[Right, Down], false, false),
             (1, &[Right], true, false),
+            (0, &[Right, Up], false, true),
+            (2, &[Right, Up], false, true),
+            (3, &[Right, Up], false, true),
+            (1, &[Right, Up], true, false),
         ] {
             let mut room = platform_room();
             for x in 0..6 {

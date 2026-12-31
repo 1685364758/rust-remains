@@ -17,6 +17,30 @@ pub(super) enum Part {
     Down,
 }
 
+impl Part {
+    fn transfer(self, bag: &mut Inventory, id: Id, count: u32) {
+        let stored = bag.stored(id);
+        let desired = match self {
+            Part::Value => return,
+            Part::Up => stored.saturating_add(count),
+            Part::Down => stored.saturating_sub(count),
+        };
+        bag.set_stored(id, desired);
+    }
+}
+
+impl Menu {
+    pub(super) fn vault_transfer(&self, bag: &mut Inventory, id: Id, button: MouseButton) {
+        let count = batch_size(self.control(), self.shift()).unwrap_or(u32::MAX);
+        let part = if button == MouseButton::Right {
+            Part::Down
+        } else {
+            Part::Up
+        };
+        part.transfer(bag, id, count);
+    }
+}
+
 // visPipVaultItem.ns at (380.9, 1.05) relative to the row registration.
 // Its 80 x 22 source component has the scale (0.9075, 1.0091).
 pub(super) const FIELD: [f32; 4] = [575.9, 173.05, 72.6, 22.2];
@@ -58,15 +82,10 @@ impl Vault {
         });
     }
 
-    pub fn step(&mut self, bag: &mut Inventory, id: Id, part: Part) {
+    pub fn step(&mut self, bag: &mut Inventory, id: Id, part: Part, count: u32) {
         self.editing = Some(id);
         self.typed = None;
-        let now = bag.stored(id);
-        match part {
-            Part::Value => {}
-            Part::Up => bag.set_stored(id, now.saturating_add(1)),
-            Part::Down => bag.set_stored(id, now.saturating_sub(1)),
-        }
+        part.transfer(bag, id, count);
     }
 
     pub fn key(&mut self, bag: &mut Inventory, key: KeyCode) -> Option<Id> {
@@ -79,7 +98,8 @@ impl Vault {
                 return Some(id);
             }
             ArrowUp | ArrowDown => {
-                self.step(bag, id, if key == ArrowUp { Part::Up } else { Part::Down });
+                let part = if key == ArrowUp { Part::Up } else { Part::Down };
+                self.step(bag, id, part, 1);
                 return Some(id);
             }
             Backspace => self.typed.unwrap_or_else(|| bag.stored(id)) / 10,
@@ -106,6 +126,31 @@ impl Vault {
         self.typed = Some(bag.stored(id));
         Some(id)
     }
+}
+
+#[test]
+fn vault_clicks_transfer_whole_stacks_or_ctrl_batches() {
+    use MouseButton::{Left, Right};
+    let catalog = Catalog::fixture(&[("ammo", Role::Stack)]);
+    let id = catalog.grant_id("ammo").unwrap();
+    let mut bag = Inventory::default();
+    bag.add_stack(id, 125);
+    let mut m = Menu::default();
+    m.vault_transfer(&mut bag, id, Left);
+    assert_eq!(bag.stored(id), 125);
+    m.keys.insert(InputButton::Key(KeyCode::ControlLeft));
+    m.vault_transfer(&mut bag, id, Right);
+    assert_eq!(bag.stored(id), 115);
+    m.keys.insert(InputButton::Key(KeyCode::ShiftRight));
+    m.vault_transfer(&mut bag, id, Right);
+    assert_eq!(bag.stored(id), 15);
+    m.vault_transfer(&mut bag, id, Left);
+    assert_eq!(bag.stored(id), 115);
+    m.vault_transfer(&mut bag, id, Left);
+    assert_eq!(bag.stored(id), 125);
+    m.keys.clear();
+    m.vault_transfer(&mut bag, id, Right);
+    assert_eq!(bag.quantity(id), 125);
 }
 
 // PipPageVault.checkAmmo protects the whole ammo family for every visible

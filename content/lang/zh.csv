@@ -3179,7 +3179,7 @@ pip,valuables,F 贵重物品
 pip,vault1,装备
 pip,vault2,弹药
 pip,vault3,杂物
-pip,vaultupr,[鼠标左键] — 整组存入@[鼠标右键] — 整组取出
+pip,vaultupr,[左键] 整组存入@[右键] 整组取出@[Ctrl] 10　[Ctrl+Shift] 100
 pip,vcaps,商人的瓶盖
 pip,vend1,购买
 pip,vend2,出售

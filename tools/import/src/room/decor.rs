@@ -142,6 +142,7 @@ impl Cache {
         room: &Node,
         decor: &Catalog,
         mode: i32,
+        mural_frame: i32,
     ) -> Result<Vec<Object>> {
         let mut rng = Choices::new();
         let mut items = Vec::new();
@@ -167,6 +168,8 @@ impl Cache {
             };
             if let Some(v) = obj.get("fr") {
                 frame = v.parse()?;
+            } else if name == "qgraff" {
+                frame = mural_frame;
             }
             if let Some(state) = obj.get("lon") {
                 let state = state.parse::<i32>()?;

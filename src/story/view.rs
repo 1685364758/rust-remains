@@ -610,8 +610,9 @@ fn animate(
             Visibility::Inherited
         });
     }
+    let alpha = f32::from(state.hint.alpha).lerp(f32::from(state.hint.next_alpha()), state.phase);
     for mut hint in &mut hints {
-        let color = hint.0.with_alpha(f32::from(state.hint.alpha) / 100.);
+        let color = hint.0.with_alpha(alpha / 100.);
         hint.set_if_neq(TextColor(color));
     }
     let age = lessons

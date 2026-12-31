@@ -2,19 +2,28 @@
 //! The simulation scheduler owns room activity independently.
 use super::*;
 use crate::{
-    creature::view::Picture,
+    creature::{
+        CreatureData,
+        view::{Bodies, BodyArt, Picture},
+    },
     play::{Entering, Terrain},
 };
 use bevy::{asset::LoadState, ecs::system::SystemParam};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type Root = (ArtKey, Handle<RoomImages>);
 type Sheets = HashMap<AssetId<Image>, Handle<Image>>;
 
+struct Prediction {
+    root: Root,
+    // Hand these off to the incoming sprites on entry.
+    sheets: Vec<Handle<Image>>,
+}
+
 #[derive(Default)]
 pub(super) struct Recent {
     previous: Option<Root>,
-    ahead: Option<Root>,
+    ahead: Option<Prediction>,
     sheets: Sheets,
     attached: Vec<Handle<Image>>,
 }
@@ -27,7 +36,7 @@ impl RoomArt {
         self.recent
             .previous
             .iter()
-            .chain(&self.recent.ahead)
+            .chain(self.recent.ahead.iter().map(|p| &p.root))
             .find_map(|(key, handle)| key.matches(room).then_some(handle))
     }
 }
@@ -37,28 +46,89 @@ pub(super) struct Preload<'w> {
     art: ResMut<'w, RoomArt>,
     server: Res<'w, AssetServer>,
     media: Res<'w, crate::content::Media>,
+    artwork: Res<'w, Artwork>,
+    species: Res<'w, CreatureData>,
+    bodies: ResMut<'w, Bodies>,
+}
+
+// Keep the set local to a single prediction. Repeated furniture, including
+// its shadow, should only request the sheet that will appear on entry.
+fn entry_sheets(room: &Room, graphics: &Pack) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for obj in room.objects.iter().filter(|o| o.spawns_entity()) {
+        if !matches!(prop_art(obj), PropArt::Sheets) {
+            continue;
+        }
+        let state = obj.prop_frame(
+            "closed",
+            Some("open"),
+            Some("active"),
+            (obj.kind == Kind::Door).then_some("die"),
+        );
+        for shadow in prop_layers(obj) {
+            let mut name = prop_path(obj, shadow, state);
+            if state != "closed" && !graphics.contains(&format!("{name}.rgba")) {
+                name = prop_path(obj, shadow, "closed");
+            }
+            names.insert(name);
+        }
+    }
+    names
+}
+
+fn sheet_budget(room: &Room) -> u64 {
+    (room.columns * room.rows * 3) as u64 * TILE as u64 * TILE as u64
 }
 
 impl Preload<'_> {
     fn room(&mut self, room: &Room, sky: Option<&crate::room::SkyLayer>) {
         if self.art.cached(room).is_some() {
+            if self
+                .art
+                .recent
+                .ahead
+                .as_ref()
+                .is_some_and(|p| !p.root.0.matches(room))
+            {
+                self.art.recent.ahead = None;
+            }
             return;
         }
         let key = ArtKey::new(room);
-        let handle = key.load(&self.server);
-        self.art.recent.ahead = Some((key, handle));
+        let handle = key.load(&self.server, self.art.alternate_mural);
+        let graphics = &self.media.graphics;
+        let mut sheets: Vec<_> = entry_sheets(room, graphics)
+            .into_iter()
+            .filter(|name| graphics.ready_or_prefetch(&format!("{name}.rgba")))
+            .map(|name| self.artwork.load(name))
+            .collect();
 
-        // Warm compressed pages only. Actor spawning still owns the GPU sheets.
-        let props = room.objects.iter().filter(|o| o.enabled).map(|o| {
-            if o.kind == Kind::Creature {
-                format!("creatures/{}.rgba", o.id)
-            } else {
-                format!("room/{}-closed.rgba", o.id)
+        // Give large enemy sheets the same pixel allowance as a return trip.
+        // Choose in authored order, not hash order, and count each species once.
+        let mut budget = sheet_budget(room);
+        let mut seen = HashSet::new();
+        for obj in &room.objects {
+            if obj.kind != Kind::Creature || !obj.spawns_entity() || !seen.insert(&obj.id) {
+                continue;
             }
+            let id = &obj.id;
+            if let BodyArt::Bitmap { pixels } =
+                self.bodies
+                    .get(&self.artwork, id, &self.species.entries[id])
+                && graphics.ready_or_prefetch(&format!("creatures/{id}.rgba"))
+                && *pixels <= budget
+            {
+                budget -= *pixels;
+                sheets.push(self.artwork.load(format!("creatures/{id}")));
+            }
+        }
+        if STREAMED && let Some(sky) = sky {
+            graphics.ready_or_prefetch(&format!("skies/{}.rgba", sky.image));
+        }
+        self.art.recent.ahead = Some(Prediction {
+            root: (key, handle),
+            sheets,
         });
-        self.media
-            .graphics
-            .prefetch(props.chain(sky.into_iter().map(|s| format!("skies/{}.rgba", s.image))));
     }
 }
 
@@ -78,8 +148,9 @@ pub(super) fn remember_attachments(
         art.recent = Recent::default();
         return;
     }
+    // Some residents spawn on the update after the room switches. Keep the
+    // predicted handles through that gap. Visit drains them on departure.
     let attached = &mut art.recent.attached;
-    attached.clear();
     for sprite in &sprites {
         if sprite.image.path().is_some_and(|p| {
             ["room", "held", "creatures"]
@@ -96,6 +167,7 @@ type RoomSprite = Or<(With<View>, With<Picture>)>;
 #[derive(SystemParam)]
 pub(super) struct Visit<'w, 's> {
     journey: Res<'w, Journey>,
+    new_player: Query<'w, 's, (), Added<Player>>,
     sky: Query<'w, 's, (&'static camera::Sky, &'static Sprite)>,
     sprites: Query<'w, 's, (&'static Sprite, Option<&'static PropImages>), RoomSprite>,
     images: Res<'w, Assets<Image>>,
@@ -110,13 +182,21 @@ impl Visit<'_, '_> {
         replaced: bool,
     ) {
         let key = ArtKey::new(room);
+        // Only starting or loading a game replaces the player. Travel also
+        // emits Loaded, but keeps the same mural throughout the session.
+        let new_session = !self.new_player.is_empty();
+        if new_session {
+            art.alternate_mural = fastrand::bool();
+        }
         // A committed land can already have an in-flight root. Keep that
         // handle across the reset, never any of the outgoing attachments.
         let active = art
             .cached(room)
+            .filter(|_| !new_session || key.template != Room::STOREROOM)
             .cloned()
-            .unwrap_or_else(|| key.load(server));
+            .unwrap_or_else(|| key.load(server, art.alternate_mural));
         let recent = &mut art.recent;
+        let ahead = recent.ahead.take();
         if replaced {
             *recent = Recent::default();
         } else if !art.artwork.template.is_empty() {
@@ -128,7 +208,11 @@ impl Visit<'_, '_> {
             }
             self.remember_sheets(recent, room);
         }
-        recent.ahead = None;
+        if let Some(prediction) = ahead
+            && prediction.root.1 == active
+        {
+            recent.attached = prediction.sheets;
+        }
         art.artwork = key;
         art.active = active;
         art.entering = STREAMED;
@@ -141,7 +225,7 @@ impl Visit<'_, '_> {
     fn remember_sheets(&self, recent: &mut Recent, room: &Room) {
         let sheets = &mut recent.sheets;
         sheets.clear();
-        let mut budget = (room.columns * room.rows * 3) as u64 * TILE as u64 * TILE as u64;
+        let mut budget = sheet_budget(room);
         let mut keep = |handle: &Handle<Image>| {
             if handle.path().is_none() || sheets.contains_key(&handle.id()) {
                 return;
@@ -186,7 +270,8 @@ pub(super) fn predict(
     room: Res<Room>,
     actor: Single<&Player>,
     clock: Res<Time<Virtual>>,
-    entering: Query<&Prop, Changed<Entering>>,
+    focus: Res<Focus>,
+    entering: Query<&Prop, With<Entering>>,
     journey: Res<Journey>,
     mut preload: Preload,
 ) {
@@ -199,22 +284,20 @@ pub(super) fn predict(
     {
         return;
     }
-    let next = if entering
-        .iter()
-        .any(|p| room.objects[p.0].kind == Kind::Passage)
+    let next = if let Some(work) = &focus.working
+        && let Ok(p) = entering.get(work.entity)
+        && room.objects[p.0].kind == Kind::Passage
     {
         journey.region.rooms.get_key_value(&journey.other_floor())
     } else {
         // Explicit doors and committed destinations can replace a running prediction.
         if preload.art.pending
-            || preload
-                .art
-                .recent
-                .ahead
-                .as_ref()
-                .is_some_and(|(_, handle)| {
-                    matches!(preload.server.load_state(handle.id()), LoadState::Loading)
-                })
+            || preload.art.recent.ahead.as_ref().is_some_and(|ahead| {
+                matches!(
+                    preload.server.load_state(ahead.root.1.id()),
+                    LoadState::Loading
+                )
+            })
         {
             return;
         }
@@ -222,6 +305,8 @@ pub(super) fn predict(
     };
     if let Some((at, room)) = next {
         preload.room(room, journey.region.skies.get(at));
+    } else if preload.art.recent.ahead.is_some() {
+        preload.art.recent.ahead = None;
     }
 }
 
@@ -269,7 +354,10 @@ fn preloaded_images_match_the_lit_template_orientation_and_carved_cells() {
     room.template = Some("@power-on/plant/door".into());
     room.apertures = vec![[0, 1], [1, 1]];
     let mut art = RoomArt::default();
-    art.recent.ahead = Some((ArtKey::new(&room), Handle::default()));
+    art.recent.ahead = Some(Prediction {
+        root: (ArtKey::new(&room), Handle::default()),
+        sheets: vec![],
+    });
     room.name = "another instance".into();
     room.tiles[0].broken = true;
     assert!(art.cached(&room).is_some());
@@ -284,6 +372,30 @@ fn preloaded_images_match_the_lit_template_orientation_and_carved_cells() {
 }
 
 #[test]
+#[ignore = "requires compiled room and graphics packs"]
+fn prediction_uses_only_the_visible_container_frame_and_shadow() {
+    let graphics = Pack::graphics(crate::content::TEST_ROOT).unwrap();
+    let mut room = crate::creature::tests::arena();
+    let mut safe = crate::content::LIBRARIES
+        .values()
+        .flat_map(|lib| lib.templates.iter())
+        .flat_map(|t| &t.room.objects)
+        .find(|obj| obj.id == "safe")
+        .unwrap()
+        .clone();
+    safe.opened = true;
+    safe.shadow_offset = 1.;
+    room.objects = vec![safe.clone(), safe.clone()];
+    safe.opened = false;
+    safe.fall_in_pit();
+    room.objects.push(safe);
+    assert_eq!(
+        entry_sheets(&room, &graphics),
+        HashSet::from(["room/safe-open".into(), "room/safe-open-shadow".into()])
+    );
+}
+
+#[test]
 fn committed_land_keeps_the_inflight_root_until_its_layers_arrive() {
     use crate::play::save::Loaded;
     let mut app = App::new();
@@ -292,12 +404,14 @@ fn committed_land_keeps_the_inflight_root_until_its_layers_arrive() {
         .init_asset::<RoomImages>()
         .init_resource::<Journey>()
         .add_message::<Loaded>()
-        .add_systems(Update, backdrop);
+        .add_systems(Update, backdrop)
+        .add_systems(Last, remember_attachments);
     let world = app.world_mut();
     let mut room = crate::creature::tests::arena();
     room.name = "same room".into();
     let rooms = world.resource::<Assets<RoomImages>>();
     let incoming = rooms.reserve_handle();
+    let sheet = world.resource::<Assets<Image>>().reserve_handle();
     let mut art = RoomArt {
         name: room.name.clone(),
         artwork: ArtKey::new(&room),
@@ -306,15 +420,20 @@ fn committed_land_keeps_the_inflight_root_until_its_layers_arrive() {
     };
     art.recent.attached.push(Handle::default());
     room.apertures.push([0, 1]);
-    art.recent.ahead = Some((ArtKey::new(&room), incoming.clone()));
+    art.recent.ahead = Some(Prediction {
+        root: (ArtKey::new(&room), incoming.clone()),
+        sheets: vec![sheet.clone()],
+    });
     world.insert_resource(art);
     world.insert_resource(room);
     world.spawn(Player::new(vec2(4., 1.)));
     world.write_message(Loaded);
     world.run_schedule(Update);
+    world.run_schedule(Last);
     let art = world.resource::<RoomArt>();
     assert_eq!(art.active, incoming);
-    assert!(art.pending && art.recent.attached.is_empty() && art.recent.ahead.is_none());
+    assert!(art.pending && art.recent.ahead.is_none());
+    assert_eq!(art.recent.attached, [sheet]);
     world
         .resource_mut::<Assets<RoomImages>>()
         .insert(

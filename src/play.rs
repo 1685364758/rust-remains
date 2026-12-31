@@ -1457,3 +1457,19 @@ struct AttackInput<'w> {
     focus: ResMut<'w, Focus>,
     spatial: MessageWriter<'w, SpatialCue>,
 }
+
+impl AttackInput<'_> {
+    fn weapon_cursor(
+        &self,
+        input: &Controls,
+        press: Option<crate::input::Edge>,
+        target: Option<Vec2>,
+        fallback: Vec2,
+    ) -> Vec2 {
+        target
+            .or_else(|| input.compulsion.map(|attack| attack.aim))
+            .or_else(|| press.and_then(|e| e.cursor))
+            .or(self.pointer.0)
+            .unwrap_or(fallback)
+    }
+}

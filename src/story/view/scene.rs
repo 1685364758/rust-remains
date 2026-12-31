@@ -1,7 +1,10 @@
 //! World.showScene covers the room but stays behind script fades and dialogue.
 //! The stage can change resolution while a frame script is stopped.
 use super::{Canvas, MINT, StoryState, UiFont, YELLOW};
-use crate::{story::data::Scene, vector::Artwork};
+use crate::{
+    story::{cinema::Playback, data::Scene},
+    vector::{Artwork, scene::PoseSample},
+};
 use bevy::prelude::*;
 
 pub(super) const LAYER: i32 = 200;
@@ -15,9 +18,39 @@ struct Surface {
     scene: Scene,
     track: Vec<u32>,
     hold: Option<(u16, Vec<u32>)>,
-    node: Option<u32>,
+    pose: Option<PoseSample>,
     page: Option<(usize, bool)>,
     text: Option<Entity>,
+}
+
+impl Surface {
+    fn sample(&mut self, art: &Artwork, playback: &Playback, phase: f32) -> PoseSample {
+        let clip = playback.clip;
+        let i = usize::from(clip.frame - 1);
+        if clip.frame < clip.stop {
+            return art.cycle_sample(self.track[i], self.track[i + 1], phase);
+        }
+
+        // At stop() only the nested flight clip advances. Its frame zero is
+        // the stop pose, so the first interval belongs to the loop as well.
+        if self
+            .hold
+            .as_ref()
+            .is_none_or(|(frame, _)| *frame != clip.frame)
+        {
+            self.hold = Some((
+                clip.frame,
+                art.track(&format!("hold/{}{:03}/", clip.scene.track(), clip.frame)),
+            ));
+        }
+        if let Some((_, frames)) = &self.hold
+            && !frames.is_empty()
+        {
+            let tick = playback.held_ticks % frames.len();
+            return art.cycle_sample(frames[tick], frames[(tick + 1) % frames.len()], phase);
+        }
+        self.track[i].into()
+    }
 }
 
 #[derive(Default)]
@@ -74,7 +107,7 @@ fn open(commands: &mut Commands, art: &Artwork, scene: Scene, size: UVec2, scale
         scene,
         track: art.track(scene.track()),
         hold: None,
-        node: None,
+        pose: None,
         page: None,
         text: None,
     }
@@ -83,7 +116,7 @@ fn open(commands: &mut Commands, art: &Artwork, scene: Scene, size: UVec2, scale
 pub(super) fn display(
     mut commands: Commands,
     state: Res<StoryState>,
-    art: Res<Artwork>,
+    fixed: Res<Time<Fixed>>,
     canvas: Canvas,
     mut screen: Local<Screen>,
 ) {
@@ -94,6 +127,7 @@ pub(super) fn display(
         return;
     };
     let clip = playback.clip;
+    let art = &canvas.art;
     let window = &canvas.window;
     let fit = (window.width() / 1280.).min(window.height() / 720.);
     if fit <= 0. {
@@ -116,34 +150,18 @@ pub(super) fn display(
     }
     let surface = screen
         .0
-        .get_or_insert_with(|| open(&mut commands, &art, clip.scene, size, scale));
-    let mut node = surface.track[usize::from(clip.frame - 1)];
-    if playback.held_ticks > 0 {
-        if surface
-            .hold
-            .as_ref()
-            .is_none_or(|(frame, _)| *frame != clip.frame)
-        {
-            surface.hold = Some((
-                clip.frame,
-                art.track(&format!("hold/{}{:03}/", clip.scene.track(), clip.frame)),
-            ));
-        }
-        if let Some((_, frames)) = &surface.hold
-            && !frames.is_empty()
-        {
-            node = frames[playback.held_ticks % frames.len()];
-        }
-    }
-    if surface.node != Some(node) {
+        .get_or_insert_with(|| open(&mut commands, art, clip.scene, size, scale));
+    let phase = crate::motion::control_phase(state.phase, fixed.overstep_fraction());
+    let pose = surface.sample(art, playback, phase);
+    if surface.pose != Some(pose) {
         art.draw_story_frame(
             &surface.target,
-            node,
+            pose,
             size,
             vec2(1920., 1000.),
             canvas.player.appearance,
         );
-        surface.node = Some(node);
+        surface.pose = Some(pose);
     }
     if !matches!(clip.scene, Scene::Endgame | Scene::GameOver)
         || surface.page == Some((playback.page, playback.reading))

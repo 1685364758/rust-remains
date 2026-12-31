@@ -197,7 +197,6 @@ fn restoring_floor_bundles_keeps_the_profile_and_inserts_each_collider_once() {
     drop.rotation = Rotation::radians(0.4);
     for visit in 1..=3 {
         let previous = drop.stack;
-        drop.foreground = true;
         restore_floor(&mut world.commands(), vec![drop]);
         world.flush();
         let (entity, item, at, rotation) = world
@@ -205,7 +204,6 @@ fn restoring_floor_bundles_keeps_the_profile_and_inserts_each_collider_once() {
             .single(&world)
             .unwrap();
         assert_eq!(world.resource::<Attached>().0, visit);
-        assert!(!item.foreground);
         assert!(Arc::ptr_eq(item.shape.as_ref().unwrap(), &shape));
         assert_eq!((item.center(), item.rotation), (at.0, *rotation));
         assert!(item.stack > previous);

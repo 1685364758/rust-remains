@@ -6,7 +6,7 @@ use crate::{
     inventory::Inventory,
     motor::Player,
     play::{Drop, Focus, Journey, PlayPlugin, Prop},
-    room::{Clip, Kind, Language, REFERENCE_HZ, Room, TILE},
+    room::{Clip, Kind, Language, Object, REFERENCE_HZ, Room, TILE},
     sound::SoundPlugin,
     story::StoryState,
     vector::{
@@ -56,7 +56,10 @@ pub(crate) use typography::{InkOutline, UiFont};
 // their own display layer, including the glow immediately under the weapon.
 pub(crate) const WEAPON_Z: f32 = 4.5;
 pub(crate) const SWING_TRAIL_Z: f32 = 4.6;
-pub(crate) const CARRIED_Z: f32 = 6.;
+// Even the top of a pile stays behind the back row of actors (2.5).
+const LOOT_Z: f32 = 2.2;
+const LAUNCHED_PROP_Z: f32 = 2.3;
+const CARRIED_PROP_Z: f32 = 2.4;
 pub(crate) const TERRAIN_Z: f32 = 7.;
 // Grafon.visObjs[3] follows visFront and precedes visVoda.
 const FRONT_OBJECT_Z: f32 = 7.25;
@@ -90,13 +93,13 @@ pub(crate) fn part_step(z: f32) -> f32 {
     (z.next_up() - z) * PART_STRIDE as f32
 }
 
-// Zero-point launches temporarily cross the normal scenery layers. Keep the
-// authored or release rank, so every part returns together when motion ends.
-fn foreground_plane(carried: bool, falling: Option<&crate::play::Falling>) -> Option<f32> {
+fn raised_prop_plane(carried: bool, falling: Option<&crate::play::Falling>) -> Option<f32> {
     if carried {
-        Some(CARRIED_Z)
+        Some(CARRIED_PROP_Z)
     } else {
-        falling.is_some_and(|body| body.launched).then_some(5.5)
+        falling
+            .is_some_and(|body| body.launched)
+            .then_some(LAUNCHED_PROP_Z)
     }
 }
 
@@ -118,7 +121,16 @@ pub(crate) fn unit_layer(
     falling: Option<&crate::play::Falling>,
     part: usize,
 ) -> f32 {
-    actor_layer(foreground_plane(carried, falling).unwrap_or(3.), rank, part)
+    // A severed turret has a prop body. Keep its barrel and chassis together
+    // in the pile, while living targets still lift into the foreground.
+    let plane = if falling.is_some() {
+        raised_prop_plane(carried, falling).unwrap_or(2.)
+    } else if carried {
+        6.
+    } else {
+        3.
+    };
+    actor_layer(plane, rank, part)
 }
 
 /// NPCs keep their equipped weapon immediately above their own body.
@@ -133,7 +145,18 @@ pub fn npc_layer(behind_units: bool, rank: usize, held: bool) -> f32 {
 
 #[test]
 fn actor_parts_and_filters_do_not_interleave() {
-    for base in [1., 2., 2.5, 3., 3.5, 5.5, CARRIED_Z, FRONT_OBJECT_Z] {
+    for base in [
+        1.,
+        2.,
+        LOOT_Z,
+        LAUNCHED_PROP_Z,
+        CARRIED_PROP_Z,
+        2.5,
+        3.,
+        3.5,
+        6.,
+        FRONT_OBJECT_Z,
+    ] {
         let layers = |rank| {
             (0..5).flat_map(move |part| {
                 let z = actor_layer(base, rank, part);
@@ -147,20 +170,26 @@ fn actor_parts_and_filters_do_not_interleave() {
 }
 
 #[test]
-fn launched_parts_stay_above_ordinary_props_and_below_terrain() {
+fn raised_props_clear_the_pile_but_never_cover_actors() {
     let mut body = crate::play::Falling::default();
     let original = unit_layer(8, false, Some(&body), 0);
-    assert_eq!(original, actor_layer(3., 8, 0));
+    assert_eq!(original, prop_layer(1, 8, false));
     body.launched = true;
-    let part = |rank, index| unit_layer(rank, false, Some(&body), index);
-    assert!(prop_layer(2, 100, false) < part(8, 0));
+    let layers = [
+        prop_layer(1, 0, true),
+        actor_layer(LOOT_Z, 512, 0).next_up(),
+        unit_layer(8, false, Some(&body), 0),
+        unit_layer(8, false, Some(&body), 4),
+        unit_layer(8, true, Some(&body), 0),
+        unit_layer(8, true, Some(&body), 4).next_up(),
+        npc_layer(true, 0, false),
+        unit_layer(0, false, None, 0),
+        AvatarLayers::from_cover(None).inhibitor(),
+        WEAPON_Z,
+    ];
+    assert!(layers.is_sorted_by(|a, b| a < b));
     assert!(TERRAIN_Z < prop_layer(3, 0, false));
     assert!(prop_layer(3, 100, false) < WATER_Z);
-    assert!(part(9, 4) < CARRIED_Z);
-    assert_eq!(
-        unit_layer(8, true, Some(&body), 0),
-        actor_layer(CARRIED_Z, 8, 0)
-    );
     body.launched = false;
     assert_eq!(unit_layer(8, false, Some(&body), 0), original);
 }
@@ -245,7 +274,6 @@ fn cover_moves_the_body_and_horn_behind_furniture_but_not_the_weapon() {
         }
     }
     assert!(prop_layer(1, 512, false) < prop_layer(1, 0, true));
-    assert!(prop_layer(1, 0, true) < 2.25); // floor loot
 }
 
 #[derive(Component)]
@@ -334,6 +362,41 @@ fn frame_projection_keeps_the_anchor_and_skips_unchanged_sprites() {
     assert_eq!(sprite.custom_size, Some(vec2(12., 36.)));
 }
 
+enum PropArt {
+    Separate,
+    Hazard,
+    Sheets,
+}
+
+fn prop_art(obj: &Object) -> PropArt {
+    if obj.is_turret()
+        || matches!(
+            obj.kind,
+            Kind::Creature | Kind::Checkpoint | Kind::Npc | Kind::Captive
+        )
+    {
+        PropArt::Separate
+    } else if matches!(obj.kind, Kind::Spikes | Kind::Snare | Kind::Bonus)
+        || obj.device.is_some() && obj.terrain.is_none()
+    {
+        PropArt::Hazard
+    } else {
+        PropArt::Sheets
+    }
+}
+
+fn prop_layers(obj: &Object) -> impl Iterator<Item = bool> {
+    (obj.shadow_offset != 0.)
+        .then_some(true)
+        .into_iter()
+        .chain([false])
+}
+
+fn prop_path(obj: &Object, shadow: bool, state: &str) -> String {
+    let suffix = if shadow { "-shadow" } else { "" };
+    format!("room/{}-{state}{suffix}", obj.id)
+}
+
 #[derive(Component)]
 struct PropImages {
     shutter: Option<Entity>,
@@ -345,13 +408,13 @@ struct PropImages {
 }
 
 impl PropImages {
-    fn pose(&self, obj: &crate::room::Object) -> &Handle<Image> {
-        if obj.broken
-            && let Some(broken) = &self.broken
-        {
-            return broken;
-        }
-        obj.prop_frame(&self.closed, self.open.as_ref(), self.active.as_ref())
+    fn pose(&self, obj: &Object) -> &Handle<Image> {
+        obj.prop_frame(
+            &self.closed,
+            self.open.as_ref(),
+            self.active.as_ref(),
+            self.broken.as_ref(),
+        )
     }
 
     fn entrance_frame(
@@ -620,8 +683,13 @@ impl ArtKey {
             && self.apertures.as_ref() == room.apertures.as_slice()
     }
 
-    fn load(&self, server: &AssetServer) -> Handle<RoomImages> {
-        RoomImages::load(server, &self.template, self.mirrored, &self.apertures)
+    fn load(&self, server: &AssetServer, alternate_mural: bool) -> Handle<RoomImages> {
+        let template = if alternate_mural && self.template == Room::STOREROOM {
+            &format!("{}@mural", self.template)
+        } else {
+            &self.template
+        };
+        RoomImages::load(server, template, self.mirrored, &self.apertures)
     }
 }
 
@@ -640,6 +708,7 @@ pub(crate) fn show_together(panel: &mut ChildSpawnerCommands) {
 #[derive(Resource, Default)]
 pub(crate) struct RoomArt {
     name: String,
+    alternate_mural: bool,
     artwork: ArtKey,
     pub(crate) active: Handle<RoomImages>,
     recent: revisit::Recent,
@@ -688,7 +757,7 @@ fn backdrop(
         // Same geometry. Existing sprites retain their image handles while
         // the loader composites the new lighting in the background.
         art.artwork = ArtKey::new(&room);
-        art.active = art.artwork.load(&server);
+        art.active = art.artwork.load(&server, art.alternate_mural);
         art.pending = true;
     }
     if (art.pending || art.water.revision != room.sight.revision)
@@ -986,36 +1055,26 @@ fn show_props(
 ) {
     for (source, prop) in &props {
         let obj = &room.objects[prop.0];
-        if obj.is_turret()
-            || matches!(
-                obj.kind,
-                Kind::Creature | Kind::Checkpoint | Kind::Npc | Kind::Captive
-            )
-        {
-            continue;
-        }
-        if matches!(obj.kind, Kind::Spikes | Kind::Snare | Kind::Bonus)
-            || obj.device.is_some() && obj.terrain.is_none()
-        {
-            hazards::spawn(
-                &mut commands,
-                &server,
-                &hazards,
-                (&catalog, &data),
-                source,
-                obj,
-            );
-            continue;
+        match prop_art(obj) {
+            PropArt::Separate => continue,
+            PropArt::Hazard => {
+                hazards::spawn(
+                    &mut commands,
+                    &server,
+                    &hazards,
+                    (&catalog, &data),
+                    source,
+                    obj,
+                );
+                continue;
+            }
+            PropArt::Sheets => {}
         }
         // Room::reflect already mirrors placement. Only the training
         // target and its seam follow the actor's facing.
         let mirrored = obj.mirrored_prop();
-        for shadow in [true, false] {
-            if shadow && obj.shadow_offset == 0. {
-                continue;
-            }
-            let suffix = if shadow { "-shadow" } else { "" };
-            let path = |state: &str| format!("room/{}-{state}{suffix}", obj.id);
+        for shadow in prop_layers(obj) {
+            let path = |state: &str| prop_path(obj, shadow, state);
             // Box.setVisState only switches frames within the object's own clip.
             let active = if obj.alarm_panel() || obj.all_action == "robocell" {
                 server.optional(&media, &path("active"))
@@ -1182,7 +1241,7 @@ fn move_props(
             (at - Vec2::Y * obj.shadow_offset / TILE).extend(actor_layer(1., prop.0, 0))
         } else {
             let (layer, rank) = prop.draw_order(&room, depth);
-            at.extend(if let Some(plane) = foreground_plane(carried, falling) {
+            at.extend(if let Some(plane) = raised_prop_plane(carried, falling) {
                 actor_layer(plane, rank, 0)
             } else {
                 prop_layer(layer, rank, cover == Some(view.source))
@@ -1247,15 +1306,7 @@ fn show_loot(
         } else {
             tint
         };
-        let plane = if carried {
-            CARRIED_Z
-        } else if drop.foreground {
-            5.
-        } else {
-            // Room-entry loot sits over furniture (2) and under even
-            // background actors (2.5), regardless of pickup permission.
-            2.25
-        };
+        let plane = if carried { CARRIED_PROP_Z } else { LOOT_Z };
         let z = actor_layer(plane, index, 0);
         // Avian already has the drawing origin. Reprojecting the complete
         // pickup outline from its saved bottom repeats the physics work.
@@ -1323,10 +1374,10 @@ impl LootShine {
 struct ShineCanvas {
     frames: Vec<u32>,
     image: Handle<Image>,
-    drawn: Option<u32>,
+    drawn: Option<PoseSample>,
 }
 
-/// Every variant shares the same 30 Hz timeline and one reusable canvas.
+/// All visible variants share one animated canvas.
 fn animate_loot_shine(
     server: Res<Artwork>,
     time: Res<Time>,
@@ -1343,11 +1394,16 @@ fn animate_loot_shine(
     if shine.frames.is_empty() || !server.canvas_ready(&shine.image) {
         return;
     }
-    let tick = (time.elapsed_secs_f64() * f64::from(REFERENCE_HZ)) as usize;
-    let node = shine.frames[tick % shine.frames.len()];
+    let tick = time.elapsed_secs_f64() * f64::from(REFERENCE_HZ);
+    let i = tick as usize % shine.frames.len();
+    let sample = server.cycle_sample(
+        shine.frames[i],
+        shine.frames[(i + 1) % shine.frames.len()],
+        tick.fract() as f32,
+    );
     let stage = SIZE.as_vec2() * 0.5;
-    if shine.drawn.replace(node) != Some(node) {
-        server.draw_frame(&shine.image, node, SIZE, stage);
+    if shine.drawn.replace(sample) != Some(sample) {
+        server.draw_frame(&shine.image, sample, SIZE, stage);
     }
     for (parent, mut sprite, mut visibility) in &mut passes {
         let Ok(owner) = owners.get(parent.parent()) else {

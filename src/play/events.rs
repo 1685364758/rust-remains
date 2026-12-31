@@ -1442,6 +1442,7 @@ pub(super) fn commands(
     mut journey: ResMut<Journey>,
     (mut focus, mut checkpoint): (ResMut<Focus>, Checkpoint),
     (mut story, props): (ResMut<StoryState>, Query<(Entity, &Prop)>),
+    live: Query<ActiveProp>,
     (mut sounds, mut spatial, mut story_events): (
         MessageWriter<Cue>,
         MessageWriter<SpatialCue>,
@@ -1626,6 +1627,7 @@ pub(super) fn commands(
             StoryCommand::Refill => {
                 if journey.restock(
                     &room,
+                    &live,
                     &checkpoint.catalog,
                     &checkpoint.data,
                     &mut bag,

@@ -47,8 +47,6 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4f {
         let keep = mix(one, min(one, 2. * s), a);
         return vec4f(from_srgb(b * keep) / base, 0.);
     }
-    // Hard Light uses the authored alpha on the source channel. Keep the
-    // attenuation separate: it belongs to the teleport departure only.
-    let light = select(0.78 * s, max(vec3f(0.), 2. * s - one), mode == 2u) * a;
+    let light = select(s, max(vec3f(0.), 2. * s - one), mode == 2u) * a;
     return vec4f((from_srgb(b + (one - b) * light) - base) / (one - base), a);
 }

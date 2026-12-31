@@ -1,11 +1,11 @@
 use super::*;
 use crate::vector::{Artwork, PoseCanvas};
 
-pub(super) fn blast(commands: &mut Commands, origin: Vec2, player: bool) {
+pub(super) fn blast(commands: &mut Commands, origin: Vec2) {
     commands.spawn((
         Terrain,
         Sprite::default(),
-        Overlay::new(Kind::Blast { origin, player }),
+        Overlay::new(Kind::Blast { origin }),
     ));
 }
 
@@ -20,7 +20,7 @@ enum Kind {
     Fetter,
     Crystal,
     Inhibitor,
-    Blast { origin: Vec2, player: bool },
+    Blast { origin: Vec2 },
 }
 
 #[derive(Component)]
@@ -95,13 +95,12 @@ fn draw(
     for (entity, mut layer, mut sprite, mut pose, mut visible) in &mut layers {
         let age = layer.age;
         let (clip, frame, origin, scale) = match layer.kind {
-            Kind::Blast { origin, player } => {
+            Kind::Blast { origin } => {
                 if age >= 7. {
                     commands.entity(entity).despawn();
                     continue;
                 }
-                let phase = if player { age.min(6.) } else { age.floor() };
-                ("blast", phase + 1., origin, 1.)
+                ("blast", age.min(6.) + 1., origin, 1.)
             }
             Kind::Shield { .. } if shield.shield > 0. => ("shield", age.min(19.) + 1., center, 0.5),
             Kind::Fetter if actor.fetter.is_some() => {
@@ -148,7 +147,7 @@ fn draw(
             // placements need a canvas; crystal facets swap on whole keys.
             let canvas = match layer.kind {
                 Kind::Shield { .. } => Some(&mut *shield_canvas),
-                Kind::Inhibitor | Kind::Blast { player: true, .. } => Some(&mut layer.canvas),
+                Kind::Inhibitor | Kind::Blast { .. } => Some(&mut layer.canvas),
                 _ => None,
             };
             let drawn = canvas.is_some_and(|canvas| {

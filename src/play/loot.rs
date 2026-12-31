@@ -54,9 +54,6 @@ pub struct Drop {
     manual: bool,
     // Ejected and reloaded items need clearance against the new terrain.
     ejected: bool,
-    // Grafon adds existing loot before the player. Ejection and lifting
-    // bring a sprite to the front for the remainder of this visit.
-    pub(crate) foreground: bool,
     policy: PickupPolicy,
     attraction: f32,
     pub(crate) grounded: bool,
@@ -105,10 +102,7 @@ pub(super) fn restore_floor(commands: &mut Commands, floor: Vec<Drop>) {
                 .iter()
                 .take_while(|d| state(d) == kind)
                 .count();
-            let batch = items.by_ref().take(n).map(|mut item| {
-                item.foreground = false;
-                item
-            });
+            let batch = items.by_ref().take(n);
             match kind {
                 None => {
                     world.spawn_batch(batch);
@@ -306,7 +300,6 @@ impl Drop {
     pub(super) fn spill(spec: LootSpec, feet: Vec2, rng: &mut fastrand::Rng) -> Self {
         let mut drop = Self::rolled(spec, feet, rng);
         drop.ejected = true;
-        drop.foreground = true;
         drop.velocity = vec2(rng.f32() * 10. - 5., 10. - rng.f32() * 5.) * SPEED_UNIT;
         // A sideways kick to the base spins a small object faster.
         drop.angular_velocity = -drop.velocity.x / drop.size.max_element();
@@ -335,7 +328,6 @@ impl Drop {
             wait: 0.,
             manual: false,
             ejected: false,
-            foreground: false,
             policy,
             attraction: 0.,
             grounded: false,

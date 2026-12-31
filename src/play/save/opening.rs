@@ -192,13 +192,16 @@ impl Region {
             .run
             .as_ref()
             .map(|run| fastrand::Rng::with_seed(run.seed).fork());
-        for room in self.rooms.values_mut() {
+        for (&at, room) in &mut self.rooms {
+            // Fixed maps also offer a way back at existing entrance terminals.
+            let entrance = self.run.is_none() && at == self.start;
             for point in room
                 .objects
                 .iter_mut()
                 .filter(|o| o.kind == Kind::Checkpoint)
             {
                 point.teleporter |= difficulty <= 1
+                    || entrance && !point.main && point.visible_checkpoint()
                     || difficulty == 2 && returns.as_mut().is_some_and(|rng| rng.f32() < 0.33);
             }
         }
@@ -216,6 +219,33 @@ impl Region {
             }
         }
         self
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled fixed maps"]
+fn fixed_entrance_checkpoints_offer_return_after_activation() {
+    for id in ["raiders", "hql", "post"] {
+        let region = crate::content::test_land(id).for_campaign(4);
+        let (mut journey, mut room) = Journey::enter(region, None).unwrap();
+        journey.reach_home();
+        let point = room
+            .objects
+            .iter_mut()
+            .find(|o| o.visible_checkpoint())
+            .unwrap();
+        assert!(point.checkpoint_destination(&journey).is_none());
+        point.opened = true;
+        journey.checkpoint = Some((journey.at, point.checkpoint_feet()));
+        assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
+
+        // A regular save point gains the same return action as soon as the map clears.
+        point.teleporter = false;
+        assert!(!point.offers_action(&journey));
+        journey.triggers.insert(format!("passed_{id}"));
+        assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
+        journey.triggers.insert("noreturn".into());
+        assert!(!point.offers_action(&journey));
     }
 }
 
