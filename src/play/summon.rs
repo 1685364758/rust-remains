@@ -530,6 +530,10 @@ fn summoned_moon_waits_outside_restricted_rooms_without_taking_hits() {
     world.run_system_once(pet::enter).unwrap();
     let body = world.get::<Shield>(pet).unwrap();
     assert_eq!((health(&world), body.center.x), (initial, 4.));
+    assert_eq!(
+        world.get::<pet::Pet>(pet).unwrap().previous_center,
+        body.center
+    );
 }
 
 #[cfg(all(test, feature = "client"))]

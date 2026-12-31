@@ -1,15 +1,24 @@
-//! Bullet.step integrates in source frames. Fixed ticks subdivide that
-//! motion, while the renderer receives one trail segment per source frame.
+//! Bullet.step uses source-frame units. Every physics step advances the
+//! same path used for contact, display and the final afterglow.
 use super::*;
+use crate::pulse::Trail;
 
 // Bullet.step adds acceleration before moving. After n reference frames
 // its displacement is v*n + a*n*(n+1)/2. Extending that polynomial to
 // fractional frames makes the same arc independent of solver frequency.
-fn ballistic_step(velocity: Vec2, acceleration: Vec2, dt: f32) -> Vec2 {
-    (velocity + acceleration * (0.5 * (dt + 1.))) * dt
+pub(crate) fn ballistic_step(velocity: &mut Vec2, acceleration: Vec2, dt: f32) -> Vec2 {
+    let displacement = (*velocity + acceleration * (0.5 * (dt + 1.))) * dt;
+    *velocity += acceleration * dt;
+    displacement
 }
 
-fn sample_arc(from: Vec2, to: Vec2, acceleration: Vec2, dt: f32, t: f32) -> Vec2 {
+pub(in crate::play) fn sample_arc(
+    from: Vec2,
+    to: Vec2,
+    acceleration: Vec2,
+    dt: f32,
+    t: f32,
+) -> Vec2 {
     if t == 1. {
         return to;
     }
@@ -37,7 +46,8 @@ pub(crate) struct Trajectory {
     pub dir: Vec2,
     pub span: f32,
     origin: Vec2,
-    start: Vec2,
+    previous: Vec2,
+    interval: f32,
     acceleration: Vec2,
     stream: Option<crate::pulse::Stream>,
     spectrum: Option<usize>,
@@ -62,7 +72,8 @@ impl Trajectory {
             symbol: symbol.to_owned(),
             pos,
             origin: pos,
-            start: pos,
+            previous: pos,
+            interval: 0.,
             dir,
             span: launch * speed / TILE,
             acceleration: (dir * spec.acceleration - Vec2::Y * spec.gravity) / TILE,
@@ -79,11 +90,11 @@ impl Trajectory {
         if let Some(stream) = &mut self.stream {
             stream.advance(&mut self.dir, &mut self.span, dt);
         } else if self.acceleration != Vec2::ZERO {
-            let velocity = self.dir * self.span;
-            let end = velocity + self.acceleration * dt;
-            self.dir = end.normalize_or_zero();
-            self.span = end.length();
-            return self.pos + ballistic_step(velocity, self.acceleration, dt);
+            let mut velocity = self.dir * self.span;
+            let delta = ballistic_step(&mut velocity, self.acceleration, dt);
+            self.dir = velocity.normalize_or_zero();
+            self.span = velocity.length();
+            return self.pos + delta;
         }
         self.pos + self.dir * self.span * dt
     }
@@ -119,17 +130,22 @@ impl Trajectory {
         fx: &mut MessageWriter<PulseFx>,
     ) {
         self.advance_clock(elapsed);
-        self.trail_to(edge, true, fx);
-        self.origin = entry;
-        self.start = entry;
+        self.pos = edge;
+        self.end_trail(fx);
         self.pos = entry;
+        self.restart_trail();
+    }
+
+    fn restart_trail(&mut self) {
+        self.origin = self.pos;
+        self.previous = self.pos;
+        self.interval = 0.;
     }
 
     pub(super) fn resume_trail(&mut self) {
         // Start from the current sample. A beam fired in the previous room
         // cannot drag its afterglow to the player's newly positioned muzzle.
-        self.origin = self.pos;
-        self.start = self.pos;
+        self.restart_trail();
         self.gunner = crate::pulse::Gunner::Fixed;
     }
 
@@ -179,43 +195,38 @@ impl Trajectory {
     pub fn finish(
         &mut self,
         from: Vec2,
-        to: Vec2,
         dt: f32,
         stopped: bool,
         fx: &mut MessageWriter<PulseFx>,
     ) -> bool {
-        let next = self.age.floor() + 1.;
-        let until_next = next - self.age;
-        let alive = self.advance_clock(dt);
-        if self.age >= next {
-            let boundary = self.sample(from, to, dt, (until_next / dt).min(1.));
-            if !stopped || from.distance_squared(boundary) < from.distance_squared(self.pos) {
-                self.trail_to(boundary, false, fx);
-            }
+        self.previous = from;
+        self.interval = dt;
+        let live = self.advance_clock(dt) && !stopped;
+        if !live {
+            self.end_trail(fx);
         }
-        let done = stopped || !alive;
-        if done {
-            self.trail_to(self.pos, true, fx);
-        }
-        !done
+        live
     }
 
-    fn trail_to(&mut self, to: Vec2, last: bool, fx: &mut MessageWriter<PulseFx>) {
+    pub(crate) fn trail(&self, t: f32) -> Trail {
+        // The first visible sweep may be only the remainder of a room crossing.
+        let lag = (1. - t) * self.interval;
+        Trail {
+            origin: self.origin,
+            head: self.sample(self.previous, self.pos, self.interval, t),
+            velocity: self.dir * self.span - self.acceleration * lag,
+            frame: self.spectrum.unwrap_or((self.age - lag) as usize),
+        }
+    }
+
+    fn end_trail(&self, fx: &mut MessageWriter<PulseFx>) {
         if !self.symbol.is_empty() {
-            fx.write(PulseFx::Flight {
+            fx.write(PulseFx::Afterglow {
                 gunner: self.gunner,
                 symbol: self.symbol.clone(),
-                origin: self.origin,
-                last,
-                from: self.start,
-                to,
-                span: self.span,
-                frame: self
-                    .spectrum
-                    .unwrap_or_else(|| (self.age as usize).saturating_sub(usize::from(!last))),
+                trail: self.trail(1.),
             });
         }
-        self.start = to;
     }
 }
 
@@ -226,10 +237,11 @@ fn grenade_and_rocket_follow_the_same_arc_between_reference_frames() {
         let velocity = Vec2::X * speed / TILE;
         let a = acceleration / TILE;
         let mut start = Vec2::ZERO;
+        let mut current = velocity;
         // Sample inside a single tick and again after a long flight.
         for tick in 0..crate::SIMULATION_HZ {
             let elapsed = tick as f32 * dt;
-            let end = start + ballistic_step(velocity + a * elapsed, a, dt);
+            let end = start + ballistic_step(&mut current, a, dt);
             for fraction in [0.5, 1.] {
                 let t = elapsed + dt * fraction;
                 let expected = velocity * t + a * (t * (t + 1.) / 2.);
@@ -239,4 +251,35 @@ fn grenade_and_rocket_follow_the_same_arc_between_reference_frames() {
             start = end;
         }
     }
+}
+
+#[test]
+fn flight_interpolates_up_to_the_seam_then_leaves_only_one_afterglow() {
+    use bevy::ecs::system::SystemState;
+    let mut world = World::new();
+    world.init_resource::<Messages<PulseFx>>();
+    let mut writer = SystemState::<MessageWriter<PulseFx>>::new(&mut world);
+    let mut fx = writer.get_mut(&mut world).unwrap();
+    let spec = RangedSpec {
+        speed: 40.,
+        gravity: 1.,
+        ..default()
+    };
+    let mut shot = Trajectory::launch("arc", &spec, Vec2::ZERO, Vec2::X, 1., 0);
+    let dt = REFERENCE_HZ / crate::SIMULATION_HZ as f32;
+    for i in 0..6 {
+        let start = shot.pos;
+        shot.pos = shot.destination(dt);
+        assert!(shot.finish(start, dt, false, &mut fx));
+        let p = shot.trail(0.5).head;
+        assert!((p.x * TILE - (i as f32 + 0.5) * dt * spec.speed).abs() < 0.001);
+    }
+    let edge = shot.pos + Vec2::X * 0.05;
+    let entry = Vec2::Y * 2.;
+    shot.cross(edge, entry, dt / 4., &mut fx);
+    assert_eq!(shot.trail(0.5).head, entry);
+    let effects = world.resource::<Messages<PulseFx>>();
+    assert_eq!(effects.len(), 1);
+    assert!(matches!(effects.iter_current_update_messages().next(),
+        Some(PulseFx::Afterglow { trail, .. }) if trail.head == edge));
 }

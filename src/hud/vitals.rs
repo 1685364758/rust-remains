@@ -181,6 +181,7 @@ fn overhead(
         &Prop,
         AnyOf<(&Brain, &Turret)>,
         &Position,
+        Option<&crate::client::PreviousPose>,
         &Health,
         Has<Intangible>,
     )>,
@@ -194,11 +195,11 @@ fn overhead(
     )>,
 ) {
     for (entity, bar, mut transform, mut sprite, mut visible) in &mut bars {
-        let (head, ratio, order, alpha) = if let Ok((prop, (brain, turret), pos, hp, buried)) =
+        let (head, ratio, order, alpha) = if let Ok((prop, (brain, gun), pos, prev, hp, buried)) =
             units.get(bar.source)
         {
             let obj = &room.objects[prop.0];
-            let (armor, exposed) = if let Some(mount) = turret {
+            let (armor, exposed) = if let Some(mount) = gun {
                 (
                     mount.armor_health(&data.turrets[&obj.id]),
                     obj.enabled && !mount.retracted(obj),
@@ -229,9 +230,8 @@ fn overhead(
                 visible.set_if_neq(Visibility::Hidden);
                 continue;
             };
-            let center = brain.map_or(pos.0, |unit| {
-                unit.previous_center().lerp(pos.0, time.overstep_fraction())
-            });
+            let center =
+                crate::client::PreviousPose::center(prev, brain, pos.0, time.overstep_fraction());
             (
                 center + Vec2::Y * (obj.size[1] * 0.5),
                 ratio,
@@ -242,7 +242,7 @@ fn overhead(
             let Some((head, ratio, alpha)) = owner
                 .single()
                 .ok()
-                .and_then(|stats| pet.health_bar(&room, body, stats))
+                .and_then(|stats| pet.health_bar(&room, body, stats, time.overstep_fraction()))
             else {
                 visible.set_if_neq(Visibility::Hidden);
                 continue;

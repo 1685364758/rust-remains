@@ -421,11 +421,34 @@ pub(super) struct Anchor;
 /// matters to an unbound blade; it does not home in on a running player.
 #[derive(Component)]
 pub(super) struct Blade {
-    orbit: Option<(usize, u8)>,
+    orbit: Option<Orbit>,
     direction: Vec2,
     age: u32,
     speed: f32,
     pub(super) scale: f32,
+}
+
+struct Orbit {
+    owner: usize,
+    angle: f32,
+}
+
+impl Orbit {
+    fn new(owner: usize, slot: u8) -> Self {
+        Self {
+            owner,
+            angle: std::f32::consts::TAU * f32::from(slot) / f32::from(RING),
+        }
+    }
+
+    fn advance(&mut self, dt: f32) {
+        self.angle = (self.angle + 0.05 * REFERENCE_HZ * dt) % std::f32::consts::TAU;
+    }
+
+    fn offset(&self) -> Vec2 {
+        let (s, c) = self.angle.sin_cos();
+        vec2(-s, c) * (200. / TILE)
+    }
 }
 
 pub(super) fn blade_origin(room: &Room) -> Vec2 {
@@ -446,7 +469,9 @@ impl Blade {
         let level =
             level::Level::for_object(owner.map_or(object, |(index, _)| &room.objects[index]));
         Self {
-            orbit: owner.filter(|&(_, slot)| slot < RING),
+            orbit: owner
+                .filter(|&(_, slot)| slot < RING)
+                .map(|(owner, slot)| Orbit::new(owner, slot)),
             direction: Vec2::ZERO,
             age: 0,
             speed: 1.5 * SPEED,
@@ -470,10 +495,10 @@ impl Blade {
         self.age > 60
     }
 
-    fn offset(age: u32, slot: u8) -> Vec2 {
-        let angle = age as f32 * 0.05 + std::f32::consts::TAU * f32::from(slot) / f32::from(RING);
-        let (s, c) = angle.sin_cos();
-        vec2(-s, c) * (200. / TILE)
+    pub(super) fn advance_orbit(&mut self, dt: f32) {
+        if let Some(orbit) = &mut self.orbit {
+            orbit.advance(dt);
+        }
     }
 }
 
@@ -495,12 +520,12 @@ pub(super) fn fly_blades(
             continue;
         }
         let half = Vec2::Y * room.objects[prop.0].size[1] * 0.5;
-        let next = if let Some((source, slot)) = blade.orbit {
+        let next = if let Some(orbit) = &blade.orbit {
             anchors
                 .iter()
-                .find(|(p, _, _)| p.0 == source)
+                .find(|(p, _, _)| p.0 == orbit.owner)
                 .filter(|(_, _, health)| health.alive())
-                .map(|(_, at, _)| at.0 + Blade::offset(blade.age, slot) + half)
+                .map(|(_, at, _)| at.0 + orbit.offset() + half)
         } else {
             let to = pos.0 + brain.velocity * time.delta_secs();
             let feet = to - half;
@@ -559,9 +584,18 @@ fn vanished_phase_sends_four_free_blades_and_ring_has_six_distinct_slots() {
         }
     }
     assert_eq!(sent, [91, 61, 31, 1]);
-    for slot in 0..RING {
-        let a = Blade::offset(61, slot);
-        let b = Blade::offset(61, (slot + 1) % RING);
+    let mut ring = std::array::from_fn::<_, { RING as usize }, _>(|i| Orbit::new(0, i as u8));
+    for _ in 0..crate::SIMULATION_HZ {
+        for orbit in &mut ring {
+            let before = orbit.offset();
+            orbit.advance(1. / crate::SIMULATION_HZ as f32);
+            let pixels = before.distance(orbit.offset()) * TILE;
+            assert!((pixels - 300. / crate::SIMULATION_HZ as f32).abs() < 0.001);
+        }
+    }
+    for slot in 0..ring.len() {
+        let a = ring[slot].offset();
+        let b = ring[(slot + 1) % ring.len()].offset();
         assert!((a.length() - 200. / TILE).abs() < 0.0001);
         assert!((a.distance(b) - 200. / TILE).abs() < 0.0001);
     }

@@ -288,6 +288,25 @@ impl Controls {
         self.edges.retain_mut(|edge| edge.visible_without(mask));
     }
 
+    /// Redirect this step only. Keep the modifiers of clicks that began and
+    /// ended between physics ticks, just as for a physical punch key.
+    #[cfg(feature = "physics")]
+    pub(crate) fn unarmed_attack(&mut self) {
+        use Action::{Attack, Punch};
+        let redirect = |mask: &mut u64| {
+            if *mask & Attack.bit() != 0 {
+                *mask = (*mask & !Attack.bit()) | Punch.bit();
+            }
+        };
+        redirect(&mut self.held);
+        for edge in &mut self.edges {
+            if edge.action == Attack {
+                edge.action = Punch;
+            }
+            redirect(&mut edge.held);
+        }
+    }
+
     #[cfg(feature = "physics")]
     pub(crate) fn suppress_camp_actions(&mut self) {
         use Action::*;
@@ -720,8 +739,8 @@ fn collect(
     }
     #[cfg(feature = "client")]
     let planning = capture.sats.as_ref().is_some_and(|sats| sats.planning());
-    // Resolve edges and the persistent pointer against the same camera. Keep
-    // the cursor at each edge, even if it moves again before the fixed step.
+    // Clicks belong to the view on screen. The simulation reprojects the
+    // held pointer each step as the room scrolls.
     #[cfg(feature = "client")]
     let camera = camera.single().ok();
     #[cfg(feature = "client")]
@@ -883,6 +902,58 @@ fn rapid_repress_uses_the_new_aim_and_keeps_the_modifier_at_that_press() {
     assert_eq!(press.cursor, Some(Vec2::Y));
     assert!(press.held(Action::Run) && !controls.held(Action::Run));
     assert!(controls.held(Action::Attack) && controls.released(Action::Attack));
+}
+
+#[cfg(feature = "physics")]
+#[test]
+fn unarmed_taps_share_ground_strikes_and_air_stomps_with_punch() {
+    use crate::{
+        motor::{HoofStroke, Player},
+        room::Room,
+        terrain::Support,
+    };
+    use ButtonState::{Pressed, Released};
+    let mut room = Room::test_grid(6, 6);
+    room.tiles[..6]
+        .iter_mut()
+        .for_each(|tile| tile.solid = true);
+    let keys = Bindings::default();
+    for rear in [false, true] {
+        let mut pending = Pending::default();
+        let run = InputButton::Key(KeyCode::ShiftLeft);
+        let fire = InputButton::Mouse(MouseButton::Left);
+        for (key, state) in [
+            (run, Pressed),
+            (fire, Pressed),
+            (fire, Released),
+            (run, Released),
+        ] {
+            if rear || key == fire {
+                pending.button(key, state, &keys, Duration::ZERO, None);
+            }
+        }
+        let mut controls = Controls {
+            edges: pending.edges,
+            held: pending.held,
+            ..default()
+        };
+        controls.unarmed_attack();
+        assert!(!controls.attacking());
+        let mut ground = Player::new(vec2(3., 1.));
+        ground.support = Some(Support::Ground);
+        ground.advance(&room, &controls, 1. / 128., |_| {});
+        assert_eq!(
+            ground.strike.unwrap().stroke,
+            if rear {
+                HoofStroke::Rear
+            } else {
+                HoofStroke::Front
+            }
+        );
+        let mut air = Player::new(vec2(3., 3.));
+        air.advance(&room, &controls, 1. / 128., |_| {});
+        assert!(air.force_stomp && air.strike.is_none());
+    }
 }
 
 #[cfg(feature = "physics")]

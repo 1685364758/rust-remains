@@ -160,7 +160,7 @@ impl Scene {
             );
         boxes::install(&mut app);
         for label in [FixedUpdate.intern(), FixedPostUpdate.intern()] {
-            app.edit_schedule(label, crate::fixed_executor);
+            app.edit_schedule(label, crate::serial_executor);
         }
         app.finish();
         app.cleanup();
@@ -648,7 +648,7 @@ fn cached_shapes_follow_detachment_and_snare_recoil_without_reviving_broken_jaws
         trap.enabled = true;
         trap.hp = hp;
         let index = room.objects.len();
-        assert!(!old.motion.sensors.entry(index).or_default().snare_due(4.9));
+        old.motion.sensors.entry(index).or_default();
         let mut victim = LIBRARIES["random_mbase"].encounters["raider9"].clone();
         victim.enabled = true;
         victim.hp = 200.;

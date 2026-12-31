@@ -740,8 +740,14 @@ impl Movie<'_> {
             }
         }
         let frames = read_rows::<Cell>(art.join("creatures/frames.csv"))?;
-        for name in ["bloodwing", "bloodwing2", "sentinel"] {
-            let symbol = creature::body(name, data.def("unit", name)?);
+        for &name in ["bloodwing", "bloodwing2", "sentinel"]
+            .iter()
+            .chain(crate::stage::COMMANDERS)
+        {
+            let symbol = match name.strip_prefix("bossencl") {
+                Some(n) => format!("visualEnclBoss{n}"),
+                None => creature::body(name, data.def("unit", name)?),
+            };
             let poses: HashMap<_, _> = creature::flight_states(self.ui, &symbol)?
                 .into_iter()
                 .map(|(k, n, m)| (k, (n, m)))
@@ -749,8 +755,18 @@ impl Movie<'_> {
             let samples = frames.iter().filter(|r| r.id == name && r.clip != "death");
             self.mixed(art, &format!("creatures/{name}"), samples, |s, row| {
                 let (id, m) = poses[&row.clip];
-                let node = s.node(id, row.frame)?;
-                Ok(s.pack.place(node, m))
+                let mut layers = s.layers(id, row.frame)?;
+                // Keep the moving wing joints instead of baking motion blur into a bitmap.
+                for p in &mut layers {
+                    if p.blur.is_some() && matches!(p.name.as_str(), "lwing" | "rwing") {
+                        p.effect = Effect::Normal;
+                    }
+                }
+                let body = s.grouped(&layers)?;
+                let node = s.pack.place(body, m);
+                s.pack
+                    .root(format!("motion/{name}/{}/{}", row.x, row.y), node)?;
+                Ok(node)
             })?;
         }
         self.particles(art, &parts).context("particles")

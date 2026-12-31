@@ -72,6 +72,8 @@ mod phase;
 mod quake;
 pub(crate) use quake::Quake;
 mod raider;
+#[cfg(feature = "client")]
+pub(crate) use raider::Projectile;
 pub(crate) use raider::{Attack as WeaponAttack, ShotScene, mount_shot};
 mod remains;
 #[cfg(feature = "client")]
@@ -968,6 +970,10 @@ pub(crate) struct Brain {
     flight: Option<flight::Flight>,
     anchor: Option<Anchor>,
     rotation: f32,
+    #[cfg(feature = "client")]
+    turns: crate::motion::ControlHistory<f32>,
+    #[cfg(feature = "client")]
+    poses: crate::motion::ControlHistory<Option<(Clip, u16)>>,
     awake: bool,
     projectile: Option<usize>,
     quiet: bool,
@@ -1162,6 +1168,11 @@ impl Brain {
         self.vertical_wall = None;
         self.jump_blocked = false;
         self.previous = center;
+        #[cfg(feature = "client")]
+        {
+            self.turns = crate::motion::ControlHistory::new(self.rotation);
+            self.poses = default();
+        }
         self.combat.recovery = 0;
     }
 
@@ -1528,17 +1539,13 @@ impl Brain {
             v.x = v.x.signum() * (v.x.abs() - brake).max(0.);
         }
         if wet {
-            // Unit.forces applies (v - 1) * 0.8 per reference frame.
-            // Interpolate about the fixed point so drag is independent of TPS.
-            let drag = 0.8_f32.powf(frames);
-            *v *= drag;
             // A dead fish loses its swim drive and rises slowly (UnitFish.control).
             let gravity = if stats.rig == Rig::Fish {
                 -0.2
             } else {
                 stats.water_gravity
             };
-            v.y -= 4. * gravity * SPEED * (1. - drag);
+            passive::water_drag(v, gravity, frames);
         } else {
             v.y = body.fall_velocity(v.y, dt);
         }
@@ -2917,6 +2924,11 @@ impl CreatureData {
             0
         };
         resistance.enabled &= !veil.slime() && !veil.underground();
+        let rotation = if stats.rig == Rig::Roller {
+            fastrand::f32() * std::f32::consts::TAU
+        } else {
+            rotation
+        };
         let brain = Brain {
             // Unit.setPos calls setCel() before any alarm. With no
             // explicit report the initial waypoint is the unit's centre.
@@ -2955,11 +2967,9 @@ impl CreatureData {
             ),
             combat: raider::Combat::new(stats, obj, facing),
             anchor,
-            rotation: if stats.rig == Rig::Roller {
-                fastrand::f32() * std::f32::consts::TAU
-            } else {
-                rotation
-            },
+            rotation,
+            #[cfg(feature = "client")]
+            turns: crate::motion::ControlHistory::new(rotation),
             emission: if anchor == Some(Anchor::Slime) {
                 100
             } else {
@@ -3056,7 +3066,7 @@ fn attach(
         }
         if stats.rig == Rig::Thunderhead {
             let hull = thunder::Carrier::new(obj, &room);
-            position.0 = hull.position();
+            position.0 = hull.position(0.);
             commands.entity(entity).insert(hull);
             commands.write_message(nest::Hatch::Batteries(prop.0));
         } else if stats.rig == Rig::Ttur {
@@ -3576,7 +3586,14 @@ fn simulate(
     interact.shelves.sample(&room, interact.focus.carried);
     let formation = carrier.single_mut().ok().and_then(|(entity, mut carrier)| {
         let mut hull = creatures.get_mut(entity).ok()?;
-        Some(carrier.advance(&mut hull, &room, &mut avatar.player, commands, pulse, dt))
+        Some(carrier.advance(
+            &mut hull,
+            &room,
+            &mut avatar.player,
+            commands,
+            pulse,
+            avatar.senses.phase,
+        ))
     });
     for mut creature in &mut creatures {
         let commands = &mut interact.commands;
@@ -3662,6 +3679,12 @@ fn simulate(
         let group = Group::of(obj).expect("validated creature");
         brain.allegiance = Some(group);
         if pulse {
+            #[cfg(feature = "client")]
+            {
+                brain.turns.push(brain.rotation);
+                let key = (brain.clip, brain.pose_frame(species) as u16);
+                brain.poses.push(Some(key));
+            }
             avatar
                 .senses
                 .population
@@ -3882,6 +3905,12 @@ fn simulate(
             }
         }
         let active = can_act && !channeling;
+        if active
+            && !friendly
+            && let Some(blade) = &mut creature.blade
+        {
+            blade.advance_orbit(dt);
+        }
         if pulse && active && stats.rig == Rig::Roller && body.wet {
             // UnitRoller dies only when the upper water probe is submerged.
             // Keep the normal death callback, including the plasma discharge.

@@ -420,12 +420,16 @@ impl Brain {
     /// UnitMerc places the carried model at the arm's emit marker.
     /// The spell origin is the horn itself and needs no extra offset.
     pub(super) fn mount_pose(&self, species: &Species, feet: Vec2) -> Mount {
-        let facing = self.look_direction();
         let joint = self
             .combat
             .floating_grip
             .unwrap_or_else(|| self.mount_anchor(species, feet));
-        let delta = self.target - joint;
+        self.mount_from(species, joint, self.target)
+    }
+
+    pub(super) fn mount_from(&self, species: &Species, joint: Vec2, target: Vec2) -> Mount {
+        let facing = self.look_direction();
+        let delta = target - joint;
         let angle = facing
             * if self.tracking || self.combat.windup > 0 {
                 delta.y.atan2(delta.x.abs())

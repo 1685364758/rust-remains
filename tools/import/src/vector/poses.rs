@@ -442,6 +442,7 @@ impl Movie<'_> {
             return self.thunder(name);
         }
         let (clip, poses) = self.plan(data, name, kind)?;
+        let animated = poses.len() > 1;
         let mut cells = Vec::new();
         let mut size = (0, 0);
         for p in poses {
@@ -451,6 +452,12 @@ impl Movie<'_> {
                 self.sequence(clip, name, p.index)?
             };
             let [x, y, w, h, _, _] = p.rect;
+            // The atlas cell identifies a pose, but its packing offset must
+            // never enter interpolation in the creature's local coordinates.
+            if animated {
+                let local = self.pack.place(node, p.matrix);
+                self.pack.root(format!("motion/{name}/{x}/{y}"), local)?;
+            }
             cells.push(Op::Child(node, p.cell()));
             size.0 = size.0.max((x + w + 1) as u32);
             size.1 = size.1.max((y + h + 1) as u32);

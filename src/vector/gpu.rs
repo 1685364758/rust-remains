@@ -1,6 +1,6 @@
 //! Render vector cache misses on Bevy's existing wgpu device. Vello writes
 //! straight RGBA bytes. Only the sampling view decodes sRGB in the sprite pass.
-use super::scene::ActorStyle;
+use super::scene::{ActorStyle, Pose};
 use super::{outline::Outline, scene::Library};
 use bevy::{
     asset::RenderAssetUsages,
@@ -42,7 +42,7 @@ pub(super) fn target([width, height]: [u32; 2]) -> Image {
 
 struct Request {
     dst: Handle<Image>,
-    node: u32,
+    pose: Pose,
     size: UVec2,
     transform: Affine,
     style: ActorStyle,
@@ -53,20 +53,20 @@ pub(super) struct Requests(Mutex<Vec<Request>>);
 
 impl Requests {
     pub(super) fn push(&self, target: &Handle<Image>, node: u32, size: UVec2, transform: Affine) {
-        self.styled(target, node, size, transform, ActorStyle::default());
+        self.styled(target, node.into(), size, transform, ActorStyle::default());
     }
 
     pub(super) fn styled(
         &self,
         target: &Handle<Image>,
-        node: u32,
+        pose: Pose,
         size: UVec2,
         transform: Affine,
         style: ActorStyle,
     ) {
         self.0.lock().unwrap().push(Request {
             dst: target.clone(),
-            node,
+            pose,
             size,
             transform,
             style,
@@ -190,59 +190,159 @@ pub(super) fn render(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
 ) {
+    if pending.0.is_empty() {
+        return;
+    }
+    let draw = &mut *draw;
+    let mut batch = Batch::default();
     pending.draw_ready(
         |id| images.get(id).map(|image| (image, image.size_2d())),
-        |request, image| draw.paint(request, image, &device, &queue),
+        |request, image| {
+            // Only cropped pose-cache entries accept copies. UI canvases
+            // and glow passes have their own clipping and render targets.
+            let group = image
+                .texture_descriptor
+                .usage
+                .contains(wgpu::TextureUsages::COPY_DST)
+                && request.size.max_element() <= SIDE
+                && !draw.library.glows.contains_key(&request.pose.root);
+            if !group || !batch.fits(request.size) {
+                batch.flush(draw, &device, &queue);
+            }
+            if batch.copies.is_empty() {
+                draw.scene.reset();
+            }
+            let transform = if group {
+                batch.push(image, request.size) * request.transform
+            } else {
+                request.transform
+            };
+            request
+                .pose
+                .draw(&draw.library, &mut draw.scene, transform, &request.style);
+            if !group {
+                draw.paint(image, Some(request), &device, &queue);
+            }
+        },
     );
+    batch.flush(draw, &device, &queue);
+}
+
+// Pack simultaneous misses into rows. Each pose already has a transparent
+// texel of padding. The temporary surface is at most 4 MiB and a single
+// miss still renders straight into its final texture.
+const SIDE: u32 = 1024;
+
+#[derive(Default)]
+struct Batch<'a> {
+    copies: Vec<(&'a GpuImage, UVec2)>,
+    cursor: UVec2,
+    size: UVec2,
+}
+
+impl<'a> Batch<'a> {
+    fn fits(&mut self, size: UVec2) -> bool {
+        if self.cursor.x + size.x > SIDE {
+            self.cursor = uvec2(0, self.size.y);
+        }
+        self.cursor.y + size.y <= SIDE
+    }
+
+    fn push(&mut self, image: &'a GpuImage, size: UVec2) -> Affine {
+        let origin = self.cursor;
+        self.copies.push((image, origin));
+        self.size = self.size.max(origin + size);
+        self.cursor.x += size.x;
+        Affine::translate((origin.x as f64, origin.y as f64))
+    }
+
+    fn flush(&mut self, draw: &mut Draw, device: &RenderDevice, queue: &RenderQueue) {
+        let Some(&(first, _)) = self.copies.first() else {
+            return;
+        };
+        if self.copies.len() == 1 {
+            draw.paint(first, None, device, queue);
+        } else {
+            let device = device.wgpu_device();
+            let mut desc = first.texture_descriptor.clone();
+            desc.size.width = self.size.x;
+            desc.size.height = self.size.y;
+            desc.usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC;
+            let sheet = device.create_texture(&desc);
+            draw.submit(device, queue, &sheet.create_view(&default()), desc.size);
+            let mut encoder = device.create_command_encoder(&default());
+            for &(image, origin) in &self.copies {
+                let mut src = sheet.as_image_copy();
+                src.origin.x = origin.x;
+                src.origin.y = origin.y;
+                encoder.copy_texture_to_texture(
+                    src,
+                    image.texture.as_image_copy(),
+                    image.texture_descriptor.size,
+                );
+            }
+            queue.submit([encoder.finish()]);
+        }
+        self.copies.clear();
+        self.cursor = UVec2::ZERO;
+        self.size = UVec2::ZERO;
+    }
 }
 
 impl Draw {
-    fn paint(
+    fn submit(
         &mut self,
-        request: &Request,
-        image: &GpuImage,
-        device: &RenderDevice,
-        queue: &RenderQueue,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        size: wgpu::Extent3d,
     ) {
-        let Self {
-            renderer,
-            outline,
-            library,
-            scene,
-        } = self;
-        let view = image.texture.create_view(&wgpu::TextureViewDescriptor {
-            usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
-            ..default()
-        });
-        let size = image.texture_descriptor.size;
+        trace!(width = size.width, height = size.height, "Vello draw");
         let params = RenderParams {
             base_color: PaintColor::TRANSPARENT,
             width: size.width,
             height: size.height,
             antialiasing_method: AaConfig::Area,
         };
-        scene.reset();
-        library.draw_styled(scene, request.node, request.transform, &request.style);
+        self.renderer
+            .get()
+            .render_to_texture(device, queue, &self.scene, target, &params)
+            .expect("draw vector image");
+    }
+
+    fn paint(
+        &mut self,
+        image: &GpuImage,
+        request: Option<&Request>,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+    ) {
+        let view = image.texture.create_view(&wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+            ..default()
+        });
         let device = device.wgpu_device();
-        let filter = library.glows.get(&request.node);
+        let filter = request.and_then(|r| {
+            self.library
+                .glows
+                .get(&r.pose.root)
+                .map(|&fx| (fx, r.transform))
+        });
         let intermediate = filter.map(|_| {
             device
                 .create_texture(&image.texture_descriptor)
                 .create_view(&Default::default())
         });
         let target = intermediate.as_ref().unwrap_or(&view);
-        renderer
-            .get()
-            .render_to_texture(device, queue, scene, target, &params)
-            .expect("draw vector image");
-        if let Some(fx) = filter {
-            outline.apply(
+        self.submit(device, queue, target, image.texture_descriptor.size);
+        if let Some((fx, transform)) = filter {
+            self.outline.apply(
                 device,
                 queue,
                 target,
                 &view,
-                *fx,
-                request.transform.as_coeffs()[0] as f32,
+                fx,
+                transform.as_coeffs()[0] as f32,
             );
         }
     }

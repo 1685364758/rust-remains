@@ -11,10 +11,11 @@ use crate::{
     play::summon::pet::Kind as Pet,
     play::{CombatNumber, Cue, Drop, Focus, Journey, LootRolls, NumberKind, Vitals},
     room::{Language, LootSpec, Quantity, Room},
-    story::{StoryCommand, StoryState},
+    story::{Lessons, StoryCommand, StoryState},
 };
 use bevy::{
-    ecs::system::SystemParam,
+    app::FixedMain,
+    ecs::{schedule::ScheduleLabel, system::SystemParam},
     prelude::*,
     window::{PrimaryWindow, WindowEvent},
 };
@@ -54,6 +55,80 @@ struct OpenReturnRune(Id);
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PipInput;
+
+// Share message cursors between fixed steps and frames with no simulation
+// (including trades and crafting while the Pip-Buck is already open).
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OpenPanels;
+
+pub(crate) fn open_panels(world: &mut World) {
+    world.run_schedule(OpenPanels);
+}
+
+fn pause_between_steps(world: &mut World) {
+    let fixed = world.resource::<Time<Fixed>>();
+    let whole_steps = fixed.timestep() * fixed.overstep_fraction_f64() as u32;
+    if whole_steps.is_zero() {
+        return;
+    }
+    // FixedLast has settled the room and rewards. Pausing virtual time alone
+    // cannot stop the steps Bevy already accumulated for this display frame.
+    open_panels(world);
+    if world.resource::<Menu>().open || world.resource::<Lessons>().active() {
+        world
+            .resource_mut::<Time<Fixed>>()
+            .discard_overstep(whole_steps);
+    }
+}
+
+#[test]
+fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
+    let fixed = Time::<Fixed>::from_hz(f64::from(crate::SIMULATION_HZ));
+    let step = fixed.timestep();
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<Time<Virtual>>()
+        .insert_resource(fixed)
+        .init_resource::<Menu>()
+        .init_resource::<Lessons>()
+        .add_message::<OpenMap>()
+        .add_systems(
+            FixedLast,
+            |clock: Res<Time<Fixed>>, mut pages: MessageWriter<OpenMap>| {
+                if clock.elapsed() == clock.timestep() * 2 {
+                    pages.write(OpenMap);
+                }
+            },
+        )
+        .add_systems(
+            FixedMain,
+            pause_between_steps.after(FixedMain::run_fixed_main),
+        )
+        .add_systems(
+            OpenPanels,
+            |mut pages: MessageReader<OpenMap>, mut menu: ResMut<Menu>| {
+                if pages.read().count() > 0 {
+                    menu.open = true;
+                }
+            },
+        )
+        .add_systems(RunFixedMainLoop, open_panels);
+    let world = app.world_mut();
+    world
+        .resource_mut::<Time<Virtual>>()
+        .advance_by(step * 4 + step / 2);
+    bevy::time::run_fixed_main_schedule(world);
+    let fixed = world.resource::<Time<Fixed>>();
+    assert_eq!(fixed.elapsed(), step * 2);
+    assert_eq!(fixed.overstep(), step / 2);
+    assert!(world.resource::<Menu>().open);
+    world.resource_mut::<Menu>().close();
+    world.run_schedule(RunFixedMainLoop);
+    assert!(!world.resource::<Menu>().open);
+    world.write_message(OpenMap);
+    world.run_schedule(RunFixedMainLoop);
+    assert!(world.resource::<Menu>().open);
+}
 
 // UnitPlayer.changeWeapon checks attackForever even while autoAttack
 // is off. The ammo selector uses initReload and has no such check.
@@ -153,18 +228,31 @@ impl Plugin for PipPlugin {
         .add_message::<OpenStand>()
         .add_message::<OpenReturnRune>()
         .add_systems(FixedPreUpdate, work::rewards)
+        .add_systems(OpenPanels, scripted_page)
+        .edit_schedule(OpenPanels, crate::serial_executor)
+        .add_systems(
+            FixedMain,
+            pause_between_steps.after(FixedMain::run_fixed_main),
+        )
         .add_systems(
             First,
             process.in_set(PipInput).before(bevy::time::TimeSystems),
         )
+        // Resolve the final step's requests before any view samples the menu.
+        // This also runs on paused frames when gear can still change.
+        .add_systems(
+            RunFixedMainLoop,
+            (
+                (crate::magazine::initialize, crate::play::health::carried)
+                    .run_if(|menu: Res<Menu>| menu.open),
+                open_panels,
+            )
+                .chain()
+                .after(RunFixedMainLoopSystems::AfterFixedMainLoop),
+        )
         .add_systems(
             Update,
             (
-                // Settle new gear and carried bonuses while fixed time is paused.
-                (crate::magazine::initialize, crate::play::health::carried)
-                    .run_if(|menu: Res<Menu>| menu.open)
-                    .before(scripted_page),
-                scripted_page.before(view::draw).before(selector::draw),
                 (view::draw, view::sync_rows, view::inspect, scroll::sync).chain(),
                 (maps::populate, maps::position).chain().after(view::draw),
                 options::sync.after(view::draw),
@@ -2166,7 +2254,7 @@ struct WorldInput<'w, 's> {
     window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
     capture: ResMut<'w, UiCapture>,
     console: ResMut<'w, crate::client::console::Console>,
-    lessons: ResMut<'w, crate::story::Lessons>,
+    lessons: ResMut<'w, Lessons>,
     clock: ResMut<'w, Time<Virtual>>,
     title: Option<Res<'w, crate::client::title::Title>>,
     story: Res<'w, StoryState>,
@@ -2343,7 +2431,8 @@ fn process(
         m.dirty = true;
     }
     for (event, id) in input.events.read_with_id() {
-        if input.title.is_some() || m.open || input.sats.active() || input.lessons.active() {
+        let lesson = input.lessons.blocks_play(&input.story);
+        if input.title.is_some() || m.open || input.sats.active() || lesson {
             input.capture.through = Some(id.id);
             input.selector.close();
         }
@@ -2437,7 +2526,7 @@ fn process(
                     m.point(&c.data);
                 }
             }
-            _ if input.lessons.active() => {
+            _ if lesson => {
                 if let WindowEvent::MouseButtonInput(button) = event
                     && button.button == MouseButton::Left
                     && button.state.is_pressed()
@@ -2667,12 +2756,13 @@ fn process(
     } else {
         m.mark_timer = None;
     }
+    let lesson = input.lessons.blocks_play(&input.story);
     if m.open
         || input.sats.active()
         || !stats.can_attack()
         || m.unfocused
         || input.story.input_blocked()
-        || input.lessons.active()
+        || lesson
         || input.title.is_some()
     {
         input.selector.close();
@@ -2686,7 +2776,7 @@ fn process(
         || input.console.open
         || input.story.can_reopen_load()
         || input.sats.active()
-        || input.lessons.active()
+        || lesson
         || input.selector.active();
     m.pause(&mut input.clock, waiting || overlay);
 }

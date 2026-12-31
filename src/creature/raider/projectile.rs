@@ -24,7 +24,7 @@ use crate::play::Infliction as Effect;
 
 #[derive(Component)]
 #[cfg_attr(feature = "client", require(crate::play::Transient))]
-pub(in crate::creature) struct Projectile {
+pub(crate) struct Projectile {
     room: RoomKey,
     evacuated: bool,
     // Trail graphics detach when the room becomes hidden. Attribution
@@ -205,6 +205,11 @@ pub(in crate::creature) fn advance_projectiles(
 }
 
 impl Projectile {
+    #[cfg(feature = "client")]
+    pub(crate) fn visible_path(&self, room: RoomKey) -> Option<&Trajectory> {
+        (!self.evacuated && self.room == room).then_some(&self.path)
+    }
+
     fn travel(
         &mut self,
         mut dt: f32,
@@ -337,8 +342,7 @@ impl Projectile {
             }
             break true;
         };
-        self.path
-            .finish(shot.from, shot.to, dt, stopped, &mut world.fx)
+        self.path.finish(shot.from, dt, stopped, &mut world.fx)
     }
 
     fn impact(&self, material: u8, force: Option<f32>, world: &mut WorldContacts) {

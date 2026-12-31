@@ -3,6 +3,10 @@ use crate::{client::ScreenBlend, pulse::PulseOrigin, vector::Artwork};
 use pet::{Kind, Pet};
 
 impl Pet {
+    fn display_center(&self, body: &Shield, t: f32) -> Vec2 {
+        self.previous_center.lerp(body.center, t)
+    }
+
     // UnitPet.animate fades the body and its overhead strip together.
     fn opacity(&self, room: &Room) -> f32 {
         if room.pet_off {
@@ -17,11 +21,12 @@ impl Pet {
         room: &Room,
         body: &Shield,
         owner: &Vitals,
+        t: f32,
     ) -> Option<(Vec2, f32, f32)> {
         let alpha = self.opacity(room);
         let ratio = owner.pets.fraction(self.kind);
         (alpha > 0. && owner.pets.active(self.kind) && ratio < 1.).then_some((
-            body.center + Vec2::Y * body.half.y,
+            self.display_center(body, t) + Vec2::Y * body.half.y,
             ratio,
             alpha,
         ))
@@ -116,6 +121,7 @@ impl Flight {
 
 fn draw(
     mut commands: Commands,
+    fixed: Res<Time<Fixed>>,
     room: Res<Room>,
     art: Res<Artwork>,
     subjects: Subjects,
@@ -151,16 +157,19 @@ fn draw(
             (_, _, _, Some(w)) => bird(Kind::Phoenix, w.feet, w.facing, None, 1.),
             (None, Some(body), Some(pet), _) => {
                 let alpha = pet.opacity(&room);
+                let t = fixed.overstep_fraction();
+                let center = pet.display_center(body, t);
                 if pet.kind == Kind::Moon {
                     // Register the rotating art about osn, not the hit box.
                     (
                         Frame::Moon(pet.spinning()),
-                        body.center + vec2(-1.5, 0.95) / TILE,
-                        pet.rotation,
+                        center + vec2(-1.5, 0.95) / TILE,
+                        // The blade accumulates whole turns without wrapping.
+                        pet.previous_rotation.lerp(pet.rotation, t),
                         alpha,
                     )
                 } else {
-                    let feet = body.center - Vec2::Y * body.half.y;
+                    let feet = center - Vec2::Y * body.half.y;
                     bird(pet.kind, feet, pet.facing, Some(pet), alpha)
                 }
             }
@@ -201,17 +210,18 @@ struct Muzzle;
 // fade-out also follows the same muzzle through PulseOrigin.
 fn owl_muzzle(
     mut commands: Commands,
+    fixed: Res<Time<Fixed>>,
     room: Res<Room>,
     art: Res<Artwork>,
     blend: Res<ScreenBlend>,
-    bird: Single<(Entity, &Pet, &Transform, Option<&mut PulseOrigin>), Without<Muzzle>>,
+    bird: Single<(Entity, &Pet, &Shield, &Transform, Option<&mut PulseOrigin>), Without<Muzzle>>,
     mut flash: Query<(&mut Sprite, &mut Transform, &mut Visibility), With<Muzzle>>,
 ) {
-    let (entity, pet, body, source) = bird.into_inner();
+    let (entity, pet, shield, body, source) = bird.into_inner();
     if pet.kind != Kind::Owl {
         return;
     }
-    let Some((origin, angle, index)) = pet
+    let Some((mount, angle, index)) = pet
         .weapon
         .flash()
         .filter(|_| !room.pet_off && pet.age >= 60.)
@@ -221,6 +231,7 @@ fn owl_muzzle(
         }
         return;
     };
+    let origin = pet.display_center(shield, fixed.overstep_fraction()) + mount;
     if let Some(mut source) = source {
         source.origin = origin;
         source.angle = angle;

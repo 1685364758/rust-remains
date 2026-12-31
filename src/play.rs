@@ -259,6 +259,13 @@ pub(crate) struct Notice {
 impl Focus {
     pub(crate) const MAX_NOTICES: usize = 6;
 
+    fn cancels_targeting(&self, input: &Controls) -> bool {
+        // Once a grip is established the same key can rotate the held object.
+        self.tele_key != telekinesis::TeleKey::Grip
+            && (input.chord(Action::Attack, Action::Telekinesis)
+                || input.automatic() && input.active(Action::Telekinesis))
+    }
+
     pub(crate) fn notify(
         &mut self,
         _key: impl Into<std::borrow::Cow<'static, str>>,
@@ -1333,6 +1340,15 @@ fn prepare_control(
         }
     }
     let switching = inventory.is_switching();
+    if input.controls.active(Action::Attack)
+        && !switching
+        && inventory.held().is_none()
+        && !vitals.alicorn
+        && !vitals.forced_attack()
+        && !input.focus.cancels_targeting(&input.controls)
+    {
+        input.controls.unarmed_attack();
+    }
     let busy = switching || actor.strike.is_some();
     actor.exertion.fetter_radius = vitals.fetter_radius();
     actor.exertion.disoriented = vitals.disoriented();
@@ -1414,14 +1430,7 @@ fn drive(
 // UnitPlayer.control consumes both buttons when an attack cancels targeting.
 // A selector has already claimed its own events in ApplyControls.
 fn cancel_targeting(mut input: ResMut<Controls>, focus: Res<Focus>) {
-    // A successful actTele clears keyTele before checking the trigger.
-    // Keep the physical key available for the separate rotation gesture.
-    if focus.tele_key == telekinesis::TeleKey::Grip {
-        return;
-    }
-    if input.chord(Action::Attack, Action::Telekinesis)
-        || input.automatic() && input.active(Action::Telekinesis)
-    {
+    if focus.cancels_targeting(&input) {
         input.consume_attack();
         input.consume(&[Action::Telekinesis]);
         input.consume_after_step(Action::Defend);

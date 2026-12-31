@@ -1,14 +1,15 @@
 //! Weapon.animate selects the body pose. Muzzle light and cases have
 //! separate lifetimes in pulse. The inventory alone transfers ammunition.
 use super::*;
-use crate::vector::Artwork;
 
 #[derive(Default, Clone, Copy)]
 enum Playback {
     #[default]
     Idle,
+    Prep(f32),
     Reload(f32),
     Ready(f32),
+    Spent,
 }
 
 #[derive(Default)]
@@ -17,61 +18,70 @@ struct Body {
     ready: Vec<u32>,
     reload: Vec<u32>,
     spent: Option<u32>,
+    previous: Playback,
     playing: Playback,
     reloading: bool,
 }
 
 impl Body {
-    fn step(
-        &mut self,
-        dt: f32,
-        charge: usize,
-        firing: bool,
-        loading: bool,
-        empty: bool,
-    ) -> Option<u32> {
+    fn step(&mut self, dt: f32, charge: f32, firing: bool, loading: bool, empty: bool) {
         // gotoAndPlay("reload") is issued once. Changing ammo mid-reload
         // doesn't restart it. The last frame wraps back to idle at 30 Hz.
         let begin = loading && !self.reloading;
+        let can_prepare = !loading && !self.prep.is_empty();
         self.reloading = loading;
+        self.previous = self.playing;
         self.playing = if begin {
             Playback::Reload(0.)
-        } else if !self.prep.is_empty() && !loading && (charge >= self.prep.len() || firing) {
+        } else if can_prepare && (charge >= self.prep.len() as f32 || firing) {
             match self.playing {
                 Playback::Ready(t) => Playback::Ready(t + dt),
                 _ => Playback::Ready(0.),
             }
-        } else if charge > 1 && !loading && !self.prep.is_empty() {
-            self.playing = Playback::Idle;
-            return self.prep.get(charge - 1).copied();
+        } else if can_prepare && charge >= 2. {
+            Playback::Prep(charge - 1.)
         } else if let Playback::Reload(t) = self.playing
             && (loading || !firing)
             && t + dt < self.reload.len() as f32
         {
             Playback::Reload(t + dt)
+        } else if empty && !loading {
+            Playback::Spent
         } else {
             Playback::Idle
         };
-        match self.playing {
-            Playback::Ready(t) if !self.ready.is_empty() => {
-                Some(self.ready[t as usize % self.ready.len()])
+    }
+
+    // Charge can run backwards. Sample only the current clip, keeping
+    // the ready loop's alternating barrel drawings on their original keys.
+    fn pose(&self, t: f32) -> Option<(u32, u32, f32)> {
+        use Playback::*;
+        let (track, phase) = match (self.previous, self.playing) {
+            (Prep(a), Prep(b)) => (&self.prep, a.lerp(b, t)),
+            (_, Prep(b)) => (&self.prep, b),
+            (Reload(a), Reload(b)) if b >= a => (&self.reload, a.lerp(b, t)),
+            (_, Reload(b)) => (&self.reload, b),
+            (_, Ready(age)) if !self.ready.is_empty() => {
+                let node = self.ready[age as usize % self.ready.len()];
+                return Some((node, node, 0.));
             }
-            Playback::Ready(_) => self.prep.last().copied(),
-            Playback::Reload(t) => self.reload.get(t as usize).copied(),
-            Playback::Idle if empty && !loading => self.spent,
-            Playback::Idle => None,
-        }
+            (_, Ready(_)) => return self.prep.last().map(|&node| (node, node, 0.)),
+            (_, Spent) => return self.spent.map(|node| (node, node, 0.)),
+            (_, Idle) => return None,
+        };
+        let i = phase as usize;
+        let from = *track.get(i)?;
+        Some((
+            from,
+            track.get(i + 1).copied().unwrap_or(from),
+            phase.fract(),
+        ))
     }
 }
 
 pub(super) struct Gun {
     body: Body,
-    pixels: UVec2,
-    pose: Option<u32>,
-    // Recycle a single target per equipped gun, including its nested
-    // barrel loop. Identical vector nodes require no redraw.
-    canvas: Handle<Image>,
-    drawn: Option<u32>,
+    canvas: PoseCanvas,
 }
 
 impl Gun {
@@ -89,10 +99,7 @@ impl Gun {
         };
         Some(Self {
             body,
-            pixels,
-            pose: None,
-            canvas: art.animation_canvas(pixels),
-            drawn: None,
+            canvas: PoseCanvas::new(art, pixels),
         })
     }
 
@@ -104,7 +111,7 @@ impl Gun {
     ) {
         let Some(id) = aim.id else { return };
         let (charge, firing) = aim.gun_action();
-        self.pose = self.body.step(
+        self.body.step(
             dt,
             charge,
             firing,
@@ -113,23 +120,13 @@ impl Gun {
         );
     }
 
-    pub(super) fn show(&mut self, art: &Artwork, sprite: &mut Sprite) -> bool {
-        let Some(node) = self.pose else { return false };
-        let stage = self.pixels.as_vec2();
-        // AssetServer::add queues registration. Keep the idle sprite and
-        // its matching glow mask together until the first frame can draw.
-        if self.drawn.is_none() && !art.canvas_ready(&self.canvas) {
+    pub(super) fn show(&mut self, art: &Artwork, sprite: &mut Sprite, t: f32) -> bool {
+        let Some((a, b, phase)) = self.body.pose(t) else {
             return false;
-        }
-        if self.drawn != Some(node) {
-            art.draw_frame(&self.canvas, node, self.pixels, stage);
-            self.drawn = Some(node);
-        }
-        if sprite.image != self.canvas {
-            sprite.image.clone_from(&self.canvas);
-            sprite.custom_size = Some(stage / (3. * TILE));
-        }
-        true
+        };
+        let sample = art.motion_sample(a, b, phase);
+        self.canvas
+            .show(art, sprite, sample, self.canvas.size() / (3. * TILE))
     }
 }
 
@@ -141,14 +138,35 @@ fn gun_body_spins_while_ready_and_reload_has_its_own_clock() {
         reload: vec![5, 6, 7],
         ..default()
     };
-    assert_eq!(body.step(1., 2, false, false, false), Some(2));
-    assert_eq!(body.step(1., 3, false, false, false), Some(3));
-    assert_eq!(body.step(1., 3, true, false, false), Some(4));
-    assert_eq!(body.step(1., 2, false, false, false), Some(2));
-    assert_eq!(body.step(1., 0, false, true, false), Some(5));
-    assert_eq!(body.step(1., 0, false, true, false), Some(6));
-    assert_eq!(body.step(1., 0, false, false, false), Some(7));
-    assert_eq!(body.step(1., 0, false, false, false), None);
+    let mut step = |charge, firing, loading| {
+        body.step(1., charge, firing, loading, false);
+        body.pose(1.).map(|(node, ..)| node)
+    };
+    assert_eq!(step(2., false, false), Some(2));
+    assert_eq!(step(3., false, false), Some(3));
+    assert_eq!(step(3., true, false), Some(4));
+    assert_eq!(step(2., false, false), Some(2));
+    assert_eq!(step(0., false, true), Some(5));
+    assert_eq!(step(0., false, true), Some(6));
+    assert_eq!(step(0., false, false), Some(7));
+    assert_eq!(step(0., false, false), None);
+}
+
+#[test]
+fn gun_animation_tracks_reversing_charge_and_restarts_reload_without_rewinding() {
+    let mut body = Body {
+        prep: vec![1, 2, 3],
+        reload: vec![4, 5, 6],
+        ..default()
+    };
+    body.step(0.25, 2.75, false, false, false);
+    body.step(0.25, 2.5, false, false, false);
+    assert_eq!(body.pose(0.5), Some((2, 3, 0.625)));
+    body.step(0.5, 0., false, true, false);
+    body.step(0.5, 0., false, false, false);
+    assert_eq!(body.pose(0.5), Some((4, 5, 0.25)));
+    body.step(0.5, 0., false, true, false);
+    assert_eq!(body.pose(0.5), Some((4, 5, 0.)));
 }
 
 #[test]
@@ -187,35 +205,28 @@ fn equipped_tracks_share_a_pivot_and_match_the_weapon_clock() {
 #[test]
 #[ignore = "requires compiled gun drawings"]
 fn first_reload_keeps_idle_until_canvas_registration_on_every_equip() {
-    use bevy::render::RenderApp;
-    let graphics = crate::content::Pack::graphics(crate::content::TEST_ROOT).unwrap();
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-        .init_asset::<Image>();
-    app.insert_sub_app(RenderApp, bevy::app::SubApp::new());
-    crate::vector::install(&mut app, &graphics).unwrap();
-    app.remove_sub_app(RenderApp);
+    let mut app = drawing_app();
     for symbol in ["visp10mm", "visglau1", "visp10mm"] {
         let art = app.world().resource::<Artwork>();
         let mut gun = Gun::load(art, &format!("held/gun/{symbol}")).unwrap();
         let idle = art.load(format!("held/{symbol}-1"));
         let mut sprite = Sprite::from_image(idle.clone());
-        gun.pose = gun.body.step(1., 0, false, true, false);
-        assert!(gun.pose.is_some());
-        assert!(!gun.show(art, &mut sprite));
+        gun.body.step(1., 0., false, true, false);
+        assert!(gun.body.pose(1.).is_some());
+        assert!(!gun.show(art, &mut sprite, 1.));
         assert_eq!(sprite.image, idle);
         app.world_mut().run_schedule(PreUpdate);
         let art = app.world().resource::<Artwork>();
-        assert!(gun.show(art, &mut sprite));
-        assert_eq!(sprite.image, gun.canvas);
+        assert!(gun.show(art, &mut sprite, 1.));
+        assert_ne!(sprite.image, idle);
         assert!(
             app.world()
                 .resource::<Assets<Image>>()
                 .contains(&sprite.image)
         );
-        gun.pose = gun.body.step(60., 0, false, false, false);
-        assert!(!gun.show(art, &mut sprite));
-        gun.pose = gun.body.step(1., 0, false, true, false);
-        assert!(gun.show(art, &mut sprite));
+        gun.body.step(60., 0., false, false, false);
+        assert!(!gun.show(art, &mut sprite, 1.));
+        gun.body.step(1., 0., false, true, false);
+        assert!(gun.show(art, &mut sprite, 1.));
     }
 }

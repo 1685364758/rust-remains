@@ -447,27 +447,38 @@ fn held_strike_waits_for_direction_release_and_cancels_if_key_is_released() {
 #[test]
 fn fixed_motion_is_identical_under_different_render_schedules() {
     let mut baseline = None;
-    for fps in [30, 60, 144, 240] {
+    for fps in [30, 60, 120, 144, 165, 240] {
         let mut game = floor(false);
         game.key(KeyCode::KeyD, Pressed);
         game.key(KeyCode::Space, Pressed);
         let mut previous = Duration::ZERO;
-        for frame in 1..=fps {
+        for frame in 1..=fps * 2 {
             let now = Duration::from_secs(frame as u64) / fps;
             game.render(now - previous);
-            if frame == fps / 2 {
+            if frame == fps.div_ceil(2) {
                 game.key(KeyCode::Space, Released);
                 game.key(KeyCode::KeyD, Released);
+            }
+            if frame == fps + fps.div_ceil(2) {
+                assert!(game.player().support.is_some());
+                game.key(KeyCode::KeyF, Pressed);
+                game.key(KeyCode::KeyF, Released);
             }
             previous = now;
         }
         assert!(game.player().feet.x > 8.);
-        let trace = &game.trace().ticks;
-        assert_eq!(trace.len(), SIMULATION_HZ as usize + 1);
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, trace, "{fps} fps");
+        let Trace { ticks, events } = game.trace();
+        assert_eq!(ticks.len(), 2 * SIMULATION_HZ as usize + 1);
+        let mut contacts = events
+            .iter()
+            .filter_map(|(tick, event)| matches!(event, MotionEvent::Strike(_)).then_some(*tick));
+        let hit = contacts.next().expect("short tap must reach contact");
+        assert!(contacts.next().is_none(), "{fps} fps");
+        if let Some((expected, contact)) = &baseline {
+            assert_eq!(expected, ticks, "{fps} fps");
+            assert_eq!(*contact, hit, "{fps} fps");
         } else {
-            baseline = Some(trace.clone());
+            baseline = Some((ticks.clone(), hit));
         }
     }
 }

@@ -23,7 +23,9 @@ impl UiFont {
         app.init_resource::<GlyphPages>()
             .add_systems(
                 PostUpdate,
-                align_glyphs.after(bevy::ui::widget::text_system),
+                align_glyphs
+                    .in_set(bevy::ui::UiSystems::PostLayout)
+                    .after(bevy::ui::widget::text_system),
             )
             .add_systems(Last, release_old_sizes);
         Ok(())

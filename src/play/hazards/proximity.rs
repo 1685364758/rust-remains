@@ -4,7 +4,9 @@ use super::*;
 use crate::pip_data::TossSpec;
 
 pub(in crate::play) const PLAYER: i32 = 100;
-const WAKE: u8 = 100;
+const WAKE: f32 = 100.;
+// Ten four-frame checks in Mine.control, now counted only while exposed.
+const LIGHT_STEP: f32 = 40.;
 
 // Mine rolls damage once. Only Location.createUnit also calls setLevel;
 // WThrow creates an unlevelled charge with its own skill and sapper bonuses.
@@ -20,26 +22,27 @@ pub(in crate::play) enum Trip {
 
 #[derive(Clone)]
 pub(in crate::play) struct Sensor {
-    wake: u8,
-    phase: u8,
-    light_steps: u8,
+    wake: f32,
+    lift_roll: ContactClock,
+    exposure: f32,
 }
 
 impl Default for Sensor {
     fn default() -> Self {
         // Mine.setNull runs when a room becomes active.
         Self {
-            wake: WAKE / 2,
-            phase: fastrand::u8(0..5),
-            light_steps: 0,
+            wake: WAKE / 2.,
+            lift_roll: ContactClock(fastrand::u8(0..5) as f32),
+            exposure: 0.,
         }
     }
 }
 
 impl Sensor {
-    pub(in crate::play) fn reenter(&mut self) {
-        // Mine.setNull resets oduplenie, preserving aiN and otschet.
-        self.wake = WAKE / 2;
+    pub(in crate::play) fn reenter(&mut self, reload: f32) {
+        // Mine.setNull resets the wake delay. Mine.control still waits for
+        // any remaining reload before sampling targets or levitation.
+        self.wake = (WAKE / 2.).max(reload);
     }
 
     pub(in crate::play) fn placed() -> Self {
@@ -51,19 +54,9 @@ impl Sensor {
         }
     }
 
-    fn awake(&mut self) -> bool {
-        // Keep Mine.aiN's four-frame scans and ten-frame levitation rolls
-        // on the same phase without overflowing a long-lived counter.
-        self.phase = (self.phase + 1) % 20;
-        if self.wake > 0 {
-            self.wake -= 1;
-            return false;
-        }
-        true
-    }
-
     pub(in crate::play) fn check(
         &mut self,
+        frames: f32,
         (room, residents): (&Room, &devices::Residents),
         spec: &TossSpec,
         feet: Vec2,
@@ -72,13 +65,14 @@ impl Sensor {
         player: Option<(&Player, &Vitals)>,
     ) -> Option<Trip> {
         let player = player.map(|(actor, stats)| (room, actor, stats));
-        self.check_with(spec, feet, faction, lifted, player, |scan| {
+        self.check_with(frames, spec, feet, faction, lifted, player, |scan| {
             residents.near_placement(room, scan)
         })
     }
 
     pub(in crate::play) fn check_with(
         &mut self,
+        frames: f32,
         spec: &TossSpec,
         feet: Vec2,
         faction: i32,
@@ -86,31 +80,32 @@ impl Sensor {
         player: Option<(&Room, &Player, &Vitals)>,
         near: impl FnOnce(&mut Scan) -> bool,
     ) -> Option<Trip> {
-        if !self.awake() || spec.sensor <= 0. {
+        let armed = frames - self.wake;
+        self.wake = (-armed).max(0.);
+        if armed <= 0. || spec.sensor <= 0. {
             return None;
         }
-        if self.phase.is_multiple_of(4) {
-            let mut scan = Scan {
-                origin: feet,
-                range: spec.sensor / TILE,
-                faction,
-                emp: spec.kind == 8,
-                light_steps: &mut self.light_steps,
-            };
-            // Location.addPlayer follows the room's residents. On the same
-            // scan, another unit can trip the pin before the player arrives.
-            if near(&mut scan) {
-                return Some(Trip::Other);
-            }
-            if let Some((room, actor, stats)) = player
-                && stats.health > 0.
-                && scan.contains(room, actor.feet)
-                && scan.trips(PLAYER, stats.trap_tier(), stats.bonuses.vulnerability(8))
-            {
-                return Some(Trip::Player);
-            }
+        let mut scan = Scan {
+            origin: feet,
+            range: spec.sensor / TILE,
+            faction,
+            emp: spec.kind == 8,
+            exposure: &mut self.exposure,
+            frames: armed,
+        };
+        // Location.addPlayer follows the room's residents.
+        if near(&mut scan) {
+            return Some(Trip::Other);
         }
-        (lifted && self.phase % 10 == 1 && fastrand::f32() < 0.1).then_some(Trip::Other)
+        if let Some((room, actor, stats)) = player
+            && stats.health > 0.
+            && scan.contains(room, actor.feet)
+            && scan.trips(PLAYER, stats.trap_tier(), stats.bonuses.vulnerability(8))
+        {
+            return Some(Trip::Player);
+        }
+        (self.lift_roll.sample(armed, 10.) && lifted && fastrand::f32() < 0.1)
+            .then_some(Trip::Other)
     }
 }
 
@@ -119,7 +114,8 @@ pub(in crate::play) struct Scan<'a> {
     range: f32,
     faction: i32,
     emp: bool,
-    light_steps: &'a mut u8,
+    exposure: &'a mut f32,
+    frames: f32,
 }
 
 impl Scan<'_> {
@@ -137,12 +133,9 @@ impl Scan<'_> {
             if side != PLAYER {
                 return self.faction == PLAYER;
             }
-            // Light Step consumes ten qualifying samples per mine, even
-            // across separate passes. A failed check never resets them.
-            if *self.light_steps < 10 {
-                *self.light_steps += 1;
-                return false;
-            }
+            // Multiple eligible bodies still expose this mine only once per step.
+            *self.exposure += std::mem::take(&mut self.frames);
+            return *self.exposure > LIGHT_STEP;
         }
         true
     }
@@ -161,7 +154,8 @@ fn mines_compare_feet_and_trap_tiers_across_factions() {
         range: 1.,
         faction: 2,
         emp: false,
-        light_steps: &mut 0,
+        exposure: &mut 0.,
+        frames: 1.,
     };
     let near = |offset| scan.contains(&room, origin + offset);
     assert!(near(vec2(0.99, 0.99)));
@@ -174,8 +168,7 @@ fn mines_compare_feet_and_trap_tiers_across_factions() {
     scan.emp = true;
     assert!(!scan.trips(4, 2, 0.));
     assert!(!scan.trips(PLAYER, 1, 0.));
-    assert!((0..10).all(|_| !scan.trips(PLAYER, 1, 1.)));
-    assert!(scan.trips(PLAYER, 1, 1.));
+    assert!(!scan.trips(PLAYER, 1, 1.));
     scan.faction = PLAYER;
     assert!(!scan.trips(PLAYER, 2, 1.));
     assert!(scan.trips(4, 1, 1.));
@@ -189,7 +182,8 @@ fn mine_proximity_stops_at_solid_cover_until_it_opens() {
         range: 2.5,
         faction: PLAYER,
         emp: false,
-        light_steps: &mut 0,
+        exposure: &mut 0.,
+        frames: 1.,
     };
     let barrier = room.columns as usize + 3;
     let across = vec2(4.5, 1.);
@@ -200,15 +194,22 @@ fn mine_proximity_stops_at_solid_cover_until_it_opens() {
     assert!(scan.contains(&room, across));
 }
 
+#[cfg(feature = "client")]
 #[test]
-fn newly_placed_mines_wake_later_than_room_mines() {
-    for (mut sensor, delay) in [(Sensor::default(), 50), (Sensor::placed(), 100)] {
-        assert!((0..delay).all(|_| !sensor.awake()));
-        let scans = (1..=12)
-            .filter(|_| sensor.awake() && sensor.phase.is_multiple_of(4))
-            .collect::<Vec<_>>();
-        assert_eq!(scans.len(), 3);
-        assert!(scans.windows(2).all(|pair| pair[1] - pair[0] == 4));
+#[ignore = "requires compiled mine specs"]
+fn mine_wakes_mid_step_and_counts_only_exposed_time() {
+    let spec = &crate::content::PIP.toss["mine"];
+    for (mut sensor, delay) in [(Sensor::default(), 50.), (Sensor::placed(), 100.)] {
+        let mut scan = |frames, exposed| {
+            sensor.check_with(frames, spec, Vec2::ZERO, 2, false, None, |s| {
+                exposed && (s.trips(PLAYER, 1, 1.) || s.trips(PLAYER, 1, 1.))
+            })
+        };
+        assert!(scan(delay - 0.1, true).is_none());
+        assert!(scan(0.2, true).is_none());
+        assert!(scan(40., false).is_none());
+        assert!(scan(39.85, true).is_none());
+        assert!(scan(0.1, true).is_some());
     }
 }
 
@@ -243,11 +244,11 @@ fn mines_prefer_a_live_training_target_to_the_player() {
     let mut trip = |world: &mut World| {
         let residents = state.get_mut(world).unwrap();
         let mut sensor = Sensor {
-            wake: 0,
-            phase: 3,
-            light_steps: 0,
+            wake: 0.,
+            ..default()
         };
         sensor.check(
+            REFERENCE_HZ / crate::SIMULATION_HZ as f32,
             (&room, &residents),
             &pip.toss["zebmine"],
             position,

@@ -29,18 +29,17 @@ impl Plugin for CameraPlugin {
         })
         .add_systems(
             FixedFirst,
-            aim_on_entry.run_if(resource_exists_and_changed::<crate::play::RoomVisit>),
+            track_aim.run_if(resource_exists::<crate::play::RoomVisit>),
         )
         .add_systems(
-            Update,
+            RunFixedMainLoop,
             (
-                shake.before(follow),
-                follow,
-                sky.after(follow),
-                room_borders.after(follow),
-                super::animate.after(follow),
+                change_zoom.in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
+                follow.after(crate::pip::open_panels),
             ),
         )
+        .add_systems(FixedLast, shake.after(crate::play::RoomTransition))
+        .add_systems(Update, (sky, room_borders, super::animate))
         .add_systems(
             PostUpdate,
             retarget
@@ -188,7 +187,7 @@ impl Zoom {
     }
 }
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone, Copy)]
 struct Tracking {
     look: f32,
     last_y: Option<f32>,
@@ -205,15 +204,14 @@ fn shake(
     visit: Res<crate::play::RoomVisit>,
     room: Res<Room>,
     options: Res<crate::options::GameOptions>,
-    time: Res<Time<Virtual>>,
+    time: Res<Time<Fixed>>,
     (mut impulses, mut effects, mut pulses): (
         MessageReader<crate::play::CameraImpulse>,
         MessageReader<crate::play::TrapEffect>,
         MessageReader<crate::pulse::PulseFx>,
     ),
 ) {
-    // The room transition has already retired previous impulses. Keep any
-    // new ones emitted in the remaining fixed steps before this frame.
+    // Retire only the old room's shake, then apply the current step's impulses.
     if visit.is_changed() {
         camera.last_y = None;
     }
@@ -225,9 +223,6 @@ fn shake(
         effects.clear();
         pulses.clear();
         impulses.clear();
-        return;
-    }
-    if time.is_paused() {
         return;
     }
     let mut frames = time.delta_secs() * REFERENCE_HZ;
@@ -325,67 +320,127 @@ impl Tracking {
         target.y += 100.;
         let center = room * tile * 0.5;
         let travel = (center - half).max(Vec2::ZERO);
-        target.clamp(center - travel, center + travel) / tile
+        (target.clamp(center - travel, center + travel) + self.shake * vec2(-1., 1.)) / tile
     }
 }
 
-// Several simulation steps can run between cursor samples. On entry use
-// the destination viewport before a burst can aim at old room coordinates.
-fn aim_on_entry(
-    window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<&Tracking>,
+#[derive(bevy::ecs::system::SystemParam)]
+struct ViewTarget<'w, 's> {
+    window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
+    player: Single<'w, 's, &'static Player>,
+    input: Res<'w, Pending>,
+    room: Res<'w, Room>,
+    story: Res<'w, StoryState>,
+    props: Query<
+        'w,
+        's,
+        (
+            &'static Prop,
+            &'static Position,
+            Has<crate::story::Revealed>,
+            Option<&'static PreviousPose>,
+            Option<&'static crate::creature::Brain>,
+        ),
+    >,
+}
+
+impl ViewTarget<'_, '_> {
+    fn subject(&self, fraction: f32) -> Option<Vec2> {
+        let target = self.story.camera_target()?;
+        self.props
+            .iter()
+            .find_map(|(prop, pos, revealed, prev, brain)| {
+                let obj = self.room.objects.get(prop.0)?;
+                ((obj.enabled || revealed) && obj.is_script_target(target))
+                    .then(|| PreviousPose::center(prev, brain, pos.0, fraction))
+            })
+    }
+
+    fn project(
+        &self,
+        camera: &mut Tracking,
+        zoom: Zoom,
+        fraction: f32,
+        seconds: f32,
+    ) -> (Vec2, f32) {
+        let extent = vec2(self.room.columns as f32, self.room.rows as f32);
+        let tile = zoom.tile(&self.window, extent, self.room.open_sky);
+        let subject = self.subject(fraction);
+        let feet = subject.unwrap_or_else(|| self.player.previous.lerp(self.player.feet, fraction));
+        let center = camera.center(
+            feet,
+            subject.is_none().then_some(&*self.input),
+            self.window.size(),
+            extent,
+            tile,
+            seconds * REFERENCE_HZ,
+        );
+        (center, tile)
+    }
+}
+
+fn change_zoom(
+    target: ViewTarget,
+    mut options: ResMut<crate::options::GameOptions>,
+    mut focus: ResMut<Focus>,
+) {
+    if target.input.zooms() == 0 || target.room.open_sky || target.subject(1.).is_some() {
+        return;
+    }
+    for _ in 0..target.input.zooms() {
+        options.zoom = options.zoom.step(crate::options::Step::Next);
+        focus.notify(format!("info/{}", options.zoom.key()));
+    }
+}
+
+// A single mouse sample can span several physics steps on a scrolling map.
+// Keep held aim relative to the view at the start of each step.
+// Presses retain the displayed world point captured in input::collect.
+fn track_aim(
+    mut camera: Single<&mut Tracking>,
     options: Res<crate::options::GameOptions>,
-    player: Single<&Player>,
-    input: Res<Pending>,
-    room: Res<Room>,
+    target: ViewTarget,
+    visit: Res<crate::play::RoomVisit>,
+    fixed: Res<Time<Fixed>>,
     mut pointer: ResMut<crate::play::Pointer>,
 ) {
-    let screen = window.size();
-    let Some(cursor) = input.cursor else { return };
+    let screen = target.window.size();
+    if visit.is_changed() {
+        camera.last_y = None;
+    }
     if screen.min_element() <= 0. {
         return;
     }
-    let extent = vec2(room.columns as f32, room.rows as f32);
-    let tile = options.zoom.tile(&window, extent, room.open_sky);
-    let mut entry = Tracking {
-        look: camera.look,
-        ..default()
-    };
-    let center = entry.center(player.feet, Some(&input), screen, extent, tile, 0.);
-    pointer.0 = Some(center + (cursor - screen * 0.5) * vec2(1., -1.) / tile);
+    let (center, tile) = target.project(&mut camera, options.zoom, 1., fixed.delta_secs());
+    pointer.0 = target
+        .input
+        .cursor
+        .map(|cursor| center + (cursor - screen * 0.5) * vec2(1., -1.) / tile);
 }
 
 fn follow(
-    (window, mut options): (
-        Single<&Window, With<PrimaryWindow>>,
-        ResMut<crate::options::GameOptions>,
-    ),
+    options: Res<crate::options::GameOptions>,
     camera: Single<(&mut Tracking, &mut Projection, &mut Transform)>,
-    player: Single<&Player>,
-    (input, mut focus): (Res<Pending>, ResMut<Focus>),
-    props: Query<(&Prop, &Position, Has<crate::story::Revealed>)>,
-    (room, story): (Res<Room>, Res<StoryState>),
-    (fixed, time, menu): (Res<Time<Fixed>>, Res<Time<Real>>, Res<crate::pip::Menu>),
+    target: ViewTarget,
+    menu: Res<crate::pip::Menu>,
+    (fixed, time, sats): (
+        Res<Time<Fixed>>,
+        Res<Time<Real>>,
+        Res<crate::play::sats::Sats>,
+    ),
 ) {
-    let screen = window.size();
-    if screen.min_element() <= 0. {
+    if target.window.size().min_element() <= 0. {
         return;
     }
     let (mut tracking, mut projection, mut transform) = camera.into_inner();
-    let subject = story.camera_target().and_then(|target| {
-        props.iter().find_map(|(prop, pos, revealed)| {
-            let obj = room.objects.get(prop.0)?;
-            ((obj.enabled || revealed) && obj.is_script_target(target)).then_some(pos.0)
-        })
-    });
-    if subject.is_none() && !room.open_sky {
-        for _ in 0..input.zooms() {
-            options.zoom = options.zoom.step(crate::options::Step::Next);
-            focus.notify(format!("info/{}", options.zoom.key()));
-        }
-    }
-    let extent = vec2(room.columns as f32, room.rows as f32);
-    let tile = options.zoom.tile(&window, extent, room.open_sky);
+    // Only S.A.T.S. lets the player pan while simulation is stopped.
+    let mut sample = *tracking;
+    let (view, seconds) = if sats.planning() && !menu.open && !menu.unfocused {
+        (&mut *tracking, time.delta_secs())
+    } else {
+        (&mut sample, fixed.overstep().as_secs_f32())
+    };
+    let (center, tile) = target.project(view, options.zoom, fixed.overstep_fraction(), seconds);
     let scale = tile.recip();
     if let Projection::Orthographic(current) = &*projection
         && current.scale != scale
@@ -395,24 +450,6 @@ fn follow(
             ..OrthographicProjection::default_2d()
         });
     }
-    let frames = if menu.open || menu.unfocused {
-        0.
-    } else {
-        time.delta_secs() * REFERENCE_HZ
-    };
-    let feet =
-        subject.unwrap_or_else(|| player.previous.lerp(player.feet, fixed.overstep_fraction()));
-    let center = tracking.center(
-        feet,
-        subject.is_none().then_some(&*input),
-        screen,
-        extent,
-        tile,
-        frames,
-    );
-    // Apply only to the fresh target. The next frame never inherits a shake
-    // through Transform, including when the entire room fits the window.
-    let center = center + tracking.shake * vec2(-scale, scale);
     if transform.translation.truncate() != center {
         transform.translation = center.extend(transform.translation.z);
     }
@@ -421,8 +458,9 @@ fn follow(
 #[test]
 fn entering_a_scrolled_room_reprojects_the_pointer_before_the_next_shot() {
     use crate::{options::GameOptions, play::Pointer};
-    use bevy::ecs::system::RunSystemOnce;
     let mut world = World::new();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(track_aim);
     world.spawn((
         Window {
             resolution: (1920, 1080).into(),
@@ -431,22 +469,35 @@ fn entering_a_scrolled_room_reprojects_the_pointer_before_the_next_shot() {
         PrimaryWindow,
     ));
     world.spawn(Tracking::default());
-    world.spawn(Player::new(vec2(1., 4.)));
+    let actor = world.spawn(Player::new(vec2(1., 4.))).id();
     world.insert_resource(Room::test_grid(48, 25));
+    world.insert_resource(crate::play::RoomVisit);
+    world.init_resource::<StoryState>();
+    let mut clock = Time::<Fixed>::from_hz(f64::from(crate::SIMULATION_HZ));
+    clock.advance_by(clock.timestep());
+    world.insert_resource(clock);
     world.init_resource::<Pending>();
     world.resource_mut::<Pending>().cursor = Some(vec2(60., 540.));
     world.insert_resource(Pointer(Some(vec2(17., 4.))));
     world.init_resource::<GameOptions>();
     for (mode, x) in [(Zoom::Magnified, 1.), (Zoom::Fit, 1.5)] {
         world.resource_mut::<GameOptions>().zoom = mode;
-        world.run_system_once(aim_on_entry).unwrap();
+        schedule.run(&mut world);
         assert!((world.resource::<Pointer>().0.unwrap().x - x).abs() < 0.001);
+    }
+    // Same cursor sample, multiple simulation steps in a scrolling view.
+    world.resource_mut::<GameOptions>().zoom = Zoom::Magnified;
+    world.resource_mut::<Pending>().cursor = Some(vec2(1020., 540.));
+    for x in [20., 20.05, 20.1, 20.15] {
+        world.get_mut::<Player>(actor).unwrap().feet.x = x;
+        schedule.run(&mut world);
+        assert!((world.resource::<Pointer>().0.unwrap().x - x - 1.).abs() < 0.001);
     }
 }
 
 #[test]
 fn jump_tracking_does_not_release_a_full_frame_of_lag() {
-    for fps in [30., 60., 144., 240.] {
+    for fps in [30., 60., 120., 144., 165., 240.] {
         let mut camera = Tracking::default();
         let dt = REFERENCE_HZ / fps;
         let mut prev = camera.follow_height(400., dt);

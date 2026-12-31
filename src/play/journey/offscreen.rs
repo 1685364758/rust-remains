@@ -470,13 +470,7 @@ impl ResidentsAtRest {
         self.after.scanned_objects = room.objects.len();
     }
 
-    fn combat(
-        &mut self,
-        key: RoomKey,
-        room: &Room,
-        frame: &mut dynamics::Step,
-        listener: Option<Earshot>,
-    ) {
+    fn observe_combat(&mut self, room: &Room, frame: &mut dynamics::Step) {
         let data = &frame.effects.species;
         let window = &mut self.after;
         window.marks.clear();
@@ -548,10 +542,25 @@ impl ResidentsAtRest {
                 signal,
             );
         }
+    }
+
+    fn combat(
+        &mut self,
+        key: RoomKey,
+        room: &Room,
+        frame: &mut dynamics::Step,
+        listener: Option<Earshot>,
+        pulse: bool,
+    ) {
+        if pulse {
+            self.observe_combat(room, frame);
+        }
+        let window = &mut self.after;
+        let frames = frame.dt * REFERENCE_HZ;
         let mut field = crate::creature::ResidentField {
             room,
             key,
-            species: data,
+            species: &frame.effects.species,
             marks: &window.marks,
             pip: &frame.effects.data,
             catalog: &frame.effects.catalog,
@@ -564,23 +573,26 @@ impl ResidentsAtRest {
                 }
             },
         };
-        for (&i, unit) in &mut self.creatures {
-            let obj = &room.objects[i];
-            if unit.health.alive()
-                && !self.arrivals.contains_key(&i)
-                && !obj.is_boss()
-                && !obj.in_wave()
-                && obj.combat_target()
-                && let Some((index, round)) =
-                    unit.brain.resident_action(i, unit.position.0, &mut field)
-            {
-                window.impacts.push(RemoteHit::Body(index, round));
+        if pulse {
+            for (&i, unit) in &mut self.creatures {
+                let obj = &room.objects[i];
+                if unit.health.alive()
+                    && !self.arrivals.contains_key(&i)
+                    && !obj.is_boss()
+                    && !obj.in_wave()
+                    && obj.combat_target()
+                    && let Some((index, round)) =
+                        unit.brain.resident_action(i, unit.position.0, &mut field)
+                {
+                    window.impacts.push(RemoteHit::Body(index, round));
+                }
             }
         }
         for (&i, unit) in &mut self.turrets {
             let obj = &room.objects[i];
             if obj.hp > 0. && obj.combat_target() && !self.arrivals.contains_key(&i) {
-                unit.mount.resident_action(i, unit.position.0, &mut field);
+                unit.mount
+                    .resident_action(i, unit.position.0, &mut field, frames, pulse);
             }
         }
     }
@@ -909,14 +921,16 @@ fn simulate_rooms(
         let active = frame.active.is_some();
         let scan = active && entry.after.scanned_objects < room.objects.len();
         let occupied = !entry.creatures.is_empty() || !entry.turrets.is_empty();
-        if (scan || pulse && occupied) && !room.protects_player() && !room.has_live_boss() {
+        let motors = active && !entry.turrets.is_empty();
+        if (scan || pulse && occupied || motors) && !room.protects_player() && !room.has_live_boss()
+        {
             if scan {
                 entry.wake_new_residents(room, &frame.effects.species, frame.stats.difficulty == 4);
             }
+            if active && (pulse || motors) {
+                entry.combat(key, room, &mut frame, earshot, pulse);
+            }
             if pulse {
-                if active {
-                    entry.combat(key, room, &mut frame, earshot);
-                }
                 entry.environment(room, &frame.effects.species, field);
             }
         }
@@ -1195,15 +1209,10 @@ fn contact_hazards(
     let ScheduledRoom { key, earshot } = source;
     let room = journey.region.rooms.get_mut(&key).unwrap();
     let motion = &mut residents.motion;
-    let mut sensors = std::mem::take(&mut motion.sensors);
-    for (&index, clock) in &mut sensors {
+    let sensors = std::mem::take(&mut motion.sensors);
+    for &index in sensors.keys() {
         let trap = &room.objects[index];
-        if trap.kind != Kind::Snare
-            || !trap.enabled
-            || trap.broken
-            || trap.opened
-            || !clock.snare_due(frame.dt * REFERENCE_HZ)
-        {
+        if trap.kind != Kind::Snare || !trap.enabled || trap.broken || trap.opened {
             continue;
         }
         let center = Vec2::from(trap.center);
@@ -1212,12 +1221,13 @@ fn contact_hazards(
         for (&i, unit) in &mut residents.creatures {
             let obj = &room.objects[i];
             // The live ImpactBodies query excludes intangible residents.
-            if unit.brain.intangible() {
+            if unit.brain.intangible() || !jaws.overlaps((unit.position.0, obj.size.into())) {
                 continue;
             }
             let stats = &data.entries[&obj.id].stats;
-            let bounds = unit.stance(obj, stats);
-            if !jaws.catches_resident(obj, unit.health, &unit.brain, stats, bounds) {
+            if !jaws.catches_resident(obj, unit.health, &unit.brain, stats)
+                || !jaws.overlaps(unit.stance(obj, stats))
+            {
                 continue;
             }
             let raw = unit.brain.snap_jaws(&mut jaws, stats);

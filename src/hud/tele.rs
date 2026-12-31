@@ -82,7 +82,7 @@ fn project(info: &HoverInfo) -> Option<(Vec2, ThrowAim)> {
     let aim = throw_aim(actor, stats, &info.room, center, mass)?;
     let (camera, transform) = *info.camera;
     let point = camera
-        .world_to_viewport(transform, center.extend(0.))
+        .world_to_viewport(transform, (center + info.motion_offset(entity)).extend(0.))
         .ok()?;
     Some((point / info.ui.0, aim))
 }

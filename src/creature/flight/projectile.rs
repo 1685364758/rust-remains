@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     creature::ballistics::{self, Contact, Obstacles, Shot},
-    pulse::{ContactFx, PulseFx},
+    play::ranged::ballistic_step,
+    pulse::{ContactFx, PulseFx, Stream},
 };
 
 impl Secretion {
@@ -192,6 +193,29 @@ impl Homing {
     }
 }
 
+// Droplet velocities are in tiles/s. Each authored acceleration changes
+// that velocity by SPEED per source frame, before Bullet.run moves it.
+fn unguided_step(
+    velocity: &mut Vec2,
+    thrust: f32,
+    gravity: f32,
+    stream: Option<&mut Stream>,
+    dt: f32,
+) -> Vec2 {
+    let frames = dt * REFERENCE_HZ;
+    let mut acceleration = Vec2::NEG_Y * (gravity * SPEED);
+    if thrust != 0. {
+        acceleration += velocity.normalize_or_zero() * (thrust * SPEED);
+    }
+    if let Some(stream) = stream {
+        *velocity += acceleration * frames;
+        *velocity = stream.step(*velocity / REFERENCE_HZ, frames) * REFERENCE_HZ;
+    } else if acceleration != Vec2::ZERO {
+        return ballistic_step(velocity, acceleration, frames) / REFERENCE_HZ;
+    }
+    *velocity * dt
+}
+
 impl Droplet {
     // A crossing transfers the live projectile, leaving only a fading
     // segment in the original room. It never enters the damage sweep.
@@ -239,6 +263,7 @@ impl Droplet {
                 self.visible_from = shot.from;
             }
             ballistics::Approach::Flying => {
+                self.previous = shot.to;
                 self.position = shot.to;
                 self.visible_from = shot.to;
             }
@@ -273,16 +298,14 @@ impl Droplet {
                 start..self.age,
             )
         } else {
-            if spec.acceleration != 0. {
-                let dir = self.velocity.normalize_or_zero();
-                self.velocity += dir * (spec.acceleration * SPEED * REFERENCE_HZ * dt);
-            }
-            self.velocity.y -= spec.gravity * SPEED * REFERENCE_HZ * dt;
-            if let Some(stream) = &mut self.stream {
-                self.velocity =
-                    stream.step(self.velocity / REFERENCE_HZ, dt * REFERENCE_HZ) * REFERENCE_HZ;
-            }
-            self.position + self.velocity * dt
+            self.position
+                + unguided_step(
+                    &mut self.velocity,
+                    spec.acceleration,
+                    spec.gravity,
+                    self.stream.as_mut(),
+                    dt,
+                )
         };
         Shot {
             from: self.position,
@@ -298,6 +321,23 @@ impl Droplet {
             knock: spec.knock,
             effects: crate::play::HitEffects::secretion(spec, self.critical),
         }
+    }
+}
+
+#[test]
+fn slime_and_rocket_cover_the_authored_distance_in_one_second() {
+    // Slime falls at 2..=31 px/frame. A gas rocket accelerates through 11..=40.
+    for (dir, speed, thrust, gravity, pixels) in [
+        (Vec2::NEG_Y, 1., 0., 1., 495.),
+        (vec2(0.6, 0.8), 10., 1., 0., 765.),
+    ] {
+        let mut velocity = dir * (speed * SPEED);
+        let mut position = Vec2::ZERO;
+        let dt = 1. / crate::SIMULATION_HZ as f32;
+        for _ in 0..crate::SIMULATION_HZ {
+            position += unguided_step(&mut velocity, thrust, gravity, None, dt);
+        }
+        assert!((position * TILE).abs_diff_eq(dir * pixels, 0.002));
     }
 }
 
@@ -535,42 +575,37 @@ pub(in crate::creature) fn droplets(
             data.entries[&drop.kind].stats.faction
         };
         if let Some(mut arc) = sticky {
-            let previous = drop.age.floor() as u16;
+            let room_before = drop.room;
+            let Some((at, impact, expired)) =
+                arc.0.unassisted(&mut journey, &room, &mut drop.room, dt)
+            else {
+                commands.entity(entity).despawn();
+                continue;
+            };
             drop.age += dt * REFERENCE_HZ;
-            for _ in previous..drop.age.floor() as u16 {
-                let Some((at, impact, expired)) =
-                    arc.0.unassisted(&mut journey, &room, &mut drop.room)
-                else {
-                    commands.entity(entity).despawn();
-                    break;
-                };
-                drop.position = at;
-                if impact > 0. && drop.room == journey.at {
-                    commands.write_message(SpatialCue(Cue("fall_grenade".into(), impact), at));
+            drop.previous = if drop.room == room_before {
+                drop.position
+            } else {
+                at
+            };
+            drop.position = at;
+            if impact > 0. && drop.room == journey.at {
+                commands.write_message(SpatialCue(Cue("fall_grenade".into(), impact), at));
+            }
+            if expired
+                || drop.room == journey.at
+                    && room.open_sky
+                    && contacts
+                        .p1()
+                        .contains_opponent(&room, at, faction, player, vitals)
+            {
+                let effects = crate::play::HitEffects::secretion(spec, drop.critical);
+                if drop.room == journey.at {
+                    machine::explode(&mut commands, at, spec, drop.splash, faction, effects);
+                } else {
+                    journey.resident_explosion(drop.room, at, spec, drop.splash, faction, effects);
                 }
-                if expired
-                    || drop.room == journey.at
-                        && room.open_sky
-                        && contacts
-                            .p1()
-                            .contains_opponent(&room, at, faction, player, vitals)
-                {
-                    let effects = crate::play::HitEffects::secretion(spec, drop.critical);
-                    if drop.room == journey.at {
-                        machine::explode(&mut commands, at, spec, drop.splash, faction, effects);
-                    } else {
-                        journey.resident_explosion(
-                            drop.room,
-                            at,
-                            spec,
-                            drop.splash,
-                            faction,
-                            effects,
-                        );
-                    }
-                    commands.entity(entity).despawn();
-                    break;
-                }
+                commands.entity(entity).despawn();
             }
             continue;
         }
@@ -761,6 +796,8 @@ pub(in crate::creature) fn droplets(
             }
         }
         let at = hit.at;
+        // A crossing rebases the sweep in the destination room.
+        drop.previous = shot.from;
         drop.position = at;
         if hit.contact == Contact::Clear && !expired && burst.is_none() {
             continue;

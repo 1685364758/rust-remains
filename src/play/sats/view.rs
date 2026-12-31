@@ -32,7 +32,7 @@ impl Plugin for SatsView {
             .add_systems(
                 PostUpdate,
                 paint_meter
-                    .after(UiSystems::Layout)
+                    .in_set(UiSystems::PostLayout)
                     .after(crate::hud::project_sightline),
             )
             .add_systems(
@@ -590,30 +590,32 @@ fn overlay(
         });
 }
 
-// Weapon.setTrass and Trasser.trass apply gravity once per reference
-// frame, then subdivide the movement for terrain checks on each axis.
+const STEP: f32 = REFERENCE_HZ / crate::SIMULATION_HZ as f32;
+
+// Trace the nominal shot without rolling spread or muzzle-speed variation.
 fn projectile_path(room: &Room, screen: &input::Screen, to: Vec2, points: &mut Vec<Vec2>) {
-    let mut p = screen.origin;
-    let mut delta = (to - p).normalize_or_zero() * screen.speed;
-    for _ in 0..100 {
-        delta.y -= screen.gravity;
-        let steps = swing::samples(p, p + delta);
-        let step = delta / steps as f32;
-        for _ in 0..steps {
-            p.x += step.x;
-            let hit = step.x != 0. && room.ray_blocker(p).is_some();
-            p.y += step.y;
-            if hit || !room.contains_point(p) || room.ray_blocker(p).is_some() {
+    use ranged::trajectory::{ballistic_step, sample_arc};
+    let mut from = screen.origin;
+    let dir = (to - from).normalize_or_zero();
+    let mut velocity = dir * screen.speed;
+    let accel = dir * screen.acceleration - Vec2::Y * screen.gravity;
+    for _ in 0..(100. / STEP).ceil() as usize {
+        let end = from + ballistic_step(&mut velocity, accel, STEP);
+        let steps = swing::samples(from, end);
+        for i in 1..=steps {
+            let p = sample_arc(from, end, accel, STEP, i as f32 / steps as f32);
+            if !room.contains_point(p) || room.ray_blocker(p).is_some() {
                 points.push(p);
                 return;
             }
         }
         if screen.gravity != 0. {
-            points.push(p);
+            points.push(end);
         }
+        from = end;
     }
     if screen.gravity == 0. {
-        points.push(p);
+        points.push(from);
     }
 }
 
@@ -644,9 +646,9 @@ fn trace(
         let mut escaped = false;
         if let Some(arc) = screen.arc {
             let mut path = arc.launch(screen.origin, cursor, 0.);
-            while path.left > 0 {
+            while path.left > 0. {
                 let before = path.pos;
-                if path.step(&room, None).is_none() {
+                if path.step(&room, None, STEP).is_none() {
                     pool.points.push(path.pos);
                     escaped = true;
                     break;

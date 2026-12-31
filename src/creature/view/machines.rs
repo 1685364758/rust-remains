@@ -35,6 +35,7 @@ pub(super) fn attach(
     {
         return;
     }
+    commands.entity(source).insert(PreviousAim::default());
     for field in [false, true].into_iter().take(
         1 + usize::from(matches!(
             rig,
@@ -65,11 +66,13 @@ pub(super) fn draw(
     (room, journey, fixed): (Res<Room>, Res<crate::play::Journey>, Res<Time<Fixed>>),
     (art, data): (Res<Artwork>, Res<CreatureData>),
     focus: Res<crate::play::Focus>,
+    senses: Query<&Senses, With<Player>>,
     actors: Query<(
         &Prop,
         &Position,
         &Brain,
         &Health,
+        &PreviousAim,
         Option<&thunder::Gun>,
         Option<&crate::play::Depth>,
     )>,
@@ -81,8 +84,10 @@ pub(super) fn draw(
         &mut Visibility,
     )>,
 ) {
+    let phase = control_phase(&senses, &fixed);
+    let t = fixed.overstep_fraction();
     for (entity, mut part, mut sprite, mut pose, mut visible) in &mut parts {
-        let Ok((prop, position, brain, hp, deck_gun, depth)) = actors.get(part.source) else {
+        let Ok((prop, position, brain, hp, prev, deck_gun, depth)) = actors.get(part.source) else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -101,8 +106,7 @@ pub(super) fn draw(
             prop.draw_order(&room, depth).1,
             if part.field { 4 } else { 3 },
         );
-        let feet = brain.previous.lerp(position.0, fixed.overstep_fraction())
-            - Vec2::Y * obj.size[1] * 0.5;
+        let feet = brain.display_center(position.0, t) - Vec2::Y * obj.size[1] * 0.5;
         let mut facing = brain.look_direction();
         if let Some(drone) = &brain.drone
             && species.stats.rig != Rig::Dront
@@ -141,8 +145,9 @@ pub(super) fn draw(
             continue;
         }
         let mut alpha = brain.veil.alpha();
+        let target = prev.target(brain, phase);
         let (variant, name, pivot, angle, scale, frame) = if !species.stats.arm.is_empty() {
-            let mount = brain.mount_pose(species, feet);
+            let mount = prev.mount(brain, species, feet, target, t);
             (
                 0,
                 species.stats.arm.as_str(),
@@ -202,7 +207,7 @@ pub(super) fn draw(
                 visible.set_if_neq(Visibility::Hidden);
                 continue;
             };
-            let mount = brain.mount_pose(species, feet);
+            let mount = prev.mount(brain, species, feet, target, t);
             (
                 0,
                 "visalilight",
@@ -230,11 +235,16 @@ pub(super) fn draw(
             };
             let spec = &species.projectiles[index];
             let pivot = species.stats.rig.mount_origin(feet, obj.size[1]);
-            let barrel = deck_gun
-                .map(|gun| gun.barrel.aim)
-                .or_else(|| brain.drone.as_ref()?.barrel());
+            let barrel = barrel(brain, deck_gun);
             let aim = barrel.or_else(|| brain.ultra.as_ref().map(|guard| guard.stream_aim));
-            let delta = aim.unwrap_or(brain.target - pivot);
+            let delta = match prev.barrel.segment(aim, phase) {
+                (Some(from), Some(to), t)
+                    if !prev.snap(brain) && from.x.signum() == to.x.signum() =>
+                {
+                    from.lerp(to, t)
+                }
+                _ => aim.unwrap_or(target - pivot),
+            };
             if aim.is_some() {
                 facing = delta.x.signum();
             }

@@ -1,5 +1,5 @@
-//! WThrow and PhisBullet. A trajectory advances in reference frames. The
-//! cursor preview uses the same collision, rebound and rest logic as flight.
+//! WThrow and PhisBullet. Flight, preview and fuses use the same physics
+//! steps. Durations are measured in fractional source frames.
 use super::{
     hazards::proximity,
     strike::{HitEffects, WeaponStats},
@@ -8,7 +8,7 @@ use super::{
 use crate::{
     catalog::Id,
     creature::{
-        passive::Motion,
+        passive::{Motion, water_drag},
         support::{ShelfSource, Shelves},
     },
     pip_data::{TossMotion, TossSpec},
@@ -23,7 +23,6 @@ pub(crate) use crate::room::mine::shell;
 const RESTITUTION: f32 = 0.4;
 const FLOOR_DRAG: f32 = 0.6;
 const BRAKE: f32 = 2. * SPEED_UNIT;
-const GRAVITY_STEP: f32 = SPEED_UNIT;
 
 #[derive(Clone, Copy)]
 pub(super) struct ArcSpec {
@@ -108,7 +107,7 @@ impl ArcSpec {
                 },
                 ..default()
             },
-            left: self.ticks,
+            left: f32::from(self.ticks),
             motion: self.motion,
             shell: self.shell,
         }
@@ -119,7 +118,7 @@ impl ArcSpec {
 pub(crate) struct Path {
     pub(super) pos: Vec2,
     body: Motion,
-    pub(super) left: u16,
+    pub(super) left: f32,
     motion: TossMotion,
     shell: Option<&'static Shell>,
 }
@@ -157,6 +156,7 @@ impl Path {
         journey: &mut Journey,
         active: &Room,
         key: &mut crate::room::RoomKey,
+        dt: f32,
     ) -> Option<(Vec2, f32, bool)> {
         let room = if *key == journey.at {
             active
@@ -164,9 +164,9 @@ impl Path {
             journey.region.rooms.get(key)?
         };
         let old = self.pos;
-        let impact = self.step(room, None);
+        let impact = self.step(room, None, dt * REFERENCE_HZ);
         let limit = vec2(room.columns as f32, room.rows as f32);
-        if self.left > 0 && (impact.is_none() || old.y < limit.y && self.pos.y >= limit.y) {
+        if self.left > 0. && (impact.is_none() || old.y < limit.y && self.pos.y >= limit.y) {
             let dir = if self.pos.x < 0. {
                 IVec2::NEG_X
             } else if self.pos.x >= limit.x {
@@ -189,7 +189,7 @@ impl Path {
                 impact?;
             }
         }
-        Some((self.pos, impact.unwrap_or_default(), self.left == 0))
+        Some((self.pos, impact.unwrap_or_default(), self.left == 0.))
     }
 
     pub(super) fn resting(&self) -> bool {
@@ -224,19 +224,26 @@ impl Path {
         fallen
     }
 
-    /// One PhisBullet.step. All velocities are in tiles per second.
+    /// Advance at most to the end of the fuse. Velocities are in tiles/s.
     /// None means the projectile left the room with time left on its fuse.
     /// Otherwise return the strongest contact for the spatial sound.
     pub(super) fn step(
         &mut self,
         room: &Room,
         held: Option<(Vec2, telekinesis::Guidance)>,
+        frames: f32,
     ) -> Option<f32> {
-        self.left = self.left.saturating_sub(1);
-        let impact = self.travel(room, held);
+        let frames = frames.min(self.left);
+        self.left -= frames;
+        let impact = if self.motion.placed() {
+            // The preview has no live boards.
+            (!self.move_mine(room, held, frames / REFERENCE_HZ, None)).then_some(0.)
+        } else {
+            self.travel(room, held, frames)
+        };
         // PhisBullet applies the last fuse tick before removing an escaped
         // projectile. The blast belongs to this side of the opening.
-        if impact.is_none() && self.left == 0 {
+        if impact.is_none() && self.left == 0. {
             self.pos = self
                 .pos
                 .clamp(Vec2::ZERO, vec2(room.columns as f32, room.rows as f32));
@@ -246,43 +253,42 @@ impl Path {
         }
     }
 
-    fn travel(&mut self, room: &Room, held: Option<(Vec2, telekinesis::Guidance)>) -> Option<f32> {
-        if self.motion.placed() {
-            // The preview has no live boards. Real mines move at the solver
-            // rate independently of the 30 Hz arming and fuse clocks.
-            if self.move_mine(room, held, 1. / REFERENCE_HZ, None) {
-                return None;
-            }
-            self.body.thrown = self.body.thrown.saturating_sub(1);
-            return Some(0.);
-        }
+    fn travel(
+        &mut self,
+        room: &Room,
+        held: Option<(Vec2, telekinesis::Guidance)>,
+        frames: f32,
+    ) -> Option<f32> {
+        let dt = frames / REFERENCE_HZ;
         let velocity = &mut self.body.velocity;
-        if let Some((cursor, guide)) = held {
-            guide.carry(velocity, cursor - self.pos, 1., 0.8);
+        let wet = room.wet(self.pos);
+        let displacement = if let Some((cursor, guide)) = held {
+            let half = Vec2::splat(Toss::SIZE * 0.5);
+            let limit = vec2(room.columns as f32, room.rows as f32);
+            guide.carry_within(
+                velocity,
+                self.pos,
+                cursor,
+                Rect::from_corners(half, limit - half),
+                frames,
+                if wet { 0.8 * 0.8 } else { 0.8 },
+            );
             self.body.grounded = false;
+            *velocity * dt
         } else if self.motion == TossMotion::Sticky && self.body.grounded {
             return Some(0.);
         } else {
-            velocity.y -= GRAVITY_STEP;
             if self.body.grounded {
-                velocity.x = velocity.x.move_towards(0., BRAKE);
+                velocity.x = velocity.x.move_towards(0., BRAKE * frames);
             }
-        }
-        if room.wet(self.pos) {
-            *velocity *= 0.8;
-        }
-        if held.is_some() {
-            // Mines already sweep a solid body. Keep the whole held sprite
-            // inside the room even when the incoming velocity overshoots
-            // the cursor. A real wall still gets its normal impact below.
-            let half = Vec2::splat(Toss::SIZE * 0.5);
-            let limit = vec2(room.columns as f32, room.rows as f32);
-            *velocity = velocity.clamp(
-                (half - self.pos) * REFERENCE_HZ,
-                (limit - half - self.pos) * REFERENCE_HZ,
-            );
-        }
-        let displacement = *velocity / REFERENCE_HZ;
+            if wet {
+                water_drag(velocity, 1., frames);
+                *velocity * dt
+            } else {
+                ranged::trajectory::ballistic_step(velocity, Vec2::NEG_Y * SPEED_UNIT, frames)
+                    / REFERENCE_HZ
+            }
+        };
         if room.open_sky {
             self.pos += displacement;
             return (self.pos.x >= 0.
@@ -292,15 +298,15 @@ impl Path {
                 .then_some(0.);
         }
         let steps = swing::samples(self.pos, self.pos + displacement);
+        let mut stride = displacement / steps as f32;
         let mut volume: f32 = 0.;
         for _ in 0..steps {
             for axis in 0..2 {
-                let v = velocity[axis];
-                if v == 0. {
+                if stride[axis] == 0. {
                     continue;
                 }
                 let mut next = self.pos;
-                next[axis] += v / (steps as f32 * REFERENCE_HZ);
+                next[axis] += stride[axis];
                 // Resolve a sealed rim as a real surface, including in the aim preview.
                 let outside = next.x < 0. || next.x >= room.columns as f32 || next.y <= 0.;
                 let rim = room.player_only_exits() && (outside || next.y >= room.rows as f32);
@@ -317,7 +323,7 @@ impl Path {
                     continue;
                 }
                 if self.motion == TossMotion::Contact {
-                    self.left = 0;
+                    self.left = 0.;
                     return Some(1.);
                 }
                 if self.motion == TossMotion::Sticky {
@@ -325,15 +331,18 @@ impl Path {
                     *velocity = Vec2::ZERO;
                     return Some(1.);
                 }
-                if axis == 1 && v < 0. {
-                    if v.abs() <= BRAKE {
+                if axis == 1 && stride.y < 0. {
+                    if velocity.y.abs() <= BRAKE {
                         self.body.grounded = true;
                         velocity.y = 0.;
+                        stride.y = 0.;
                         continue;
                     }
                     velocity.x *= FLOOR_DRAG;
+                    stride.x *= FLOOR_DRAG;
                 }
-                velocity[axis] = -v * RESTITUTION;
+                velocity[axis] *= -RESTITUTION;
+                stride[axis] = velocity[axis] * dt / steps as f32;
                 volume = volume.max((velocity[axis] / SPEED_UNIT / 10.).abs());
             }
         }
@@ -359,8 +368,6 @@ pub(crate) struct Toss {
     pub(crate) id: TossId,
     pub(crate) gear: Id,
     path: Path,
-    previous: Vec2,
-    elapsed: f32,
     angle: f32,
     angular_speed: f32,
     base_offset: f32,
@@ -373,7 +380,7 @@ pub(crate) struct Toss {
     attached: Option<usize>,
     exit: Option<Exit>,
     crossed: bool,
-    reload: u8,
+    reload: f32,
     waiting: Option<proximity::Sensor>,
     pub(super) disarm_failures: crate::room::FailedAttempts,
 }
@@ -455,12 +462,7 @@ impl Toss {
     pub(super) fn for_departure(&self) -> Option<Self> {
         // Damage after advance leaves a destroyed charge due on the next
         // step. A spent charge has already emitted its blast or left play.
-        if self.spent() {
-            return None;
-        }
-        let mut item = self.clone();
-        item.previous = item.path.pos;
-        Some(item)
+        (!self.spent()).then(|| self.clone())
     }
 
     /// A deployed charge keeps its live fuse. Only a mine has a proximity
@@ -473,13 +475,13 @@ impl Toss {
         }
         let mut item = self.for_departure()?;
         if let Some(sensor) = &mut item.waiting {
-            sensor.reenter();
+            sensor.reenter(item.reload);
         }
         Some((item, health))
     }
 
     pub(super) fn spent(&self) -> bool {
-        self.path.left == 0
+        self.path.left == 0.
     }
 
     fn stuck(&self) -> bool {
@@ -546,7 +548,6 @@ impl Toss {
         let thrown = self.path.body.thrown;
         self.attached = None;
         self.path.pos = center;
-        self.previous = center;
         self.path.body = Motion::default();
 
         self.crossed = true;
@@ -558,7 +559,7 @@ impl Toss {
         let Some(exit) = self.exit.take() else { return };
         // A high ballistic arc is still allowed to fall back into the room.
         if fall || exit.outward != IVec2::Y {
-            self.path.left = 0;
+            self.path.left = 0.;
         }
     }
 
@@ -626,23 +627,24 @@ impl Toss {
     fn tick_charge(
         &mut self,
         spec: &TossSpec,
+        frames: f32,
         carried: bool,
         near: impl FnOnce(&mut proximity::Scan) -> bool,
         mut sound: impl FnMut(Vec2, &str, f32),
     ) {
-        self.path.body.thrown = self.path.body.thrown.saturating_sub(1);
-        // WThrow.reloadTime holds even a remotely activated fuse.
-        if self.waiting.is_none() && self.reload == 0 {
-            if self.path.left % 5 == 3 && !spec.warning.is_empty() {
+        // Reload and sensor wake run in parallel. A remote trigger issued
+        // during reload starts counting at the exact end of that delay.
+        let armed = (frames - self.reload).max(0.);
+        self.reload = (self.reload - frames).max(0.);
+        if self.waiting.is_none() {
+            if hazards::advance_fuse(&mut self.path.left, armed) && !spec.warning.is_empty() {
                 sound(self.path.pos, &spec.warning, 1.);
             }
-            self.path.left -= 1;
             if self.spent() {
                 self.exit = None;
             }
             return;
         }
-        self.reload = self.reload.saturating_sub(1);
         // Sample the feet after movement, never on the outgoing side of a seam.
         if self.exit.is_some() || spec.motion != TossMotion::Proximity {
             return;
@@ -650,7 +652,7 @@ impl Toss {
         let feet = self.foot();
         if let Some(sensor) = &mut self.waiting
             && sensor
-                .check_with(spec, feet, proximity::PLAYER, carried, None, near)
+                .check_with(frames, spec, feet, proximity::PLAYER, carried, None, near)
                 .is_some()
         {
             self.trigger();
@@ -664,15 +666,15 @@ impl Toss {
         spec: &TossSpec,
         frames: f32,
         supports: Option<Supports<'_>>,
-        opponent: impl Fn(Vec2, i32) -> bool,
-        near: impl Fn(&mut proximity::Scan) -> bool,
+        opponent: impl FnOnce(Vec2, i32) -> bool,
+        near: impl FnOnce(&mut proximity::Scan) -> bool,
         sound: &mut impl FnMut(&str, f32),
     ) -> Option<burst::Burst> {
         if self.spent() {
             return None;
         }
         if hp.is_some_and(|hp| !hp.alive()) {
-            self.path.left = 0;
+            self.path.left = 0.;
             return Some(self.burst(spec));
         }
         let from = self.path.pos;
@@ -693,8 +695,7 @@ impl Toss {
         self.spent().then(|| self.burst(spec))
     }
 
-    /// Spin and placed bodies follow the physics step. Flight, sensors and
-    /// fuses advance only on whole reference frames in either room.
+    /// Both active and neighbouring rooms move once per physics step.
     fn simulate(
         &mut self,
         room: &Room,
@@ -703,10 +704,13 @@ impl Toss {
         supports: Option<Supports<'_>>,
         held: Option<(Vec2, telekinesis::Guidance)>,
         target: Option<(usize, Rect)>,
-        opponent: impl Fn(Vec2, i32) -> bool,
-        near: impl Fn(&mut proximity::Scan) -> bool,
-        mut sound: impl FnMut(Vec2, &str, f32),
+        opponent: impl FnOnce(Vec2, i32) -> bool,
+        near: impl FnOnce(&mut proximity::Scan) -> bool,
+        sound: impl FnMut(Vec2, &str, f32),
     ) -> Option<()> {
+        if self.spent() {
+            return Some(());
+        }
         let dt = frames / REFERENCE_HZ;
         if held.is_some() {
             self.attached = None;
@@ -714,22 +718,11 @@ impl Toss {
             self.angular_speed = 0.;
         }
         self.angle += self.angular_speed * dt;
-        if self.placed() && !self.spent() {
-            self.move_charge(room, held, dt, supports);
-            self.previous = self.path.pos;
+        if !self.placed() {
+            return self.tick_flight(room, spec, frames, held, target, opponent, sound);
         }
-        self.elapsed += frames;
-        while self.elapsed >= 1. && !self.spent() {
-            self.elapsed -= 1.;
-            if self.placed() {
-                self.tick_charge(spec, held.is_some(), &near, &mut sound);
-            } else {
-                self.tick_flight(room, spec, held, target, &opponent, &mut sound)?;
-            }
-            if self.exit.is_some() {
-                break;
-            }
-        }
+        self.move_charge(room, held, dt, supports);
+        self.tick_charge(spec, frames, held.is_some(), near, sound);
         Some(())
     }
 
@@ -739,25 +732,23 @@ impl Toss {
         &mut self,
         room: &Room,
         spec: &TossSpec,
+        frames: f32,
         held: Option<(Vec2, telekinesis::Guidance)>,
         target: Option<(usize, Rect)>,
         opponent: impl FnOnce(Vec2, i32) -> bool,
         mut sound: impl FnMut(Vec2, &str, f32),
     ) -> Option<()> {
-        self.previous = self.path.pos;
-        let Some(volume) = self.path.step(room, held) else {
+        let previous = self.path.pos;
+        let Some(volume) = self.path.step(room, held, frames) else {
             if held.is_none() {
                 self.flight_exit(room);
             }
             if self.exit.is_none() {
-                self.path.left = 0;
+                self.path.left = 0.;
             }
             return None;
         };
-        if held.is_none()
-            && self.previous.y < room.rows as f32
-            && self.path.pos.y >= room.rows as f32
-        {
+        if held.is_none() && previous.y < room.rows as f32 && self.path.pos.y >= room.rows as f32 {
             self.flight_exit(room);
         }
         // PhisBullet.run checks the selected Box after horizontal
@@ -766,10 +757,10 @@ impl Toss {
             && held.is_none()
             && self.attached.is_none()
             && let Some((target, bounds)) = target
-            && bounds.contains(vec2(self.path.pos.x, self.previous.y))
+            && bounds.contains(vec2(self.path.pos.x, previous.y))
         {
             self.attached = Some(target);
-            self.path.pos.y = self.previous.y;
+            self.path.pos.y = previous.y;
             self.path.body.velocity = Vec2::ZERO;
             self.path.body.grounded = true;
         }
@@ -777,7 +768,7 @@ impl Toss {
             if self.path.resting() {
                 self.angular_speed = 0.;
             }
-            self.angle -= (self.path.body.velocity.x / SPEED_UNIT).to_radians();
+            self.angle -= (self.path.body.velocity.x / SPEED_UNIT * frames).to_radians();
         }
         if volume > 0. && !spec.fall.is_empty() {
             sound(self.path.pos, &spec.fall, volume);
@@ -790,7 +781,7 @@ impl Toss {
                 _ => proximity::PLAYER,
             };
             if opponent(self.path.pos, faction) {
-                self.path.left = 0;
+                self.path.left = 0.;
             }
         }
         Some(())
@@ -822,7 +813,7 @@ impl Toss {
     }
 
     pub(crate) fn is_grenade(&self) -> bool {
-        self.radius > 0. && !self.path.motion.placed() && self.path.left > 0
+        self.radius > 0. && !self.path.motion.placed() && self.path.left > 0.
     }
 
     pub(super) fn vulnerable(&self, kind: u8) -> bool {
@@ -866,7 +857,7 @@ impl Toss {
     pub(super) fn trigger(&mut self) {
         self.waiting = None;
         if self.path.motion == TossMotion::Sticky {
-            self.path.left = 0;
+            self.path.left = 0.;
         }
     }
 
@@ -884,7 +875,7 @@ impl Toss {
     pub(super) fn selectable(&self) -> bool {
         // PhisBullet.onCursor stops at liv <= 5 for airborne projectiles.
         // Deployed explosives stay targetable until the detonation.
-        self.path.left > if self.deployed() { 0 } else { 2 }
+        self.path.left > if self.deployed() { 0. } else { 2. }
     }
     pub(super) fn push(&mut self, impulse: Vec2) -> Vec2 {
         self.launch(self.path.body.velocity + impulse, 45);
@@ -907,14 +898,15 @@ impl Toss {
 
     #[cfg(feature = "client")]
     pub(crate) fn frame(&self, spec: &TossSpec) -> usize {
-        if self.waiting.is_some() || self.reload > 0 {
-            return usize::from(self.reload <= 1);
+        if self.waiting.is_some() || self.reload > 0. {
+            return usize::from(self.reload <= 1.);
         }
-        usize::from(ArcSpec::lifetime(spec) - self.path.left) + usize::from(spec.motion.placed())
+        (f32::from(ArcSpec::lifetime(spec)) - self.path.left) as usize
+            + usize::from(spec.motion.placed())
     }
 
     pub(crate) fn pose(&self) -> (Vec2, f32) {
-        let center = self.previous.lerp(self.path.pos, self.elapsed);
+        let center = self.path.pos;
         let pivot = if let Some(shell) = self.path.shell {
             let base = if self.path.motion == TossMotion::Proximity {
                 Vec2::Y * (shell.size.y * 0.5)
@@ -1079,8 +1071,6 @@ impl Toss {
             id: TossId::new(),
             gear,
             path,
-            previous: path.pos,
-            elapsed: 0.,
             angle: 0.,
             angular_speed: 0.,
             base_offset: 0.,
@@ -1096,7 +1086,7 @@ impl Toss {
             attached: None,
             exit: None,
             crossed: false,
-            reload: if placed { 75 } else { 0 },
+            reload: if placed { 75. } else { 0. },
             waiting: placed.then(proximity::Sensor::placed),
             disarm_failures: default(),
         }
@@ -1144,7 +1134,7 @@ pub(super) fn advance(
     }
     for (entity, mut item, health) in &mut flying {
         if health.is_some_and(|hp| !hp.alive()) {
-            item.path.left = 0;
+            item.path.left = 0.;
         }
         let spec = &data.toss[catalog.get(item.gear).name.as_ref()];
         let carried = focus.carried == Some(entity);
@@ -1217,7 +1207,7 @@ pub(super) fn advance(
                 count: 5,
             });
         }
-        if item.path.left != 0 {
+        if !item.spent() {
             if let Some(shell) = item.path.shell {
                 shell.support(
                     &mut commands,

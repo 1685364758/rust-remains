@@ -1,11 +1,61 @@
 use super::*;
-use crate::creature::view::PictureFilter;
+use crate::{
+    client::PreviousPose,
+    creature::view::PictureFilter,
+    motion::control_phase,
+    play::GunBarrel,
+    vector::{Artwork, actor::Frames},
+};
+use avian2d::prelude::Rotation;
 
 #[derive(Component)]
 struct Part {
     source: Entity,
     layer: u8,
     frame: Option<u8>,
+    track: Box<[u32]>,
+}
+
+impl Part {
+    fn motion(
+        &mut self,
+        art: &Artwork,
+        turret: &Turret,
+        data: &CreatureData,
+        t: f32,
+    ) -> Option<(u32, u32, f32)> {
+        // Frame 1 is the separate, deployed artwork. A shot starts on
+        // frame 2, so interpolation cannot introduce a flash before firing.
+        let (clip, last, age) = match self.layer {
+            0 if turret.fold != 0 => {
+                let phase = if turret.next_fold() > turret.fold {
+                    control_phase(turret.phase, t).max(0.)
+                } else {
+                    0.
+                };
+                ("fold", LAST_FOLD, f32::from(turret.fold - 2) + phase)
+            }
+            1 if turret.recoil > 0. => {
+                let recoil = data.turret_shots[&turret.variant].recoil;
+                let elapsed = f32::from(recoil - 1) - turret.recoil;
+                ("head", recoil, control_phase(elapsed, t).max(0.))
+            }
+            _ => return None,
+        };
+        if self.track.is_empty() {
+            self.track = (2..=last)
+                .map(|frame| {
+                    art.centered_node(&format!(
+                        "creatures/turrets/{clip}{}/{frame}",
+                        turret.variant
+                    ))
+                })
+                .collect();
+        }
+        let i = age as usize;
+        let a = self.track[i];
+        Some((a, self.track.get(i + 1).copied().unwrap_or(a), age.fract()))
+    }
 }
 
 pub(crate) fn install_view(app: &mut App) {
@@ -33,6 +83,7 @@ fn create(
                     source,
                     layer,
                     frame: None,
+                    track: Box::default(),
                 },
                 Sprite::default(),
                 Visibility::Hidden,
@@ -120,6 +171,7 @@ type DrawPart<'a> = (
 
 fn draw(
     mut commands: Commands,
+    mut frames: Frames,
     clock: Res<Time<Fixed>>,
     focus: Res<crate::play::Focus>,
     (art, data, room, journey): (
@@ -133,15 +185,21 @@ fn draw(
         &Prop,
         &Position,
         &Health,
-        Option<&avian2d::prelude::Rotation>,
+        Option<&Rotation>,
+        Option<&PreviousPose>,
+        Option<&GunBarrel>,
         Option<&crate::play::Depth>,
         Option<&crate::play::Falling>,
     )>,
+    barrels: Query<(&Rotation, Option<&PreviousPose>)>,
     mut parts: Query<DrawPart<'static>>,
 ) {
     let tick = (clock.elapsed_secs_f64() * f64::from(REFERENCE_HZ)) as u64;
+    let t = clock.overstep_fraction();
     for (entity, mut part, mut sprite, mut transform, mut visible, filtered) in &mut parts {
-        let Ok((turret, prop, pos, hp, chassis, depth, falling)) = sources.get(part.source) else {
+        let Ok((turret, prop, pos, hp, chassis, prev, barrel, depth, falling)) =
+            sources.get(part.source)
+        else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -163,19 +221,19 @@ fn draw(
         }
         visible.set_if_neq(Visibility::Inherited);
         let arm = part.layer == 1;
-        let shot = &data.turret_shots[&turret.variant];
-        let frame = match part.layer {
-            0 => turret.fold,
-            1 if turret.recoil == 0 => 1,
-            1 => shot.recoil - turret.recoil + 1,
-            2 => turret.state,
-            _ => 0,
-        };
-        if part.frame != Some(frame) {
+        let frame = if part.layer == 2 { turret.state } else { 0 };
+        let mut offset = Vec2::ZERO;
+        if let Some((a, b, phase)) = part.motion(&art, turret, &data, t) {
+            let pose = frames.pair(a, b, phase, 2);
+            if sprite.image != pose.image {
+                sprite.image.clone_from(&pose.image);
+            }
+            offset = pose.offset;
+            part.frame = None;
+        } else if part.frame != Some(frame) {
             let key = match part.layer {
-                0 if frame == 0 => obj.id.clone(),
-                0 => format!("fold{}/{frame}", turret.variant),
-                1 => format!("head{}/{frame}", turret.variant),
+                0 => obj.id.clone(),
+                1 => format!("head{}/1", turret.variant),
                 3 => format!("{}/multiply", obj.id),
                 4 => format!("{}/screen", obj.id),
                 _ => format!("{}/{frame}", obj.id),
@@ -197,17 +255,21 @@ fn draw(
         } else {
             Quat::IDENTITY
         };
-        let body_rotation = chassis.copied().map_or(Quat::IDENTITY, Quat::from);
-        let mut origin = pos.0 - (body_rotation * Vec3::Y).truncate() * obj.size[1] * 0.5;
+        let (center, body) =
+            PreviousPose::sample(prev, pos.0, chassis.copied().unwrap_or_default(), t);
+        let body_rotation = Quat::from(body);
+        let mut origin = center - (body_rotation * Vec3::Y).truncate() * obj.size[1] * 0.5;
         rotation = body_rotation * rotation;
         if arm {
             origin += (rotation * spec.pivot().extend(0.)).truncate();
-            let bearing = if turret.chassis.rigid {
-                obj.barrel_angle()
+            // Keep the pin on the sampled base. A loose barrel's angle is
+            // already in world space, independent of the chassis rotation.
+            if let Some(barrel) = barrel {
+                let (angle, previous) = barrels.get(barrel.entity()).unwrap();
+                rotation = PreviousPose::rotation(previous, *angle, t).into();
             } else {
-                turret.display_angle()
-            };
-            rotation *= Quat::from_rotation_z(bearing);
+                rotation *= Quat::from_rotation_z(turret.display_angle(t));
+            }
         }
         // UnitTurret is one clip in the Unit layer; its parts are local to it.
         let z = crate::client::unit_layer(
@@ -216,7 +278,9 @@ fn draw(
             falling,
             usize::from(part.layer),
         );
-        transform.translation = origin.extend(z);
+        // Cropped recoil frames have different centers. Rotate the offset
+        // around the barrel pin while the mount stays on its own origin.
+        transform.translation = origin.extend(z) + rotation * offset.extend(0.);
         transform.rotation = rotation;
         transform.scale = Vec3::splat(1. / (2. * TILE));
     }

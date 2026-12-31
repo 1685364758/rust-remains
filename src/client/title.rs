@@ -59,7 +59,7 @@ pub fn enable_title(app: &mut App, directory: &Path, lang: &str) -> io::Result<(
         .add_systems(
             PostUpdate,
             glow::update
-                .after(bevy::ui::widget::text_system)
+                .after(bevy::ui::UiSystems::PostLayout)
                 .before(bevy::asset::AssetEventSystems)
                 .run_if(resource_exists::<Title>),
         );

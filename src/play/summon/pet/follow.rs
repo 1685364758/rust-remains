@@ -117,7 +117,7 @@ fn a_nearby_companion_keeps_its_order_and_perch_when_the_owner_turns() {
         half: Vec2::splat(19. / TILE),
         power: None,
     };
-    let mut pet = Pet::new(Kind::Owl, None);
+    let mut pet = Pet::new(Kind::Owl, None, body.center);
     pet.station = Some(Station::hover(body.center, 0.));
     let turn = 130.; // Longer than either authored decision interval.
     assert_eq!(

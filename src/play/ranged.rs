@@ -181,8 +181,8 @@ pub(crate) use allied::{AlliedCycle, Discharge};
 mod contact;
 pub(crate) use contact::remaining;
 pub(super) use contact::{Segment, Sweep};
-mod trajectory;
-pub(crate) use trajectory::{Trajectory, WaterContact, fan};
+pub(super) mod trajectory;
+pub(crate) use trajectory::{Trajectory, WaterContact, ballistic_step, fan};
 
 #[derive(Resource, Default)]
 pub(crate) struct Flights {
@@ -191,6 +191,14 @@ pub(crate) struct Flights {
 }
 
 impl Flights {
+    #[cfg(feature = "client")]
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Trajectory> {
+        self.ordinary
+            .iter()
+            .chain(&self.through)
+            .map(|shot| &shot.path)
+    }
+
     fn launch(&mut self, shot: Flight) {
         // Piercing contact must finish Unit.damage before the next sample.
         // Explosions, on the other hand, feed burst::resolve before strike.
@@ -521,9 +529,9 @@ impl WeaponAim {
     }
 
     #[cfg(feature = "client")]
-    pub(crate) fn gun_action(&self) -> (usize, bool) {
+    pub(crate) fn gun_action(&self) -> (f32, bool) {
         let firing = self.cycle.flash.as_ref().is_some_and(|fx| fx.age < 2.);
-        (self.cycle.charge as usize, firing)
+        (self.cycle.charge, firing)
     }
 
     #[cfg(feature = "client")]

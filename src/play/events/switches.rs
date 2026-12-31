@@ -443,10 +443,10 @@ pub(super) mod tests {
             drop.take();
             let item = world.spawn(drop).id();
             if i == 0 {
-                // A return rune can interrupt attraction. Never consume
+                // A map transfer can interrupt attraction. Never consume
                 // the one-off script while its dialogue would be lost.
                 world.resource_mut::<Journey>().travel =
-                    Some((Journey::HOME.into(), LandEntry::ReturnRune));
+                    Some((Journey::HOME.into(), LandEntry::Transfer(None)));
                 pickup.run(&mut world);
                 assert!(world.resource::<Messages<StoryRequest>>().is_empty());
                 world.resource_mut::<Journey>().travel = None;

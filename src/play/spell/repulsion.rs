@@ -89,7 +89,11 @@ pub(in crate::play) fn repel(
     mut player: Single<(Entity, &mut Player, &Vitals)>,
 ) {
     #[cfg(feature = "client")]
-    view::blast(&mut commands, blast.origin);
+    view::blast(
+        &mut commands,
+        blast.origin,
+        blast.faction == hazards::proximity::PLAYER,
+    );
     commands.write_message(PulseFx::Quake(blast.origin));
     if blast.faction == 100 {
         commands.write_message(Alarm::at(blast.origin, 500.));

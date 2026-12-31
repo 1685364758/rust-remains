@@ -15,7 +15,8 @@ mod club;
 mod grenade;
 mod ladder;
 mod projectile;
-pub(super) use projectile::{Projectile, advance_projectiles};
+pub(crate) use projectile::Projectile;
+pub(super) use projectile::advance_projectiles;
 mod tactics;
 use tactics::Weapon;
 

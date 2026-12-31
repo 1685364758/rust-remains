@@ -2,7 +2,7 @@
 //! pose. Only the inventory switch decides when that sprite is attached.
 use crate::{
     catalog::{Catalog, Detail, Id, Kind},
-    client::{SWING_TRAIL_Z, WEAPON_Z},
+    client::{PreviousPose, SWING_TRAIL_Z, WEAPON_Z},
     inventory::Inventory,
     motor::Player,
     pip_data::{HeldPose, Model, PipData, SwingMotion, SwingSpec},
@@ -14,7 +14,9 @@ use crate::{
     },
     pulse::{PulseOrigin, RenderPulse},
     room::{HudArt, REFERENCE_HZ, Room, TILE},
+    vector::{Artwork, PoseCanvas},
 };
+use avian2d::prelude::Rotation;
 use bevy::prelude::*;
 use std::f32::consts::PI;
 
@@ -115,15 +117,17 @@ struct Appearance {
 }
 
 impl Appearance {
-    fn transform(&self, t: f32) -> (Vec2, Quat) {
+    fn turn(&mut self, side: f32, angle: f32, continuous: bool) {
+        self.previous_angle = (continuous && self.side == side).then_some(self.angle);
+        self.angle = angle;
+        self.side = side;
+    }
+
+    fn transform(&self, t: f32) -> (Vec2, f32) {
         let angle = self.previous_angle.map_or(self.angle, |from| {
-            let turn = self.angle - from;
-            from + turn.sin().atan2(turn.cos()) * t
+            crate::motion::lerp_angle(from, self.angle, t)
         });
-        (
-            self.previous.lerp(self.origin, t),
-            Quat::from_rotation_z(angle),
-        )
+        (self.previous.lerp(self.origin, t), angle)
     }
 
     fn visibility(&self, inventory: &Inventory) -> Visibility {
@@ -213,6 +217,7 @@ impl Frames {
 
 enum Motion {
     Swing([Frames; 2]),
+    Powered([Vec<u32>; 2], PoseCanvas),
     Gun(gun::Gun),
 }
 
@@ -226,29 +231,49 @@ pub(crate) struct ActionArt {
 }
 
 impl ActionArt {
-    pub(crate) fn melee(
-        art: &crate::vector::Artwork,
-        symbol: &str,
-        sprite: &Sprite,
-    ) -> Option<Self> {
-        Self::load(art, symbol, HeldPose::Swing, sprite, &default())
+    pub(crate) fn melee(art: &Artwork, symbol: &str, sprite: &Sprite) -> Option<Self> {
+        Self::load(art, symbol, HeldPose::Swing, sprite, None)
+    }
+
+    fn swing(art: &Artwork, key: &str, player: bool) -> Option<Motion> {
+        if player {
+            let size = art.canvas_size(&format!("{key}/2/1"))?;
+            // These frame numbers are unpadded, unlike the gun tracks.
+            let poses = [2, 3].map(|pose| {
+                let prefix = format!("{key}/{pose}/");
+                (1..=art.frames(&prefix).count())
+                    .map(|i| art.node(&format!("{prefix}{i}")))
+                    .collect::<Vec<_>>()
+            });
+            if poses.iter().any(Vec::is_empty) {
+                return None;
+            }
+            if poses.iter().any(|track| art.moving_track(track)) {
+                return Some(Motion::Powered(
+                    poses,
+                    PoseCanvas::new(art, size.as_uvec2()),
+                ));
+            }
+        }
+        // Raiders and drawing-only swaps can keep sharing the static sheets.
+        Some(Motion::Swing([
+            Frames::load(art, &format!("{key}/2"))?,
+            Frames::load(art, &format!("{key}/3"))?,
+        ]))
     }
 
     fn load(
-        art: &crate::vector::Artwork,
+        art: &Artwork,
         symbol: &str,
         pose: HeldPose,
         sprite: &Sprite,
-        mask: &LevitationMask,
+        player_mask: Option<&LevitationMask>,
     ) -> Option<Self> {
         let (motion, mask_key) = match pose {
             HeldPose::Swing | HeldPose::Point | HeldPose::Center => {
                 let key = format!("held/action/{symbol}");
                 (
-                    Motion::Swing([
-                        Frames::load(art, &format!("{key}/2"))?,
-                        Frames::load(art, &format!("{key}/3"))?,
-                    ]),
+                    Self::swing(art, &key, player_mask.is_some())?,
                     format!("{key}/mask"),
                 )
             }
@@ -265,7 +290,7 @@ impl ActionArt {
             motion,
             mask: art.canvas_size(&mask_key).map(|_| art.load(mask_key)),
             idle: sprite.image.clone(),
-            idle_mask: mask.0.clone(),
+            idle_mask: player_mask.and_then(|mask| mask.0.clone()),
             idle_size: sprite.custom_size?,
         })
     }
@@ -274,15 +299,31 @@ impl ActionArt {
     // action canvases are centered on the grip, unlike the cropped idle art.
     pub(crate) fn show(
         &mut self,
-        art: &crate::vector::Artwork,
+        art: &Artwork,
         sprite: &mut Sprite,
         swing: Option<(bool, usize)>,
     ) -> bool {
+        self.show_at(art, sprite, swing.map(|(hit, age)| (hit, age as f32)), 1.)
+    }
+
+    fn show_at(
+        &mut self,
+        art: &Artwork,
+        sprite: &mut Sprite,
+        swing: Option<(bool, f32)>,
+        t: f32,
+    ) -> bool {
         let active = match &mut self.motion {
-            Motion::Gun(gun) => gun.show(art, sprite),
+            Motion::Gun(gun) => gun.show(art, sprite, t),
             Motion::Swing(poses) => swing.is_some_and(|(contact, age)| {
-                poses[usize::from(contact)].show(sprite, age);
+                poses[usize::from(contact)].show(sprite, age as usize);
                 true
+            }),
+            Motion::Powered(poses, canvas) => swing.is_some_and(|(contact, age)| {
+                let track = &poses[usize::from(contact)];
+                let i = age as usize % track.len();
+                let sample = art.motion_sample(track[i], track[(i + 1) % track.len()], age.fract());
+                canvas.show(art, sprite, sample, canvas.size() / (3. * TILE))
             }),
         };
         if !active && sprite.image != self.idle {
@@ -303,12 +344,14 @@ fn airborne(
     art: Res<crate::vector::Artwork>,
     data: Res<PipData>,
     catalog: Res<Catalog>,
-    mut items: Query<(Entity, &Toss, Option<FlightView>)>,
+    fixed: Res<Time<Fixed>>,
+    mut items: Query<(Entity, &Toss, &PreviousPose, Option<FlightView>)>,
 ) {
-    for (entity, item, view) in &mut items {
+    let t = fixed.overstep_fraction();
+    for (entity, item, previous, view) in &mut items {
         let (pos, angle) = item.pose();
-        let pose = Transform::from_translation(pos.extend(4.5))
-            .with_rotation(Quat::from_rotation_z(angle));
+        let (at, turn) = PreviousPose::sample(Some(previous), pos, Rotation::radians(angle), t);
+        let pose = Transform::from_translation(at.extend(4.5)).with_rotation(turn.into());
         let def = catalog.get(item.gear);
         let frame_at = || item.frame(&data.toss[def.name.as_ref()]);
         if let Some((clip, mut sprite, mut current)) = view {
@@ -404,7 +447,7 @@ fn attach(
         .has_glow_mask
         .then(|| server.load(format!("held/mask/{}", model.path)));
     sprite.custom_size = Some(size);
-    art.action = ActionArt::load(&server, &art.symbol, art.pose, &sprite, &mask);
+    art.action = ActionArt::load(&server, &art.symbol, art.pose, &sprite, Some(&mask));
     *visibility = art.visibility(&inventory);
     held.art = Some(art);
 }
@@ -417,7 +460,7 @@ fn follow(
     pointer: Res<Pointer>,
     actor: Single<(&Player, &Inventory)>,
     mut held: Single<&mut Held>,
-    mut last_feet: Local<Option<Vec2>>,
+    mut last: Local<Option<(Vec2, Option<Id>)>>,
 ) {
     use HeldPose::*;
     let (swing, aim) = poses;
@@ -427,7 +470,8 @@ fn follow(
     if dt == 0. {
         return;
     }
-    let last = last_feet.replace(player.feet);
+    let last = last.replace((player.feet, held.id));
+    let continuous = last == Some((player.previous, held.id));
     if let Some(id) = aim.id
         && Some(id) == held.id
     {
@@ -443,27 +487,24 @@ fn follow(
             view.origin = aim.origin;
             // WThrow.animate keeps the held model upright. Only the
             // projectile uses the throw angle and its own spin.
-            view.angle = if view.pose == Toss {
+            let angle = if view.pose == Toss {
                 0.
             } else {
                 aim.angle + if aim.side < 0. { PI } else { 0. }
             };
-            view.side = aim.side;
+            view.turn(aim.side, angle, continuous);
         }
         return;
     }
     if swing.id.is_some() && swing.id == held.id && inventory.selected() == inventory.held() {
         if let Some(view) = &mut held.art {
-            let continuous = last == Some(player.previous);
             view.previous = if continuous {
                 view.origin
             } else {
                 swing.display
             };
-            view.previous_angle = (continuous && view.side == swing.side).then_some(view.angle);
             view.origin = swing.display;
-            view.angle = swing.angle;
-            view.side = swing.side;
+            view.turn(swing.side, swing.angle, continuous);
         }
         return;
     }
@@ -479,15 +520,16 @@ fn follow(
     let near = matches!(view.pose, Swing | Point | Center);
     let retract = inventory.selected() != inventory.held();
     let base = anchor(player, &room, cursor, retract, near);
-    if last.is_some_and(|feet| feet != player.previous) {
+    if last.is_some_and(|(feet, _)| feet != player.previous) {
         view.origin = base;
     }
     view.previous = view.origin;
     view.origin = view.origin.lerp(base, 1. - 0.8_f32.powf(dt));
     if view.pose == Follow {
         let delta = cursor - view.origin;
-        view.side = if delta.x < 0. { -1. } else { 1. };
-        view.angle = delta.to_angle() + if view.side < 0. { PI } else { 0. };
+        let side = if delta.x < 0. { -1. } else { 1. };
+        let angle = delta.to_angle() + if side < 0. { PI } else { 0. };
+        view.turn(side, angle, continuous);
     }
 }
 
@@ -495,6 +537,7 @@ fn draw(
     senses: Single<Option<&crate::creature::Senses>, With<Player>>,
     time: Res<Time<Fixed>>,
     swing: Res<Swing>,
+    sats: Res<crate::play::sats::Sats>,
     server: Res<crate::vector::Artwork>,
     view: Single<(
         &mut Held,
@@ -515,13 +558,20 @@ fn draw(
         1.
     };
     sprite.color.set_alpha(alpha);
+    let t = time.overstep_fraction();
     let mut offset = art.registration.idle;
     if let Some(action) = &mut art.action {
-        let phase = swing
-            .action
-            .filter(|_| swing.id == id)
-            .map(|contact| (contact, swing.age as usize));
-        let animated = action.show(&server, &mut sprite, phase);
+        let phase = swing.action.filter(|_| swing.id == id).map(|contact| {
+            let age = match (&action.motion, id) {
+                (Motion::Powered(..), Some(weapon)) => {
+                    let step = sats.weapon_frames(weapon, time.delta_secs() * REFERENCE_HZ);
+                    (swing.age - (1. - t) * step).max(0.)
+                }
+                _ => swing.age,
+            };
+            (contact, age)
+        });
+        let animated = action.show_at(&server, &mut sprite, phase, t);
         if animated {
             if mask.0 != action.mask {
                 mask.0.clone_from(&action.mask);
@@ -543,14 +593,14 @@ fn draw(
     if sprite.flip_y {
         offset.y = -offset.y;
     }
-    let (origin, rotation) = art.transform(time.overstep_fraction());
+    let (origin, angle) = art.transform(t);
     if *visibility != Visibility::Hidden && art.pose == HeldPose::Follow {
         pulse.symbol.clone_from(&art.symbol);
         pulse.origin = origin;
         pulse.left = sprite.flip_x;
-        pulse.angle = art.angle - if sprite.flip_x { PI } else { 0. };
+        pulse.angle = angle - if sprite.flip_x { PI } else { 0. };
     }
-    transform.rotation = rotation;
+    transform.rotation = Quat::from_rotation_z(angle);
     transform.translation = origin.extend(WEAPON_Z) + transform.rotation * offset.extend(0.);
 }
 
@@ -589,8 +639,43 @@ fn trail(
     sprite.custom_size = Some(size);
     sprite.flip_y = swing.side < 0.;
     sprite.color = Color::WHITE.with_alpha(swing.trail);
-    let (origin, rotation) = view.transform(time.overstep_fraction());
+    let (origin, angle) = view.transform(time.overstep_fraction());
     let offset = vec2(offset.x, offset.y * swing.side);
-    transform.rotation = rotation;
+    transform.rotation = Quat::from_rotation_z(angle);
     transform.translation = origin.extend(SWING_TRAIL_Z) + transform.rotation * offset.extend(0.);
+}
+
+#[cfg(test)]
+fn drawing_app() -> App {
+    use bevy::render::RenderApp;
+    let graphics = crate::content::Pack::graphics(crate::content::TEST_ROOT).unwrap();
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Image>();
+    app.insert_sub_app(RenderApp, bevy::app::SubApp::new());
+    crate::vector::install(&mut app, &graphics).unwrap();
+    app.remove_sub_app(RenderApp);
+    app
+}
+
+#[test]
+#[ignore = "requires compiled melee drawings"]
+fn player_blade_rotates_between_keys_while_raiders_and_bitmap_swaps_keep_their_frames() {
+    let app = drawing_app();
+    let art = app.world().resource::<Artwork>();
+    let axe = "held/action/visautoaxe";
+    let Motion::Powered(poses, _) = ActionArt::swing(art, axe, true).unwrap() else {
+        panic!("expected a rotating blade");
+    };
+    for track in poses {
+        let last = *track.last().unwrap();
+        let samples = [0., 0.25, 0.5, 0.75, 1.].map(|t| art.motion_sample(last, track[0], t));
+        assert!(samples.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+    for (key, player) in [(axe, false), ("held/action/visripper", true)] {
+        assert!(matches!(
+            ActionArt::swing(art, key, player),
+            Some(Motion::Swing(_))
+        ));
+    }
 }

@@ -1,8 +1,9 @@
 //! Original creature motion, particles and S.A.T.S. presentation.
 use super::*;
-use crate::{client::ScreenBlend, story::StoryState};
+use crate::{client::ScreenBlend, motion::ControlHistory, story::StoryState};
 use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
+use std::sync::Arc;
 
 mod captive;
 pub(super) mod dissolve;
@@ -28,6 +29,44 @@ pub(super) struct Flash(pub &'static str, pub Vec2);
 
 #[derive(Component)]
 pub(crate) struct Picture(pub Entity);
+
+#[derive(Component, Clone)]
+struct BodyTracks(Arc<BTreeMap<Clip, Box<[u32]>>>);
+
+impl BodyTracks {
+    fn index(art: &crate::vector::Artwork, id: &str, species: &Species) -> Option<Self> {
+        let mut tracks = BTreeMap::new();
+        for (&clip, animation) in &species.clips {
+            let nodes = animation
+                .frames
+                .iter()
+                .map(|f| {
+                    let [x, y, ..] = f.rect;
+                    art.find_node(&format!("motion/{id}/{x}/{y}"))
+                })
+                .collect::<Option<Box<[_]>>>()?;
+            tracks.insert(clip, nodes);
+        }
+        tracks
+            .values()
+            .any(|nodes| art.moving_track(nodes))
+            .then(|| Self(Arc::new(tracks)))
+    }
+
+    // Use the same pair of control ticks as rotation. A clip change is
+    // immediate, even if the two clips happen to have matching layers.
+    fn live(&self, brain: &Brain, index: usize, phase: f32) -> (u32, u32, f32) {
+        let nodes = &self.0[&brain.clip];
+        let key = Some((brain.clip, index as u16));
+        let (a, b, t) = brain.poses.segment(key, phase);
+        match (a, b) {
+            (Some((from, a)), Some((to, b))) if from == brain.clip && to == from => {
+                (nodes[a as usize], nodes[b as usize], t)
+            }
+            _ => (nodes[index], nodes[index], 0.),
+        }
+    }
+}
 
 #[derive(Component)]
 struct RadiationLight(Entity);
@@ -96,7 +135,7 @@ struct Corpse {
 }
 
 impl Corpse {
-    fn sample(self, species: &Species, now: f64) -> Frame {
+    fn pose(self, species: &Species, now: f64) -> (Clip, usize, f32) {
         let clips = &species.clips;
         let clip = if self.landing { Clip::Fall } else { Clip::Die };
         let action = &clips[&clip];
@@ -104,13 +143,18 @@ impl Corpse {
         // A stopped Die timeline holds its last drawing until lifted again.
         if self.grounded {
             let last = action.frames.len() - 1;
-            let frame = self.since.map_or(last, |since| {
-                ((now - since) as f32 * REFERENCE_HZ * action.rate) as usize
+            let frame = self.since.map_or(last as f32, |since| {
+                ((now - since) as f32 * REFERENCE_HZ * action.rate).min(last as f32)
             });
-            action.frames[frame.min(last)]
+            (clip, frame as usize, frame.fract())
         } else {
-            clips[&Clip::Death].frames[0]
+            (Clip::Death, 0, 0.)
         }
+    }
+
+    fn sample(self, species: &Species, now: f64) -> Frame {
+        let (clip, index, _) = self.pose(species, now);
+        species.clips[&clip].frames[index]
     }
 }
 
@@ -189,6 +233,10 @@ pub(crate) fn clear_room_effects(world: &mut World) {
 
 pub(super) fn install(app: &mut App) {
     app.add_systems(
+        FixedPreUpdate,
+        remember_aim.run_if(any_with_component::<PreviousAim>),
+    );
+    app.add_systems(
         Update,
         (captive::spawn, captive::draw)
             .chain()
@@ -233,26 +281,35 @@ fn show_droplets(
         Res<crate::vector::Artwork>,
         Res<ScreenBlend>,
     ),
-    shooters: Query<(&Prop, &Position, &Health, Option<&Brain>, Option<&Turret>)>,
+    shooters: Query<(
+        &Prop,
+        &Position,
+        &Health,
+        Option<&Brain>,
+        Option<&Turret>,
+        Option<&crate::client::PreviousPose>,
+    )>,
     drops: Query<(Entity, &flight::Droplet)>,
     mut transforms: Query<(&mut Transform, &mut Sprite, &mut Visibility), With<flight::Droplet>>,
 ) {
+    let t = fixed.overstep_fraction();
     let muzzle = |drop: &flight::Droplet| {
         let (slot, obj) = drop.source?.resident_in(&room)?;
-        let (_, pos, _, brain, turret) = shooters
+        let (_, pos, _, brain, turret, previous) = shooters
             .iter()
             .find(|(prop, _, hp, ..)| prop.0 == slot && hp.alive())?;
         let half = Vec2::Y * (obj.size[1] * 0.5);
         if drop.kind == "turret" {
             let spec = data.turrets.get(&obj.id)?;
-            return Some(turret?.visible_muzzle(spec, &room, pos.0 - half));
+            let center = crate::client::PreviousPose::position(previous, pos.0, t);
+            return Some(turret?.visible_muzzle(spec, &room, center - half, t));
         }
         if obj.id != drop.kind {
             return None;
         }
         let brain = brain?;
         let species = &data.entries[&drop.kind];
-        let feet = brain.previous.lerp(pos.0, fixed.overstep_fraction()) - half;
+        let feet = brain.display_center(pos.0, t) - half;
         Some(match species.stats.rig {
             Rig::Bossalicorn => brain.mount_pose(species, feet).grip,
             rig => rig.mount_origin(feet, obj.size[1]),
@@ -269,10 +326,17 @@ fn show_droplets(
         if spec.frames == 0 {
             continue;
         }
+        // The tracer and its leading edge share one sample. Once a hit
+        // starts playback the registration point stays on the contact.
+        let position = if drop.linger.is_some() {
+            drop.position
+        } else {
+            drop.previous.lerp(drop.position, t)
+        };
         let (frame, stretch, alpha) = spec.playback(
             drop.age,
             drop.velocity.length() / SPEED,
-            drop.position.distance(drop.visible_from) * TILE,
+            position.distance(drop.visible_from) * TILE,
             drop.linger,
         );
         let size = vec2(spec.width as f32, spec.height as f32);
@@ -281,7 +345,7 @@ fn show_droplets(
         let scale = vec2(stretch, 1.) * (spec.scale / TILE);
         let offset = vec2(size.x * 0.5 - spec.ax, spec.ay - size.y * 0.5) * scale;
         let shown = size * scale;
-        let mut pos = drop.position + Vec2::from_angle(angle).rotate(offset);
+        let mut pos = position + Vec2::from_angle(angle).rotate(offset);
         // Bullet.step translates the fading ray with its launcher. The
         // original heading, length and the contact emitter remain fixed.
         if spec.stretch == ProjectileStretch::Beam
@@ -328,6 +392,7 @@ fn show_droplets(
 fn spawn(
     mut commands: Commands,
     server: Res<crate::vector::Artwork>,
+    mut bodies: Local<HashMap<String, Option<BodyTracks>>>,
     blend: Res<ScreenBlend>,
     flash: Res<crate::client::FlashSprites>,
     mut mask: Local<Option<Handle<Image>>>,
@@ -415,14 +480,22 @@ fn spawn(
                 WeaponPart::Mounted
             };
             let weapon = attach(part, sprite, crate::held::Registration::new(model, melee));
+            if part == WeaponPart::Mounted {
+                commands.entity(source).insert(PreviousAim::default());
+            }
             if let Some(action) = action {
                 commands.entity(weapon).insert(action);
             }
         }
-        let mut picture = commands.spawn((
-            Picture(source),
-            Sprite::from_image(server.load(format!("creatures/{id}"))),
-        ));
+        let body = bodies
+            .entry(id.clone())
+            .or_insert_with(|| BodyTracks::index(&server, id, &species.entries[id]));
+        let mut picture = commands.spawn(Picture(source));
+        if let Some(body) = body {
+            picture.insert((body.clone(), Sprite::default()));
+        } else {
+            picture.insert(Sprite::from_image(server.load(format!("creatures/{id}"))));
+        }
         if obj.hp == 0. {
             picture.insert(Corpse {
                 since: None,
@@ -470,6 +543,128 @@ fn spawn(
     }
 }
 
+impl Brain {
+    pub(crate) fn display_center(&self, at: Vec2, t: f32) -> Vec2 {
+        self.previous.lerp(at, t)
+    }
+}
+
+// A suspended grip moves every physics step. Aim changes only on a
+// control frame. The arm, gun and flash must use the same two samples.
+#[derive(Component, Default)]
+struct PreviousAim {
+    center: Vec2,
+    grip: Option<Vec2>,
+    target: ControlHistory<Option<Vec2>>,
+    barrel: ControlHistory<Option<Vec2>>,
+    facing: f32,
+    recovery: u16,
+}
+
+fn barrel(brain: &Brain, deck: Option<&thunder::Gun>) -> Option<Vec2> {
+    deck.map(|gun| gun.barrel.aim)
+        .or_else(|| brain.drone.as_ref()?.barrel())
+}
+
+fn remember_aim(
+    time: Res<Time<Fixed>>,
+    senses: Single<&Senses, With<Player>>,
+    mut actors: Query<(&Brain, &Position, Option<&thunder::Gun>, &mut PreviousAim)>,
+) {
+    let turning = senses.phase + time.delta_secs() * REFERENCE_HZ >= 1.;
+    for (brain, pos, gun, mut prev) in &mut actors {
+        if turning {
+            let target = brain.tracking.then_some(brain.target);
+            let aim = barrel(brain, gun).or_else(|| brain.ultra.as_ref().map(|g| g.stream_aim));
+            if prev.snap(brain) {
+                prev.target = ControlHistory::new(target);
+                prev.barrel = ControlHistory::new(aim);
+            } else {
+                prev.target.push(target);
+                prev.barrel.push(aim);
+            }
+            prev.facing = brain.look_direction();
+            prev.recovery = brain.combat.recovery;
+        }
+        prev.center = pos.0;
+        prev.grip = brain.combat.floating_grip;
+    }
+}
+
+fn control_phase(senses: &Query<&Senses, With<Player>>, fixed: &Time<Fixed>) -> f32 {
+    senses.single().map_or(1., |s| {
+        crate::motion::control_phase(s.phase, fixed.overstep_fraction())
+    })
+}
+
+impl PreviousAim {
+    fn snap(&self, brain: &Brain) -> bool {
+        // Changing sides is a sprite flip. On release the picture must
+        // already point along the shot instead of trailing by a frame.
+        self.center != brain.previous
+            || self.facing != brain.look_direction()
+            || self.recovery < brain.combat.recovery
+    }
+
+    fn target(&self, brain: &Brain, phase: f32) -> Vec2 {
+        if !brain.tracking || self.snap(brain) {
+            return brain.target;
+        }
+        match self.target.segment(Some(brain.target), phase) {
+            (Some(from), Some(to), t) => from.lerp(to, t),
+            _ => brain.target,
+        }
+    }
+
+    fn grip(&self, brain: &Brain, t: f32) -> Option<Vec2> {
+        let to = brain.combat.floating_grip?;
+        Some(match self.grip {
+            Some(from) if self.center == brain.previous => from.lerp(to, t),
+            _ => to,
+        })
+    }
+
+    fn mount(
+        &self,
+        brain: &Brain,
+        species: &Species,
+        feet: Vec2,
+        target: Vec2,
+        t: f32,
+    ) -> wings::Mount {
+        let joint = self
+            .grip(brain, t)
+            .unwrap_or_else(|| brain.mount_anchor(species, feet));
+        brain.mount_from(species, joint, target)
+    }
+}
+
+#[test]
+fn weapon_render_tracks_grip_and_snaps_on_fire_or_flip() {
+    let prev = PreviousAim {
+        target: ControlHistory::new(Some(Vec2::X)),
+        grip: Some(Vec2::ZERO),
+        facing: 1.,
+        ..default()
+    };
+    let mut brain = Brain {
+        tracking: true,
+        facing: 1.,
+        target: Vec2::ONE,
+        ..default()
+    };
+    brain.combat.floating_grip = Some(Vec2::X);
+    assert_eq!(prev.grip(&brain, 0.5), Some(Vec2::X * 0.5));
+    assert_eq!(prev.target(&brain, 0.25), vec2(1., 0.25));
+    brain.combat.recovery = 1;
+    assert_eq!(prev.target(&brain, 0.25), brain.target);
+    brain.combat.recovery = 0;
+    brain.facing = -1.;
+    assert_eq!(prev.target(&brain, 0.), brain.target);
+    brain.teleport(Vec2::splat(12.));
+    assert_eq!(prev.grip(&brain, 0.), brain.combat.floating_grip);
+}
+
 #[derive(Component)]
 #[require(crate::play::Terrain)]
 struct Carried {
@@ -515,17 +710,15 @@ fn carry(
         &Brain,
         &Health,
         Option<&crate::play::Depth>,
+        Option<&PreviousAim>,
     )>,
     mut items: CarriedSprites,
 ) {
     // Interpolate the same control-frame poses for the weapon and trail.
     // Never feed presentation transforms back into the strike trace.
-    let phase = senses.single().map_or(1., |s| {
-        (s.phase + fixed.overstep_fraction() * fixed.timestep().as_secs_f32() * REFERENCE_HZ)
-            .min(1.)
-    });
+    let phase = control_phase(&senses, &fixed);
     for (entity, held, muzzle, action, mut sprite, mut pose, mut visibility) in &mut items {
-        let Ok((prop, pos, brain, hp, depth)) = agents.get(held.source) else {
+        let Ok((prop, pos, brain, hp, depth, previous)) = agents.get(held.source) else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -552,14 +745,19 @@ fn carry(
             frames.apply(&mut sprite, empowered);
             visibility.set_if_neq(Visibility::Inherited);
         }
-        let center = brain.previous.lerp(pos.0, fixed.overstep_fraction());
+        let t = fixed.overstep_fraction();
+        let center = brain.display_center(pos.0, t);
         let obj = &room.objects[prop.0];
         let species = &data.entries[&obj.id];
         let stats = &species.stats;
         let body_facing = brain.look_direction();
+        let target = previous.map_or(brain.target, |prev| prev.target(brain, phase));
         let mount = stats.frame_mount().then(|| {
             let feet = center - Vec2::Y * obj.size[1] * 0.5;
-            brain.mount_pose(species, feet)
+            match previous {
+                Some(prev) => prev.mount(brain, species, feet, target, t),
+                None => brain.mount_pose(species, feet),
+            }
         });
         let origin = mount
             .as_ref()
@@ -570,7 +768,7 @@ fn carry(
         } else if held.part != WeaponPart::Mounted {
             brain.club_pose(origin, body_facing, phase)
         } else {
-            let aim = brain.weapon_target(stats, origin) - origin;
+            let aim = target - origin;
             let facing = if stats.floating_weapon && brain.tracking && aim.x != 0. {
                 aim.x.signum()
             } else {
@@ -627,6 +825,7 @@ fn carry(
 type Drawable<'a> = (
     Entity,
     &'a Picture,
+    Option<&'a BodyTracks>,
     &'a mut Sprite,
     &'a mut Transform,
     Option<&'a Corpse>,
@@ -644,12 +843,14 @@ fn creature_layer(rig: Rig, carried: bool, rank: usize, part: usize) -> f32 {
 
 fn draw(
     mut commands: Commands,
+    mut frames: crate::vector::actor::Frames<128>,
     (room, journey, focus): (
         Res<Room>,
         Res<crate::play::Journey>,
         Res<crate::play::Focus>,
     ),
     fixed: Res<Time<Fixed>>,
+    senses: Query<&Senses, With<Player>>,
     data: Res<CreatureData>,
     creatures: Query<(
         &Prop,
@@ -662,7 +863,8 @@ fn draw(
     mut views: Query<Drawable>,
     mut lights: Query<(&mut Sprite, &mut Transform), Without<Picture>>,
 ) {
-    for (entity, picture, mut sprite, mut transform, corpse, form, light) in &mut views {
+    let phase = control_phase(&senses, &fixed);
+    for (entity, picture, tracks, mut sprite, mut transform, corpse, form, light) in &mut views {
         let Ok((prop, position, brain, hp, remains, depth)) = creatures.get(picture.0) else {
             commands.entity(entity).despawn();
             continue;
@@ -670,37 +872,52 @@ fn draw(
         let obj = &room.objects[prop.0];
         let species = &data.entries[&obj.id];
         let clips = &species.clips;
-        let sample = if hp.alive() || matches!(species.stats.rig, Rig::Thunderhead | Rig::Destr1) {
-            if corpse.is_some() {
-                commands.entity(entity).remove::<Corpse>();
-            }
-            clips[&brain.clip].frames[brain.pose_frame(species)]
-        } else if let Some(body) = remains.filter(|r| r.reforming() && r.revival < 20) {
-            // UnitZombie.animate runs the original death poses in reverse.
-            clips[&Clip::Die].frames[usize::from(body.revival)]
-        } else if clips.contains_key(&Clip::Die) && remains.is_some() {
-            let now = fixed.elapsed_secs_f64();
-            // A species with no separate landing clip plays its die strip
-            // exactly once, including while it is falling or being carried.
-            let grounded = brain.standing() || !clips.contains_key(&Clip::Fall);
-            let landing =
-                clips.contains_key(&Clip::Fall) && (!grounded || corpse.is_some_and(|c| c.landing));
-            let pose = if let Some(state) = corpse.filter(|state| state.grounded == grounded) {
-                *state
-            } else {
-                let state = Corpse {
-                    since: Some(now),
-                    landing,
-                    grounded,
+        let (sample, motion) =
+            if hp.alive() || matches!(species.stats.rig, Rig::Thunderhead | Rig::Destr1) {
+                if corpse.is_some() {
+                    commands.entity(entity).remove::<Corpse>();
+                }
+                let i = brain.pose_frame(species);
+                (
+                    clips[&brain.clip].frames[i],
+                    tracks.map(|body| body.live(brain, i, phase)),
+                )
+            } else if let Some(body) = remains.filter(|r| r.reforming() && r.revival < 20) {
+                // UnitZombie.animate runs the original death poses in reverse.
+                let i = usize::from(body.revival);
+                let motion = tracks.map(|body| {
+                    let node = body.0[&Clip::Die][i];
+                    (node, node, 0.)
+                });
+                (clips[&Clip::Die].frames[i], motion)
+            } else if clips.contains_key(&Clip::Die) && remains.is_some() {
+                let now = fixed.elapsed_secs_f64() + fixed.overstep().as_secs_f64();
+                // A species with no separate landing clip plays its die strip
+                // exactly once, including while it is falling or being carried.
+                let grounded = brain.standing() || !clips.contains_key(&Clip::Fall);
+                let landing = clips.contains_key(&Clip::Fall)
+                    && (!grounded || corpse.is_some_and(|c| c.landing));
+                let pose = if let Some(state) = corpse.filter(|state| state.grounded == grounded) {
+                    *state
+                } else {
+                    let state = Corpse {
+                        since: Some(now),
+                        landing,
+                        grounded,
+                    };
+                    commands.entity(entity).insert(state);
+                    state
                 };
-                commands.entity(entity).insert(state);
-                state
+                let (clip, i, t) = pose.pose(species, now);
+                let motion = tracks.map(|body| {
+                    let nodes = &body.0[&clip];
+                    (nodes[i], nodes[(i + 1).min(nodes.len() - 1)], t)
+                });
+                (clips[&clip].frames[i], motion)
+            } else {
+                commands.entity(entity).despawn();
+                continue;
             };
-            pose.sample(species, now)
-        } else {
-            commands.entity(entity).despawn();
-            continue;
-        };
         // Rotation through 180 degrees mirrors the registration point as
         // well as the image, independently of the patrol direction.
         let upended = brain.anchor == Some(Anchor::Slime);
@@ -721,12 +938,21 @@ fn draw(
         } else {
             brain.look_direction()
         };
-        let mut frame = sample.placement(facing);
+        let mut frame = if let Some((a, b, t)) = motion {
+            let density = sample.scale.recip().round().max(2.) as u32;
+            let pose = frames.pair(a, b, t, density);
+            if sprite.image != pose.image {
+                sprite.image.clone_from(&pose.image);
+            }
+            crate::client::FramePlacement::body(pose, facing, density)
+        } else {
+            sample.placement(facing)
+        };
         let mut offset = frame.offset;
         if upended {
             offset.y = 40. / TILE - offset.y;
         }
-        let center = brain.previous.lerp(position.0, fixed.overstep_fraction());
+        let center = brain.display_center(position.0, fixed.overstep_fraction());
         let flip = facing < 0. && !matches!(species.stats.rig, Rig::Roller | Rig::Dront);
         if sprite.flip_y != upended || sprite.flip_x != flip {
             sprite.flip_y = upended;
@@ -787,22 +1013,23 @@ fn draw(
             frame.size.y *= 0.5;
             offset.y *= 0.5;
         }
+        let rotation = || brain.turns.angle(brain.rotation, phase);
+        let mut rotate = |pivot: Vec2, local: Vec2, angle: f32| {
+            pose.rotation = Quat::from_rotation_z(angle);
+            pose.translation = pivot.extend(layer) + pose.rotation * local.extend(0.);
+        };
         if climbing {
             let angle = brain.facing * std::f32::consts::FRAC_PI_2;
             let feet = center + Vec2::X * (brain.facing * obj.size[0] * 0.5);
-            pose.rotation = Quat::from_rotation_z(angle);
-            pose.translation = (feet + Vec2::from_angle(angle).rotate(offset)).extend(layer);
-        } else if species.stats.rig == Rig::Fish && hp.alive() {
+            rotate(feet, offset, angle);
+        } else if rig == Rig::Fish && hp.alive() {
             let mut pivot = Vec2::from(clips[&brain.clip].mounts[brain.frame]) / TILE;
             pivot.x *= facing;
             let scale = if brain.level.hero == 1 { 1.2 } else { 1. };
             frame.size *= scale;
             let feet = center - Vec2::Y * (obj.size[1] * 0.5);
-            pose.rotation = Quat::from_rotation_z(brain.rotation);
-            pose.translation =
-                (feet + pivot + Vec2::from_angle(brain.rotation).rotate((offset - pivot) * scale))
-                    .extend(layer);
-        } else if species.stats.rig == Rig::Msp {
+            rotate(feet + pivot, (offset - pivot) * scale, rotation());
+        } else if rig == Rig::Msp {
             let size = Vec2::from(obj.size);
             let (angle, pivot) = match brain.anchor {
                 Some(Anchor::Surface(field::Mount::Ceiling, _)) => {
@@ -814,37 +1041,26 @@ fn draw(
                 ),
                 _ => (0., Vec2::NEG_Y * size.y * 0.5),
             };
-            pose.rotation = Quat::from_rotation_z(angle);
-            pose.translation =
-                (center + pivot + Vec2::from_angle(angle).rotate(offset)).extend(layer);
-        } else if species.stats.rig == Rig::Thunderhead {
+            rotate(center + pivot, offset, angle);
+        } else if rig == Rig::Thunderhead {
             pose.translation = (center - thunder::HIT_OFFSET).extend(layer);
-        } else if matches!(species.stats.rig, Rig::Roller | Rig::Dront) {
-            pose.rotation = Quat::from_rotation_z(brain.rotation);
-            pose.translation =
-                (center + Vec2::from_angle(brain.rotation).rotate(offset)).extend(layer);
+        } else if matches!(rig, Rig::Roller | Rig::Dront) {
+            rotate(center, offset, rotation());
         } else if matches!(
-            species.stats.rig,
+            rig,
             Rig::Vortex | Rig::Scythe | Rig::Spectre | Rig::Transmitter | Rig::Dron
         ) {
             // Rotate at the authored osn registration, not at the center
             // of its cropped picture. Both adjoined blade layers share it.
-            let pivot = if species.stats.rig == Rig::Dron {
-                Vec2::from(clips[&Clip::Stay].mounts[brain.frame]) / TILE
-            } else if species.stats.rig == Rig::Spectre {
-                vec2(-4.15 * facing, 52.45) / TILE
-            } else if species.stats.rig == Rig::Transmitter {
-                vec2(0., 15.) / TILE
-            } else if species.stats.rig == Rig::Scythe {
-                vec2(4.9, 30.35) / TILE
-            } else {
-                Vec2::Y * (20. / TILE)
+            let pivot = match rig {
+                Rig::Dron => Vec2::from(clips[&Clip::Stay].mounts[brain.frame]) / TILE,
+                Rig::Spectre => vec2(-4.15 * facing, 52.45) / TILE,
+                Rig::Transmitter => vec2(0., 15.) / TILE,
+                Rig::Scythe => vec2(4.9, 30.35) / TILE,
+                _ => Vec2::Y * (20. / TILE),
             };
             let feet = center - Vec2::Y * obj.size[1] * 0.5;
-            pose.rotation = Quat::from_rotation_z(brain.rotation);
-            pose.translation =
-                (feet + pivot + Vec2::from_angle(brain.rotation).rotate(offset - pivot))
-                    .extend(layer);
+            rotate(feet + pivot, offset - pivot, rotation());
         } else {
             // Release a climbing pose and reset the last live fish tilt on death.
             pose.rotation = Quat::IDENTITY;

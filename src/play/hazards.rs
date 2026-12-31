@@ -11,13 +11,12 @@ pub(super) mod proximity;
 
 #[derive(Component, Default, Clone)]
 pub(crate) struct Clock {
-    contact: ContactClock,
     closing: Option<f32>,
     animation: f32,
     mine: proximity::Sensor,
 }
 
-// Give each sensor its full sampling interval on a restored visit.
+// Periodic decisions use authored frames, independent of the physics rate.
 #[derive(Default, Clone)]
 pub(super) struct ContactClock(f32);
 
@@ -203,11 +202,16 @@ pub(super) struct Feedback<'w, 's> {
     pub(super) story: Res<'w, StoryState>,
 }
 
-impl Clock {
-    pub(super) fn snare_due(&mut self, frames: f32) -> bool {
-        self.contact.due(frames)
-    }
+// Mine.control beeps as the countdown passes 13, 8, 3... Once per
+// crossing, including a partial step just after the charge is armed.
+pub(super) fn advance_fuse(left: &mut f32, frames: f32) -> bool {
+    let before = left.ceil() as i32;
+    *left = (*left - frames).max(0.);
+    let after = left.ceil() as i32;
+    (after + 1..=before).any(|frame| frame % 5 == 3)
+}
 
+impl Clock {
     pub(super) fn mine_tripped(
         &mut self,
         frames: f32,
@@ -216,17 +220,15 @@ impl Clock {
         near: impl FnOnce(&mut proximity::Scan) -> bool,
     ) -> bool {
         let feet = Vec2::from(obj.center) - Vec2::Y * obj.size[1] * 0.5;
-        self.contact.sample(frames, 1.)
-            && self
-                .mine
-                .check_with(spec, feet, obj.mine_faction(), false, None, near)
-                .is_some()
+        self.mine
+            .check_with(frames, spec, feet, obj.mine_faction(), false, None, near)
+            .is_some()
     }
 
     // Location.reactivate calls Mine.setNull on entry. The previous room
     // keeps scanning until then, with the same fuse and Light Step count.
     pub(super) fn for_return(mut self) -> Self {
-        self.mine.reenter();
+        self.mine.reenter(0.);
         self
     }
 
@@ -236,11 +238,10 @@ impl Clock {
     }
 
     fn advance(&mut self, frames: f32, duration: f32) -> (bool, bool) {
-        let before = (duration - self.animation).ceil() as i32;
-        self.animation += frames;
-        let after = (duration - self.animation).ceil() as i32;
-        let cue = (after + 1..=before).any(|frame| frame % 5 == 3);
-        (cue, after <= 0)
+        let mut left = duration - self.animation;
+        let cue = advance_fuse(&mut left, frames);
+        self.animation = duration - left;
+        (cue, left == 0.)
     }
 
     /// An inactive room keeps the last physical pose and HP on its object.
@@ -360,12 +361,10 @@ pub(super) fn animate(
         }
         let spec = &data.toss[&obj.id];
         if !obj.opened && health.alive() {
-            if !clock.contact.sample(frames, 1.) {
-                continue;
-            }
             let player = (!story.control_locked()).then_some((&*actor, &*stats));
             let feet = pos.0 - Vec2::Y * obj.size[1] * 0.5;
             let Some(trip) = clock.mine.check(
+                frames,
                 (&room, &residents),
                 spec,
                 feet,
@@ -426,14 +425,14 @@ fn rearmed_jaws_spare_allies_and_exchange_momentum_on_both_axes() {
         mass: 0.3,
         damage: 24.,
     };
-    let touching = (Vec2::X, Vec2::ONE);
-    assert!(jaws.reaches(touching, proximity::PLAYER, 2));
+    assert!(jaws.overlaps((Vec2::X, Vec2::ONE)));
+    assert!(jaws.catches(proximity::PLAYER, 2));
     jaws.rearmed = true;
-    assert!(!jaws.reaches(touching, proximity::PLAYER, 2));
-    assert!(!jaws.reaches(touching, 0, 2));
-    assert!(!jaws.reaches(touching, 2, 1));
-    assert!(jaws.reaches(touching, 2, 2));
-    assert!(!jaws.reaches((Vec2::X * 1.01, Vec2::ONE), 2, 2));
+    assert!(!jaws.catches(proximity::PLAYER, 2));
+    assert!(!jaws.catches(0, 2));
+    assert!(!jaws.catches(2, 1));
+    assert!(jaws.catches(2, 2));
+    assert!(!jaws.overlaps((Vec2::X * 1.01, Vec2::ONE)));
     let raw = jaws.snap(&mut target, 0.3, 1.);
     assert!((24. * 0.8..=24. * 1.2).contains(&raw));
     assert!(target.abs_diff_eq(Vec2::ZERO, 1e-5));
@@ -577,16 +576,16 @@ impl Jaws {
         }
     }
 
-    // UnitTrap starts neutral. Rearming makes it friendly to the player
-    // and their allies. Neither state catches a neutral target.
-    fn reaches(&self, (at, size): (Vec2, Vec2), faction: i32, tier: u8) -> bool {
-        tier > 1
-            && faction != 0
-            && !(self.rearmed && faction == proximity::PLAYER)
-            && (self.center - at)
-                .abs()
-                .cmple((self.size + size) * 0.5)
-                .all()
+    pub(super) fn overlaps(&self, (at, size): (Vec2, Vec2)) -> bool {
+        (self.center - at)
+            .abs()
+            .cmple((self.size + size) * 0.5)
+            .all()
+    }
+
+    // Rearming makes the trap friendly to the player and their allies.
+    fn catches(&self, faction: i32, tier: u8) -> bool {
+        tier > 1 && faction != 0 && !(self.rearmed && faction == proximity::PLAYER)
     }
 
     pub(super) fn catches_resident(
@@ -595,13 +594,12 @@ impl Jaws {
         health: Health,
         brain: &Brain,
         stats: &Stats,
-        bounds: (Vec2, Vec2),
     ) -> bool {
         body.enabled
             && !body.broken
             && health.alive()
             && brain.accepts_box()
-            && self.reaches(bounds, stats.faction_for(body), stats.acttrap)
+            && self.catches(stats.faction_for(body), stats.acttrap)
     }
 
     // Unit.udarUnit exchanges both axes before armor is applied. The
@@ -709,7 +707,7 @@ pub(super) fn step(
             );
             continue;
         }
-        if !clock.snare_due(frames) || obj.opened || lifted || out.focus.carried == Some(entity) {
+        if obj.opened || lifted || out.focus.carried == Some(entity) {
             continue;
         }
         let (Some(mut health), Some(mut velocity)) = (health, velocity) else {
@@ -722,16 +720,19 @@ pub(super) fn step(
             .iter()
             .filter_map(|unit| {
                 let body = &room.objects[unit.prop.0];
+                if !jaws.overlaps(body.stance_bounds(unit.position.0, unit.low)) {
+                    return None;
+                }
                 let species = data.entries.get(&body.id)?;
-                let bounds = body.stance_bounds(unit.position.0, unit.low);
-                jaws.catches_resident(body, *unit.health, unit.brain, &species.stats, bounds)
+                jaws.catches_resident(body, *unit.health, unit.brain, &species.stats)
                     .then_some((unit.prop.0, unit.entity, species))
             })
             .min_by_key(|(index, ..)| *index);
         if resident.is_none()
             && (out.story.control_locked()
                 || stats.health <= 0.
-                || !jaws.reaches((middle, size), proximity::PLAYER, stats.trap_tier())
+                || !jaws.overlaps((middle, size))
+                || !jaws.catches(proximity::PLAYER, stats.trap_tier())
                 || !senses.take_contact())
         {
             continue;
@@ -832,13 +833,11 @@ fn snare_bites_the_first_placed_resident_and_delays_only_the_fragments() {
     world
         .entity_mut(player)
         .insert((Player::new(at), Senses::default()));
-    let mut clock = Clock::default();
-    clock.snare_due(4.);
     let snare = world
         .spawn((
             Prop(2),
             Position(at),
-            clock,
+            Clock::default(),
             Health(35.),
             LinearVelocity::default(),
         ))
@@ -847,7 +846,7 @@ fn snare_bites_the_first_placed_resident_and_delays_only_the_fragments() {
     world.init_resource::<Messages<crate::creature::HitFx>>();
     world
         .resource_mut::<Time<Fixed>>()
-        .advance_by(std::time::Duration::from_secs_f32(1.1 / REFERENCE_HZ));
+        .advance_by(std::time::Duration::from_secs(1) / crate::SIMULATION_HZ);
     let mut schedule = Schedule::default();
     schedule.add_systems(step);
     schedule.run(&mut world);
@@ -857,7 +856,8 @@ fn snare_bites_the_first_placed_resident_and_delays_only_the_fragments() {
     let trap = &world.resource::<Room>().objects[2];
     assert!(trap.broken && trap.revealed && trap.opened && !trap.interactive);
     assert_eq!(trap.center, at.to_array());
-    for _ in 0..2 {
+    let delay = (3. * crate::SIMULATION_HZ as f32 / REFERENCE_HZ).ceil() as u32;
+    for _ in 1..delay {
         schedule.run(&mut world);
     }
     assert!(world.get_entity(snare).is_ok());
@@ -925,13 +925,8 @@ fn hazard_entry_reveals_an_unobstructed_snare_before_first_contact() {
     actor.facing = 1;
     let mut world = World::new();
     world.spawn((actor, Vitals::new(pip.physiology)));
-    let id = world
-        .spawn((Prop(index), Position(center), Clock::default()))
-        .id();
+    world.spawn((Prop(index), Position(center), Clock::default()));
     world.insert_resource(room);
     world.run_system_once(reveal).unwrap();
     assert!(world.resource::<Room>().objects[index].revealed);
-    let mut clock = world.get_mut::<Clock>(id).unwrap();
-    assert!(!clock.snare_due(4.));
-    assert!(clock.snare_due(1.));
 }
