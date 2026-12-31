@@ -1,8 +1,8 @@
 //! GUI.setEffects. Slot order and the timer's registration point come from
 //! visualGUI. Replacing one meal changes the timer without moving the icons.
-use super::{HudArt, Sightline, StoryState, UiFont, Vitals, rect};
+use super::{HudArt, PipDisplay, UiFont, rect};
 use crate::{
-    pip::{FitLine, Menu},
+    pip::FitLine,
     pip_data::{Align, PipData},
 };
 use bevy::{prelude::*, text::LineHeight};
@@ -14,9 +14,9 @@ pub(super) struct Icons(BTreeMap<String, Rect>);
 #[derive(Component)]
 pub(super) struct Slot {
     index: usize,
-    timer: Entity,
+    pub(super) timer: Entity,
     shown: Option<f32>,
-    bounds: Rect,
+    pub(super) bounds: Rect,
 }
 
 pub(super) fn setup(
@@ -84,20 +84,20 @@ fn timer_bounds(slot_width: f32, [_, top, width, height]: [f32; 4]) -> Rect {
 }
 
 pub(super) fn update(
-    stats: Single<&Vitals>,
+    hud: PipDisplay,
     data: Res<PipData>,
-    story: Res<StoryState>,
-    (menu, sight): (Res<Menu>, Res<Sightline>),
     icons: Res<Icons>,
     mut slots: Query<(&mut Slot, &mut Visibility, &mut ImageNode)>,
-    mut timers: Query<(&mut Text, &mut TextColor)>,
+    mut timers: Query<&mut Text>,
 ) {
+    let stats = &hud.stats;
+    let show = hud.visible();
     let bleeding = stats.bleeding > 0.;
     let poisoned = stats.poison > 0.;
     let injuries = usize::from(bleeding) + usize::from(poisoned);
     let shield = stats.spells.shield > 0.;
     for (mut slot, mut visible, mut image) in &mut slots {
-        let status = if !story.hud || stats.pip_off() || menu.covers_gameplay_hud() {
+        let status = if !show {
             None
         } else if bleeding && slot.index == 0 {
             Some(("cut", Some((stats.bleeding * 10.).round() / 10.)))
@@ -128,27 +128,67 @@ pub(super) fn update(
             continue;
         };
         visible.set_if_neq(Visibility::Inherited);
-        let alpha = if menu.open {
-            0.2
-        } else {
-            sight.opacity(slot.bounds, image.color.alpha(), 1.)
-        };
         let frame_changed = image.rect != Some(frame);
         if frame_changed {
             image.rect = Some(frame);
         }
-        if frame_changed || slot.shown != value || image.color.alpha() != alpha {
-            let (mut text, mut color) = timers.get_mut(slot.timer).expect("status timer");
-            if frame_changed || slot.shown != value {
-                // GUI.setEffects labels permanent effects even in a fresh
-                // slot whose cached numeric reading was already empty.
-                text.0 = value.map_or_else(|| "∞".into(), |n| n.to_string());
-                slot.shown = value;
-            }
-            if image.color.alpha() != alpha {
-                image.color.set_alpha(alpha);
-                color.0.set_alpha(alpha);
-            }
+        if frame_changed || slot.shown != value {
+            // A new permanent effect still needs its infinity label.
+            slot.shown = value;
+            let mut text = timers.get_mut(slot.timer).expect("status timer");
+            text.0 = value.map_or_else(|| "∞".into(), |n| n.to_string());
         }
     }
+}
+
+#[test]
+fn status_bar_and_timers_share_one_fade_only_for_visible_slots() {
+    use super::{Gauge, Sightline, clear_sightline};
+
+    let mut app = App::new();
+    app.init_resource::<crate::pip::Menu>()
+        .add_systems(Update, clear_sightline);
+    let world = app.world_mut();
+    let frame = Gauge {
+        key: "frame",
+        width: 180.,
+        bounds: Rect::new(0., 0., 180., 40.),
+        opacity: 1.,
+        frames: default(),
+        started: None,
+    };
+    let bar = world.spawn((frame, ImageNode::default())).id();
+    let timer = world.spawn(TextColor::default()).id();
+    let slot = Slot {
+        index: 0,
+        timer,
+        shown: None,
+        bounds: Rect::new(220., 0., 252., 50.),
+    };
+    let icon = world.spawn((slot, ImageNode::default())).id();
+    let mut point = |x, visible, body, expected: f32| {
+        app.world_mut().entity_mut(icon).insert(visible);
+        app.insert_resource(Sightline {
+            cursor: Some(vec2(x, 25.)),
+            body,
+            step: 0.4,
+            ..default()
+        });
+        app.update();
+        let world = app.world();
+        for id in [bar, icon] {
+            assert!((world.get::<ImageNode>(id).unwrap().color.alpha() - expected).abs() < 1e-6);
+        }
+        assert!((world.get::<TextColor>(timer).unwrap().0.alpha() - expected).abs() < 1e-6);
+    };
+    point(230., Visibility::Hidden, None, 1.);
+    point(230., Visibility::Inherited, None, 0.6);
+    point(100., Visibility::Inherited, None, 0.2);
+    point(200., Visibility::Inherited, None, 0.6);
+    point(
+        200.,
+        Visibility::Inherited,
+        Some(Rect::new(0., 0., 20., 50.)),
+        0.2,
+    );
 }

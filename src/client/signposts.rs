@@ -93,7 +93,6 @@ fn fade(
             let alpha = sight.opacity(
                 Rect::from_corners(a.min(b) - Vec2::splat(12.), a.max(b) + Vec2::splat(12.)),
                 sprite.color.alpha(),
-                1.,
             );
             if sprite.color.alpha() != alpha {
                 sprite.color.set_alpha(alpha);

@@ -302,7 +302,7 @@ pub(super) fn update(
     let right = screen.sight.screen.x;
     let alpha = screen
         .sight
-        .opacity(Rect::new(right - 400., 0., right, 100.), feed.alpha, 1.);
+        .opacity(Rect::new(right - 400., 0., right, 100.), feed.alpha);
     if alpha != feed.alpha || changed {
         feed.alpha = alpha;
         for mut color in &mut ink {

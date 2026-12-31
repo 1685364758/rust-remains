@@ -42,19 +42,12 @@ impl Plugin for HudPlugin {
             .add_systems(Startup, (setup, observation::setup))
             .add_systems(PostStartup, (info::setup, effects::setup))
             .add_systems(
-                PostUpdate,
-                (
-                    project_sightline,
-                    (info::update, effects::update).after(project_sightline),
-                )
-                    .in_set(crate::client::Projected),
-            )
-            .add_systems(
                 Update,
                 (
                     scale,
                     visibility,
                     gauges,
+                    effects::update,
                     quick::draw,
                     status::draw
                         .after(favorites::visibility)
@@ -66,10 +59,11 @@ impl Plugin for HudPlugin {
             .add_systems(
                 PostUpdate,
                 (
+                    project_sightline,
+                    (info::update, clear_sightline).after(project_sightline),
                     hover,
                     progress.after(hover),
                     numbers::draw,
-                    clear_sightline.after(project_sightline),
                     observation::update,
                 )
                     .in_set(crate::client::Projected),
@@ -889,7 +883,7 @@ fn translate(language: &Language, key: &str, keys: &Bindings) -> String {
     text.replace("@1", &binding(keys, action))
 }
 
-/// Project once per rendered frame. The gauges, AP strip and notices
+/// Project once per rendered frame. The gauges, exit arrows and notices
 /// use the same cursor and interpolated player as the world camera.
 #[derive(Resource, Default)]
 pub(crate) struct Sightline {
@@ -900,19 +894,24 @@ pub(crate) struct Sightline {
 }
 
 impl Sightline {
-    pub(crate) fn opacity(&self, bounds: Rect, alpha: f32, full: f32) -> f32 {
-        if self
-            .body
-            .is_some_and(|body| !bounds.intersect(body).is_empty())
-        {
-            return full * 0.2;
+    pub(crate) fn opacity(&self, bounds: Rect, alpha: f32) -> f32 {
+        self.group_opacity([bounds], alpha)
+    }
+
+    fn group_opacity(&self, areas: impl IntoIterator<Item = Rect>, alpha: f32) -> f32 {
+        let mut target = 1.;
+        for bounds in areas {
+            if self
+                .body
+                .is_some_and(|body| !bounds.intersect(body).is_empty())
+            {
+                return 0.2;
+            }
+            if self.cursor.is_some_and(|p| bounds.contains(p)) {
+                target = 0.2;
+            }
         }
-        let target = if self.cursor.is_some_and(|p| bounds.contains(p)) {
-            full * 0.2
-        } else {
-            full
-        };
-        alpha.move_towards(target, self.step * full)
+        alpha.move_towards(target, self.step)
     }
 }
 
@@ -945,48 +944,49 @@ pub(crate) fn project_sightline(
 
 fn clear_sightline(
     sight: Res<Sightline>,
-    mut gauges: Query<(&Gauge, &mut ImageNode)>,
+    menu: Res<crate::pip::Menu>,
+    mut previous: Local<Option<f32>>,
+    mut gauges: Query<(&Gauge, &Visibility, &mut ImageNode)>,
+    mut slots: Query<(&effects::Slot, &Visibility, &mut ImageNode), Without<Gauge>>,
     mut labels: Query<(&Label, &mut TextColor)>,
+    mut timers: Query<&mut TextColor, Without<Label>>,
 ) {
-    for (gauge, mut image) in &mut gauges {
-        if matches!(gauge.key, "blood" | "drad" | "xp" | "xp_frame") {
+    // Each bar's frame represents the full area even when its fill is empty.
+    let bars = gauges.iter().filter_map(|(bar, visible, _)| {
+        (*visible != Visibility::Hidden
+            && (matches!(bar.key, "frame" | "pet_frame") || bar.key == "drad" && bar.opacity > 0.))
+            .then_some(bar.bounds)
+    });
+    let effects = slots
+        .iter()
+        .filter_map(|(slot, visible, _)| (*visible != Visibility::Hidden).then_some(slot.bounds));
+    let alpha = sight.group_opacity(bars.chain(effects), previous.unwrap_or(1.));
+    *previous = Some(alpha);
+    for (gauge, _, mut image) in &mut gauges {
+        if matches!(gauge.key, "blood" | "xp" | "xp_frame") {
             continue;
         }
-        let alpha = image.color.alpha();
-        let next = sight.opacity(gauge.bounds, alpha, gauge.opacity);
-        if alpha != next {
+        let next = alpha * gauge.opacity;
+        if image.color.alpha() != next {
             image.color.set_alpha(next);
-            if matches!(gauge.key, "hp" | "pet_frame") {
-                for (label, mut ink) in &mut labels {
-                    if matches!(
-                        (gauge.key, label),
-                        ("hp", Label::Health(_)) | ("pet_frame", Label::PetTimer(_))
-                    ) {
-                        ink.0.set_alpha(next);
-                    }
-                }
-            }
         }
     }
-}
-
-#[test]
-fn sightline_preserves_original_opacity_and_uses_ui_space_for_both_inputs() {
-    let area = Rect::new(80., 20., 180., 50.);
-    let mut sight = Sightline {
-        step: 0.4,
-        body: Some(Rect::new(50., 10., 85., 25.)),
-        ..default()
-    };
-    assert_eq!(sight.opacity(area, 1., 1.), 0.2);
-    assert_eq!(sight.opacity(area, 0.5, 0.5), 0.1);
-    sight.body = None;
-    sight.cursor = Some(vec2(120., 25.));
-    let dim = sight.opacity(area, 1., 1.);
-    assert!((dim - 0.6).abs() < 1e-6);
-    assert!((sight.opacity(area, dim, 1.) - 0.2).abs() < 1e-6);
-    sight.cursor = None;
-    assert_eq!(sight.opacity(area, 0.95, 1.), 1.);
+    for (label, mut ink) in &mut labels {
+        if matches!(label, Label::Health(_) | Label::PetTimer(_)) && ink.0.alpha() != alpha {
+            ink.0.set_alpha(alpha);
+        }
+    }
+    let effect_alpha = if menu.open { 0.2 } else { alpha };
+    for (slot, visible, mut image) in &mut slots {
+        if *visible != Visibility::Hidden && image.color.alpha() != effect_alpha {
+            image.color.set_alpha(effect_alpha);
+            timers
+                .get_mut(slot.timer)
+                .expect("status timer")
+                .0
+                .set_alpha(effect_alpha);
+        }
+    }
 }
 
 fn gauges(
@@ -1050,9 +1050,9 @@ fn gauges(
             }
             "mana" => stats.magic_health / stats.max_magic_health,
             "drad" => {
-                let alpha = stats.exposure.clamp(0., 1.);
-                if image.color.alpha() != alpha {
-                    image.color.set_alpha(alpha);
+                let opacity = stats.exposure.clamp(0., 1.);
+                if bar.opacity != opacity {
+                    bar.opacity = opacity;
                 }
                 continue;
             }
