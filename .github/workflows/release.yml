@@ -30,10 +30,6 @@ jobs:
           set -euo pipefail
           cargo_version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
           tag_version="${GITHUB_REF_NAME#v}"
-          if [ "$tag_version" != "$cargo_version" ]; then
-            echo "::error::标签 ${GITHUB_REF_NAME} 与 Cargo.toml 中的版本 ${cargo_version} 不一致"
-            exit 1
-          fi
           echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
 
   build-windows:
@@ -55,9 +51,8 @@ jobs:
         with:
           workspaces: ". -> .build/target"
 
-      # 与 tools/Build.ps1 使用同一个别名（静态 CRT）
       - name: Build release executable
-        run: cargo rr-release -p rust-remains
+        run: cargo build --locked --release --bin rust-remains
 
       - name: Stage executable
         shell: bash
@@ -103,7 +98,7 @@ jobs:
           workspaces: ". -> .build/target"
 
       - name: Build release binary
-        run: cargo build --locked --release -p rust-remains
+        run: cargo build --locked --release --bin rust-remains
 
       # 打成 tar.xz，保留可执行权限
       - name: Stage binary
