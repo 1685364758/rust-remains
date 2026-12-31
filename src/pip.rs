@@ -1236,6 +1236,23 @@ impl Menu {
         Target::Outside
     }
 
+    fn queue_discard(&mut self, id: Id, available: u32) {
+        let count = if self.shift() { available } else { 1 };
+        let InventoryAction::Discard(items) = &mut self.inventory_action else {
+            self.inventory_action = InventoryAction::Discard(BTreeMap::from([(id, count)]));
+            self.dirty = true;
+            return;
+        };
+        // Using the last marked item can leave an empty list with no OK button.
+        self.dirty |= items.is_empty();
+        let n = items.entry(id).or_default();
+        let next = n.saturating_add(count).min(available);
+        if *n != next {
+            *n = next;
+            self.changed_items.insert(id);
+        }
+    }
+
     // A single OK button serves many actions. Resolve its target with its
     // label so a press cannot confirm a different action on release.
     fn confirmation(&self) -> Option<(Target, &'static str)> {
@@ -1831,15 +1848,7 @@ impl Interaction<'_, '_> {
             } else if !c.data.floor.contains_key(&c.entry(id).id) {
                 focus.notify("info/noDrop2");
             } else {
-                let available = bag.quantity(id);
-                let count = if m.shift() { available } else { 1 };
-                if let InventoryAction::Discard(items) = &mut m.inventory_action {
-                    let n = items.entry(id).or_default();
-                    *n = n.saturating_add(count).min(available);
-                } else {
-                    m.inventory_action = InventoryAction::Discard(BTreeMap::from([(id, count)]));
-                }
-                m.dirty = true;
+                m.queue_discard(id, bag.quantity(id));
             }
             return;
         }

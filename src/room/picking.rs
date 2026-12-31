@@ -7,14 +7,19 @@ impl Object {
         self.kind == Kind::Training && self.actor.as_ref().is_some_and(|a| a.facing < 0)
     }
 
-    pub(crate) fn prop_frame<'a, T>(
+    pub(crate) fn prop_frame<'a, T: ?Sized>(
         &self,
         closed: &'a T,
         open: Option<&'a T>,
         active: Option<&'a T>,
+        broken: Option<&'a T>,
     ) -> &'a T {
         // Mines use a strip, and moving platforms store their endpoint in opened.
-        if matches!(self.kind, Kind::Mine | Kind::Platform) {
+        if self.broken
+            && let Some(broken) = broken
+        {
+            broken
+        } else if matches!(self.kind, Kind::Mine | Kind::Platform) {
             closed
         } else if self.opened {
             open.unwrap_or(closed)
@@ -77,6 +82,11 @@ impl Mask {
 impl Silhouettes {
     pub(crate) fn prop(&self, obj: &Object) -> Option<&Mask> {
         let frames = self.props.get(&obj.id)?;
-        Some(obj.prop_frame(&frames.closed, frames.open.as_ref(), frames.active.as_ref()))
+        Some(obj.prop_frame(
+            &frames.closed,
+            frames.open.as_ref(),
+            frames.active.as_ref(),
+            None,
+        ))
     }
 }

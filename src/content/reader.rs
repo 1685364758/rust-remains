@@ -5,10 +5,12 @@ pub(super) struct PackReader(std::sync::Mutex<std::fs::File>);
 
 pub(super) async fn yield_to_host() {}
 
-// Every entry is addressable on disk. Leave speculative names unevaluated.
+// Native bitmaps can start loading immediately.
 impl super::Pack {
     #[cfg(feature = "client")]
-    pub(crate) fn prefetch(&self, _: impl Iterator<Item = String>) {}
+    pub(crate) fn ready_or_prefetch(&self, path: &str) -> bool {
+        self.contains(path)
+    }
 
     pub(super) async fn resident(
         &self,

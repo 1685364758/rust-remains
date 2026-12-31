@@ -401,7 +401,7 @@ pub(super) fn step(
     }
     let (bag, stats) = *actor;
     let dt = time.delta_secs() * REFERENCE_HZ;
-    if sats.recovering && bag.attack_cooldown() == 0. && bag.reload_progress().is_none() {
+    if sats.recovering && !bag.weapon_busy() {
         sats.recovering = false;
     }
     // Plan against the destination. Neither the outgoing weapon nor the

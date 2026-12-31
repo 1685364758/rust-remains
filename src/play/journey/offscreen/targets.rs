@@ -1,6 +1,6 @@
 //! Sound can bring a listener to the entrance without granting a player lock.
 use super::*;
-use crate::creature::{FatalHit, Offender, Provocation};
+use crate::creature::{FatalHit, Offender};
 
 impl Contact<'_> {
     fn pierce(&mut self, obj: &Object, wound: Option<strike::Wound>) -> bool {
@@ -209,6 +209,7 @@ fn offscreen_body_keeps_separate_sources_for_fatal_and_followup_wounds() {
     enemy.center = [4.5, 1.5];
     enemy.hp = 10.;
     enemy.actor.as_mut().unwrap().spawn_hp = Some(100.);
+    enemy.actor.as_mut().unwrap().alarm = "hit".into();
     room.objects.push(enemy);
     test_hits(world, room, |mut targets, mut out| {
         let round = |damage, effects| {
@@ -224,6 +225,7 @@ fn offscreen_body_keeps_separate_sources_for_fatal_and_followup_wounds() {
         let mut fire = HitEffects::plain();
         fire.incendiary = Some(5.);
         targets.resolve_hit(0, round(30., fire), &mut out);
+        assert!(out.triggers.remove("hit"));
         let mut cut = HitEffects::plain().rival();
         cut.bleed = 4.;
         cut.inflict(Some(crate::pip_data::Affliction::PinkCloud), 1., 10.);
@@ -239,7 +241,42 @@ fn offscreen_body_keeps_separate_sources_for_fatal_and_followup_wounds() {
                 ticks.push((kind, rival));
             });
         assert_eq!(ticks, [(3, false), (13, true)]);
+        assert!(!out.triggers.contains("hit"));
         assert_eq!(out.defeated.len(), 1);
+    });
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+#[ignore = "requires the compiled creature tables"]
+fn a_remote_kill_defers_the_alarm_and_loot_until_revival_is_impossible() {
+    let (world, ..) = strike::mortal_target();
+    let mut room = crate::creature::tests::arena();
+    let mut ghoul = world.resource::<Room>().objects[0].clone();
+    ghoul.id = "zombie9".into();
+    ghoul.enabled = true;
+    ghoul.hp = 1.;
+    ghoul.actor.as_mut().unwrap().alarm = "hit".into();
+    ghoul.actor.as_mut().unwrap().spawn_hp = Some(100.);
+    room.objects.push(ghoul);
+    test_hits(world, room, |mut targets, mut out| {
+        let contact = |raw| Contact::Status {
+            raw,
+            kind: 100,
+            origin: Periodic::Discharge,
+        };
+        targets.resolve_hit(0, contact(2.), &mut out);
+        assert!(targets.corpse(0).unwrap().1.reforming());
+        assert!(!out.triggers.contains("hit") && out.defeated.is_empty());
+        targets.resolve_hit(0, contact(1000.), &mut out);
+        assert!(out.triggers.remove("hit"));
+        targets.resolve_hit(0, contact(1000.), &mut out);
+        assert!(!out.triggers.contains("hit"));
+        assert_eq!(out.defeated.len(), 1);
+        assert!(matches!(
+            targets.motion.pending.as_slice(),
+            [Trigger::Destroy(0)]
+        ));
     });
 }
 
@@ -782,7 +819,7 @@ impl Targets<'_> {
         });
         let (mut unit, remains, mut turret) = if let Some(slot) = corpse {
             let (_, unit, body) = &mut self.motion.corpses[slot];
-            (Some(unit), Some((slot, body)), None)
+            (Some(unit), Some(body), None)
         } else {
             let unit = self
                 .units
@@ -842,17 +879,55 @@ impl Targets<'_> {
         let more = contact.pierce(obj, hit);
         let Some(hit) = hit else { return more };
         let mut remaining = Health(hp);
-        if let Some((slot, body)) = remains {
-            let pending = body.reforming();
-            let (death, _) = attack.hit_creature(&mut remaining, hit, Some(body), brain, impulse);
+        let mut threat = if remains.is_some() || obj.mechanical_trap() {
+            default()
+        } else {
+            attack.threat(hit, (index, at), source, brain.as_deref())
+        };
+        let pending = remains.as_deref().is_some_and(Remains::reforming);
+        let death = if physical {
+            // Physical contact already exchanged momentum, unlike a weapon.
+            let b = brain.as_deref_mut().unwrap();
+            let death = hit.hurt(obj, &mut remaining, attack.species);
+            if let Contact::Wall(wall) = &contact {
+                wall.try_stun(b, remaining, obj.full_health());
+            }
+            if !hit.react_to_impact(b, obj, hp, remaining) {
+                threat = default();
+            } else if remaining.alive() && threat.offender() == Some(Offender::Player) {
+                b.provoke_player();
+            }
+            death
+        } else if obj.is_turret() {
+            attack
+                .hit_turret(&mut remaining, hit, turret, threat.offender(), impulse)
+                .1
+        } else if obj.mechanical_trap() {
+            remaining.hurt(hit.amount);
+            None
+        } else {
+            attack
+                .hit_creature(
+                    &mut remaining,
+                    hit,
+                    remains,
+                    brain.as_deref_mut(),
+                    threat,
+                    (at, direction, impulse),
+                )
+                .0
+        };
+        if let Some(slot) = corpse {
             let Some(death) = death else { return more };
             if let Some(listener) = self.earshot {
                 for sample in death.cause.sounds(attack.species, true) {
                     listener.play(out.sounds, at, sample, 1.);
                 }
             }
-            self.motion.corpses.swap_remove(slot);
+            let (_, mut unit, _) = self.motion.corpses.swap_remove(slot);
             if pending {
+                unit.brain
+                    .record_health_loss(unit.health, obj, out.triggers);
                 self.finish_defeat(index, at, effects.source_gear, out);
             }
             self.room.objects[index].remember_health(0.);
@@ -863,65 +938,28 @@ impl Targets<'_> {
         {
             ear.play(out.sounds, at, crate::creature::SLIME_SIZZLE, 1.);
         }
-        let incident = Provocation::new(index, obj, at, source);
-        let offender = incident.map(|hit| hit.who);
-        let mut provocation = incident.filter(|_| {
-            !brain.as_deref().is_some_and(Brain::collapsing)
-                && hit.alerts(effects, offender, brain.as_deref())
-        });
-        let death = if obj.is_turret() {
-            attack
-                .hit_turret(&mut remaining, hit, turret, offender, impulse)
-                .1
-        } else if obj.mechanical_trap() {
-            remaining.hurt(hit.amount);
-            None
-        } else {
-            let death = if physical {
-                hit.hurt(obj, &mut remaining, attack.species)
-            } else {
-                attack
-                    .hit_creature(&mut remaining, hit, None, brain.as_deref_mut(), impulse)
-                    .0
-            };
-            if let Some(b) = brain {
-                if !remaining.alive() {
-                    b.killed_by_rival = effects.by_rival();
+        if let Some(b) = brain {
+            // Consume local alarms here so the next visit cannot replay them.
+            b.hit_alarm = false;
+            if remaining.alive() {
+                // An entrance gives a search direction, never a sighting.
+                if threat.alert
+                    && hit.amount > 0.
+                    && threat.offender() == Some(Offender::Player)
+                    && let (Some(source), Some(ear)) = (contact.entrance(), self.earshot)
+                    && ear.room == source.to
+                {
+                    b.respond_to_siren(obj, source, source.exit + ear.offset);
                 }
-                if physical {
-                    if let Contact::Wall(wall) = &contact {
-                        wall.try_stun(b, remaining, obj.full_health());
-                    }
-                    if !hit.react_to_impact(b, obj, hp, remaining) {
-                        provocation = None;
-                    }
-                }
-                let alarm = std::mem::take(&mut b.hit_alarm);
-                if remaining.alive() {
-                    if provocation.is_some() {
-                        let hurt = hit.register_threat(b, offender, at, direction);
-                        // An entrance gives a search direction, never a sighting.
-                        if hurt
-                            && offender == Some(Offender::Player)
-                            && let (Some(source), Some(ear)) = (contact.entrance(), self.earshot)
-                            && ear.room == source.to
-                        {
-                            b.respond_to_siren(obj, source, source.exit + ear.offset);
-                        }
-                    } else if alarm && hit.amount > 0. {
-                        b.register_hit(None, at, direction);
-                    }
-                    b.record_health_loss(remaining, obj, out.triggers);
-                }
+                b.record_health_loss(remaining, obj, out.triggers);
             }
-            death
-        };
+        }
         if let Some(u) = unit {
             u.health = remaining;
         } else if remaining.alive() {
             self.room.objects[index].remember_health(remaining.0);
         }
-        if let Some(hit) = provocation {
+        if let Some(hit) = threat.witnessed() {
             let room = &*self.room;
             hit.notify(
                 room,
@@ -1091,12 +1129,12 @@ impl Targets<'_> {
             && let Some(death) = death
             && let Some(species) = species
         {
-            unit.brain.death_throws(
-                species,
-                obj,
-                at,
-                &effects.data,
-                &effects.catalog,
+            let feet = at - Vec2::Y * obj.size[1] * 0.5;
+            let parts = death.on_death(
+                (at, feet),
+                (obj, species),
+                &mut unit.brain,
+                (&effects.data, &effects.catalog),
                 |item, origin, sample| {
                     self.motion.add_projectile(item, None, None);
                     if let Some(listener) = self.earshot {
@@ -1104,15 +1142,17 @@ impl Targets<'_> {
                     }
                 },
             );
-            let feet = at - Vec2::Y * obj.size[1] * 0.5;
-            if let Some((body, pos, resistance)) = death.body_parts(feet, species, &mut unit.brain)
-            {
-                if !species.stats.resurrects {
-                    unit.brain.settle_inactive_death()
-                }
+            // The foreground health observer records the same loss once,
+            // deferring alarm scripts while the corpse can still rise.
+            let reforming = parts.as_ref().is_some_and(|(body, ..)| body.reforming());
+            if !reforming {
+                unit.brain
+                    .record_health_loss(unit.health, obj, out.triggers);
+            }
+            if let Some((body, pos, resistance)) = parts {
                 self.motion
                     .keep_body(Prop(index), pos, unit.brain, resistance, body);
-                if species.stats.resurrects {
+                if reforming {
                     return;
                 }
             }

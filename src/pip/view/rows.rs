@@ -254,11 +254,25 @@ fn scrolling_reuses_overlapping_rows_and_repaints_only_changed_items() {
         assert_eq!(world.query::<&Label>().iter(&world).count(), ROWS);
     }
     let previous = labels(&world);
-    let id = world.resource::<Menu>().rows[42];
-    world.resource_mut::<Menu>().changed_items.insert(id);
+    let mut m = world.resource_mut::<Menu>();
+    let id = m.rows[42];
+    m.inventory_action = InventoryAction::ReturnRune;
+    m.queue_discard(id, 5);
+    assert!(m.dirty && m.confirmation() == Some((Target::Discard, "drop")));
+    m.dirty = false;
+    m.queue_discard(id, 5);
+    assert!(matches!(&m.inventory_action, InventoryAction::Discard(items) if items[&id] == 2));
+    m.keys.insert(InputButton::Key(KeyCode::ShiftLeft));
+    m.queue_discard(id, 5);
+    assert!(!m.dirty && m.offset == 40);
+    assert!(matches!(&m.inventory_action, InventoryAction::Discard(items) if items[&id] == 5));
     assert_eq!(world.run_system_once(draw_test_rows).unwrap(), 1);
     let current = labels(&world);
     assert_eq!(previous[..2], current[..2]);
     assert_ne!(previous[2], current[2]);
     assert_eq!(previous[3..], current[3..]);
+    let mut m = world.resource_mut::<Menu>();
+    m.changed_items.clear();
+    m.queue_discard(id, 5);
+    assert!(!m.dirty && m.changed_items.is_empty());
 }

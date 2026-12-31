@@ -140,12 +140,6 @@ impl Remains {
     }
 }
 
-impl Brain {
-    pub(crate) fn settle_inactive_death(&mut self) {
-        self.last_hp = 0.;
-    }
-}
-
 /// Only a physical death with a corpse carries damage into a new body.
 #[derive(Clone, Copy)]
 pub(crate) struct FatalHit {
@@ -185,12 +179,17 @@ impl FatalHit {
         })
     }
 
-    pub(crate) fn body_parts(
+    /// UnitRaider.dropLoot reads the live weapon grip and cooldown before
+    /// body_parts replaces the brain. Both room representations use this order.
+    pub(crate) fn on_death(
         self,
-        feet: Vec2,
-        species: &Species,
+        (center, feet): (Vec2, Vec2),
+        (object, species): (&crate::room::Object, &Species),
         brain: &mut Brain,
+        (data, catalog): (&PipData, &Catalog),
+        emit: impl FnMut(crate::play::toss::Toss, Vec2, &str),
     ) -> Option<(Remains, Position, Resistance)> {
+        brain.death_throws(species, object, center, data, catalog, emit);
         self.cause.body_parts(feet, species, brain, self.overkill?)
     }
 
@@ -201,31 +200,23 @@ impl FatalHit {
         self,
         commands: &mut Commands,
         entity: Entity,
-        (center, feet): (Vec2, Vec2),
-        (object, species): (&crate::room::Object, &Species),
+        position: (Vec2, Vec2),
+        actor: (&crate::room::Object, &Species),
         brain: &mut Brain,
-        (data, catalog): (&PipData, &Catalog),
+        tables: (&PipData, &Catalog),
     ) -> bool {
-        // UnitRaider.dropLoot needs the live grip and grenade cooldown.
-        // Creating remains replaces that state, even on a non-weapon kill.
-        brain.death_throws(
-            species,
-            object,
-            center,
-            data,
-            catalog,
-            |item, origin, sound| {
-                commands.spawn((crate::play::Terrain, item));
-                if !sound.is_empty() {
-                    commands.write_message(SpatialCue(Cue(sound.into(), 1.), origin));
-                }
-            },
-        );
-        let Some(parts) = self.body_parts(feet, species, brain) else {
+        let parts = self.on_death(position, actor, brain, tables, |item, origin, sound| {
+            commands.spawn((crate::play::Terrain, item));
+            if !sound.is_empty() {
+                commands.write_message(SpatialCue(Cue(sound.into(), 1.), origin));
+            }
+        });
+        let Some(parts) = parts else {
             return false;
         };
+        let reforming = parts.0.reforming();
         commands.entity(entity).insert(parts);
-        species.stats.resurrects
+        reforming
     }
 }
 

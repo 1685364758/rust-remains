@@ -624,13 +624,12 @@ pub(super) fn advance(
         };
     }
     let press = controls.press_edge(Action::Attack);
-    let cursor = sats
-        .aiming_at()
-        .filter(|_| sats.for_weapon(id))
-        .or(controls.compulsion.map(|attack| attack.aim))
-        .or_else(|| press.and_then(|e| e.cursor))
-        .or(tick.pointer.0)
-        .unwrap_or(torso + Vec2::X * facing * room.player.width);
+    let cursor = tick.weapon_cursor(
+        &controls,
+        press,
+        sats.aiming_at().filter(|_| sats.for_weapon(id)),
+        torso + Vec2::X * facing * room.player.width,
+    );
     let dt = sats.weapon_frames(id, tick.time.delta_secs() * REFERENCE_HZ);
     let melee = MeleeAim::new(&room, actor, vitals, spec);
     // Thrusts commit to the original point. A continuous tool tracks
@@ -688,30 +687,30 @@ pub(super) fn advance(
         0.
     };
     let was_spinning = std::mem::take(&mut swing.spinning);
-    if bag.is_switching() || vitals.health <= 0. {
-        swing.cycle = None;
+    let dead = vitals.health <= 0.;
+    if bag.is_switching() || dead {
         swing.combo = default();
         swing.repeat_lock = false;
+    }
+    if dead {
+        swing.cycle = None;
         return;
     }
-    // UnitPlayer blocks new primary attacks while kicking, but WKick
-    // and WClub keep advancing independently once an attack is underway.
-    let free = actor.strike.is_none();
-    let held = free
+    let held = aim.primary_pull()
         && (controls.automatic()
             || controls.held(Action::Attack)
                 && (swing.cycle.is_none() || !controls.released(Action::Attack)));
     swing.combo.tick(dt);
     let manual = swing.pull(
-        aim.permits(id) && controls.attacking(),
+        controls.attacking(),
         spec.repeat || bag.alicorn(),
         press.is_some(),
-    ) && free;
-    // WClub.ready tests the unclamped destination. A distant order waits
-    // for the player to approach instead of teleporting the tool to the mark.
-    let queued = free
-        && sats.for_weapon(id)
+    ) && aim.primary_pull();
+    // UnitPlayer.actions calls attack(true) outside the manual hand lock.
+    // WClub.ready still requires the actual grip to approach the mark.
+    let queued = sats.for_weapon(id)
         && sats.ready()
+        && ranged::primary_open(actor, &bag)
         && swing.origin.distance_squared(target) < (10. / TILE).powi(2);
     if let Some(cycle) = &swing.cycle {
         if spec.combo && manual {
@@ -1293,7 +1292,7 @@ mod tests {
             ..default()
         });
         let mut step = Schedule::default();
-        step.add_systems(advance);
+        step.add_systems((ranged::route, advance).chain());
         step.run(&mut world);
         let swing = world.resource::<Swing>();
         let grip = swing.origin;
@@ -1305,25 +1304,34 @@ mod tests {
     #[cfg(feature = "client")]
     #[test]
     #[ignore = "requires compiled weapons and encounter tables"]
-    fn a_kick_preserves_the_swing_already_committed_to_a_dummy() {
-        let (mut world, player, dummy, bat, _) = bat_and_dummy();
-        let mut step = Schedule::default();
-        step.add_systems(advance);
-        step.run(&mut world);
-        assert_eq!(world.resource::<Swing>().attacking(), Some(bat));
-        world.get_mut::<Player>(player).unwrap().strike = Some(crate::motor::Strike {
-            stroke: crate::motor::HoofStroke::Rear,
-            facing: 1,
-            elapsed: 0.,
-        });
-        for _ in 0..13 {
+    fn kicking_or_stowing_preserves_a_committed_swing_while_the_bat_is_held() {
+        for stow in [false, true] {
+            let (mut world, player, dummy, bat, _) = bat_and_dummy();
+            let mut step = Schedule::default();
+            step.add_systems((advance_switches, ranged::route, advance).chain());
             step.run(&mut world);
+            assert_eq!(world.resource::<Swing>().attacking(), Some(bat));
+            if stow {
+                world.get_mut::<Inventory>(player).unwrap().stow();
+            } else {
+                world.get_mut::<Player>(player).unwrap().strike = Some(crate::motor::Strike {
+                    stroke: crate::motor::HoofStroke::Rear,
+                    facing: 1,
+                    elapsed: 0.,
+                });
+            }
+            // Stowing detaches the bat on frame ten, during recovery.
+            // Kicking lets the same stroke finish its normal recovery.
+            let frames = if stow { 10 } else { 13 };
+            for _ in 0..frames {
+                step.run(&mut world);
+            }
+            let mut hits = world.resource_mut::<Messages<Blow>>();
+            assert_eq!(hits.len(), 1);
+            assert!(matches!(hits.drain().next().unwrap().target,
+                Impact::Creature { entity, .. } if entity == dummy));
+            assert_eq!(world.resource::<Swing>().attacking(), None);
         }
-        let mut hits = world.resource_mut::<Messages<Blow>>();
-        assert_eq!(hits.len(), 1);
-        assert!(matches!(hits.drain().next().unwrap().target,
-            Impact::Creature { entity, .. } if entity == dummy));
-        assert_eq!(world.resource::<Swing>().attacking(), None);
     }
 
     #[cfg(feature = "client")]
@@ -1343,7 +1351,7 @@ mod tests {
         assert!(plan.select(Some(dummy), center, &spec, 1.));
         plan.confirm();
         let mut step = Schedule::default();
-        step.add_systems((sats::step, advance).chain());
+        step.add_systems((sats::step, ranged::route, advance).chain());
         world.get_mut::<Position>(dummy).unwrap().0 = center + Vec2::X * 7.;
         for _ in 0..12 {
             step.run(&mut world);

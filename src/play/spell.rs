@@ -151,18 +151,17 @@ impl Cost {
         (!stats.alicorn && stats.magic_health <= 0.) || stats.bonuses.value("spellsPoss", 1.) == 0.
     }
 
-    // Weapon.status checks the replenishing pool at planning time.
-    // WMagic.attack also checks long-term magic health when firing.
+    // WMagic.attack accepts 99% energy. Spell.cast uses an absolute 999.
+    pub(super) const WEAPON_LIMIT: f32 = 990.;
+    const SPELL_LIMIT: f32 = 999.;
+
+    // Weapon.status only checks replenishing energy at planning time.
     pub(super) fn has_energy(&self, stats: &Vitals) -> bool {
-        stats.mana >= self.energy.min(990.)
+        stats.mana >= self.energy.min(Self::WEAPON_LIMIT)
     }
 
-    pub(super) fn can_fire(&self, stats: &Vitals) -> bool {
-        stats.magic_health >= self.strain && self.has_energy(stats)
-    }
-
-    pub(super) fn auxiliary_block(&self, stats: &Vitals) -> Option<&'static str> {
-        if stats.mana < self.energy.min(999.) {
+    pub(super) fn blocked(&self, stats: &Vitals, limit: f32) -> Option<&'static str> {
+        if stats.mana < self.energy.min(limit) {
             Some("info/overMana")
         } else if stats.magic_health < self.strain {
             Some("info/noMana")
@@ -222,7 +221,16 @@ pub(super) fn advance(
             input.consume(&[action]);
         }
     }
-    aim.primary_input(&mut input, &mut sats, player, bag);
+    // UnitPlayer.control checks the primary after independent spells.
+    // A click consumed by the remaining S.A.T.S. order cannot also fire.
+    if input.attacking() {
+        if sats.queued() > 0 {
+            sats.clear();
+            input.consume_attack();
+        } else if aim.primary_pull() {
+            input.consume_after_step(Action::Defend);
+        }
+    }
 }
 
 fn cast(
@@ -265,7 +273,7 @@ fn cast(
     } else if remaining > 0. {
         Some("info/spellCuld")
     } else {
-        cost.auxiliary_block(stats)
+        cost.blocked(stats, Cost::SPELL_LIMIT)
     };
     if let Some(reason) = reason {
         if reason != "info/spellCuld" || spec.cooldown * REFERENCE_HZ >= 100. {

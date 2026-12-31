@@ -6,7 +6,7 @@ use crate::{
     inventory::Inventory,
     motor::Player,
     play::{Drop, Focus, Journey, PlayPlugin, Prop},
-    room::{Clip, Kind, Language, REFERENCE_HZ, Room, TILE},
+    room::{Clip, Kind, Language, Object, REFERENCE_HZ, Room, TILE},
     sound::SoundPlugin,
     story::StoryState,
     vector::{
@@ -334,6 +334,41 @@ fn frame_projection_keeps_the_anchor_and_skips_unchanged_sprites() {
     assert_eq!(sprite.custom_size, Some(vec2(12., 36.)));
 }
 
+enum PropArt {
+    Separate,
+    Hazard,
+    Sheets,
+}
+
+fn prop_art(obj: &Object) -> PropArt {
+    if obj.is_turret()
+        || matches!(
+            obj.kind,
+            Kind::Creature | Kind::Checkpoint | Kind::Npc | Kind::Captive
+        )
+    {
+        PropArt::Separate
+    } else if matches!(obj.kind, Kind::Spikes | Kind::Snare | Kind::Bonus)
+        || obj.device.is_some() && obj.terrain.is_none()
+    {
+        PropArt::Hazard
+    } else {
+        PropArt::Sheets
+    }
+}
+
+fn prop_layers(obj: &Object) -> impl Iterator<Item = bool> {
+    (obj.shadow_offset != 0.)
+        .then_some(true)
+        .into_iter()
+        .chain([false])
+}
+
+fn prop_path(obj: &Object, shadow: bool, state: &str) -> String {
+    let suffix = if shadow { "-shadow" } else { "" };
+    format!("room/{}-{state}{suffix}", obj.id)
+}
+
 #[derive(Component)]
 struct PropImages {
     shutter: Option<Entity>,
@@ -345,13 +380,13 @@ struct PropImages {
 }
 
 impl PropImages {
-    fn pose(&self, obj: &crate::room::Object) -> &Handle<Image> {
-        if obj.broken
-            && let Some(broken) = &self.broken
-        {
-            return broken;
-        }
-        obj.prop_frame(&self.closed, self.open.as_ref(), self.active.as_ref())
+    fn pose(&self, obj: &Object) -> &Handle<Image> {
+        obj.prop_frame(
+            &self.closed,
+            self.open.as_ref(),
+            self.active.as_ref(),
+            self.broken.as_ref(),
+        )
     }
 
     fn entrance_frame(
@@ -986,36 +1021,26 @@ fn show_props(
 ) {
     for (source, prop) in &props {
         let obj = &room.objects[prop.0];
-        if obj.is_turret()
-            || matches!(
-                obj.kind,
-                Kind::Creature | Kind::Checkpoint | Kind::Npc | Kind::Captive
-            )
-        {
-            continue;
-        }
-        if matches!(obj.kind, Kind::Spikes | Kind::Snare | Kind::Bonus)
-            || obj.device.is_some() && obj.terrain.is_none()
-        {
-            hazards::spawn(
-                &mut commands,
-                &server,
-                &hazards,
-                (&catalog, &data),
-                source,
-                obj,
-            );
-            continue;
+        match prop_art(obj) {
+            PropArt::Separate => continue,
+            PropArt::Hazard => {
+                hazards::spawn(
+                    &mut commands,
+                    &server,
+                    &hazards,
+                    (&catalog, &data),
+                    source,
+                    obj,
+                );
+                continue;
+            }
+            PropArt::Sheets => {}
         }
         // Room::reflect already mirrors placement. Only the training
         // target and its seam follow the actor's facing.
         let mirrored = obj.mirrored_prop();
-        for shadow in [true, false] {
-            if shadow && obj.shadow_offset == 0. {
-                continue;
-            }
-            let suffix = if shadow { "-shadow" } else { "" };
-            let path = |state: &str| format!("room/{}-{state}{suffix}", obj.id);
+        for shadow in prop_layers(obj) {
+            let path = |state: &str| prop_path(obj, shadow, state);
             // Box.setVisState only switches frames within the object's own clip.
             let active = if obj.alarm_panel() || obj.all_action == "robocell" {
                 server.optional(&media, &path("active"))

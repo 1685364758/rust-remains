@@ -127,9 +127,9 @@ impl ReloadKey {
 pub(crate) struct Magazines {
     counters: BTreeMap<Id, Counter>,
     pending: Vec<(Id, Option<Id>)>,
-    cooldown: f32,
-    // Only the hand that started recovery can keep the other hands busy.
-    firing: Option<Id>,
+    // The recovering weapon owns the trigger while its time is positive.
+    // Keep an overshoot for one step so immediate repeats retain their cadence.
+    recovery: Option<(Id, f32)>,
     change: Option<Reload>,
     choice: Option<(Id, Id)>,
     key: ReloadKey,
@@ -139,21 +139,18 @@ pub(crate) struct Magazines {
 
 impl Magazines {
     fn recover(&mut self, gear: Id, frames: f32) {
-        // Carry the boundary crossing only into an immediate repeat. Rounding
-        // every source frame up to five fixed ticks slows a sustained action.
-        self.cooldown = (frames + self.cooldown.min(0.)).max(0.);
-        self.firing = (self.cooldown > 0.).then_some(gear);
+        let carry = self.recovery.map_or(0., |(_, left)| left.min(0.));
+        self.recovery = Some((gear, (frames + carry).max(0.)));
     }
 
     fn advance_recovery(&mut self, ticks: f32) -> f32 {
-        if self.cooldown > 0. {
-            self.cooldown -= ticks;
-            if self.cooldown <= 0. {
-                self.firing = None;
-            }
-            (-self.cooldown).max(0.)
+        if let Some((_, left)) = &mut self.recovery
+            && *left > 0.
+        {
+            *left -= ticks;
+            (-*left).max(0.)
         } else {
-            self.cooldown = 0.;
+            self.recovery = None;
             ticks
         }
     }
@@ -282,25 +279,39 @@ impl Inventory {
     }
 
     pub(crate) fn attack_cooldown(&self) -> f32 {
-        self.magazines.cooldown.max(0.)
+        self.magazines.recovery.map_or(0., |(_, left)| left.max(0.))
+    }
+
+    pub(crate) fn reloading(&self) -> bool {
+        self.magazines.change.is_some()
+    }
+
+    pub(crate) fn weapon_busy(&self) -> bool {
+        self.reloading() || self.attack_cooldown() > 0.
     }
 
     // Weapon.actions keeps t_attack running even when shoot has no round
     // left. The last live shot already paid for its own interval.
     pub(crate) fn finish_empty_burst(&mut self, left: std::num::NonZeroU8, rapid: f32) {
-        self.magazines.cooldown += (f32::from(left.get()) + 1.) * rapid;
+        let (_, remaining) = self
+            .magazines
+            .recovery
+            .as_mut()
+            .expect("fired a burst round");
+        *remaining += (f32::from(left.get()) + 1.) * rapid;
     }
 
     pub(crate) fn firing_weapon(&self) -> Option<Id> {
-        self.magazines.firing
+        self.magazines
+            .recovery
+            .and_then(|(gear, left)| (left > 0.).then_some(gear))
     }
 
     // Weapon.setNull cancels work, keeping any transfer already completed.
     pub(crate) fn reset_action(&mut self) {
         self.magazines.choice = None;
         self.magazines.change = None;
-        self.magazines.cooldown = 0.;
-        self.magazines.firing = None;
+        self.magazines.recovery = None;
     }
 
     // Unit.teleport calls setNull on the main weapon, not on G and T.
@@ -332,8 +343,7 @@ impl Inventory {
             if primary && attached
                 || !primary && ![self.slot(29), self.slot(30)].contains(&Some(id))
             {
-                self.magazines.cooldown = 0.;
-                self.magazines.firing = None;
+                self.magazines.recovery = None;
             }
         }
     }
@@ -348,7 +358,7 @@ impl Inventory {
         rapid: f32,
         train: bool,
     ) -> Result<(), AttackError> {
-        if self.magazines.change.is_some() || self.attack_cooldown() > 0. {
+        if self.weapon_busy() {
             return Err(AttackError::Busy);
         }
         if self.quantity(item) == 0 {
@@ -365,7 +375,7 @@ impl Inventory {
     pub(crate) fn reserve_cast(&mut self, gear: Id, rapid: f32) -> Result<(), AttackError> {
         // The caller checks switching on primary casts only. Both shortcut
         // slots still share the weapon's reload and attack clocks.
-        if self.magazines.change.is_some() || self.attack_cooldown() > 0. {
+        if self.weapon_busy() {
             return Err(AttackError::Busy);
         }
         self.magazines.recover(gear, rapid);
@@ -434,7 +444,7 @@ impl Inventory {
         let cooldown = match phase {
             FirePhase::Pull(ticks) => {
                 self.check_condition(gear)?;
-                if self.magazines.change.is_some() {
+                if self.reloading() {
                     return Err(AttackError::Busy);
                 }
                 ticks
@@ -825,7 +835,7 @@ fn sync_held(
         // Read the real edge before route_cover_input masks this step.
         bag.magazines.key.released = true;
     }
-    if bag.magazines.change.is_some() || bag.firing_weapon().is_some() {
+    if bag.reloading() || bag.firing_weapon().is_some() {
         bag.sync_recovery(*previous != held && held.is_some());
     }
     if bag.magazines.choice.is_some() {
@@ -845,7 +855,7 @@ pub(crate) fn tick(
     let (mut bag, stats) = player.into_inner();
     let ticks = time.delta_secs() * REFERENCE_HZ;
     let Some(gear) = bag.held() else {
-        if bag.magazines.cooldown != 0. {
+        if bag.magazines.recovery.is_some() {
             bag.magazines.advance_recovery(ticks);
         }
         return;
@@ -862,8 +872,8 @@ pub(crate) fn tick(
             None => {}
         }
     }
-    if bag.magazines.cooldown != 0.
-        || bag.magazines.change.is_some()
+    if bag.magazines.recovery.is_some()
+        || bag.reloading()
         || data.entry(catalog.get(gear)).charge_ticks > 0
     {
         let reload = stats.bonuses.value("reloadMult", 1.);

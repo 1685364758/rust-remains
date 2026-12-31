@@ -399,6 +399,15 @@ impl Object {
         }
     }
 
+    // A reforming corpse still owes its defeat, loot and script.
+    fn progress_hp(&self, health: Option<&Health>, remains: Option<&Remains>) -> f32 {
+        if remains.is_some_and(Remains::reforming) {
+            self.full_health()
+        } else {
+            health.map_or(self.hp, |hp| hp.0)
+        }
+    }
+
     fn remember_health(&mut self, hp: f32) {
         // A practice hit can still be visible until the next actor tick.
         // It must never become the dummy's new maximum on a save or exit.
@@ -668,6 +677,16 @@ pub(super) fn record_limited_pickup(flags: &mut BTreeSet<String>, name: &str) {
 }
 
 impl Journey {
+    fn reforming_slots(&self) -> impl Iterator<Item = transfer::Slot> {
+        self.rooms.iter().flat_map(|(&at, cache)| {
+            cache
+                .motion
+                .corpses
+                .iter()
+                .filter_map(move |(p, _, body)| body.reforming().then_some((at, p.0)))
+        })
+    }
+
     pub(crate) fn trigger_value(&self, key: &str) -> i32 {
         trigger_value(&self.triggers, key)
     }

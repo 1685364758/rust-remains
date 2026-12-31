@@ -1692,7 +1692,7 @@ pub(super) fn draw(
                 canvas.label("ok", Vec2::ZERO, c.pip(label));
             }
             canvas.panel(Layer::Detail);
-            if m.list_limit() > 0 {
+            if m.needs_list_rail() {
                 scroll::draw(canvas.parent, scroll::Rail::List);
             }
             if m.shows_help() {

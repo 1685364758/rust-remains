@@ -1124,13 +1124,7 @@ impl JourneySave {
                     },
                     angle: rotation.map_or(object.angle, |r| r.as_radians()),
                     raised_rank: depth.map(|d| d.0),
-                    // A reforming corpse still owes its defeat, loot and script.
-                    // Restore that encounter alive rather than saving its timer.
-                    hp: if remains.is_some_and(|body| body.reforming()) {
-                        object.full_health()
-                    } else {
-                        health.map_or(object.hp, |hp| hp.0)
-                    },
+                    hp: object.progress_hp(health, remains),
                 })
                 .is_some()
             {
@@ -1186,14 +1180,7 @@ impl JourneySave {
         let procedural = base.run.is_some();
         // Cached bodies live outside the actor table. Project outstanding
         // encounters in their current slot before resolving any transfers.
-        let mut reforming = BTreeSet::new();
-        for (&at, cache) in &journey.rooms {
-            for (prop, _, body) in &cache.motion.corpses {
-                if body.reforming() {
-                    reforming.insert((at, prop.0));
-                }
-            }
-        }
+        let reforming: BTreeSet<_> = journey.reforming_slots().collect();
         let mut live_floor = current.as_mut().map(|live| std::mem::take(&mut live.floor));
         let live_at = |at| current.as_ref().filter(|_| at == journey.at);
         let room_at = |at| {

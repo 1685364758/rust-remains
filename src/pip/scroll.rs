@@ -206,6 +206,11 @@ impl Bar {
 }
 
 impl Menu {
+    // The log can outgrow its viewport without rebuilding the page.
+    pub(super) fn needs_list_rail(&self) -> bool {
+        self.showing(Section::Log) || self.list_limit() > 0
+    }
+
     pub(super) fn list_scrollable(&self) -> bool {
         !self.main_open()
             || self.showing(Section::Log)
@@ -487,7 +492,11 @@ fn log_follows_late_messages_without_moving_a_reader_of_older_lines() {
     };
     m.sync_history(LOG_ROWS - 1);
     assert_eq!(m.visible_rows().len(), LOG_ROWS - 1);
+    m.sync_history(LOG_ROWS);
+    assert!(m.needs_list_rail() && m.list_limit() == 0);
+    m.scroll.changed = false;
     m.sync_history(LOG_ROWS + 1);
+    assert!(m.scroll.changed);
     assert_eq!(m.offset, 1);
     m.offset = 0;
     m.sync_history(LOG_ROWS + 2);

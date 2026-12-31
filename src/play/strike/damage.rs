@@ -100,6 +100,24 @@ pub(crate) struct Wound {
     disintegrate: bool,
 }
 
+/// A victim can react to a hit it cannot attribute. Witnesses need an
+/// identifiable attacker, but can react even when the victim dies.
+#[derive(Clone, Copy, Default)]
+pub(in crate::play) struct Threat {
+    pub alert: bool,
+    incident: Option<Provocation>,
+}
+
+impl Threat {
+    pub(in crate::play) fn witnessed(self) -> Option<Provocation> {
+        self.incident.filter(|_| self.alert)
+    }
+
+    pub(in crate::play) fn offender(self) -> Option<Offender> {
+        self.incident.map(|event| event.who)
+    }
+}
+
 impl Wound {
     pub(crate) fn physical(kind: u8, before_armor: f32, defense: Defense) -> Self {
         Self {
@@ -131,12 +149,7 @@ impl Wound {
 
     /// A blocked cloud may first hurt on a later tick. Attribute that first
     /// loss without restarting pursuit on every pulse.
-    pub(in crate::play) fn alerts(
-        self,
-        effects: HitEffects,
-        who: Option<Offender>,
-        brain: Option<&Brain>,
-    ) -> bool {
+    fn alerts(self, effects: HitEffects, who: Option<Offender>, brain: Option<&Brain>) -> bool {
         match effects.periodic {
             Some(Periodic::SlimeContact(_)) => self.amount > 0.,
             Some(Periodic::SlimeBurn(_) | Periodic::CreatureCloud(_)) => {
@@ -150,21 +163,18 @@ impl Wound {
 
     /// Once the source qualifies as a threat, a blocked player hit breaks
     /// neutrality. Only actual injury gives the victim a direction to search.
-    pub(in crate::play) fn register_threat(
+    fn register_threat(
         self,
         brain: &mut Brain,
         who: Option<Offender>,
         center: Vec2,
         direction: Vec2,
-    ) -> bool {
+    ) {
         if self.amount > 0. {
             brain.register_hit(who, center, direction);
-            return true;
-        }
-        if who == Some(Offender::Player) {
+        } else if who == Some(Offender::Player) {
             brain.hostility.remember(Offender::Player, true);
         }
-        false
     }
 
     /// Contact already transferred momentum. Shock uses the full wound, but a
@@ -261,13 +271,26 @@ fn enclave_pilots_disintegrate_on_physical_and_weapon_kills() {
 
     let mut weapon_hp = hp;
     let impact = hit.hurt(obj, &mut hp, attack.species);
-    let (weapon, _) = attack.hit_creature(&mut weapon_hp, hit, None, None, Vec2::ZERO);
+    let (weapon, _) = attack.hit_creature(
+        &mut weapon_hp,
+        hit,
+        None,
+        None,
+        default(),
+        (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO),
+    );
     for death in [impact, weapon] {
         let death = death.unwrap();
         assert_eq!(death.cause, Death::Magic);
         assert!(
             death
-                .body_parts(Vec2::ZERO, attack.species.unwrap(), &mut Brain::default())
+                .on_death(
+                    (Vec2::ZERO, Vec2::ZERO),
+                    (obj, attack.species.unwrap()),
+                    &mut Brain::default(),
+                    (world.resource(), world.resource()),
+                    |_, _, _| {},
+                )
                 .is_none()
         );
     }
@@ -282,10 +305,10 @@ fn armor_blocks_directional_retaliation_but_remembers_the_player() {
     let actor = Offender::Resident(0, 0);
     for who in [None, Some(Offender::Player), Some(actor)] {
         let mut brain = Brain::default();
-        assert!(!blocked.register_threat(&mut brain, who, Vec2::ZERO, Vec2::X));
+        blocked.register_threat(&mut brain, who, Vec2::ZERO, Vec2::X);
         assert_eq!(brain.hostility.player(), who == Some(Offender::Player));
         assert!(!brain.hostility.hostile_to(actor));
-        assert!(hurt.register_threat(&mut brain, who, Vec2::ZERO, Vec2::X));
+        hurt.register_threat(&mut brain, who, Vec2::ZERO, Vec2::X);
         assert_eq!(brain.hostility.hostile_to(actor), who == Some(actor));
         assert_eq!(brain.hostility.player(), who == Some(Offender::Player));
         assert!(!brain.tracks_player());
@@ -616,6 +639,18 @@ impl<'a> Attack<'a> {
         })
     }
 
+    pub(in crate::play) fn threat(
+        &self,
+        hit: Wound,
+        (index, at): (usize, Vec2),
+        source: Option<(Offender, Group)>,
+        brain: Option<&Brain>,
+    ) -> Threat {
+        let incident = Provocation::new(index, self.obj, at, source);
+        let alert = hit.alerts(self.effects, incident.map(|h| h.who), brain);
+        Threat { alert, incident }
+    }
+
     // Apply a rolled weapon wound once, whether the room owns ECS entities
     // or sleeping bodies. Remains can ignite and move but cannot fight back.
     pub(in crate::play) fn hit_creature(
@@ -624,7 +659,8 @@ impl<'a> Attack<'a> {
         hit: Wound,
         remains: Option<&mut Remains>,
         brain: Option<&mut Brain>,
-        impulse: Vec2,
+        threat: Threat,
+        (center, direction, impulse): (Vec2, Vec2, Vec2),
     ) -> (Option<FatalHit>, Option<&'static str>) {
         let postmortem = remains.is_some();
         let death = match remains {
@@ -647,7 +683,13 @@ impl<'a> Attack<'a> {
                 brain.direct_hit(0., self.knockback(impulse));
                 None
             } else {
-                self.react(*hp, hit, brain, impulse)
+                let label = self.react(*hp, hit, brain, impulse);
+                if !hp.alive() {
+                    brain.killed_by_rival = self.effects.by_rival();
+                } else if threat.alert {
+                    hit.register_threat(brain, threat.offender(), center, direction);
+                }
+                label
             }
         });
         (death, label)

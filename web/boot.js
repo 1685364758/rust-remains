@@ -66,7 +66,7 @@ globalThis.remainsReady = () => {
 };
 
 async function compile(path, size, advance) {
-    for (;;) {
+    for (let attempt = 0; ; attempt++) {
         let offset = 0;
         try {
             const response = await fetch(path);
@@ -88,7 +88,7 @@ async function compile(path, size, advance) {
         } catch (error) {
             if (error instanceof WebAssembly.CompileError) throw error;
             advance(-offset);
-            await reconnect(path, error);
+            await reconnect(path, error, attempt);
         }
     }
 }

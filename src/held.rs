@@ -496,7 +496,9 @@ fn follow(
         }
         return;
     }
-    if swing.id.is_some() && swing.id == held.id && inventory.selected() == inventory.held() {
+    let retract = inventory.selected() != inventory.held();
+    // The final contact pose can outlive the attack clock by one fixed step.
+    if swing.id.is_some() && swing.id == held.id && (!retract || swing.action.is_some()) {
         if let Some(view) = &mut held.art {
             view.previous = if continuous {
                 view.origin
@@ -518,7 +520,6 @@ fn follow(
         .0
         .unwrap_or(middle + Vec2::X * facing * room.player.width);
     let near = matches!(view.pose, Swing | Point | Center);
-    let retract = inventory.selected() != inventory.held();
     let base = anchor(player, &room, cursor, retract, near);
     if last.is_some_and(|(feet, _)| feet != player.previous) {
         view.origin = base;

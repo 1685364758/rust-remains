@@ -649,6 +649,27 @@ fn an_empty_burst_finishes_on_time_without_extra_shots() {
 #[cfg(feature = "client")]
 #[test]
 #[ignore = "requires compiled weapons and pulse data"]
+fn stowing_allows_the_current_burst_only_while_the_gun_is_attached() {
+    let (mut world, player, _) = firing_world();
+    let (mut step, gun) = load_rifle(&mut world, player, 24);
+    step.add_systems(advance_switches.before(sats::step));
+    world.insert_resource(Controls::holding(&[Action::Attack]));
+    step.run(&mut world);
+    assert_eq!(world.get::<Inventory>(player).unwrap().loaded(gun), 23);
+    world.get_mut::<Inventory>(player).unwrap().stow();
+    // Follow-ups at frames three and six precede detach at frame ten.
+    for _ in 0..10 {
+        step.run(&mut world);
+    }
+    let bag = world.get::<Inventory>(player).unwrap();
+    assert_eq!(bag.held(), None);
+    assert_eq!(bag.loaded(gun), 21);
+    assert_eq!(world.resource::<Messages<Disturbance>>().len(), 3);
+}
+
+#[cfg(feature = "client")]
+#[test]
+#[ignore = "requires compiled weapons and pulse data"]
 fn a_committed_burst_tracks_a_turn_without_spending_a_replacement_order() {
     let (mut world, player, target) = firing_world();
     let (mut step, gun) = load_rifle(&mut world, player, 24);
@@ -669,6 +690,8 @@ fn a_committed_burst_tracks_a_turn_without_spending_a_replacement_order() {
         sats.points()
     };
     let initial = order(&mut world);
+    // Neither quick slot is bound. Holding G/T must leave the order intact.
+    world.insert_resource(Controls::holding(&[Action::Throw, Action::Magic]));
     for _ in 0..15 {
         step.run(&mut world);
         if bag(&world) < 24 {
