@@ -76,7 +76,7 @@ pub(super) fn install(app: &mut App) {
     app.add_message::<Notice>()
         .add_systems(Startup, setup)
         .add_systems(PreUpdate, execute)
-        .add_systems(Update, display);
+        .add_systems(Update, display.after(crate::hud::scale));
 }
 
 pub(crate) fn toggle(event: &WindowEvent) -> bool {

@@ -112,7 +112,7 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
                 }
             },
         )
-        .add_systems(Update, open_panels);
+        .add_systems(RunFixedMainLoop, open_panels);
     let world = app.world_mut();
     world
         .resource_mut::<Time<Virtual>>()
@@ -123,10 +123,10 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
     assert_eq!(fixed.overstep(), step / 2);
     assert!(world.resource::<Menu>().open);
     world.resource_mut::<Menu>().close();
-    world.run_schedule(Update);
+    world.run_schedule(RunFixedMainLoop);
     assert!(!world.resource::<Menu>().open);
     world.write_message(OpenMap);
-    world.run_schedule(Update);
+    world.run_schedule(RunFixedMainLoop);
     assert!(world.resource::<Menu>().open);
 }
 
@@ -229,7 +229,7 @@ impl Plugin for PipPlugin {
         .add_message::<OpenReturnRune>()
         .add_systems(FixedPreUpdate, work::rewards)
         .add_systems(OpenPanels, scripted_page)
-        .edit_schedule(OpenPanels, crate::fixed_executor)
+        .edit_schedule(OpenPanels, crate::serial_executor)
         .add_systems(
             FixedMain,
             pause_between_steps.after(FixedMain::run_fixed_main),
@@ -238,14 +238,21 @@ impl Plugin for PipPlugin {
             First,
             process.in_set(PipInput).before(bevy::time::TimeSystems),
         )
+        // Resolve the final step's requests before any view samples the menu.
+        // This also runs on paused frames when gear can still change.
+        .add_systems(
+            RunFixedMainLoop,
+            (
+                (crate::magazine::initialize, crate::play::health::carried)
+                    .run_if(|menu: Res<Menu>| menu.open),
+                open_panels,
+            )
+                .chain()
+                .after(RunFixedMainLoopSystems::AfterFixedMainLoop),
+        )
         .add_systems(
             Update,
             (
-                // Settle new gear and carried bonuses while fixed time is paused.
-                (crate::magazine::initialize, crate::play::health::carried)
-                    .run_if(|menu: Res<Menu>| menu.open)
-                    .before(open_panels),
-                open_panels.before(view::draw).before(selector::draw),
                 (view::draw, view::sync_rows, view::inspect, scroll::sync).chain(),
                 (maps::populate, maps::position).chain().after(view::draw),
                 options::sync.after(view::draw),

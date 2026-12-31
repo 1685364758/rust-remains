@@ -160,7 +160,7 @@ impl Scene {
             );
         boxes::install(&mut app);
         for label in [FixedUpdate.intern(), FixedPostUpdate.intern()] {
-            app.edit_schedule(label, crate::fixed_executor);
+            app.edit_schedule(label, crate::serial_executor);
         }
         app.finish();
         app.cleanup();

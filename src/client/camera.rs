@@ -33,18 +33,13 @@ impl Plugin for CameraPlugin {
         )
         .add_systems(
             RunFixedMainLoop,
-            change_zoom.in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
-        )
-        .add_systems(FixedLast, shake.after(crate::play::RoomTransition))
-        .add_systems(
-            Update,
             (
-                follow,
-                sky.after(follow),
-                room_borders.after(follow),
-                super::animate.after(follow),
+                change_zoom.in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
+                follow.after(crate::pip::open_panels),
             ),
         )
+        .add_systems(FixedLast, shake.after(crate::play::RoomTransition))
+        .add_systems(Update, (sky, room_borders, super::animate))
         .add_systems(
             PostUpdate,
             retarget

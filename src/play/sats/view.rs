@@ -32,7 +32,7 @@ impl Plugin for SatsView {
             .add_systems(
                 PostUpdate,
                 paint_meter
-                    .after(UiSystems::Layout)
+                    .in_set(UiSystems::PostLayout)
                     .after(crate::hud::project_sightline),
             )
             .add_systems(

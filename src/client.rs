@@ -485,6 +485,11 @@ pub fn application_at(
     )
     .add_systems(FixedLast, horn_light)
     .add_systems(PreUpdate, fullscreen.after(bevy::input::InputSystems))
+    // Glyphs, vector canvases and the AP bar write textures at their final size.
+    .configure_sets(
+        PostUpdate,
+        bevy::ui::UiSystems::PostLayout.before(bevy::asset::AssetEventSystems),
+    )
     .add_systems(
         PostUpdate,
         frame_rate.run_if(resource_changed::<crate::options::GameOptions>),

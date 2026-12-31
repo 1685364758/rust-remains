@@ -7,7 +7,7 @@ use crate::vector::Artwork;
 use crate::{
     client::UiFont,
     input::{Action, Bindings, InputButton},
-    pip::{Menu, OpenPanels, open_panels},
+    pip::{Menu, OpenPanels},
     play::save::Loaded,
     room::Language,
 };
@@ -27,7 +27,7 @@ impl Plugin for StoryView {
         app.init_resource::<lesson::Lessons>()
             .add_systems(Startup, setup)
             .add_systems(OpenPanels, (lesson::collect, lesson::display).chain())
-            .add_systems(Update, animate.after(open_panels))
+            .add_systems(Update, animate)
             .add_systems(Update, (redraw, scene::display).before(animate))
             .add_systems(Update, place_hint.after(redraw))
             .add_systems(Update, dialog::scroll.after(animate));

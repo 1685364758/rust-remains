@@ -57,9 +57,9 @@ impl Plugin for BodyPhysics {
 
 pub struct SimulationPlugin;
 
-// Small, mostly dependent systems are faster without a worker handoff
-// per system. Keep Avian's parallel work and rendering independent.
-fn fixed_executor(schedule: &mut Schedule) {
+// Most main-world systems do less work than a worker handoff costs.
+// Rendering and parallel work inside individual systems stay independent.
+fn serial_executor(schedule: &mut Schedule) {
     schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
 }
 
@@ -68,12 +68,17 @@ impl Plugin for SimulationPlugin {
         #[cfg(feature = "physics")]
         app.add_plugins(BodyPhysics);
 
-        app.edit_schedule(FixedFirst, fixed_executor)
-            .edit_schedule(FixedPreUpdate, fixed_executor)
-            .edit_schedule(FixedUpdate, fixed_executor)
-            .edit_schedule(FixedPostUpdate, fixed_executor)
-            .edit_schedule(FixedLast, fixed_executor);
-        app.add_plugins(input::ControlsPlugin)
+        app.edit_schedule(First, serial_executor)
+            .edit_schedule(PreUpdate, serial_executor)
+            .edit_schedule(FixedFirst, serial_executor)
+            .edit_schedule(FixedPreUpdate, serial_executor)
+            .edit_schedule(FixedUpdate, serial_executor)
+            .edit_schedule(FixedPostUpdate, serial_executor)
+            .edit_schedule(FixedLast, serial_executor)
+            .edit_schedule(Update, serial_executor)
+            .edit_schedule(PostUpdate, serial_executor)
+            .edit_schedule(Last, serial_executor)
+            .add_plugins(input::ControlsPlugin)
             .insert_resource(Time::<Fixed>::from_hz(f64::from(SIMULATION_HZ)))
             .add_systems(FixedUpdate, inventory::advance_switches);
     }
