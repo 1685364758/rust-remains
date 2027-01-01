@@ -41,7 +41,6 @@ impl Plugin for SatsView {
                 PostUpdate,
                 (
                     overlay,
-                    reveal_analysis.after(overlay),
                     fade_help
                         .after(overlay)
                         .after(crate::hud::project_sightline),
@@ -54,12 +53,15 @@ impl Plugin for SatsView {
 
 #[derive(Component, Default)]
 struct Overlay {
-    last: Option<(u64, Vec2, f32, Option<f32>)>,
+    projection: Option<(Vec2, f32, f32, f32)>,
+    last: Option<(Entity, u64)>,
+    hovered: Option<Entity>,
+    help_top: Option<f32>,
     panel: Option<Entity>,
+    names: Vec<Entity>,
+    analysis: Option<Entity>,
+    markers: Vec<Entity>,
 }
-
-#[derive(Component)]
-struct TargetInfo(Entity, Entity);
 
 #[derive(Component)]
 struct Help(Entity, Rect);
@@ -84,17 +86,6 @@ fn fade_help(
                 color.0.set_alpha(alpha);
             }
         }
-    }
-}
-
-fn reveal_analysis(players: Query<&Sats>, mut targets: Query<(&TargetInfo, &mut Visibility)>) {
-    for (target, mut shown) in &mut targets {
-        let hovered = players.get(target.0).ok().and_then(|s| s.screen.hovered());
-        shown.set_if_neq(if hovered.is_some_and(|c| c.entity == target.1) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
     }
 }
 
@@ -131,16 +122,13 @@ impl input::Analysis {
 
 // Like the auto-sized Sats.mOver field, anchor the measured block itself.
 // A fixed-width no-wrap field can place short lines far to one side.
-fn analysis_anchor(head: Vec2) -> (Node, UiTransform) {
-    (
-        Node {
-            position_type: PositionType::Absolute,
-            left: px(head.x),
-            top: px(head.y - 20.),
-            ..default()
-        },
-        UiTransform::from_translation(Val2::percent(-50., -100.)),
-    )
+fn analysis_anchor(head: Vec2) -> Node {
+    Node {
+        position_type: PositionType::Absolute,
+        left: px(head.x),
+        top: px(head.y - 20.),
+        ..default()
+    }
 }
 
 #[derive(Component)]
@@ -258,32 +246,31 @@ impl Layout<'_> {
             ..ImageNode::new(self.assets.load(format!("sats/{key}")))
         }
     }
-    fn graphic(&self, key: &str, point: Vec2, scale: Vec2) -> (Node, ImageNode) {
+    fn graphic(&self, key: &str, point: Vec2, scale: Vec2) -> Node {
         let [x, y, w, h] = self.hud.0[key];
-        (
-            rect(point + vec2(x, y) * scale, vec2(w, h) * scale),
-            self.image(key),
-        )
+        rect(point + vec2(x, y) * scale, vec2(w, h) * scale)
     }
     // Flash hairlines retain one screen pixel when scaled. The right and
     // bottom strokes lie exactly on the SWF bounds, outside the raster.
     // Reuse the authored top and left strips for both pairs of edges.
-    fn brackets(&self, root: &mut ChildSpawnerCommands, point: Vec2, size: Vec2, pixel: f32) {
+    fn brackets(
+        &self,
+        point: Vec2,
+        size: Vec2,
+        pixel: f32,
+        mut draw: impl FnMut(Node, Option<Rect>),
+    ) {
         let [_, _, w, h] = self.hud.0["satsUnCel"];
-        let image = self.image("satsUnCel");
         let corner = point - size * 0.5;
         for (source, span) in [
             (vec2(w, 1.), vec2(size.x, pixel)),
             (vec2(1., h), vec2(pixel, size.y)),
         ] {
             for pos in [corner, corner + size - span] {
-                root.spawn((
+                draw(
                     rect(pos, span),
-                    ImageNode {
-                        rect: Some(Rect::from_corners(Vec2::ZERO, source)),
-                        ..image.clone()
-                    },
-                ));
+                    Some(Rect::from_corners(Vec2::ZERO, source)),
+                );
             }
         }
     }
@@ -505,6 +492,62 @@ fn sats_help_clears_xp_and_disappears_with_boss_bar() {
     assert_eq!(help_top(&art, Visibility::Visible), None);
 }
 
+fn panel(
+    commands: &mut Commands,
+    id: Entity,
+    top: Option<f32>,
+    layout: &Layout,
+    labels: &Labels,
+) -> Entity {
+    commands
+        .spawn((
+            ViewOf(id),
+            UiTargetCamera(id),
+            GlobalZIndex(2),
+            Node {
+                position_type: PositionType::Absolute,
+                width: percent(100),
+                height: percent(100),
+                ..default()
+            },
+        ))
+        .with_children(|root| {
+            if let Some(top) = top {
+                let field = &layout.data.fields["satsTopText"];
+                let [r, g, b] = field.rgb;
+                let caption = labels.story.formatted(
+                    &layout.language,
+                    "gui/infosats",
+                    &labels.keys,
+                    (Color::srgb_u8(r, g, b), crate::pip::YELLOW),
+                    true,
+                );
+                let [x, y, w, h] = layout.hud.0["satsTop"];
+                let shift = Vec2::Y * (top - y);
+                let help = Rect::from_corners(vec2(x, y) + shift, vec2(x + w, y + h) + shift);
+                root.spawn((
+                    Help(id, help),
+                    layout.graphic("satsTop", shift, Vec2::ONE),
+                    layout.image("satsTop"),
+                ));
+                let font = layout.font.text(field.size);
+                let mut tip = root.spawn((
+                    HelpInk(id),
+                    layout.label("satsTopText", shift, String::new()),
+                ));
+                for (text, color) in caption {
+                    tip.with_child((
+                        HelpInk(id),
+                        TextSpan::new(text),
+                        font.clone(),
+                        TextColor(color),
+                    ));
+                }
+            }
+        })
+        .id()
+}
+
 fn overlay(
     mut commands: Commands,
     players: Query<&Sats>,
@@ -514,136 +557,190 @@ fn overlay(
     mut views: Query<(Entity, &Camera, &GlobalTransform, &PlayerView, &mut Overlay)>,
     bosses: Query<(&Visibility, &ChildOf), With<crate::hud::BossFrame>>,
     roots: Query<&ViewOf>,
+    mut images: Query<(&mut Node, &mut ImageNode)>,
 ) {
     for (id, camera, transform, actors, mut overlay) in &mut views {
-        let sats = players.get(actors.operator).ok().filter(|s| s.planning());
         let canvas = Canvas {
             id,
             camera,
             transform,
             ui: &ui,
         };
-        let state = sats.and_then(|sats| {
-            let boss = bosses
-                .iter()
-                .find(|(_, parent)| roots.get(parent.parent()).is_ok_and(|v| v.0 == id))
-                .map_or(Visibility::Hidden, |(v, _)| *v);
-            Some((
-                sats.revision,
-                canvas.point(Vec2::ZERO)?,
-                canvas.tile_size()?,
-                help_top(&layout.hud, boss),
-            ))
-        });
-        if overlay.last == state && !labels.keys.is_changed() {
-            continue;
-        }
-        overlay.last = state;
-        if let Some(panel) = overlay.panel.take() {
-            commands.entity(panel).despawn();
-        }
-        let (Some((_, _, tile, help_y)), Some(sats)) = (state, sats) else {
+        let planning = players.get(actors.operator).ok().filter(|s| s.planning());
+        let Some((sats, origin, tile)) =
+            planning.and_then(|s| Some((s, canvas.point(Vec2::ZERO)?, canvas.tile_size()?)))
+        else {
+            if let Some(root) = overlay.panel.take() {
+                commands.entity(root).despawn();
+                *overlay = default();
+            }
             continue;
         };
         let screen = &sats.screen;
+        let boss = bosses
+            .iter()
+            .find(|(_, parent)| roots.get(parent.parent()).is_ok_and(|v| v.0 == id))
+            .map_or(Visibility::Hidden, |(v, _)| *v);
+        let top = help_top(&layout.hud, boss);
+        if top != overlay.help_top || labels.keys.is_changed() || layout.language.is_changed() {
+            if let Some(root) = overlay.panel {
+                commands.entity(root).despawn();
+            }
+            *overlay = Overlay {
+                help_top: top,
+                ..default()
+            };
+        }
+        let hover = screen
+            .hovered()
+            .and_then(|unit| Some((unit, unit.analysis.as_ref()?)));
+        let hovered = hover.map(|(unit, _)| unit.entity);
+        let state = Some((actors.operator, sats.revision));
+        let projection = Some((
+            origin,
+            tile,
+            ui.0,
+            camera.target_scaling_factor().unwrap_or(1.),
+        ));
+        let refresh = overlay.last != state;
+        let reposition = refresh || overlay.projection != projection;
+        let inspect = overlay.hovered != hovered;
+        if !reposition && !inspect {
+            continue;
+        }
+        let overlay = &mut *overlay;
+        overlay.hovered = hovered;
+        overlay.last = state;
+        overlay.projection = projection;
+        let parent = *overlay
+            .panel
+            .get_or_insert_with(|| panel(&mut commands, id, top, &layout, &labels));
+
+        if let Some((unit, info)) = hover
+            && let Some(head) = canvas.point(vec2(unit.bounds.center().x, unit.bounds.max.y))
+        {
+            let entity = *overlay.analysis.get_or_insert_with(|| {
+                commands
+                    .spawn((
+                        ChildOf(parent),
+                        ZIndex(1),
+                        layout.label("satsInfo", Vec2::ZERO, String::new()),
+                        UiTransform::from_translation(Val2::percent(-50., -100.)),
+                        UiFont::DENSE,
+                    ))
+                    .insert(TextLayout::justify(Justify::Center).with_no_wrap())
+                    .id()
+            });
+            let mut label = commands.entity(entity);
+            label.insert_if_neq(analysis_anchor(head));
+            if refresh || inspect {
+                let hp = labels.room.objects[unit.index].full_health();
+                label.insert_if_neq(Text::new(info.describe(&layout.language, hp)));
+            }
+        } else if let Some(entity) = overlay.analysis.take() {
+            commands.entity(entity).despawn();
+        }
+
+        if !reposition {
+            continue;
+        }
+        // Snap the field offset and world position together, once.
+        let [x, y, ..] = layout.data.fields["satsUnit"].rect;
+        let offset = vec2(x, y);
+        // Reuse slots in draw order. Moving the camera or a target must not
+        // recreate the help text, reset its fade or invalidate every glyph.
+        for (i, unit) in screen.candidates.iter().enumerate() {
+            let mut nameplate = if let Some(&entity) = overlay.names.get(i) {
+                commands.entity(entity)
+            } else {
+                let label = commands.spawn((
+                    ChildOf(parent),
+                    layout.label("satsUnit", -offset, String::new()),
+                ));
+                overlay.names.push(label.id());
+                label
+            };
+            let feet = unit.center - Vec2::Y * unit.size.y * 0.5;
+            crate::hud::place_caption(
+                nameplate.reborrow(),
+                camera,
+                transform,
+                feet,
+                offset,
+                ui.0,
+                false,
+            );
+            if !refresh {
+                continue;
+            }
+            let object = &labels.room.objects[unit.index];
+            let mut name = layout
+                .language
+                .0
+                .get(&object.target_name_key())
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default();
+            if let Some(chance) = unit.chance {
+                if !name.is_empty() {
+                    name.push('\n');
+                }
+                name.push_str(&format!("{}%", (100. * chance).round()));
+            }
+            nameplate.insert_if_neq(Text::new(name));
+        }
+        for entity in overlay.names.drain(screen.candidates.len()..) {
+            commands.entity(entity).despawn();
+        }
+
+        let mut drawn = 0;
+        let mut draw = |node: Node, source: Option<Rect>| {
+            let key = if source.is_some() {
+                "satsUnCel"
+            } else {
+                "satsCel"
+            };
+            let image = || ImageNode {
+                rect: source,
+                ..layout.image(key)
+            };
+            if let Some(&entity) = overlay.markers.get(drawn) {
+                let (mut pos, mut art) = images.get_mut(entity).unwrap();
+                pos.set_if_neq(node);
+                if art.rect != source {
+                    *art = image();
+                }
+            } else {
+                overlay.markers.push(
+                    commands
+                        .spawn((ChildOf(parent), ZIndex(2), node, image()))
+                        .id(),
+                );
+            }
+            drawn += 1;
+        };
         let scale = tile / TILE;
-        let panel = commands
-            .spawn((
-                ViewOf(id),
-                UiTargetCamera(id),
-                GlobalZIndex(2),
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: percent(100),
-                    height: percent(100),
-                    ..default()
-                },
-            ))
-            .with_children(|root| {
-                if let Some(top) = help_y {
-                    let field = &layout.data.fields["satsTopText"];
-                    let [r, g, b] = field.rgb;
-                    let caption = labels.story.formatted(
-                        &layout.language,
-                        "gui/infosats",
-                        &labels.keys,
-                        (Color::srgb_u8(r, g, b), crate::pip::YELLOW),
-                        true,
-                    );
-                    let [x, y, w, h] = layout.hud.0["satsTop"];
-                    let shift = Vec2::Y * (top - y);
-                    let help = Rect::from_corners(vec2(x, y) + shift, vec2(x + w, y + h) + shift);
-                    root.spawn((Help(id, help), layout.graphic("satsTop", shift, Vec2::ONE)));
-                    let font = layout.font.text(field.size);
-                    let mut tip = root.spawn((
-                        HelpInk(id),
-                        layout.label("satsTopText", shift, String::new()),
-                    ));
-                    for (text, color) in caption {
-                        tip.with_child((
-                            HelpInk(id),
-                            TextSpan::new(text),
-                            font.clone(),
-                            TextColor(color),
-                        ));
-                    }
-                }
-                for unit in &screen.candidates {
-                    let object = &labels.room.objects[unit.index];
-                    let mut name = layout
-                        .language
-                        .0
-                        .get(&object.target_name_key())
-                        .map(|(text, _)| text.clone())
-                        .unwrap_or_default();
-                    if let Some(chance) = unit.chance {
-                        if !name.is_empty() {
-                            name.push('\n');
-                        }
-                        name.push_str(&format!("{}%", (100. * chance).round()));
-                    }
-                    if let Some(foot) = canvas.point(unit.center - Vec2::Y * unit.size.y * 0.5) {
-                        root.spawn(layout.label("satsUnit", foot, name));
-                        if let Some(analysis) = &unit.analysis
-                            && let Some(head) =
-                                canvas.point(vec2(unit.bounds.center().x, unit.bounds.max.y))
-                        {
-                            let text = analysis.describe(&layout.language, object.full_health());
-                            root.spawn((
-                                layout.label("satsInfo", Vec2::ZERO, text),
-                                TargetInfo(actors.operator, unit.entity),
-                                Visibility::Hidden,
-                            ))
-                            .insert((
-                                analysis_anchor(head),
-                                TextLayout::justify(Justify::Center).with_no_wrap(),
-                                UiFont::DENSE,
-                            ));
-                        }
-                    }
-                }
-                for (i, order) in sats.orders.iter().enumerate() {
-                    let Some(point) = canvas.point(order.point) else {
-                        continue;
-                    };
-                    if let Some(target) = order.target
-                        && let Some(unit) = screen.candidates.iter().find(|u| u.entity == target)
-                    {
-                        let count = sats
-                            .orders
-                            .iter()
-                            .take(i + 1)
-                            .filter(|o| o.target == Some(target))
-                            .count();
-                        let size = unit.size * TILE + Vec2::splat(10. * count as f32);
-                        layout.brackets(root, point, size * scale, canvas.ui.0.recip());
-                    } else {
-                        root.spawn(layout.graphic("satsCel", point, Vec2::splat(scale)));
-                    }
-                }
-            })
-            .id();
-        overlay.panel = Some(panel);
+        for (i, order) in sats.orders.iter().enumerate() {
+            let Some(point) = canvas.point(order.point) else {
+                continue;
+            };
+            if let Some(target) = order.target
+                && let Some(unit) = screen.candidates.iter().find(|u| u.entity == target)
+            {
+                let count = sats
+                    .orders
+                    .iter()
+                    .take(i + 1)
+                    .filter(|o| o.target == Some(target))
+                    .count();
+                let size = unit.size * TILE + Vec2::splat(10. * count as f32);
+                layout.brackets(point, size * scale, canvas.ui.0.recip(), &mut draw);
+            } else {
+                draw(layout.graphic("satsCel", point, Vec2::splat(scale)), None);
+            }
+        }
+        for entity in overlay.markers.drain(drawn..) {
+            commands.entity(entity).despawn();
+        }
     }
 }
 

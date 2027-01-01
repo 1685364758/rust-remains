@@ -208,7 +208,7 @@ fn spawn_readout<'a>(
 
 // Floating text keeps its layout box. Snap the projected top-left corner
 // to the target window's physical pixels, including the authored offset.
-fn place_caption(
+pub(crate) fn place_caption(
     mut label: bevy::ecs::system::EntityCommands,
     camera: &Camera,
     transform: &GlobalTransform,

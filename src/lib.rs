@@ -147,6 +147,7 @@ fn gameplay_schedules_initialize_without_access_conflicts() {
     app.add_plugins((
         SimulationPlugin,
         play::PlayPlugin,
+        play::sats::SatsView,
         creature::CreaturePlugin,
         story::StoryPlugin,
         checkpoint::CheckpointPlugin,
