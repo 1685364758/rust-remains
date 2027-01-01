@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="128" viewBox="0 0 800 128" role="img" aria-label="1080p 不限帧的帧间隔 P95。原地待机 1.80 毫秒，来回移动 2.22 毫秒，敌群与特效 3.58 毫秒。60 FPS 一帧约 16.67 毫秒。">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="128" viewBox="0 0 800 128" role="img" aria-label="1080p 不限帧的帧间隔 P95。原地待机 1.76 毫秒，来回移动 2.07 毫秒，敌群与特效 2.32 毫秒。60 FPS 一帧约 16.67 毫秒。">
   <rect width="800" height="128" rx="5" fill="#0b1716"/>
   <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, Segoe UI, sans-serif" font-size="18" font-weight="600" fill="#e6f2ee">
     <text x="20" y="28">原地待机</text>
@@ -6,15 +6,15 @@
     <text x="20" y="84">敌群与特效</text>
     <text x="20" y="112" fill="#c3d6d0">60 FPS 参考</text>
     <g fill="#55efad">
-      <rect x="208" y="18" width="48.95" height="7" rx="2"/>
-      <rect x="208" y="46" width="60.31" height="7" rx="2"/>
-      <rect x="208" y="74" width="97.11" height="7" rx="2"/>
+      <rect x="208" y="18" width="47.74" height="7" rx="2"/>
+      <rect x="208" y="46" width="56.04" height="7" rx="2"/>
+      <rect x="208" y="74" width="62.86" height="7" rx="2"/>
       <rect x="208" y="102" width="452" height="7" rx="2" fill="#849f99"/>
     </g>
     <g text-anchor="end" fill="#55efad">
-      <text x="780" y="28">1.80 ms</text>
-      <text x="780" y="56">2.22 ms</text>
-      <text x="780" y="84">3.58 ms</text>
+      <text x="780" y="28">1.76 ms</text>
+      <text x="780" y="56">2.07 ms</text>
+      <text x="780" y="84">2.32 ms</text>
       <text x="780" y="112" fill="#c3d6d0">16.67 ms</text>
     </g>
   </g>
