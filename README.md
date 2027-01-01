@@ -28,15 +28,15 @@ Rust Remains 支持载入和导出原作的 `.sav` 存档。原生 `.rrsav` 存�
 
 **启动到主菜单**　在搭载 Ryzen 7 4800H 和 RTX 2060 的低配笔记本上，Rust Remains Windows 版约需 **1 秒**。
 
-![启动到主菜单的中位耗时。Rust Remains 0.1.4 为 1.11 秒，Steam 原版 1.04 为 7.38 秒。](.github/startup.svg)
+![启动到主菜单的中位耗时。Rust Remains 0.1.4 为 1.11 秒，Steam 原版 1.04 为 7.38 秒。](.github/benchmarks/v0.1.4/startup.svg)
 
 **1080p 帧间隔（P95）**　解除帧率限制后，敌群与特效同屏时，约 95% 的帧间隔不超过 **2.32 毫秒**。
 
-![1080p 下的帧间隔 P95。待机 1.76 毫秒，移动 2.07 毫秒，敌群与特效同屏 2.32 毫秒。60 FPS 下每帧约 16.67 毫秒。](.github/frames.svg)
+![1080p 下的帧间隔 P95。待机 1.76 毫秒，移动 2.07 毫秒，敌群与特效同屏 2.32 毫秒。60 FPS 下每帧约 16.67 毫秒。](.github/benchmarks/v0.1.4/frames.svg)
 
 **换房和手环**　在工厂一层首次进入相邻房间后，往返换房 **288 次**，每次用时都不到 16.67 毫秒，相当于 60 FPS 下的一帧。图中换房取平均值，打开武器页取中位数。
 
-![工厂首次换房 37.5 毫秒，再次换房 11.6 毫秒。PipBuck 武器页首次和再次打开均为 11.6 毫秒。](.github/interaction.svg)
+![工厂首次换房 37.5 毫秒，再次换房 11.6 毫秒。PipBuck 武器页首次和再次打开均为 11.6 毫秒。](.github/benchmarks/v0.1.4/interaction.svg)
 
 <details>
 <summary>测试条件与统计方法</summary>
