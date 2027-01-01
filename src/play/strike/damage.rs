@@ -681,27 +681,48 @@ impl<'a> Attack<'a> {
                 .map(FatalHit::without_body),
             None => hit.hurt(self.obj, hp, self.species),
         };
-        let label = brain.and_then(|brain| {
-            // A physical kill carries its effects into the new body.
-            if !hp.alive() && death.is_none_or(|d| d.cause == Death::Physical) {
-                self.apply_ailments(brain, hit.amount);
+        let Some(brain) = brain else {
+            return (death, None);
+        };
+        let effects = self.effects;
+        let alive = hp.alive();
+        // A physical kill carries its effects into the new body.
+        if !alive && death.is_none_or(|d| d.cause == Death::Physical) {
+            self.apply_ailments(brain, hit.amount);
+        }
+        if postmortem {
+            brain.direct_hit(0., self.knockback(impulse));
+            return (death, None);
+        }
+        if hit.amount > 0. {
+            brain.reward_owner = effects.owner;
+        }
+        if !alive {
+            brain.killed_by_rival = effects.by_rival();
+        }
+        let living = self.species.filter(|_| alive);
+        let mut label = living
+            .and_then(|s| self.react(hit, brain, &s.stats))
+            .or((alive && hit.defense.broken).then_some("gui/abr"));
+        let impulse = self.knockback(impulse);
+        if let Some(s) = living
+            && effects.stun > 0
+            && !s.stats.robot
+            && !s.stats.mechanism
+            && (effects.stun_chance >= 1. || fastrand::f32() < effects.stun_chance)
+            && fastrand::f32() < hit.amount / self.obj.full_health()
+        {
+            brain.stun(effects.stun);
+            if effects.incendiary.is_none() {
+                label = Some("gui/stun");
             }
-            if postmortem {
-                brain.direct_hit(0., self.knockback(impulse));
-                None
-            } else {
-                let label = self.react(*hp, hit, brain, impulse);
-                if hit.amount > 0. {
-                    brain.reward_owner = self.effects.owner;
-                }
-                if !hp.alive() {
-                    brain.killed_by_rival = self.effects.by_rival();
-                } else if threat.alert {
-                    hit.register_threat(brain, threat.offender(), center, direction);
-                }
-                label
-            }
-        });
+        }
+        if effects.direct() {
+            brain.direct_hit(hit.amount / self.obj.full_health(), impulse);
+        }
+        if alive && threat.alert {
+            hit.register_threat(brain, threat.offender(), center, direction);
+        }
         (death, label)
     }
 
@@ -794,70 +815,42 @@ impl<'a> Attack<'a> {
         }
     }
 
-    fn react(
-        &self,
-        hp: Health,
-        hit: Wound,
-        brain: &mut Brain,
-        mut impulse: Vec2,
-    ) -> Option<&'static str> {
+    fn react(&self, hit: Wound, brain: &mut Brain, stats: &Stats) -> Option<&'static str> {
         let effects = self.effects;
         let amount = hit.amount;
-        let mut label = hit.defense.broken.then_some("gui/abr");
-        if let Some(species) = self.species {
-            let stats = &species.stats;
-            if hp.alive() {
-                if !effects.direct()
-                    || effects.by_rival()
-                    || effects.companion.is_some()
-                    || effects.resident_attacker.is_some()
-                {
-                    brain.exclude_periodic_loss(amount);
-                }
-                // No loss for the health observer to see, or the loss is
-                // from an uncredited hit. Neither supplies a player lock.
-                if hit.absorbed_impact() {
-                    brain.notice_blocked_hit(stats);
-                } else if amount > 0.
-                    && effects.direct()
-                    && !effects.credits_player()
-                    && !matches!(effects.periodic, Some(Periodic::CreatureCloud(_)))
-                    && brain.rival.is_none()
-                {
-                    brain.hit_alarm = true;
-                }
-                if self.shorts(amount) {
-                    brain.short_circuit();
-                    label = Some("gui/kz");
-                }
-                if self.kind == 4
-                    && (amount > 0. || effects.body_contact())
-                    && !stats.robot
-                    && stats.susceptible_to_disruption()
-                    && fastrand::f32() < amount / self.obj.full_health()
-                {
-                    brain.ailments.concuss(self.data);
-                    label = Some("eff/contusion");
-                }
-                label = self.apply_ailments(brain, amount).or(label);
-            }
-            impulse = self.knockback(impulse);
-            if hp.alive()
-                && effects.stun > 0
-                && !stats.robot
-                && !stats.mechanism
-                && (effects.stun_chance >= 1. || fastrand::f32() < effects.stun_chance)
-                && fastrand::f32() < amount / self.obj.full_health()
-            {
-                brain.stun(effects.stun);
-                if effects.incendiary.is_none() {
-                    label = Some("gui/stun");
-                }
-            }
+        if !effects.direct()
+            || effects.by_rival()
+            || effects.companion.is_some()
+            || effects.resident_attacker.is_some()
+        {
+            brain.exclude_periodic_loss(amount);
         }
-        if effects.direct() {
-            brain.direct_hit(amount / self.obj.full_health(), impulse);
+        // No loss for the health observer to see, or the loss is
+        // from an uncredited hit. Neither supplies a player lock.
+        if hit.absorbed_impact() {
+            brain.notice_blocked_hit(stats);
+        } else if amount > 0.
+            && effects.direct()
+            && !effects.credits_player()
+            && !matches!(effects.periodic, Some(Periodic::CreatureCloud(_)))
+            && brain.rival.is_none()
+        {
+            brain.hit_alarm = true;
         }
-        hp.alive().then_some(label).flatten()
+        let mut label = None;
+        if self.shorts(amount) {
+            brain.short_circuit();
+            label = Some("gui/kz");
+        }
+        if self.kind == 4
+            && (amount > 0. || effects.body_contact())
+            && !stats.robot
+            && stats.susceptible_to_disruption()
+            && fastrand::f32() < amount / self.obj.full_health()
+        {
+            brain.ailments.concuss(self.data);
+            label = Some("eff/contusion");
+        }
+        self.apply_ailments(brain, amount).or(label)
     }
 }

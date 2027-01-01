@@ -50,20 +50,19 @@ impl Pursuers {
     }
 }
 
-pub(super) struct Step<'a, 'w, 's, 'b, 'c> {
+pub(super) struct Step<'a, 'w, 's> {
     pub dt: f32,
     pub active: Option<&'a mut Room>,
     pub ear_mult: f32,
     pub hardcore: bool,
     pub pacified: &'a dyn Fn(Option<&Brain>) -> bool,
     pub feet: Vec2,
-    pub effects: &'a mut offscreen::Effects<'w, 'b>,
+    pub effects: &'a mut offscreen::Effects<'w, 's>,
     pub sounds: &'a mut Vec<SpatialCue>,
     pub mines: &'a mut offscreen::MineSamples,
-    pub commands: &'a mut Commands<'c, 's>,
 }
 
-impl Step<'_, '_, '_, '_, '_> {
+impl Step<'_, '_, '_> {
     pub(super) fn advance(
         &mut self,
         journey: &mut Journey,
@@ -201,7 +200,7 @@ impl Step<'_, '_, '_, '_, '_> {
                     }
                 })
             {
-                motion.pending.push(Trigger::Destroy(door));
+                motion.pending.push(Trigger::Destroy(door, PlayerId::HOST));
             }
         }
         for (index, exit) in departures {
@@ -314,12 +313,7 @@ impl Step<'_, '_, '_, '_, '_> {
         unit: &SleepingCreature,
     ) {
         let fx = &mut self.effects;
-        let fallback = if unit.health.alive() {
-            PlayerId::HOST
-        } else {
-            unit.brain.reward_owner
-        };
-        let owner = unit.brain.player_throw.unwrap_or(fallback);
+        let owner = unit.brain.fall_owner(unit.health);
         let (actor, stats, bag) = offscreen::participant(&fx.players, owner);
         let scale = (
             journey.difficulty_at(&journey.region.rooms[&key], key, &fx.data),
@@ -328,8 +322,14 @@ impl Step<'_, '_, '_, '_, '_> {
         let room = journey.region.rooms.get_mut(&key).unwrap();
         let obj = &mut room.objects[index];
         obj.remember_health(0.);
-        fx.defeats.award(obj, None, None);
-        motion.pending.push(Trigger::Destroy(index));
+        motion.pending.push(Trigger::award_defeat(
+            &mut fx.commands,
+            index,
+            obj,
+            owner,
+            None,
+            None,
+        ));
         let mut drops = Vec::new();
         loot::offscreen_loot(
             room,
@@ -348,7 +348,7 @@ impl Step<'_, '_, '_, '_, '_> {
         );
         for mut item in drops {
             item.feet = actor.feet;
-            self.commands.spawn(item);
+            fx.commands.spawn(item);
         }
     }
 }

@@ -87,15 +87,8 @@ fn update_jaws(entity: Entity, obj: &Object, feet: Vec2, commands: &mut Commands
     commands.write_message(SpatialCue(Cue(cue.into(), 1.), feet));
 }
 
-pub(super) fn destroy(
-    commands: &mut Commands,
-    entity: Entity,
-    obj: &mut Object,
-    center: Vec2,
-    focus: &mut Focus,
-) {
+pub(super) fn destroy(commands: &mut Commands, entity: Entity, obj: &mut Object, center: Vec2) {
     retire(obj, center);
-    focus.forget(entity);
     shatter(commands, entity, center);
 }
 

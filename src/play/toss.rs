@@ -1249,4 +1249,5 @@ pub(super) fn advance(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/play/toss.rs"]
 mod tests;

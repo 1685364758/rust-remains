@@ -1162,4 +1162,5 @@ pub(super) fn advance(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/play/ranged.rs"]
 mod tests;

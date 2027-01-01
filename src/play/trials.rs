@@ -487,7 +487,7 @@ fn defeat(world: &mut World, index: usize, killed: impl Fn(usize) -> bool) {
             hp.0 = 0.;
         }
     }
-    world.write_message(Trigger::Destroy(index));
+    world.write_message(Trigger::Destroy(index, PlayerId::HOST));
     world.run_system_once(events::resolve).unwrap();
 }
 
@@ -529,7 +529,7 @@ fn first_clear_recovers_only_outstanding_trial_deliveries() {
                 world.resource_mut::<Messages<ItemTaken>>().clear();
             }
         }
-        world.write_message(Trigger::Use(last));
+        world.write_message(Trigger::Use(last, PlayerId::HOST));
         world.run_system_once(events::resolve).unwrap();
         assert_eq!(
             world

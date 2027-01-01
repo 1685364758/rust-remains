@@ -358,7 +358,7 @@ fn damage(
             size: door.size.into(),
             material: door.mat,
         });
-        commands.write_message(Trigger::Destroy(index));
+        commands.write_message(Trigger::Destroy(index, crate::play::PlayerId::HOST));
     }
     for WallChange {
         hit,

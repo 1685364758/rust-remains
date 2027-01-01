@@ -596,7 +596,13 @@ impl ImpactTarget<'_> {
                 self.brain,
                 self.weapons,
             ) {
-                defeat(commands, self.prop, obj, Some(feet));
+                defeat(
+                    commands,
+                    self.prop,
+                    obj,
+                    self.brain.reward_owner,
+                    Some(feet),
+                );
             }
         }
         injured
@@ -604,20 +610,16 @@ impl ImpactTarget<'_> {
 }
 
 // A fall or thrown box can finish a trial even when the victim has no
-// death script of its own. An off-screen kill awards XP above the player.
+// death script of its own.
 pub(super) fn defeat(
     commands: &mut Commands,
     prop: usize,
     obj: &crate::room::Object,
+    owner: PlayerId,
     center: Option<Vec2>,
 ) {
-    if let Some(record) = crate::play::QuestChange::bestiary(obj) {
-        commands.write_message(record);
-    }
-    if let Some(reward) = crate::play::Experience::defeat(obj, center) {
-        commands.write_message(reward);
-    }
-    commands.write_message(crate::play::Trigger::Destroy(prop));
+    let trigger = crate::play::Trigger::award_defeat(commands, prop, obj, owner, center, None);
+    commands.write_message(trigger);
 }
 
 #[test]

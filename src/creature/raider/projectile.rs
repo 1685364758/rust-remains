@@ -20,31 +20,15 @@ pub(super) struct Volley {
     pub faction: i32,
 }
 
-use crate::play::Infliction as Effect;
-
 #[derive(Component)]
 #[cfg_attr(feature = "client", require(crate::play::Transient))]
 pub(crate) struct Projectile {
     room: RoomKey,
     evacuated: bool,
-    // Trail graphics detach when the room becomes hidden. Attribution
-    // survives until the projectile itself leaves the shooter's room.
-    source: Option<Offender>,
     path: Trajectory,
-    faction: i32,
-    group: Option<Group>,
+    shot: Shot,
     travel: Travel,
-    kind: u8,
-    damage: f32,
-    penetration: f32,
-    pierce: f32,
-    critical: Critical,
-    knock: f32,
     destroy: f32,
-    decal: u8,
-    precision: f32,
-    anti_precision: f32,
-    effect: Option<Effect>,
 }
 
 impl WeaponMount {
@@ -124,6 +108,13 @@ impl Volley {
         let anti_precision = spec.anti_precision;
         let precision = spec.precision * (1. + (self.skill - 1.) * 0.5) * self.precision;
         let damage = attack.damage * self.skill * if anti_precision > 0. { 0.8 } else { 1. };
+        let mut effects = crate::play::HitEffects::projectile(
+            spec.decal,
+            attack.penetration,
+            attack.critical,
+            (spec.status, spec.chance, spec.power),
+        );
+        effects.resident_attacker = source;
         let drift = (fastrand::f32() - 0.5) * self.spread;
         for index in 0..spec.count {
             let offset = drift + fan(index, spec.count) * spec.deviation;
@@ -132,26 +123,23 @@ impl Volley {
             commands.spawn(Projectile {
                 room: at,
                 evacuated: scene == ShotScene::Evacuated,
-                source,
                 path,
-                faction: self.faction,
-                group,
+                shot: Shot {
+                    from: muzzle,
+                    to: muzzle,
+                    distance: 0.,
+                    faction: self.faction,
+                    group,
+                    kind: attack.kind,
+                    damage,
+                    pierce: spec.pierce,
+                    knock: spec.knock,
+                    precision,
+                    anti_precision,
+                    effects,
+                },
                 travel: Travel::launched(false, self.rival),
-                kind: attack.kind,
-                damage,
-                penetration: attack.penetration,
-                pierce: spec.pierce,
-                critical: attack.critical,
-                knock: spec.knock,
                 destroy: spec.destroy,
-                decal: spec.decal,
-                precision,
-                anti_precision,
-                effect: spec.status.map(|kind| Effect {
-                    kind,
-                    chance: spec.chance,
-                    power: spec.power,
-                }),
             });
         }
     }
@@ -221,30 +209,13 @@ impl Projectile {
         } else {
             return false;
         };
-        let from = self.path.pos;
-        let to = self.path.destination(dt);
-        let mut shot = Shot {
-            from,
-            to,
-            faction: self.faction,
-            group: self.group,
-            precision: self.precision,
-            anti_precision: self.anti_precision,
-            pierce: self.pierce,
-            distance: self.path.distance_at(0.),
-            damage: self.damage,
-            knock: self.knock,
-            kind: self.kind,
-            effects: crate::play::HitEffects::projectile(
-                self.decal,
-                self.penetration,
-                self.effect,
-                self.critical,
-            ),
-        };
-        shot.effects.resident_attacker = self.source;
+        // The shot carries its remaining damage and local attacker across
+        // steps. Only the segment comes from the current trajectory.
+        self.shot.from = self.path.pos;
+        self.shot.to = self.path.destination(dt);
+        self.shot.distance = self.path.distance_at(0.);
         if self.room != journey.at || active.is_none() {
-            let approach = shot.approach(
+            let approach = self.shot.approach(
                 &mut self.room,
                 journey,
                 active,
@@ -252,13 +223,11 @@ impl Projectile {
                 self.destroy,
                 (&world.obstacles, players.host()),
             );
-            self.damage = shot.damage;
-            self.source = shot.effects.resident_attacker;
             match approach {
                 ballistics::Approach::Stopped => return false,
-                ballistics::Approach::Flying => return self.path.advance_hidden(shot.to, dt),
+                ballistics::Approach::Flying => return self.path.advance_hidden(self.shot.to, dt),
                 ballistics::Approach::Entered(t) => {
-                    if !self.path.advance_hidden(shot.from, dt * t) {
+                    if !self.path.advance_hidden(self.shot.from, dt * t) {
                         return false;
                     }
                     dt *= 1. - t;
@@ -268,48 +237,52 @@ impl Projectile {
         let stopped = loop {
             let hit = world.obstacles.trace(
                 room,
-                &mut shot,
+                &mut self.shot,
                 &mut self.travel,
                 players,
                 &mut world.out.commands,
             );
-            self.damage = shot.damage;
             self.path.pos = hit.at;
             match hit.contact {
                 Contact::Clear => break false,
-                Contact::Wall(mat) => self.impact(mat, Some(self.destroy), world),
-                Contact::Surface(mat) => self.impact(mat, None, world),
+                Contact::Wall(mat) | Contact::Surface(mat) => {
+                    let force = matches!(hit.contact, Contact::Wall(_)).then_some(self.destroy);
+                    self.shot
+                        .contact(&mut world.out.commands, hit.at, mat, force);
+                    self.contact_fx(mat, self.shot.damage, world);
+                }
                 Contact::Player(id) => {
                     let distance = self.path.distance_at(dt * hit.fraction);
                     if !room.protects_player() {
                         self.strike(players.get(id), world, distance, now, room);
                     }
-                    if self.damage > 0. {
+                    if self.shot.damage > 0. {
                         // Bullet.udar tests each unit once, including a dodge.
                         // A surviving shot can still reach a shield or wall
                         // in the unused part of this same fixed step.
                         self.travel.passed.push(ballistics::Passed::Player(id));
-                        shot.damage = self.damage;
                         continue;
                     }
                 }
                 // The trace already delivered the damage or switch activation.
                 // Only the terminal projectile visual belongs here.
-                Contact::Body(_, mat) => self.contact_fx(mat, self.damage, world),
+                Contact::Body(_, mat) => self.contact_fx(mat, self.shot.damage, world),
                 Contact::Switch(index) => {
-                    self.contact_fx(room.objects[index].mat, self.damage, world)
+                    self.contact_fx(room.objects[index].mat, self.shot.damage, world)
                 }
                 Contact::Outside
-                    if shot.cross(&mut self.room, journey, active, &mut self.travel, hit) =>
+                    if self
+                        .shot
+                        .cross(&mut self.room, journey, active, &mut self.travel, hit) =>
                 {
                     // Finish the visible trail even when an obstacle in the
                     // next room absorbs the rest of this very same sweep.
                     let elapsed = dt * hit.fraction;
-                    self.path.cross(hit.at, shot.from, elapsed, &mut world.fx);
+                    self.path
+                        .cross(hit.at, self.shot.from, elapsed, &mut world.fx);
                     dt -= elapsed;
-                    self.source = None;
                     if matches!(
-                        shot.approach(
+                        self.shot.approach(
                             &mut self.room,
                             journey,
                             active,
@@ -321,33 +294,19 @@ impl Projectile {
                     ) {
                         return false;
                     }
-                    self.damage = shot.damage;
-                    return self.path.advance_hidden(shot.to, dt);
+                    return self.path.advance_hidden(self.shot.to, dt);
                 }
                 Contact::Outside | Contact::Steam => {}
             }
             break true;
         };
-        self.path.finish(shot.from, dt, stopped, &mut world.fx)
-    }
-
-    fn impact(&self, material: u8, force: Option<f32>, world: &mut WorldContacts) {
-        crate::play::projectile_contact(
-            &mut world.out.commands,
-            self.path.pos,
-            material,
-            self.kind,
-            self.decal,
-            self.damage,
-            force,
-        );
-        self.contact_fx(material, self.damage, world);
+        self.path.finish(self.shot.from, dt, stopped, &mut world.fx)
     }
 
     fn contact_fx(&self, material: u8, power: f32, world: &mut WorldContacts) {
         world.fx.write(PulseFx::Impact {
             art: crate::pulse::ImpactArt::Projectile(self.path.symbol.clone()),
-            decal: self.decal,
+            decal: self.shot.effects.decal,
             at: self.path.pos,
             direction: self.path.dir,
             material,
@@ -367,8 +326,8 @@ impl Projectile {
         let out = &mut world.out;
         if ballistics::misses(
             player,
-            self.precision,
-            self.anti_precision,
+            self.shot.precision,
+            self.shot.anti_precision,
             distance,
             ballistics::dexterity(vitals, &gear),
         ) {
@@ -383,39 +342,31 @@ impl Projectile {
             return;
         }
         let hit = DirectHit {
-            penetration: self.penetration,
-            critical: self.critical.roll(),
-            ..DirectHit::new(ballistics::damage_roll(self.damage), self.kind)
+            penetration: self.shot.effects.penetration,
+            critical: self.shot.effects.critical.roll(),
+            ..DirectHit::new(ballistics::damage_roll(self.shot.damage), self.shot.kind)
         };
         let at = self.path.pos;
         let (result, number) = ballistics::hit_player(
             (&id, player, vitals, bag, focus),
             &gear,
             hit,
-            (at, self.path.dir, self.knock),
+            (at, self.path.dir, self.shot.knock),
             (now, room, &mut out.commands),
         );
         out.numbers.write(number);
         let mat = result.projectile_material();
-        crate::play::projectile_contact(
-            &mut out.commands,
-            at,
-            mat,
-            self.kind,
-            self.decal,
-            self.damage,
-            None,
-        );
+        self.shot.contact(&mut out.commands, at, mat, None);
         if result.wound.allows_effects(vitals)
-            && let Some(effect) = self.effect
+            && let Some(effect) = self.shot.effects.affliction
             && effect.triggered()
             && let Some(message) =
                 vitals.ranged_effect(&world.data, &gear.after_hit(bag), effect.kind, effect.power)
         {
             focus.notify(message);
         }
-        self.damage = result.remaining_power(self.damage, self.pierce, vitals);
-        if self.damage <= 0. {
+        self.shot.damage = result.remaining_power(self.shot.damage, self.shot.pierce, vitals);
+        if self.shot.damage <= 0. {
             self.contact_fx(mat, hit.raw, world);
         }
     }
@@ -443,33 +394,33 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
     let mut contacts = SystemState::<(WorldContacts, ballistics::Victims)>::new(&mut world);
     let shoot = |world: &World| {
         let spec = &world.resource::<PipData>().ranged["rail"][0];
+        let muzzle = vec2(1., 2.);
         Projectile {
             room: [0; 3],
             evacuated: false,
-            source: None,
             path: Trajectory::launch(
                 crate::pulse::Gunner::Fixed,
                 "",
                 spec,
-                vec2(1., 2.),
+                muzzle,
                 Vec2::X,
                 1.,
                 0,
             ),
-            faction: 2,
-            group: Some(Group::Raiders),
+            shot: Shot {
+                damage: spec.damage,
+                pierce: spec.pierce,
+                knock: spec.knock,
+                effects: crate::play::HitEffects::projectile(
+                    0,
+                    spec.penetration,
+                    Critical::weapon(spec.crit, spec.crit_damage, 5.),
+                    (None, 0., 0.),
+                ),
+                ..ballistics::test_shot(muzzle, muzzle, 2, Some(Group::Raiders), spec.kind)
+            },
             travel: default(),
-            kind: spec.kind,
-            damage: spec.damage,
-            penetration: spec.penetration,
-            pierce: spec.pierce,
-            critical: Critical::weapon(spec.crit, spec.crit_damage, 5.),
-            knock: spec.knock,
             destroy: spec.destroy,
-            decal: 0,
-            precision: 0.,
-            anti_precision: 0.,
-            effect: None,
         }
     };
     let victim = world
@@ -499,12 +450,12 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
     world.get_mut::<Player>(victim).unwrap().feet.y = 1.5;
     world.spawn(Shield::wall(PlayerId::HOST, vec2(4.5, 2.), 100.));
     let mut round = shoot(&world);
-    round.critical.chance = 0.;
+    round.shot.effects.critical.chance = 0.;
     // The rail round crosses the player before the rear shield. Trace
     // part of the way to make sure staying inside is not a second hit.
     assert!(advance(&mut round, &mut world, 2.));
     assert!(world.get::<Vitals>(victim).unwrap().health < 100.);
-    assert!((round.damage - 66. * 0.4).abs() < 1e-4);
+    assert!((round.shot.damage - 66. * 0.4).abs() < 1e-4);
     assert!(!advance(&mut round, &mut world, 3.));
     assert_eq!(
         world
@@ -515,7 +466,7 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
     );
     assert_eq!(round.path.pos, vec2(4., 2.));
     let mut round = shoot(&world);
-    round.pierce = 0.;
+    round.shot.pierce = 0.;
     assert!(!advance(&mut round, &mut world, 5.));
     assert_eq!(round.path.pos, vec2(2.5, 2.));
     assert_eq!(
@@ -537,7 +488,7 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
         ))
         .id();
     let mut round = shoot(&world);
-    round.critical.chance = 0.;
+    round.shot.effects.critical.chance = 0.;
     advance(&mut round, &mut world, 5.);
     for target in [guest, victim] {
         assert!(world.get::<Vitals>(target).unwrap().health < 100.);

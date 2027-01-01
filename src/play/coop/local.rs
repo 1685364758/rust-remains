@@ -1,14 +1,20 @@
 //! Wire the two clients to a single simulation for the factory test.
-//! This path runs unchanged in the desktop app and the headless benchmark.
+//! This path runs unchanged on desktop, in the browser and in the headless benchmark.
 use super::*;
 
 /// Use this plugin for local play. Transport tests install CoopPlugin
 /// alone and control packet delivery themselves.
 pub fn local_pair(app: &mut App) {
     app.add_plugins(CoopPlugin)
-        .add_systems(PostStartup, connect)
+        .add_systems(PostStartup, capture.pipe(connect))
         .add_systems(FixedFirst, transmit)
-        .add_systems(FixedLast, acknowledge.after(finish_step));
+        .add_systems(
+            FixedLast,
+            capture
+                .pipe(acknowledge)
+                .run_if(snapshot_due)
+                .after(finish_step),
+        );
 }
 
 #[derive(Resource)]
@@ -17,9 +23,8 @@ pub(crate) struct Pair {
     pub cursor: [Option<Vec2>; 2],
 }
 
-fn connect(world: &mut World) {
-    let initial = snapshot(world);
-    world.insert_resource(Pair {
+fn connect(In(initial): In<Arc<Snapshot>>, mut commands: Commands) {
+    commands.insert_resource(Pair {
         clients: [PlayerId::HOST, GUEST].map(|id| Client::new(id, initial.clone())),
         cursor: default(),
     });
@@ -42,20 +47,16 @@ fn transmit(
     }
 }
 
-fn acknowledge(world: &mut World) {
-    let pair = world.resource::<Pair>();
+fn snapshot_due(pair: Res<Pair>, game: Res<Session>) -> bool {
     let last = pair.clients[0].state();
-    let game = world.resource::<Session>();
-    let changed = last.visit != game.visit;
-    if !changed && game.tick - last.tick < 2 * BATCH && !game.ended {
-        return;
+    game.ended || game.visit != last.visit || game.tick - last.tick >= 2 * BATCH
+}
+
+fn acknowledge(In(state): In<Arc<Snapshot>>, mut pair: ResMut<Pair>) {
+    if state.visit != pair.clients[0].state().visit {
+        pair.cursor = default();
     }
-    let state = snapshot(world);
-    let mut pair = world.resource_mut::<Pair>();
     for client in &mut pair.clients {
         client.receive(state.clone());
-    }
-    if changed {
-        pair.cursor = default();
     }
 }

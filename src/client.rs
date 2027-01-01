@@ -24,12 +24,9 @@ use bevy::{
 use std::{error::Error, path::Path};
 
 mod camera;
-#[cfg(not(target_arch = "wasm32"))]
-mod duo;
-#[cfg(not(target_arch = "wasm32"))]
-pub use duo::{enable_coop, enter_factory};
 pub(crate) mod console;
 mod diagnostics;
+mod duo;
 mod glow;
 mod hazards;
 mod lift;
@@ -52,6 +49,7 @@ mod water;
 pub use crate::hud::{Observation, ThrowArrow, ThrowTrail};
 pub use camera::GuestView;
 pub(crate) use camera::{MainCamera, PlayerView, Projected, WorldViews, view_layer};
+pub use duo::{enable_coop, enter_factory, guest_window};
 pub(crate) use prop_motion::PreviousPose;
 pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend};
 pub(crate) use target::TargetPart;

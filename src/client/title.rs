@@ -356,4 +356,5 @@ fn advice_ids(language: &Language) -> Vec<usize> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/client/title.rs"]
 mod tests;

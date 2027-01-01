@@ -91,13 +91,6 @@ impl Trap {
         }
     }
 
-    // Both an intentional alarm and a failed attempt act on the security
-    // layer alone. The event reads the rolled properties after deactivation.
-    pub(super) fn trigger(&mut self, index: usize, center: Vec2, commands: &mut Commands) {
-        self.level = 0;
-        commands.write_message(crate::play::TrapTriggered { index, center });
-    }
-
     pub(super) fn disarm(
         &mut self,
         skill: i32,
@@ -123,7 +116,8 @@ impl Trap {
             };
             focus.remark.get_or_insert(text);
         }
-        if outcome != Outcome::Retry {
+        // On failure, tripping the security or arming the mine spends it.
+        if outcome == Outcome::Cleared {
             self.level = 0;
         }
         outcome

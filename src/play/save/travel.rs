@@ -535,7 +535,7 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
         default(),
     ));
     let depart = |world: &mut World| {
-        world.write_message(Trigger::Use(0));
+        world.write_message(Trigger::Use(0, PlayerId::HOST));
         world.run_system_once(events::resolve).unwrap();
         let journey = world.resource::<Journey>();
         assert!(matches!(journey.travel, Some((_, LandEntry::Exit(None)))));

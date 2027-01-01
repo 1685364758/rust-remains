@@ -142,7 +142,7 @@ impl Circuit {
 
 pub(super) fn enter(commands: &mut Commands, room: &Room) {
     if room.electro_damage() > 0. {
-        commands.write_message(events::Trigger::CircuitNotice);
+        commands.write_message(events::Trigger::CircuitNotice(None));
     }
 }
 

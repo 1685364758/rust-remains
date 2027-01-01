@@ -1,7 +1,6 @@
 #![cfg(feature = "physics")]
 use bevy::{input::ButtonState::*, prelude::*};
 use rust_remains::{
-    content::Pack,
     creature::CreaturePlugin,
     input::InputButton::{Key, Mouse},
     play::{
@@ -15,8 +14,7 @@ use std::collections::BTreeMap;
 const HOST: PlayerId = PlayerId::HOST;
 
 fn factory(start: Option<Vec2>) -> (App, [Client; 2]) {
-    let pack = Pack::game(concat!(env!("CARGO_MANIFEST_DIR"), "/.build/play")).unwrap();
-    let books: BTreeMap<String, Library> = pack.decode("libraries").unwrap();
+    let books: BTreeMap<String, Library> = super::GAME.decode("libraries").unwrap();
     let (journey, mut room) = coop::factory(&books["random_plant"], 17).unwrap();
     if let Some(at) = start {
         let spawn = room
@@ -26,7 +24,7 @@ fn factory(start: Option<Vec2>) -> (App, [Client; 2]) {
             .unwrap();
         spawn.center = at.to_array();
     }
-    let mut app = super::simulation(&pack);
+    let mut app = super::simulation();
     app.insert_resource(journey)
         .insert_resource(room)
         .insert_resource(Loadout::SkipTraining)

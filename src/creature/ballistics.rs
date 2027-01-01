@@ -444,6 +444,24 @@ impl Shot {
         }
     }
 
+    pub(super) fn contact(
+        &self,
+        commands: &mut Commands,
+        at: Vec2,
+        material: u8,
+        wall_force: Option<f32>,
+    ) {
+        crate::play::projectile_contact(
+            commands,
+            at,
+            material,
+            self.kind,
+            self.effects.decal,
+            self.damage,
+            wall_force,
+        );
+    }
+
     fn resident_round(&self) -> ResidentRound {
         let (damage, effects) = self.impact_damage();
         ResidentRound {
@@ -792,11 +810,16 @@ impl Obstacles<'_, '_> {
             if shot.damage <= 0. {
                 return hit;
             }
-            if let Ok((_, _, prop, hp, brain, _, mount, ..)) = self.units.get(entity)
+            let unit = self.units.get_mut(entity).ok();
+            if let Some((_, _, prop, hp, brain, _, mount, ..)) = &unit
                 && hp.alive()
-                && !self
-                    .rules
-                    .connects(shot, &room.objects[prop.0], brain, mount, hit.at)
+                && !self.rules.connects(
+                    shot,
+                    &room.objects[prop.0],
+                    brain.as_deref(),
+                    mount.as_deref(),
+                    hit.at,
+                )
             {
                 state
                     .passed
@@ -804,40 +827,39 @@ impl Obstacles<'_, '_> {
                 continue;
             }
             let mut round = shot.resident_round();
-            if let Some(pen) = self.rules.penetration(shot, players.host()) {
-                let (passed, left) =
-                    if let Ok((_, _, prop, hp, brain, _, mount, ..)) = self.units.get_mut(entity) {
-                        let left = pen.through(
-                            room,
-                            (prop.0, hp.0),
-                            brain.map(Mut::into_inner),
-                            mount.map(Mut::into_inner),
-                            &mut round,
-                        );
-                        (
-                            Passed::Prop(prop.0, room.objects[prop.0].generation()),
-                            left,
-                        )
-                    } else {
-                        let (_, _, (charge, _)) = self.bodies.get(entity).unwrap();
-                        match charge {
-                            Some(charge) => (
-                                Passed::Body(toss::Body::Charge(charge.id)),
-                                pen.through_charge(room, charge, &round),
-                            ),
-                            None => (Passed::Body(toss::Body::Phoenix(entity)), 0.),
-                        }
-                    };
-                if round.wound.is_some() || matches!(passed, Passed::Body(_)) {
-                    round.deliver(commands, entity, hit.at);
-                }
-                if left > 0. {
-                    shot.damage = left;
-                    state.passed.push(passed);
-                    continue;
-                }
-            } else {
+            let Some(pen) = self.rules.penetration(shot, players.host()) else {
                 round.deliver(commands, entity, hit.at);
+                return hit;
+            };
+            let (passed, left) = if let Some((_, _, prop, hp, brain, _, mount, ..)) = unit {
+                let left = pen.through(
+                    room,
+                    (prop.0, hp.0),
+                    brain.map(Mut::into_inner),
+                    mount.map(Mut::into_inner),
+                    &mut round,
+                );
+                (
+                    Passed::Prop(prop.0, room.objects[prop.0].generation()),
+                    left,
+                )
+            } else {
+                let (_, _, (charge, _)) = self.bodies.get(entity).unwrap();
+                match charge {
+                    Some(charge) => (
+                        Passed::Body(toss::Body::Charge(charge.id)),
+                        pen.through_charge(room, charge, &round),
+                    ),
+                    None => (Passed::Body(toss::Body::Phoenix(entity)), 0.),
+                }
+            };
+            if round.wound.is_some() || matches!(passed, Passed::Body(_)) {
+                round.deliver(commands, entity, hit.at);
+            }
+            if left > 0. {
+                shot.damage = left;
+                state.passed.push(passed);
+                continue;
             }
             return hit;
         }
@@ -929,7 +951,7 @@ impl Obstacles<'_, '_> {
             if !room.unit_immunity(&self.rules.data, shot.kind) {
                 self.defenses.absorb(
                     room,
-                    (owner, players.get(owner).2),
+                    players.get(owner).2,
                     (entity, hit.at),
                     DirectHit::projectile(damage_roll(shot.damage), shot.kind, shot.effects),
                     shot.direction() * shot.knock,
@@ -942,15 +964,7 @@ impl Obstacles<'_, '_> {
         {
             state.splashed = true;
             commands.write_message(PulseFx::splash(at, shot.direction(), shot.damage, entering));
-            crate::play::projectile_contact(
-                commands,
-                at,
-                11,
-                shot.kind,
-                shot.effects.decal,
-                shot.damage,
-                None,
-            );
+            shot.contact(commands, at, 11, None);
         }
         match hit.contact {
             Contact::Steam => {

@@ -428,6 +428,7 @@ mod events;
 pub(crate) mod hazards;
 mod journey;
 mod quests;
+#[cfg(test)]
 pub(crate) use quests::Change as QuestChange;
 #[cfg(feature = "client")]
 pub(crate) use quests::vendors::{AcceptAllQuests, TaskState, VendorQuest};
@@ -1086,7 +1087,7 @@ fn spawn_prop(
         && !obj.pushed_open
         && obj.auto_close > 0.
     {
-        entity.insert(events::AutoClose(obj.auto_close));
+        entity.insert(events::AutoClose(obj.auto_close, PlayerId::HOST));
     }
     if obj.kind == Kind::Npc || obj.kind != Kind::Creature && !obj.condition.is_empty() {
         entity.insert(events::Conditional);

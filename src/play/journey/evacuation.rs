@@ -244,7 +244,7 @@ fn evacuated_gun_hits_its_own_switch_even_at_the_clinic_coordinates() {
             .motion
             .pending
             .iter()
-            .any(|e| matches!(e, Trigger::Use(1)))
+            .any(|e| matches!(e, Trigger::Use(1, _)))
     );
     assert_eq!(world.get::<Vitals>(avatar).unwrap().health, hp);
     assert!(world.resource::<Messages<SpatialCue>>().is_empty());

@@ -194,7 +194,7 @@ fn offscreen_shots_stop_at_the_barrel_or_pierce_through_to_the_sample() {
         assert!(!targets.step_shot(&mut shots[1], 1., &mut blasts, &mut out));
         assert!(matches!(
             targets.motion.pending.last(),
-            Some(Trigger::Use(1))
+            Some(Trigger::Use(1, _))
         ));
     });
 }
@@ -281,7 +281,7 @@ fn a_remote_kill_defers_the_alarm_and_loot_until_revival_is_impossible() {
         assert_eq!(out.defeated[0].2, owner);
         assert!(matches!(
             targets.motion.pending.as_slice(),
-            [Trigger::Destroy(0)]
+            [Trigger::Destroy(0, _)]
         ));
     });
 }
@@ -460,7 +460,10 @@ impl Targets<'_> {
                 continue;
             };
             match target {
-                burst::Splash::Switch(_) => self.motion.pending.push(Trigger::Use(index)),
+                burst::Splash::Switch(_) => self
+                    .motion
+                    .pending
+                    .push(Trigger::Use(index, hit.effects.owner)),
                 burst::Splash::Container(_) => {
                     self.container(index, hit.force * exposure.scale, hit.effects.owner, out)
                 }
@@ -717,7 +720,9 @@ impl Targets<'_> {
                                 // Explosive rounds activate switches through splash only.
                                 blasts.push(blast_from_shot(blast));
                             } else {
-                                self.motion.pending.push(Trigger::Use(index));
+                                self.motion
+                                    .pending
+                                    .push(Trigger::Use(index, shot.effects.owner));
                             }
                             return false;
                         }
@@ -1016,7 +1021,7 @@ impl Targets<'_> {
         out.defeated.push((index, center, owner));
         self.motion
             .pending
-            .extend([Trigger::Use(index), Trigger::Destroy(index)]);
+            .extend([Trigger::Use(index, owner), Trigger::Destroy(index, owner)]);
     }
 
     fn break_device(
@@ -1050,7 +1055,7 @@ impl Targets<'_> {
         let obj = &self.room.objects[index];
         let mut pending = std::collections::VecDeque::new();
         if obj.terrain.is_some() {
-            pending.push_back(Trigger::Detonate(index));
+            pending.push_back(Trigger::Detonate(index, PlayerId::HOST));
         } else {
             if obj.all_action == "spawn" {
                 return;
@@ -1081,14 +1086,12 @@ impl Targets<'_> {
         // its source room even if it was triggered by a shot from outside.
         while let Some(event) = pending.pop_front() {
             match event {
-                Trigger::Detonate(i) => {
-                    if let Some(blast) = events::detonate(self.room, i, &mut pending) {
+                Trigger::Detonate(i, owner) => {
+                    if let Some(blast) = events::detonate(self.room, i, owner, &mut pending) {
                         out.chain.push(Blast::local(blast));
-                        if !self.room.objects[i].on_die.is_empty() {
-                            self.motion.pending.push(Trigger::Destroy(i));
-                        }
                     }
                 }
+                Trigger::Destroy(i, _) if self.room.objects[i].on_die.is_empty() => {}
                 link => self.motion.pending.push(link),
             }
         }
@@ -1179,8 +1182,14 @@ impl Targets<'_> {
             out.chain.push(Blast::local(hit));
             out.tails.extend(hit.tail(pulses));
         }
-        out.effects.defeats.award(obj, None, hit.source_gear);
+        self.motion.pending.push(Trigger::award_defeat(
+            &mut out.effects.commands,
+            index,
+            obj,
+            hit.owner,
+            None,
+            hit.source_gear,
+        ));
         out.defeated.push((index, at, hit.owner));
-        self.motion.pending.push(Trigger::Destroy(index));
     }
 }

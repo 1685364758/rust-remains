@@ -217,20 +217,18 @@ impl CreatureItem<'_, '_> {
                 true
             }
             Some(Boundary::Fall) => {
-                let owner = if let Some(body) = &mut self.remains {
+                if let Some(body) = &mut self.remains {
                     interact.commands.entity(self.entity).remove::<Remains>();
                     // Only a recoverable ghoul still has a defeat outstanding.
                     if !body.reforming() {
                         return true;
                     }
                     body.revival = 0;
-                    self.brain.reward_owner
-                } else {
-                    PlayerId::HOST
-                };
+                }
+                let owner = self.brain.fall_owner(*self.health);
+                self.brain.reward_owner = owner;
                 self.health.0 = 0.;
-                impact::defeat(&mut interact.commands, self.prop.0, obj, None);
-                self.brain.reward_owner = self.brain.player_throw.unwrap_or(owner);
+                impact::defeat(&mut interact.commands, self.prop.0, obj, owner, None);
                 self.react_to_damage(interact, players, room, species, true);
                 true
             }
@@ -257,6 +255,16 @@ fn inward(last: i8, low: f32, high: f32, radius: f32, braking: f32, heading: f32
 }
 
 impl Brain {
+    // A throw owns the fall. An unassisted fall preserves credit only
+    // for a body whose defeat was deferred until it could no longer rise.
+    pub(crate) fn fall_owner(&self, health: Health) -> PlayerId {
+        self.player_throw.unwrap_or(if health.alive() {
+            PlayerId::HOST
+        } else {
+            self.reward_owner
+        })
+    }
+
     // Search memory also responds to sounds. Only a confirmed player contact
     // can start following, even if sight is broken just before the exit.
     pub(super) fn remembers_player(&self) -> bool {
@@ -601,7 +609,7 @@ impl Brain {
     }
 
     fn approach_point(&mut self, body: &Body, stats: &Stats, goal: Vec2, dir: IVec2, dt: f32) {
-        let center = body.feet + Vec2::Y * body.size.y * 0.5;
+        let center = body.center();
         let delta = goal - center;
         self.target = goal;
         let free = self.flight.is_some() || self.soaring() || body.wet && stats.rig == Rig::Fish;

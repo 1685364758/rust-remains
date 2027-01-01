@@ -16,7 +16,7 @@ pub(super) fn attach(
     stats: &Stats,
     arriving: bool,
     blend: &ScreenBlend,
-) {
+) -> bool {
     let rig = stats.rig;
     if stats.arm.is_empty()
         && !matches!(
@@ -33,15 +33,9 @@ pub(super) fn attach(
                 | Rig::Bossdron
         )
     {
-        return;
+        return false;
     }
-    commands.entity(source).insert(PreviousAim::default());
-    for field in [false, true].into_iter().take(
-        1 + usize::from(matches!(
-            rig,
-            Rig::Bossultra | Rig::Alicorn | Rig::Bossalicorn
-        )),
-    ) {
+    let mut spawn = |field| {
         let mut part = commands.spawn((
             Attachment {
                 source,
@@ -58,7 +52,12 @@ pub(super) fn attach(
         } else if arriving {
             part.insert(Arriving(source));
         }
+    };
+    spawn(false);
+    if matches!(rig, Rig::Bossultra | Rig::Alicorn | Rig::Bossalicorn) {
+        spawn(true);
     }
+    true
 }
 
 pub(super) fn draw(
@@ -86,6 +85,7 @@ pub(super) fn draw(
 ) {
     let phase = control_phase(&population, &fixed);
     let t = fixed.overstep_fraction();
+    let room_tint = journey.tint();
     let grips = crate::play::Focus::held_entities(players);
     for (entity, mut part, mut sprite, mut pose, mut visible) in &mut parts {
         let Ok((prop, position, brain, hp, prev, deck_gun, depth)) = actors.get(part.source) else {
@@ -282,7 +282,7 @@ pub(super) fn draw(
         sprite.color = if part.field || carried {
             Color::WHITE
         } else {
-            journey.tint()
+            room_tint
         }
         .with_alpha(alpha);
         pose.rotation = Quat::from_rotation_z(angle);

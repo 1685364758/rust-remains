@@ -233,8 +233,6 @@ pub(super) fn disarm(obj: &mut Object, stats: &Vitals, focus: &mut Focus, data: 
     }
     obj.interactive = false;
     obj.opened = false;
-    focus.selected = None;
-    focus.can_use = false;
     if !device.kind.is_trigger() {
         if device.kind == DeviceKind::Pulse
             && let Some(gun) = Gun::equipped(obj, data)
@@ -512,7 +510,7 @@ pub(super) fn activate_group(
         return false;
     }
     if room.objects[source].signals_group() {
-        send(Trigger::Use(source));
+        send(Trigger::Use(source, PlayerId::HOST));
     }
     let mut started = false;
     for (index, obj) in room.objects.iter_mut().enumerate() {
@@ -520,7 +518,7 @@ pub(super) fn activate_group(
             continue;
         }
         if obj.terrain.is_some() {
-            send(Trigger::Detonate(index));
+            send(Trigger::Detonate(index, PlayerId::HOST));
             started = true;
         } else {
             started |= trigger_payload(obj);
@@ -729,7 +727,9 @@ pub(super) fn step(
         }
         if kind == DeviceKind::Charge {
             if !hp.alive() {
-                out.contact.commands.write_message(Trigger::Detonate(index));
+                out.contact
+                    .commands
+                    .write_message(Trigger::Detonate(index, PlayerId::HOST));
             }
             continue;
         }

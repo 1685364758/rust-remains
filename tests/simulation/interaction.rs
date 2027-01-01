@@ -37,15 +37,12 @@ impl Session {
     }
 
     fn setup(at: [i32; 2], loadout: Loadout, prepare: impl FnOnce(&mut Room)) -> Self {
-        let game =
-            rust_remains::content::Pack::game(concat!(env!("CARGO_MANIFEST_DIR"), "/.build/play"))
-                .unwrap();
-        let region = game.decode("region").unwrap();
+        let region = super::GAME.decode("region").unwrap();
         let (journey, mut room) =
             rust_remains::play::Journey::enter(region, Some([at[0], at[1], 0])).unwrap();
         prepare(&mut room);
         let spawn = room.spawn_point().unwrap();
-        let mut app = super::simulation(&game);
+        let mut app = super::simulation();
         app.insert_resource(room)
             .insert_resource(journey)
             .insert_resource(loadout)

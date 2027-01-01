@@ -88,7 +88,7 @@ impl Brain {
     }
 
     fn spectre_step(&mut self, body: &Body, stats: &Stats, target: &mut Victim, pip: &PipData) {
-        let center = body.feet + Vec2::Y * body.size.y * 0.5;
+        let center = body.center();
         let player = target.player.center(body.room);
         if self.decision.is_multiple_of(10) {
             let observer = body.observer(stats, self.facing, self.level, self.notice_delay);
@@ -128,9 +128,7 @@ impl Brain {
         let angle = (-4. * self.velocity.x / SPEED).to_radians();
         self.rotation += (angle - self.rotation) * 0.25;
     }
-}
 
-impl Brain {
     pub(super) fn field_step(
         &mut self,
         players: &mut [AvatarItem],
@@ -138,30 +136,29 @@ impl Brain {
         body: &Body,
         species: &Species,
         source: Entity,
-        events: &mut FieldEvents,
+        events: &mut Interactions,
     ) {
         let tick = self.decision;
         let stats = &species.stats;
         match self.field {
             Some(Field::Spectre { .. }) => {
                 let mut victim = players[index].victim();
-                self.spectre_step(body, stats, &mut victim, events.pip);
+                self.spectre_step(body, stats, &mut victim, &events.pip);
                 if self.tracking
                     && !body.room.protects_player()
                     && victim.senses.touch(body, victim.player)
                 {
                     victim.contact(
-                        events.commands,
+                        events.contact_resources(),
                         Contact::Body,
-                        (self, species, None, body.feet + Vec2::Y * body.size.y * 0.5),
-                        (body.room, events.catalog, events.pip),
-                        events.time,
+                        (self, species, None, body.center()),
+                        body.room,
                     );
                 }
             }
             Some(Field::Transmitter { ref mut gain }) if tick.is_multiple_of(3) => {
                 *gain = (*gain + 0.05).min(1.);
-                let emitter = body.feet + Vec2::Y * body.size.y * 0.5;
+                let emitter = body.center();
                 for (index, player) in players.iter_mut().enumerate() {
                     if player.vitals.health <= 0.
                         || player.senses.pacifies(self.hostility.player(*player.id))
@@ -188,7 +185,7 @@ impl Brain {
                     if tick == 0 && intensity > 0. && !body.room.protects_player() {
                         let victim = player.victim();
                         let protection =
-                            Protection::equipped(victim.bag, events.catalog, events.pip);
+                            Protection::equipped(victim.bag, &events.catalog, &events.pip);
                         let raw = stats.damage * self.level.contact() * intensity;
                         let amount = protection.hit_with_impact(
                             victim.player,
@@ -201,10 +198,9 @@ impl Brain {
                         if amount > 0. {
                             events.commands.write_message(CombatNumber {
                                 kind: NumberKind::Player(victim.id),
-                                center: victim.player.feet
-                                    + Vec2::Y * victim.player.height(body.room) * 0.5,
+                                center: victim.player.center(body.room),
                                 amount,
-                                time: events.time,
+                                time: events.time.elapsed_secs_f64(),
                             });
                         }
                     }
@@ -214,14 +210,6 @@ impl Brain {
         }
         self.decision = (tick + 1) % 30;
     }
-}
-pub(super) struct FieldEvents<'a, 'w, 's> {
-    pub(super) sounds: &'a mut MessageWriter<'w, SpatialCue>,
-    pub(super) noises: &'a mut Noises<'w>,
-    pub(super) catalog: &'a Catalog,
-    pub(super) pip: &'a PipData,
-    pub(super) commands: &'a mut Commands<'w, 's>,
-    pub(super) time: f64,
 }
 
 #[test]

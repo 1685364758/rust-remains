@@ -1,5 +1,5 @@
-//! Local factory session. The desktop routes two windows to the same
-//! in-memory boundary as the simulation tests. No campaign or profile.
+//! Local factory session. Both simulated clients share one world.
+//! A second view is optional and never changes which player the first follows.
 use super::{GuestView, LocalMotion, PlayerView, ViewOf, ViewParts};
 use crate::{
     catalog::Catalog,
@@ -35,7 +35,6 @@ pub fn enable_coop(app: &mut App) -> Result<(), String> {
     enter_factory(app)?;
     app.add_plugins(coop::local_pair)
         .register_required_components::<Player, LocalMotion>()
-        .add_systems(Startup, windows)
         .add_systems(PreUpdate, capture.after(bevy::input::InputSystems))
         .add_systems(
             RunFixedMainLoop,
@@ -49,7 +48,8 @@ pub fn enable_coop(app: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-fn windows(
+/// Desktop test harness only. Each real client needs just its primary view.
+pub fn guest_window(
     mut commands: Commands,
     mut primary: Single<&mut Window, With<PrimaryWindow>>,
     monitor: Option<Single<&Monitor, With<PrimaryMonitor>>>,

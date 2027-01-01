@@ -266,8 +266,9 @@ impl AreaTargets<'_, '_> {
         if area.damage <= 0. {
             return;
         }
-        for (entity, mut body, pet) in &mut self.fields.targets {
-            if !body.active(room, (owner, stats), pet.as_deref()) {
+        for mut target in &mut self.fields.targets {
+            let body = &target.body;
+            if !target.active(room, (owner, stats)) {
                 continue;
             }
             let exposure = wave.contact(area, room, body.center, body.half * 2., false);
@@ -279,18 +280,52 @@ impl AreaTargets<'_, '_> {
                 area.kind,
                 *effects,
             );
-            if let Some(mut pet) = pet {
-                pet.hurt(
-                    &mut self.fields.commands,
-                    (entity, body.center),
-                    (room, &body),
-                    stats,
-                    hit,
-                    exposure.impulse / SPEED_UNIT,
-                );
-            } else {
-                body.hurt_wall(room, hit);
-            }
+            let center = body.center;
+            target.hurt(
+                &mut self.fields.commands,
+                room,
+                stats,
+                center,
+                hit,
+                exposure.impulse / SPEED_UNIT,
+            );
+        }
+    }
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(super) struct ShieldTarget {
+    entity: Entity,
+    pub(super) body: &'static mut Shield,
+    pet: Option<&'static mut pet::Pet>,
+}
+
+impl ShieldTargetItem<'_, '_> {
+    pub(super) fn active(&self, room: &Room, owner: (PlayerId, &Vitals)) -> bool {
+        self.body.active(room, owner, self.pet.as_deref())
+    }
+
+    pub(super) fn hurt(
+        &mut self,
+        commands: &mut Commands,
+        room: &Room,
+        stats: &mut Vitals,
+        at: Vec2,
+        hit: DirectHit,
+        impulse: Vec2,
+    ) {
+        if let Some(pet) = &mut self.pet {
+            pet.hurt(
+                commands,
+                (self.entity, at),
+                (room, &self.body),
+                stats,
+                hit,
+                impulse,
+            );
+        } else {
+            self.body.hurt_wall(room, hit);
         }
     }
 }
@@ -299,15 +334,11 @@ impl AreaTargets<'_, '_> {
 /// friendly unit. They pass through ghost tiles. Use only the first contact.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Defenses<'w, 's> {
-    targets: Query<'w, 's, (Entity, &'static mut Shield, Option<&'static mut pet::Pet>)>,
-    commands: Commands<'w, 's>,
+    pub(super) targets: Query<'w, 's, ShieldTarget>,
+    pub(super) commands: Commands<'w, 's>,
 }
 
 impl Defenses<'_, '_> {
-    pub(super) fn owner(&self, entity: Entity) -> Option<PlayerId> {
-        self.targets.get(entity).ok().map(|(_, body, _)| body.owner)
-    }
-
     pub(crate) fn contact(
         &self,
         room: &Room,
@@ -317,42 +348,28 @@ impl Defenses<'_, '_> {
     ) -> Option<(f32, Entity)> {
         self.targets
             .iter()
-            .filter_map(|(entity, body, pet)| {
-                if !body.active(room, owner, pet) {
+            .filter_map(|target| {
+                let body = target.body;
+                if !body.active(room, owner, target.pet) {
                     return None;
                 }
                 let t = entry_fraction(from - body.center, to - from, body.half)?;
-                Some((t, entity))
+                Some((t, target.entity))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
     }
 
+    // The projectile selected an active shield in this same sweep.
     pub(crate) fn absorb(
         &mut self,
         room: &Room,
-        (id, stats): (PlayerId, &mut Vitals),
+        stats: &mut Vitals,
         (entity, at): (Entity, Vec2),
         hit: DirectHit,
         impulse: Vec2,
     ) {
-        let Ok((_, mut target, pet)) = self.targets.get_mut(entity) else {
-            return;
-        };
-        if !target.active(room, (id, stats), pet.as_deref()) {
-            return;
-        }
-        if let Some(mut pet) = pet {
-            pet.hurt(
-                &mut self.commands,
-                (entity, at),
-                (room, &target),
-                stats,
-                hit,
-                impulse,
-            );
-        } else {
-            target.hurt_wall(room, hit);
-        }
+        let mut target = self.targets.get_mut(entity).unwrap();
+        target.hurt(&mut self.commands, room, stats, at, hit, impulse);
     }
 }
 
@@ -368,7 +385,7 @@ fn probe(world: &mut World, from: Vec2, to: Vec2, damage: f32, impulse: Vec2) ->
                 let contact = from.lerp(to, t);
                 defenses.absorb(
                     &room,
-                    (PlayerId::HOST, &mut stats),
+                    &mut stats,
                     (entity, contact),
                     DirectHit::new(damage, 1),
                     impulse,
