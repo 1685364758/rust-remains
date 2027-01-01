@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     creature::{Brain, Emergence, Group, Pursuit, Remains, Resistance, Turret},
+    pip_data::PipData,
     room::{ActorSpec, BodyPlacement, Lock, Object, Region},
 };
 use bevy::ecs::{change_detection::Tick, system::SystemChangeTick};
@@ -1916,9 +1917,22 @@ impl Passage {
             });
         } else {
             commands.queue(move |world: &mut World| {
+                self.settle_trial(world);
                 world.run_system_cached_with(enter_primary, self).unwrap();
             });
         }
+    }
+
+    fn settle_trial(self, world: &mut World) {
+        if world.resource::<Room>().cleared_trial() {
+            world
+                .run_system_cached_with(collect_trial, self.feet)
+                .unwrap();
+        }
+    }
+
+    fn vertical_step(self, from: RoomKey) -> Option<i32> {
+        matches!(self.arrival, Arrival::Crossing).then(|| self.to[1] - from[1])
     }
 
     fn owner(&self) -> PlayerId {
@@ -2124,16 +2138,36 @@ pub(super) fn cross(
     }
 }
 
-/// The primary view stays with the host. All room activation and edge
-/// continuity is shared with an ordinary solo crossing.
+fn collect_trial(
+    In(feet): In<Vec2>,
+    mut commands: Commands,
+    room: Res<Room>,
+    mut journey: ResMut<Journey>,
+    catalog: Res<Catalog>,
+    pip: Res<PipData>,
+    mut rolls: ResMut<LootRolls>,
+    real: Res<Time<Real>>,
+    drops: loot::FloorItems,
+    host: crate::LocalActor<(&mut Inventory, &Vitals)>,
+) {
+    let (mut bag, stats) = host.into_inner();
+    journey.claim_trial(
+        &room,
+        drops.iter().map(|(_, d)| d),
+        (&catalog, &pip, &mut rolls),
+        (PlayerId::HOST, &mut bag, stats),
+        real.elapsed(),
+        &mut commands,
+        feet,
+    );
+}
+
 fn enter_primary(
     In(passage): In<Passage>,
     mut commands: Commands,
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
     catalog: Res<Catalog>,
-    mut rolls: ResMut<LootRolls>,
-    real: Res<Time<Real>>,
     mut residents: Residents,
     mut drops: loot::FloorItems,
     mut players: Query<Passenger>,
@@ -2145,23 +2179,10 @@ fn enter_primary(
         .iter_mut()
         .find(|p| *p.id == PlayerId::HOST)
         .unwrap();
-    journey.claim_trial(
-        &room,
-        drops.iter().map(|(_, d)| d),
-        (&catalog, &residents.pip, &mut rolls),
-        (
-            *requester.id,
-            &mut requester.inventory,
-            &mut requester.stats,
-        ),
-        real.elapsed(),
-        &mut commands,
-        feet,
-    );
     let recalling = matches!(arrival, Arrival::Recall);
     // Indoor doors continue the player's actions, but have no edge to climb
     // through or leave as a pursuit target.
-    let passage_dy = matches!(arrival, Arrival::Crossing).then(|| to[1] - from[1]);
+    let passage_dy = passage.vertical_step(from);
     let trail =
         passage_dy.map(|_| Pursuit::at_edge(&room, from, to, requester.actor.center(&room)));
     for entity in &residents.terrain {
@@ -2201,24 +2222,40 @@ fn enter_primary(
         &residents.pip,
     );
     requester.enter(&room, feet, arrival, passage_dy);
-    if returning_to_base {
-        requester.actor.refill_stamina();
-        requester
-            .stats
-            .replenish_for_travel(&requester.inventory, &catalog, &residents.pip);
-        requester.sats.refill_for_transition(&requester.stats);
-    }
-    if let Some(trial) = &room.trial {
-        // Probation.over uses the land-title layer on each entry, including
-        // a second visit after the objective has already been completed.
-        commands.write_message(StoryRequest::Message {
-            id: format!("map/{}", trial.id),
-            down: (room.rows as f32 - requester.actor.feet.y) * TILE < 300.,
-        });
-    }
+    requester.finish_entry(
+        &room,
+        returning_to_base,
+        &catalog,
+        &residents.pip,
+        &mut commands,
+    );
 }
 
 impl PassengerItem<'_, '_> {
+    fn finish_entry(
+        &mut self,
+        room: &Room,
+        returning_to_base: bool,
+        catalog: &Catalog,
+        pip: &PipData,
+        commands: &mut Commands,
+    ) {
+        if returning_to_base {
+            self.actor.refill_stamina();
+            self.stats
+                .replenish_for_travel(&self.inventory, catalog, pip);
+            self.sats.refill_for_transition(&self.stats);
+        }
+        if let Some(trial) = &room.trial {
+            // Probation.over uses the land-title layer on each entry, including
+            // a second visit after the objective has already been completed.
+            commands.write_message(StoryRequest::Message {
+                id: format!("map/{}", trial.id),
+                down: (room.rows as f32 - self.actor.feet.y) * TILE < 300.,
+            });
+        }
+    }
+
     fn request_passage(
         &mut self,
         room: &mut Room,

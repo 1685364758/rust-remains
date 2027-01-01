@@ -343,7 +343,7 @@ impl SlotUpdate {
 }
 
 #[derive(Resource, Default)]
-struct Storage {
+pub(super) struct Storage {
     pending: Option<Pending>,
     folder: PathBuf,
     region: String,
@@ -584,14 +584,21 @@ fn read_regions(game: &Pack) -> Result<(Atlas, Region), Box<dyn std::error::Erro
 
 pub fn install(app: &mut App, game: &Pack) -> Result<Region, Box<dyn std::error::Error>> {
     let (atlas, region) = read_regions(game)?;
-    app.insert_resource(atlas)
-        // Install the new room and flush its commands before rebuilding
-        // destructible walls. Old colliders must never meet new furniture.
-        .add_systems(
-            FixedFirst,
-            travel.run_if(departed).before(crate::breakable::enter),
-        );
+    app.insert_resource(atlas);
+    install_travel(app);
     Ok(region)
+}
+
+pub(super) fn install_travel(app: &mut App) {
+    // Flush the new room before rebuilding destructible walls.
+    app.add_systems(
+        FixedFirst,
+        travel
+            .before(crate::breakable::enter)
+            .in_set(coop::Authority::Campaign)
+            .run_if(resource_exists::<Atlas>)
+            .run_if(departed),
+    );
 }
 
 /// Opt in explicitly. Training, captures and tests never touch the player's

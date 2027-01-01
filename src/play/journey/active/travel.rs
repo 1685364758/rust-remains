@@ -10,6 +10,7 @@ pub(super) fn install(app: &mut App) {
             .after(settle)
             .before(share_experience)
             .in_set(RoomTransition)
+            .in_set(coop::Authority::Campaign)
             .run_if(|land: Res<Journey>| !land.campaign.guest_travel.is_empty()),
     );
 }
@@ -69,7 +70,7 @@ fn park_camp(main: &mut World, id: &str, camp: &mut World) -> Result<(), String>
     let difficulty = host_stats(main).difficulty;
     in_room(main, camp, |world| {
         retire_empty(world);
-        world.run_system_cached(sleep).unwrap();
+        world.run_system_cached_with(sleep, None).unwrap();
         let room = world.remove_resource::<Room>().unwrap();
         world.resource_scope(|world, mut journey: Mut<Journey>| {
             let key = journey.scene.at;

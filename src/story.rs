@@ -5,7 +5,7 @@ mod cinema;
 mod clinic;
 #[cfg(feature = "client")]
 pub(crate) use actor::Revealed;
-pub(crate) use actor::{Intangible, actor_present, install as install_actors};
+pub(crate) use actor::{Intangible, actor_present};
 pub mod data;
 pub use data::{ActorAction, GroupAction, StoryCommand};
 #[cfg(feature = "client")]
@@ -745,7 +745,7 @@ fn mouse(
     }
 }
 
-fn play(
+pub(crate) fn play(
     time: Res<Time<Fixed>>,
     (content, options): (Res<Content>, Res<GameOptions>),
     mut state: ResMut<StoryState>,
@@ -834,13 +834,22 @@ fn play(
     }
 }
 
+pub(crate) fn install_simulation(app: &mut App) {
+    actor::install(app);
+    app.add_systems(
+        FixedUpdate,
+        play.in_set(StoryStep)
+            .in_set(crate::play::coop::Authority::Campaign)
+            .run_if(resource_exists::<Content>),
+    );
+}
+
 pub struct StoryPlugin;
 impl Plugin for StoryPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GameOptions>()
-            .add_systems(PreUpdate, mouse)
-            .add_systems(FixedUpdate, play.in_set(StoryStep));
-        actor::install(app);
+            .add_systems(PreUpdate, mouse);
+        install_simulation(app);
         #[cfg(feature = "client")]
         if app.world().contains_resource::<AssetServer>() {
             app.add_plugins(view::StoryView);

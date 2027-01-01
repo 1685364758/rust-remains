@@ -51,8 +51,14 @@ fn snapshot_due(clients: Query<(&Client, &Inbox)>, game: Res<Session>) -> bool {
     })
 }
 
-fn acknowledge(In(state): In<Arc<Snapshot>>, mut clients: Query<&mut Client>) {
+fn acknowledge(
+    In(state): In<Arc<Snapshot>>,
+    mut clients: Query<&mut Client>,
+    handover: Option<Res<journey::active::Handover>>,
+) {
     for mut client in &mut clients {
-        client.receive(state.clone());
+        if client.seat() != PlayerId::HOST || !handover.as_ref().is_some_and(|p| p.pending()) {
+            client.receive(state.clone());
+        }
     }
 }

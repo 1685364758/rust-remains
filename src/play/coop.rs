@@ -16,7 +16,6 @@ pub(crate) use journey::active::Rooms;
 mod local;
 pub use local::local_players;
 mod retention;
-#[cfg(feature = "client")]
 pub(super) use retention::disengage;
 pub use retention::{leave, resume, suspend};
 
@@ -35,6 +34,14 @@ pub fn factory(
 pub struct Rules {
     pub friendly_fire: bool,
     pub shared_sight: bool,
+}
+
+/// Only co-op installs conditions on these sets. An occupied camp
+/// schedules its own land while the host advances the shared campaign.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Authority {
+    Land,
+    Campaign,
 }
 
 pub const GUEST: PlayerId = PlayerId(1);
@@ -63,6 +70,7 @@ impl Plugin for CoopPlugin {
 /// Install only the additional schedules. The campaign loader supplies the
 /// host and imported characters before the first simulation step.
 pub fn campaign(app: &mut App) {
+    app.init_resource::<journey::active::Rooms>();
     journey::active::install(app);
     install(app);
 }
@@ -93,7 +101,7 @@ pub(super) fn attach(
     }
     let host = session.seats[0].unwrap();
     let id = PlayerId(session.seats.len() as u32);
-    let visit = session.visit;
+    let visit = world.get::<Inbox>(host).unwrap().visit;
     let active = world.get::<Vitals>(host).unwrap().alicorn;
     finale::sync_form(
         active,
@@ -147,6 +155,7 @@ pub(super) fn install_room(app: &mut App, players: usize) {
         seats: vec![None; players],
         ..default()
     });
+    journey::active::install(app);
     install(app);
     local::install(app);
 }
@@ -164,6 +173,11 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(super) fn inherit(&mut self, previous: &mut Self) {
+        self.away = std::mem::take(&mut previous.away);
+        self.ended = previous.ended;
+    }
+
     pub(crate) fn observing(&self, id: PlayerId) -> PlayerId {
         if self.watching & (1 << id.0) != 0 {
             PlayerId::HOST
@@ -242,12 +256,30 @@ fn join(
     });
 }
 
+/// Advance a headless session by one fixed step after startup. A crossing
+/// can change the current World, so keep seat IDs rather than ECS handles.
+pub fn advance(app: &mut App) {
+    use journey::active;
+    app.world_mut().init_resource::<active::Handover>();
+    app.update();
+    active::handover(app.world_mut());
+}
+
+pub(super) fn acknowledge_host(world: &mut World) {
+    let host = world.resource::<Session>().seats[0].unwrap();
+    if world.get::<Client>(host).is_some() {
+        let update = snapshot(world);
+        world.get_mut::<Client>(host).unwrap().receive(update);
+    }
+}
+
 pub fn tick(world: &World) -> u64 {
     world.resource::<Session>().tick
 }
 
 pub fn visit(world: &World) -> u64 {
-    world.resource::<RoomVisit>().0
+    let host = world.resource::<Session>().seats[0].unwrap();
+    world.get::<Inbox>(host).unwrap().visit.0
 }
 
 /// The sender does not choose a player. The authority binds a stream to a seat.
@@ -582,20 +614,21 @@ fn capture(
             },
         }
     };
+    let seats: Vec<_> = game
+        .seats
+        .iter()
+        .enumerate()
+        .map(|(index, seat)| {
+            let id = PlayerId(index as u32);
+            seat.filter(|_| game.observing(id) == id).map(observe)
+        })
+        .collect();
     Arc::new(Snapshot {
         tick: game.tick,
-        visit: game.visit,
+        visit: seats[0].as_ref().map_or(game.visit, |host| host.visit),
         at: journey.scene.at,
         ended: game.ended,
-        seats: game
-            .seats
-            .iter()
-            .enumerate()
-            .map(|(index, seat)| {
-                let id = PlayerId(index as u32);
-                seat.filter(|_| game.observing(id) == id).map(observe)
-            })
-            .collect(),
+        seats,
         map,
     })
 }

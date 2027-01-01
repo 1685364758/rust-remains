@@ -124,7 +124,7 @@ impl PlayerPortalItem<'_, '_> {
     }
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct ItemTaken {
     pub owner: PlayerId,
     pub id: crate::catalog::Id,
@@ -783,28 +783,23 @@ impl Plugin for PlayPlugin {
 
         // A room runs its own encounter. An entire map schedules its sleeping
         // rooms. Only the authority resolves campaign changes and rewards.
-        use journey::active::Secondary;
         let background = journey::offscreen::step
             .after(journey::transfer::collect_exits)
             .before(journey::track_encounter)
             .run_if(journey::offscreen::active);
-        if app.world().contains_resource::<Secondary>() {
-            app.add_systems(
-                FixedLast,
-                background.run_if(resource_exists::<journey::active::Rooms>),
-            );
-        } else {
-            app.add_systems(FixedLast, background);
-            app.add_systems(
-                FixedLast,
+        app.add_systems(
+            FixedLast,
+            (
+                background.in_set(coop::Authority::Land),
                 (
                     quests::resolve
                         .after(journey::offscreen::step)
                         .before(journey::track_encounter),
                     health::award.after(journey::cross),
-                ),
-            );
-        }
+                )
+                    .in_set(coop::Authority::Campaign),
+            ),
+        );
     }
 }
 

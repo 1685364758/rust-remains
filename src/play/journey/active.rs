@@ -67,42 +67,65 @@ impl Rooms {
 }
 
 pub(in crate::play) fn install(app: &mut App) {
-    app.init_resource::<Rooms>();
-    install_land(app);
-    app.add_systems(
+    use coop::Authority::{Campaign, Land};
+    app.configure_sets(
+        FixedFirst,
+        Campaign.run_if(not(resource_exists::<Secondary>)),
+    )
+    .configure_sets(
+        FixedUpdate,
+        Campaign.run_if(not(resource_exists::<Secondary>)),
+    )
+    .configure_sets(
+        FixedLast,
+        (
+            Land.run_if(resource_exists::<Rooms>),
+            Campaign.run_if(not(resource_exists::<Secondary>)),
+        ),
+    )
+    .add_systems(
         FixedUpdate,
         script::dispatch
+            .in_set(Campaign)
             .after(StoryStep)
             .before(events::commands)
             .run_if(script::pending),
+    );
+    // MessageReader keeps a copy for other readers. Only requests written
+    // after this step of the timeline may follow the host to the next room.
+    app.add_systems(
+        FixedUpdate,
+        script::consumed
+            .in_set(Campaign)
+            .in_set(StoryStep)
+            .after(crate::story::play)
+            .run_if(resource_exists::<Handover>)
+            .run_if(resource_exists::<crate::story::Content>),
     );
     #[cfg(feature = "client")]
     travel::install(app);
     app.add_systems(
         FixedLast,
-        transmit_form
-            .before(step)
-            .run_if(on_message::<StoryCommand>),
-    )
-    .add_systems(
-        FixedLast,
-        rejoin_observers
-            .after(health::award)
-            .run_if(|session: Option<Res<coop::Session>>| session.is_some_and(|s| s.watching != 0)),
-    )
-    .add_systems(
-        FixedLast,
-        share_experience
-            .after(quests::resolve)
-            .after(settle)
-            .before(health::award),
+        (
+            transmit_form
+                .before(step)
+                .run_if(on_message::<StoryCommand>),
+            rejoin_observers
+                .after(health::award)
+                .run_if(|session: Option<Res<coop::Session>>| {
+                    session.is_some_and(|s| s.watching != 0)
+                }),
+            share_experience
+                .after(quests::resolve)
+                .after(settle)
+                .before(health::award),
+        )
+            .in_set(Campaign),
     );
-}
-
-fn install_land(app: &mut App) {
     app.add_systems(
         FixedLast,
-        step.after(transfer::collect_exits)
+        step.in_set(Land)
+            .after(transfer::collect_exits)
             .before(offscreen::step)
             .run_if(|rooms: Option<Res<Rooms>>| rooms.is_some_and(|r| !r.empty())),
     )
@@ -112,7 +135,7 @@ fn install_land(app: &mut App) {
             .after(cross)
             .in_set(RoomTransition)
             .before(health::award)
-            .run_if(resource_exists::<Rooms>)
+            .in_set(Land)
             .run_if(|journey: Res<Journey>| {
                 !journey.transits.is_empty() || journey.traffic.pending()
             }),
@@ -131,12 +154,17 @@ fn simulate_room(count: usize, at: RoomKey) -> World {
         crate::creature::CreaturePlugin,
     ));
     coop::install_room(&mut app, count);
-    crate::story::install_actors(&mut app);
+    crate::story::install_simulation(&mut app);
     #[cfg(feature = "client")]
     crate::pip::shortcut::install(&mut app);
-    // Any occupied room in a camp can take over the map schedule.
+    // The initial population comes from activate(), even if this room
+    // later runs the authority's main schedule.
+    app.world_mut()
+        .resource_mut::<bevy::app::MainScheduleOrder>()
+        .startup_labels
+        .clear();
     #[cfg(feature = "client")]
-    install_land(&mut app);
+    crate::play::save::install_travel(&mut app);
     app.world_mut().resource_mut::<Journey>().scene.at = at;
     #[cfg(feature = "client")]
     let _ = app.world_mut().query::<ActiveProp>();
@@ -295,6 +323,25 @@ fn restore_observer(
     actor.rejoin(&room, feet);
 }
 
+fn sync_clock(main: &World, other: &mut World) {
+    other.insert_resource(*main.resource::<coop::Rules>());
+    other.insert_resource(*main.resource::<Time<Fixed>>());
+    other.insert_resource(*main.resource::<Time>());
+    other.insert_resource(*main.resource::<Time<Real>>());
+    other.resource_mut::<coop::Session>().tick = coop::tick(main);
+}
+
+fn move_observers(from: &mut World, to: &mut World) {
+    let mut watching = std::mem::take(&mut from.resource_mut::<coop::Session>().watching);
+    while watching != 0 {
+        let id = PlayerId(watching.trailing_zeros());
+        watching &= watching - 1;
+        let body = PassengerBody::take(from, id);
+        to.resource_mut::<coop::Session>().set_spectating(id, true);
+        body.put(to, None);
+    }
+}
+
 fn step(world: &mut World) {
     world.resource_scope(|main, mut rooms: Mut<Rooms>| {
         #[cfg(feature = "client")]
@@ -305,25 +352,13 @@ fn step(world: &mut World) {
             // No render/update cycle runs here. First rotates the message
             // buffers. The authority supplies precisely one fixed step.
             other.run_schedule(First);
-            other.insert_resource(*main.resource::<coop::Rules>());
-            other.insert_resource(*main.resource::<Time<Fixed>>());
-            other.insert_resource(*main.resource::<Time>());
-            other.insert_resource(*main.resource::<Time<Real>>());
-            other.resource_mut::<coop::Session>().tick = coop::tick(main);
+            sync_clock(main, other);
             in_room(main, other, |world| world.run_schedule(FixedMain));
             relay::<Experience>(other, main);
             relay::<quests::Change>(other, main);
             script::relay(other, main);
             relay::<loot::HostPickup>(other, main);
-            let mut watching = std::mem::take(&mut other.resource_mut::<coop::Session>().watching);
-            while watching != 0 {
-                let id = PlayerId(watching.trailing_zeros());
-                watching &= watching - 1;
-                let body = PassengerBody::take(other, id);
-                main.resource_mut::<coop::Session>()
-                    .set_spectating(id, true);
-                body.put(main, None);
-            }
+            move_observers(other, main);
         }
     });
 }
@@ -390,6 +425,7 @@ fn start(
 }
 
 fn sleep(
+    In(trail): In<Option<Pursuit>>,
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
     mut residents: Residents,
@@ -400,7 +436,7 @@ fn sleep(
         &mut room,
         &mut residents,
         &mut drops,
-        None,
+        trail,
         &[],
     );
 }
@@ -454,15 +490,121 @@ fn settle(world: &mut World) {
         let mut moves = std::mem::take(&mut main.resource_mut::<Journey>().transits);
         moves.sort_unstable_by_key(|t| (t.id == PlayerId::HOST, t.id));
         for t in moves.drain(..) {
-            if t.id == PlayerId::HOST {
-                rooms.follow_host(main, t.passage);
-            } else {
+            if t.id != PlayerId::HOST {
                 rooms.transfer(main, t);
+                continue;
+            }
+            // Quests already read the room's pickups. Only the receipts
+            // generated by departure (e.g. trial rewards) follow the host.
+            let receipts = main.resource::<Messages<ItemTaken>>().get_cursor_current();
+            t.passage.settle_trial(main);
+            let alone = main
+                .resource::<coop::Session>()
+                .seats
+                .iter()
+                .skip(1)
+                .all(Option::is_none);
+            if alone && !rooms.live.contains_key(&t.passage.to) {
+                main.resource_mut::<Journey>().set_occupied(t.from, false);
+                main.run_system_cached_with(enter_primary, t.passage)
+                    .unwrap();
+                main.resource_mut::<Journey>()
+                    .set_occupied(t.passage.to, true);
+            } else if let Some(mut pending) = main.get_resource_mut::<Handover>() {
+                pending.0 = Some((t, receipts));
+            } else {
+                rooms.follow_view(main, t.passage);
             }
         }
         main.resource_mut::<Journey>().transits = moves;
-        rooms.sleep_vacant(main);
+        if !main
+            .get_resource::<Handover>()
+            .is_some_and(Handover::pending)
+        {
+            rooms.sleep_vacant(main);
+        }
     });
+}
+
+// A World can only change roles outside its own schedules. During FixedLast
+// the host still receives this step's quest, experience and travel results.
+#[derive(Resource, Default)]
+pub(in crate::play) struct Handover(
+    Option<(Transit, bevy::ecs::message::MessageCursor<ItemTaken>)>,
+);
+
+impl Handover {
+    pub(in crate::play) fn pending(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+pub(in crate::play) fn handover(main: &mut World) {
+    let Some((t, mut receipts)) = main.resource_mut::<Handover>().0.take() else {
+        return;
+    };
+    let mut rooms = main.remove_resource::<Rooms>().unwrap();
+    let from = t.from;
+    let passage = t.passage;
+    let escort = if main.resource::<Room>().guarded_entry() {
+        take_guests(main)
+    } else {
+        Vec::new()
+    };
+    let host = main.resource::<coop::Session>().seats[0].unwrap();
+    let center = main.get::<Player>(host).unwrap().center(main.resource());
+    let trail = passage
+        .vertical_step(from)
+        .map(|_| Pursuit::at_edge(main.resource(), from, passage.to, center));
+    rooms.transfer(main, t);
+    let mut next = rooms.live.remove(&passage.to).unwrap();
+    // The primary already resolved these. The next secondary step would
+    // otherwise forward the same rewards and quest counters back to it.
+    clear_room_messages::<Experience>(main);
+    clear_room_messages::<quests::Change>(main);
+    script::relay(main, &mut next);
+    next.write_message_batch(
+        receipts
+            .read(main.resource())
+            .filter(|p| p.owner == PlayerId::HOST)
+            .cloned(),
+    );
+    relay::<LevelUp>(main, &mut next);
+    lend_assets(main, &mut next);
+    switch_scene(main, &mut next);
+    move_observers(main, &mut next);
+    for body in escort {
+        body.put(&mut next, Some((from, passage)));
+    }
+    sync_clock(main, &mut next);
+    next.resource_mut::<coop::Session>()
+        .inherit(&mut main.resource_mut::<coop::Session>());
+    next.remove_resource::<Secondary>();
+    main.insert_resource(Secondary);
+    next.insert_resource(std::mem::take(&mut *main.resource_mut::<StoryState>()));
+    lend::<Handover>(main, &mut next);
+    std::mem::swap(
+        &mut *main.resource_mut::<bevy::time::TimeUpdateStrategy>(),
+        &mut *next.resource_mut::<bevy::time::TimeUpdateStrategy>(),
+    );
+    #[cfg(feature = "client")]
+    lend::<crate::play::save::Storage>(main, &mut next);
+    lend::<crate::options::GameOptions>(main, &mut next);
+    next.insert_resource(*main.resource::<Time<Virtual>>());
+    std::mem::swap(main, &mut next);
+    if occupied(&next) {
+        in_room(main, &mut next, |room| {
+            room.run_system_cached_with(coop::disengage, PlayerId::HOST)
+                .unwrap()
+        });
+        rooms.live.insert(from, next);
+    } else {
+        main.resource_mut::<Journey>().set_occupied(from, false);
+        retire_room(main, &mut next, trail);
+    }
+    rooms.sleep_vacant(main);
+    main.insert_resource(rooms);
+    coop::acknowledge_host(main);
 }
 
 pub(in crate::play) fn retire_empty(world: &mut World) {
@@ -483,12 +625,20 @@ fn occupied(world: &World) -> bool {
 
 // A room can go to sleep or be taken over by the primary view. In both
 // cases its in-flight projectiles stay on the map's simulation clock.
-fn retire_room(main: &mut World, other: &mut World) {
+fn retire_room(main: &mut World, other: &mut World, trail: Option<Pursuit>) {
     let shots = in_room(main, other, |world| {
         let shots = crate::creature::CrossingProjectile::drain(world, None);
-        world.run_system_cached(sleep).unwrap();
+        world.run_system_cached_with(sleep, trail).unwrap();
         shots
     });
+    // Pit recovery runs after the last trigger pass. The land still owns
+    // these receipts, but room-local object indices cannot travel with them.
+    let mut triggers = other.resource_mut::<Messages<Trigger>>();
+    main.write_message_batch(
+        triggers
+            .drain()
+            .filter(|t| matches!(t, Trigger::Take(..) | Trigger::LimitPicked(_))),
+    );
     for shot in shots {
         shot.spawn(&mut main.commands());
     }
@@ -501,7 +651,7 @@ impl Rooms {
                 return true;
             }
             main.resource_mut::<Journey>().set_occupied(key, false);
-            retire_room(main, other);
+            retire_room(main, other, None);
             false
         });
     }
@@ -600,7 +750,11 @@ impl PassengerBody {
         }
         let observing = world.resource::<coop::Session>().observing(id) != id;
         let physics = player_physics(world.resource(), &self.player.actor);
-        let mut entity = world.spawn((self.player, physics, crate::RemotePlayer));
+        let mut entity = if id == PlayerId::HOST {
+            world.spawn((self.player, physics))
+        } else {
+            world.spawn((self.player, physics, crate::RemotePlayer))
+        };
         if observing {
             entity.insert((bevy::ecs::entity_disabling::Disabled, ColliderDisabled));
         }
@@ -636,17 +790,29 @@ impl PassengerBody {
 
 fn arrive(
     In((entity, from, passage)): In<(Entity, RoomKey, Passage)>,
-    mut players: Query<Passenger>,
-    room: Res<Room>,
+    mut players: Query<(Passenger, &mut vision::Vision)>,
+    mut room: ResMut<Room>,
+    journey: Res<Journey>,
+    catalog: Res<Catalog>,
+    pip: Res<PipData>,
+    mut commands: Commands,
 ) {
-    let mut player = players.get_mut(entity).unwrap();
+    let (mut player, mut vision) = players.get_mut(entity).unwrap();
     player.clear_input();
-    let travel = matches!(passage.arrival, Arrival::Crossing).then(|| passage.to[1] - from[1]);
+    let travel = passage.vertical_step(from);
     if matches!(passage.arrival, Arrival::Recall) {
         player.rejoin(&room, passage.feet);
     } else {
         player.enter(&room, passage.feet, passage.arrival, travel);
     }
+    if *player.id == PlayerId::HOST {
+        let returning = room.base
+            && !journey.region.rooms[&from].base
+            && !matches!(passage.arrival, Arrival::Recall);
+        room.prepare_deliveries(&journey, &player.inventory, &catalog, &pip);
+        player.finish_entry(&room, returning, &catalog, &pip, &mut commands);
+    }
+    vision.enter(&room, passage.to, &player.actor);
 }
 
 // A room changing worlds keeps its prop slots and drop order. Rebind
@@ -728,14 +894,15 @@ fn take_guests(world: &mut World) -> Vec<PassengerBody> {
 }
 
 impl Rooms {
-    fn follow_host(&mut self, main: &mut World, passage: Passage) {
+    // Windowed clients still own render entities in the original World.
+    fn follow_view(&mut self, main: &mut World, passage: Passage) {
         let from = main.resource::<Journey>().scene.at;
         let to = passage.to;
         let left = take_guests(main);
         let mut joining = None;
         if let Some(mut other) = self.live.remove(&to) {
             joining = Some((Bindings::capture(&mut other), take_guests(&mut other)));
-            retire_room(main, &mut other);
+            retire_room(main, &mut other, None);
         }
         let together = main.resource::<Room>().guarded_entry();
         let retained = !together && !left.is_empty();

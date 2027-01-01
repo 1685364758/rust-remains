@@ -3,6 +3,14 @@
 use super::*;
 use crate::story::RoomScript;
 
+pub(super) fn consumed(
+    mut requests: ResMut<Messages<StoryRequest>>,
+    mut levels: ResMut<Messages<LevelUp>>,
+) {
+    requests.clear();
+    levels.clear();
+}
+
 pub(super) fn relay(from: &mut World, to: &mut World) {
     if from.resource::<Messages<StoryRequest>>().is_empty() {
         return;

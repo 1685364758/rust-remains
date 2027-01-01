@@ -51,7 +51,7 @@ fn advance(app: &mut App, clients: &mut [Client], aim: Vec2, steps: usize) {
             let cmd = client.advance(Some(aim));
             assert!(coop::submit(app.world_mut(), seat, cmd));
         }
-        app.update();
+        coop::advance(app);
     }
 }
 
@@ -113,7 +113,7 @@ fn factory_clients_predict_reconcile_and_share_one_room() {
             }
             client.advance(Some(aim));
         }
-        app.update();
+        coop::advance(&mut app);
     }
     for client in &mut clients {
         client.advance(Some(aim));
@@ -121,7 +121,7 @@ fn factory_clients_predict_reconcile_and_share_one_room() {
             coop::submit(app.world_mut(), client.seat(), cmd);
         }
     }
-    app.update();
+    coop::advance(&mut app);
     let kicks = coop::snapshot(app.world_mut());
     assert!(
         clients
@@ -142,7 +142,7 @@ fn factory_clients_predict_reconcile_and_share_one_room() {
     for c in clients.iter_mut().filter(|c| c.seat() != GUEST) {
         coop::submit(app.world_mut(), c.seat(), c.advance(Some(aim)));
     }
-    app.update();
+    coop::advance(&mut app);
     clients[1].button(Mouse(MouseButton::Left), Released, Some(aim));
     advance(&mut app, &mut clients, aim, 20);
     assert!(!coop::submit(app.world_mut(), GUEST, &click));
@@ -157,21 +157,21 @@ fn long_gap_discards_the_click_but_accepts_the_next_input() {
     guest.button(Key(KeyCode::KeyF), Released, None);
     for _ in 0..486 {
         guest.advance(None);
-        app.update();
+        coop::advance(&mut app);
     }
     assert_eq!(guest.unconfirmed().count(), 64);
     for cmd in guest.recent() {
         assert!(coop::submit(app.world_mut(), GUEST, cmd));
     }
     for _ in 0..6 {
-        app.update();
+        coop::advance(&mut app);
     }
     guest.receive(coop::snapshot(app.world_mut()));
     assert_eq!(guest.unconfirmed().count(), 0);
     assert!(guest.player().strike.is_none());
     guest.button(Key(KeyCode::KeyF), Pressed, None);
     assert!(coop::submit(app.world_mut(), GUEST, guest.advance(None)));
-    app.update();
+    coop::advance(&mut app);
     guest.receive(coop::snapshot(app.world_mut()));
     assert!(guest.player().strike.is_some());
 }
@@ -198,7 +198,7 @@ fn reconnect_restores_the_same_character_and_follows_the_party_across_exits() {
     assert_eq!(stats.health, 27.);
     assert_eq!(guest.player().feet, feet);
     stats.health = 0.;
-    app.update();
+    coop::advance(&mut app);
     let world = app.world_mut();
     assert!(coop::suspend(world, GUEST));
     assert!(coop::resume(world, GUEST));
@@ -211,7 +211,7 @@ fn reconnect_restores_the_same_character_and_follows_the_party_across_exits() {
         .3
         .button(Key(KeyCode::KeyD), Pressed, None);
     for _ in 0..100 {
-        app.update();
+        coop::advance(&mut app);
         if coop::visit(app.world()) != visit {
             break;
         }
@@ -245,7 +245,7 @@ fn local_party_keeps_input_identity_after_a_departure() {
     assert!(coop::leave(world, GUEST));
     assert!(!coop::submit(world, GUEST, &late));
     for _ in 0..128 {
-        app.update();
+        coop::advance(&mut app);
     }
     let mut last = clients
         .iter_mut(app.world_mut())
@@ -254,7 +254,7 @@ fn local_party_keeps_input_identity_after_a_departure() {
     last.button(Key(KeyCode::KeyF), Pressed, None);
     last.button(Key(KeyCode::KeyF), Released, None);
     for _ in 0..8 {
-        app.update();
+        coop::advance(&mut app);
     }
     let state = coop::snapshot(app.world_mut());
     assert_eq!(clients.iter(app.world()).count(), 7);
@@ -293,7 +293,7 @@ fn one_player_can_leave_and_return_while_the_other_keeps_their_input_stream() {
                         coop::tick(app.world())
                     );
                 }
-                app.update();
+                coop::advance(&mut app);
                 for c in &mut clients {
                     let snapshot = coop::snapshot_for(app.world_mut(), c.seat()).unwrap();
                     c.receive(snapshot);
@@ -345,7 +345,7 @@ fn divided_party_runs_once_per_tick_and_shares_each_reward_once() {
         .unwrap();
     }
     for _ in 0..8 {
-        app.update();
+        coop::advance(&mut app);
     }
     let world = app.world_mut();
     let earned = xp(world);
@@ -389,14 +389,14 @@ fn crossing_does_not_cancel_a_teammates_reload_or_revive_them() {
     clients[0].button(Key(KeyCode::KeyD), Released, None);
     assert_ne!(coop::snapshot(app.world_mut()).at, origin);
     for _ in 0..170 {
-        app.update();
+        coop::advance(&mut app);
     }
     let room = coop::snapshot_for(app.world_mut(), GUEST).unwrap();
     assert_eq!(room.at, origin);
     assert!(room.actor(GUEST).unwrap().loaded > 0);
     assert_eq!(room.actor(down).unwrap().health, 0.);
     for _ in 0..690 {
-        app.update();
+        coop::advance(&mut app);
     }
     let room = coop::snapshot_for(app.world_mut(), down).unwrap();
     assert_eq!(room.at, origin);

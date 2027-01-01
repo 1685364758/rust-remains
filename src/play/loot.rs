@@ -1015,19 +1015,15 @@ pub(super) struct HostPickup(Id, u32);
 
 pub(super) fn install(app: &mut App) {
     app.add_message::<HostPickup>();
-    if app
-        .world()
-        .contains_resource::<journey::active::Secondary>()
-    {
-        return;
-    }
-    app.add_systems(FixedFirst, share_keys).add_systems(
-        FixedLast,
-        give_host_pickups
-            .after(journey::offscreen::step)
-            .before(quests::resolve)
-            .run_if(on_message::<HostPickup>),
-    );
+    app.add_systems(FixedFirst, share_keys.in_set(coop::Authority::Campaign))
+        .add_systems(
+            FixedLast,
+            give_host_pickups
+                .after(journey::offscreen::step)
+                .before(quests::resolve)
+                .in_set(coop::Authority::Campaign)
+                .run_if(on_message::<HostPickup>),
+        );
 }
 
 // Journey visits every active room, so one list serves the whole party.

@@ -28,7 +28,7 @@ pub fn suspend(world: &mut World, id: PlayerId) -> bool {
     let Some(away) = active::for_seat(world, id, |room| {
         room.run_system_cached_with(disengage, id).unwrap();
         let origin =
-            (!room.contains_resource::<active::Secondary>()).then(|| *room.resource::<RoomVisit>());
+            (!room.contains_resource::<active::Secondary>()).then(|| RoomVisit(visit(room)));
         let mut body = PassengerBody::take(room, id);
         let mut game = room.resource_mut::<Session>();
         let observing = game.observing(id) != id;
@@ -55,7 +55,7 @@ pub fn resume(world: &mut World, id: PlayerId) -> bool {
         return false;
     };
     let room = world.resource::<Room>();
-    let crossed = away.origin != Some(game.visit);
+    let crossed = away.origin != Some(RoomVisit(visit(world)));
     let actor = &away.body.player.actor;
     let size = if crossed {
         actor.standing_size(room)

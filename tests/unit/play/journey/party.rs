@@ -22,7 +22,7 @@ fn travel(app: &mut App, target: &str, via: LandEntry) {
     app.world_mut()
         .resource_mut::<StoryState>()
         .depart_in_blackout();
-    app.update();
+    coop::advance(app);
     assert_eq!(app.world().resource::<Room>().region, target);
     app.insert_resource(StoryState::default());
 }
@@ -92,7 +92,7 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
         field.into(),
         LandEntry::Checkpoint,
     ));
-    app.update();
+    coop::advance(&mut app);
     let world = app.world_mut();
     assert_eq!(location(world, scout), field);
     assert_eq!(world.resource::<Journey>().checkpoint, checkpoint);
@@ -107,7 +107,7 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
         amount: 17,
         center: None,
     });
-    app.update();
+    coop::advance(&mut app);
     assert_eq!(xp(app.world_mut(), trader), before + 17);
     // The guest left the exit while the host was reading its dialogue.
     let world = app.world_mut();
@@ -150,8 +150,8 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
     move_one(world, trader, Journey::HOME, &LandEntry::WorldMap).unwrap();
     move_one(world, trader, pi, &LandEntry::WorldMap).unwrap();
     // Let the home arrival's queued scripts leave the save window.
-    app.update();
-    app.update();
+    coop::advance(&mut app);
+    coop::advance(&mut app);
     let output = std::path::Path::new(".build/temp/tests/party/occupied.rrsav");
     std::fs::create_dir_all(output.parent().unwrap()).unwrap();
     save::export_player(app.world_mut(), PlayerId::HOST, output).unwrap();
@@ -161,6 +161,124 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
         app.world().resource::<Journey>().campaign.runs[pi].seed,
         seed
     );
+}
+
+fn camp_passages(world: &mut World, id: PlayerId) -> (Passage, Passage) {
+    coop::with_player(world, id, |world, e| {
+        let actor = world.get::<Player>(e).unwrap();
+        let size = actor.standing_size(world.resource());
+        let land = world.resource::<Journey>();
+        let entrance = Passage {
+            to: land.scene.at,
+            feet: actor.feet,
+            arrival: Arrival::Script,
+        };
+        let side = land
+            .region
+            .rooms
+            .iter()
+            .filter(|(_, room)| !room.guarded_entry())
+            .filter(|(_, room)| room.objects.iter().any(Object::spawns_entity))
+            .find_map(|(&at, room)| room.test_entry(at, size))
+            .expect("camp with a furnished side room");
+        (entrance, side)
+    })
+    .unwrap()
+}
+
+fn take_passage(world: &mut World, id: PlayerId, passage: Passage) {
+    coop::with_player(world, id, |room, _| {
+        let mut land = room.resource_mut::<Journey>();
+        let from = land.scene.at;
+        land.transits.push(Transit { from, id, passage });
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires the home camp"]
+fn a_host_round_trip_keeps_guests_and_props_in_their_occupied_rooms() {
+    let (mut app, visitor, scout) = party();
+    let (entrance, side) = camp_passages(app.world_mut(), scout);
+    take_passage(app.world_mut(), scout, side);
+    coop::advance(&mut app);
+
+    let residents = |world: &mut World| {
+        [(visitor, entrance.to), (scout, side.to)].map(|(id, at)| {
+            coop::with_player(world, id, |room, guest| {
+                assert_eq!(room.resource::<Journey>().scene.at, at);
+                let props = room
+                    .query::<(Entity, &Prop)>()
+                    .iter(room)
+                    .map(|(entity, prop)| (prop.0, entity))
+                    .collect::<BTreeMap<_, _>>();
+                assert!(!props.is_empty());
+                (room.id(), guest, props)
+            })
+            .unwrap()
+        })
+    };
+    let before = residents(app.world_mut());
+    let xp = |world: &mut World| {
+        [PlayerId::HOST, visitor, scout].map(|id| {
+            coop::with_player(world, id, |room, guest| {
+                room.get::<Vitals>(guest).unwrap().progress.xp
+            })
+            .unwrap()
+        })
+    };
+    let expected = xp(app.world_mut()).map(|v| v + 13);
+    app.world_mut().write_message(Experience {
+        amount: 13,
+        center: None,
+    });
+    let folder = std::path::Path::new(".build/temp/tests/party");
+    std::fs::create_dir_all(folder).unwrap();
+    for passage in [side, entrance] {
+        take_passage(app.world_mut(), PlayerId::HOST, passage);
+        coop::advance(&mut app);
+        assert_eq!(
+            coop::with_player(app.world_mut(), PlayerId::HOST, |room, _| {
+                room.resource::<Journey>().scene.at
+            }),
+            Some(passage.to)
+        );
+        assert_eq!(residents(app.world_mut()), before);
+        assert_eq!(xp(app.world_mut()), expected);
+        if passage.to == side.to {
+            // Entry triggers block export while they are still queued.
+            for _ in 0..3 {
+                coop::advance(&mut app);
+            }
+            save::export_player(app.world_mut(), PlayerId::HOST, &folder.join("side.rrsav"))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the home camp"]
+fn pit_recovery_counts_once_when_the_last_player_leaves() {
+    let (mut app, visitor, scout) = party();
+    let (_, side) = camp_passages(app.world_mut(), scout);
+    for id in [visitor, scout, PlayerId::HOST] {
+        take_passage(app.world_mut(), id, side);
+    }
+    // A pit receipt is written in FixedLast, after the ordinary trigger pass.
+    app.add_systems(
+        FixedLast,
+        (|mut out: MessageWriter<Trigger>| {
+            out.write(Trigger::LimitPicked("book_cm".into()));
+        })
+        .after(loot::pit_receipts)
+        .before(transfer::collect_exits),
+    );
+    for _ in 0..3 {
+        coop::advance(&mut app);
+    }
+    let land = app.world().resource::<Journey>();
+    assert_eq!(land.scene.at, side.to);
+    assert_eq!(land.trigger_value("book_cm"), 1);
 }
 
 #[test]
@@ -175,39 +293,19 @@ fn the_last_visitor_leaves_the_lobby_but_the_camp_keeps_running() {
         .insert(format!("openland_{field}"));
     travel(&mut app, field, LandEntry::WorldMap);
     move_one(app.world_mut(), scout, field, &LandEntry::Checkpoint).unwrap();
-    let (entrance, side) = coop::with_player(app.world_mut(), visitor, |world, e| {
-        let size = world
-            .get::<Player>(e)
-            .unwrap()
-            .standing_size(world.resource());
-        let mut land = world.resource_mut::<Journey>();
-        let from = land.scene.at;
-        let passage = land
-            .region
-            .rooms
-            .iter()
-            .filter(|(_, room)| !room.guarded_entry())
-            .find_map(|(&at, room)| room.test_entry(at, size))
-            .expect("camp with a side room");
-        land.transits.push(Transit {
-            from,
-            id: visitor,
-            passage,
-        });
-        (from, passage.to)
-    })
-    .unwrap();
+    let (entrance, side) = camp_passages(app.world_mut(), visitor);
+    take_passage(app.world_mut(), visitor, side);
     for _ in 0..4 {
-        app.update();
+        coop::advance(&mut app);
     }
     let world = app.world_mut();
     let camp = &world.resource::<Rooms>().camps[Journey::HOME];
-    assert_eq!(camp.resource::<Journey>().scene.at, side);
+    assert_eq!(camp.resource::<Journey>().scene.at, side.to);
     assert!(camp.resource::<Rooms>().live.is_empty());
     move_one(world, scout, Journey::HOME, &LandEntry::WorldMap).unwrap();
-    app.update();
+    coop::advance(&mut app);
     let world = app.world_mut();
-    for (seat, at) in [(visitor, side), (scout, entrance)] {
+    for (seat, at) in [(visitor, side.to), (scout, entrance.to)] {
         let view = coop::snapshot_for(world, seat).unwrap();
         assert_eq!(view.at, at);
         assert_eq!(view.tick, coop::tick(world));
@@ -263,7 +361,7 @@ fn the_host_opens_the_trial_and_settles_the_remaining_prize_once() {
             });
         })
         .unwrap();
-        app.update();
+        coop::advance(app);
     };
 
     enter(&mut app, guest, gate);
@@ -285,7 +383,7 @@ fn the_host_opens_the_trial_and_settles_the_remaining_prize_once() {
         last
     };
     app.world_mut().write_message(Trigger::Use(last, guest));
-    app.update();
+    coop::advance(&mut app);
     let room = app.world().resource::<Room>();
     assert!(room.cleared_trial());
     let back = room
@@ -313,13 +411,13 @@ fn fallen_finale_guest_watches_without_rewards_until_the_form_ends() {
     let world = app.world_mut();
     let id = world.resource::<coop::Session>().seats[guest.0 as usize].unwrap();
     world.write_message(StoryCommand::Alicorn(true));
-    app.update();
+    coop::advance(&mut app);
     let world = app.world_mut();
     let mut stats = world.get_mut::<Vitals>(id).unwrap();
     assert!(stats.alicorn);
     stats.health = 0.;
     let before = stats.progress.xp;
-    app.update();
+    coop::advance(&mut app);
     let world = app.world_mut();
     assert_eq!(
         world.resource::<coop::Session>().observing(guest),
@@ -335,7 +433,7 @@ fn fallen_finale_guest_watches_without_rewards_until_the_form_ends() {
         amount: 11,
         center: None,
     });
-    app.update();
+    coop::advance(&mut app);
     let world = app.world_mut();
     assert_eq!(world.get::<Vitals>(id).unwrap().progress.xp, before);
     assert_eq!(
@@ -347,7 +445,7 @@ fn fallen_finale_guest_watches_without_rewards_until_the_form_ends() {
         Some(before + 11)
     );
     world.write_message(StoryCommand::Alicorn(false));
-    app.update();
+    coop::advance(&mut app);
     let world = app.world_mut();
     let stats = world.get::<Vitals>(id).unwrap();
     assert!(!stats.alicorn && stats.health > 0.);
@@ -395,7 +493,7 @@ fn guest_shortcuts_work_in_an_occupied_camp() {
         camp.get::<Inventory>(e).unwrap().quantity(potion)
     })
     .unwrap();
-    app.update();
+    coop::advance(&mut app);
     coop::with_player(app.world_mut(), guest, |camp, e| {
         assert_eq!(
             camp.get::<Inventory>(e).unwrap().quantity(potion),
