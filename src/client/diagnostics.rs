@@ -82,7 +82,10 @@ pub(super) fn capture(app: &mut App) -> Option<BoxedLayer> {
             }
             commands.queue(move |world: &mut World| {
                 recovery::log(world, &details);
-                if let Some(mut focus) = world.get_resource_mut::<Focus>() {
+                if let Ok(mut focus) = world
+                    .query_filtered::<&mut Focus, Without<crate::RemotePlayer>>()
+                    .single_mut(world)
+                {
                     focus.notify(key);
                 }
             });
@@ -176,8 +179,8 @@ fn recovery_reaches_the_new_focus_once_even_with_the_debug_panel_disabled() {
     app.init_resource::<GameOptions>()
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<Language>()
-        .init_resource::<Assets<Font>>()
-        .init_resource::<Focus>();
+        .init_resource::<Assets<Font>>();
+    app.world_mut().spawn(Focus::default());
     UiFont::install(&mut app).unwrap();
     let _subscription =
         subscriber::set_default(Registry::default().with(capture(&mut app).unwrap()));
@@ -187,10 +190,10 @@ fn recovery_reaches_the_new_focus_once_even_with_the_debug_panel_disabled() {
     recovery::warn(format_args!("first repair"));
     recovery::warn(format_args!("second repair"));
     world.run_schedule(Update);
-    assert!(world.resource::<Focus>().notices.is_empty());
-    world.insert_resource(Focus::default());
+    assert!(crate::local::<Focus>(world).notices.is_empty());
+    *crate::local_mut::<Focus>(world) = Focus::default();
     world.run_schedule(Last);
-    let notices = &world.resource::<Focus>().notices;
+    let notices = &crate::local::<Focus>(world).notices;
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].key, "info/saveRecovery");
 
@@ -202,7 +205,7 @@ fn recovery_reaches_the_new_focus_once_even_with_the_debug_panel_disabled() {
     world.run_schedule(Update);
     world.run_schedule(Last);
     world.run_schedule(Last);
-    let notices = &world.resource::<Focus>().notices;
+    let notices = &crate::local::<Focus>(world).notices;
     assert_eq!(notices.len(), 2);
     assert_eq!(notices[1].key, "info/travelFailed");
 }

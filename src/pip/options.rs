@@ -35,7 +35,7 @@ impl Toggle {
             Self::SystemCursor => prefs.system_cursor,
             Self::FilterLanguage => prefs.filter_language,
             Self::Errors => prefs.show_errors,
-            Self::Pickup(rule) => prefs.auto_take(rule),
+            Self::Pickup(rule) => prefs.pickups.enabled(rule),
         }
     }
 
@@ -65,7 +65,7 @@ impl Toggle {
             Self::SystemCursor => prefs.system_cursor = value,
             Self::FilterLanguage => prefs.filter_language = value,
             Self::Errors => prefs.show_errors = value,
-            Self::Pickup(rule) => prefs.toggle_auto_take(rule),
+            Self::Pickup(rule) => prefs.pickups.toggle(rule),
         }
     }
 }
@@ -407,6 +407,6 @@ fn options_use_the_drawn_controls_in_both_menus() {
         menu.cursor = Some(row.square(data.fields["save_date"].size).center());
         assert!(menu.hit(data) == Target::Preference(toggle, true));
         toggle.toggle(&mut prefs);
-        assert!(!prefs.auto_take(rule));
+        assert!(!prefs.pickups.enabled(rule));
     }
 }

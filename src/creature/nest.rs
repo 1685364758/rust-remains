@@ -164,6 +164,7 @@ fn a_nest_can_release_a_brood_on_noise_but_needs_sight_to_bite() {
                 stats,
                 &body,
                 &mut Perception {
+                    population: &mut default(),
                     player,
                     bonuses: &Bonuses::default(),
                     senses: &mut senses,

@@ -147,28 +147,45 @@ impl Travel {
         if !self.active() {
             return;
         }
-        let carry = self.mode == Mode::Once && room.stacking_trial();
+        let stacking = room.stacking_trial();
         let object = &mut room.objects[index];
         let Some(path) = object.path else {
             return;
         };
-        let returning = self.returning(object);
-        let (mut progress, arrived) = self.step(path, dt, returning);
-        if carry {
-            progress = cargo_progress(progress);
-        }
-        let returning = returning ^ arrived;
-        let fraction = if returning { 1. - progress } else { progress };
-        *pos = Vec2::from(object.center) + Vec2::from(path.delta) * fraction;
+        self.returning = self.returning(object);
+        let (offset, arrived) = self.offset(path, dt, stacking);
+        *pos = Vec2::from(object.center) + offset;
         if arrived {
             if object.kind == Kind::Platform {
-                object.opened = returning;
-            } else if path.shuttle {
-                self.returning = returning;
-            } else {
+                object.opened = self.returning;
+            } else if !path.shuttle {
                 object.center = pos.to_array();
                 object.path = None;
             }
+        }
+    }
+
+    // Both the authority and the rider's prediction use the actual stops,
+    // waits and direction changes. Only the authority can change the track.
+    pub(super) fn offset(&mut self, path: PathMotion, dt: f32, stacking: bool) -> (Vec2, bool) {
+        let carry = self.mode == Mode::Once && stacking;
+        let (mut progress, arrived) = self.step(path, dt, self.returning);
+        if carry {
+            progress = cargo_progress(progress);
+        }
+        self.returning ^= arrived;
+        let fraction = if self.returning {
+            1. - progress
+        } else {
+            progress
+        };
+        (Vec2::from(path.delta) * fraction, arrived)
+    }
+
+    pub(super) fn forecast(&self, object: &crate::room::Object) -> Self {
+        Self {
+            returning: self.returning(object),
+            ..self.clone()
         }
     }
 

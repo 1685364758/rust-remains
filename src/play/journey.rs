@@ -1,5 +1,5 @@
 //! Unloaded rooms keep their mutable world state. ECS identities are local to
-//! one visit, the player and the player's inventory live across transitions.
+//! one visit. Player entities and their inventories live across transitions.
 use super::*;
 use crate::{
     creature::{Brain, Emergence, Group, Pursuit, Remains, Resistance, Turret},
@@ -184,11 +184,15 @@ struct Passage {
     arrival: Arrival,
 }
 
+#[derive(Clone, Copy)]
 enum Arrival {
     Crossing,
-    Indoor,
+    Door {
+        kind: Kind,
+        slot: usize,
+        owner: PlayerId,
+    },
     Recall,
-    Spawn,
     Script,
 }
 
@@ -787,6 +791,14 @@ impl Journey {
         }
     }
 
+    // Room contact and its music end here. Pursuit can keep the battle
+    // timer alive across an exit.
+    fn clear_encounter(&mut self) {
+        self.boss = None;
+        self.last_spotted = None;
+        self.score = default();
+    }
+
     pub(crate) fn enemy_died(&mut self) {
         self.battle = self.battle.min(30.);
     }
@@ -1014,12 +1026,10 @@ impl Journey {
         self.drops.remove(&at);
         self.passage = None;
         self.checkpoint = self.checkpoint.filter(|(key, _)| *key != at);
-        self.last_spotted = None;
+        self.clear_encounter();
         self.triggers.remove(&Self::discovery_key(id, at));
         self.alert = default();
-        self.score = default();
         self.battle = 0.;
-        self.boss = None;
         self.surface_ambush = false;
         self.region.colors.remove(&at);
         if let Some(color) = color {
@@ -1040,8 +1050,7 @@ impl Journey {
                 obj.raised_rank = None;
                 if let Some(cache) = self.rooms.get_mut(&to) {
                     cache.creatures.remove(&index);
-                    cache.motion.boxes.remove(&index);
-                    cache.motion.resting.remove(&index);
+                    cache.motion.remove_body(index);
                     cache.motion.sensors.remove(&index);
                     cache.motion.corpses.retain(|(p, ..)| p.0 != index);
                 }
@@ -1085,27 +1094,73 @@ impl Journey {
             .is_some_and(Room::completed_encounter)
     }
 
-    // Authored indoor doors keep both local coordinates. Different floors
-    // can have their own drops, map visibility, residents and object state.
-    pub(super) fn through(&mut self, room: &Room, feet: Vec2, height: f32) -> bool {
-        let to = self.other_floor();
-        let Some(dest) = self.region.rooms.get(&to) else {
-            return false;
-        };
-        // Land.gotoLoc(5) probes the other floor with the same clearance
-        // as a map edge. Trying a blocked door must leave this floor intact.
-        if room.open_sky || self.room_locked() {
-            return false;
+    // Door sound, rewards and gate changes commit with the transition.
+    // Two players can use the same door in a step, but open it only once.
+    pub(super) fn use_door(
+        &mut self,
+        room: &Room,
+        slot: usize,
+        owner: PlayerId,
+        size: Vec2,
+    ) -> bool {
+        let door = &room.objects[slot];
+        if self.passage.is_some() {
+            return true;
         }
-        let Some(feet) = Self::entry_feet(dest, feet, vec2(room.player.width, height)) else {
+        let Some((to, feet)) = self.door_entry(room, door, size) else {
             return false;
         };
         self.passage = Some(Passage {
             to,
             feet,
-            arrival: Arrival::Indoor,
+            arrival: Arrival::Door {
+                kind: door.kind,
+                slot,
+                owner,
+            },
         });
         true
+    }
+
+    pub(super) fn door_entry(
+        &self,
+        room: &Room,
+        door: &Object,
+        size: Vec2,
+    ) -> Option<(RoomKey, Vec2)> {
+        if !door.enabled || self.room_locked() {
+            return None;
+        }
+        // Indoor doors keep their local coordinates and check the other
+        // floor's clearance, just like an opening at a room boundary.
+        if door.kind == Kind::Passage {
+            if room.open_sky {
+                return None;
+            }
+            let to = self.other_floor();
+            let dest = self.region.rooms.get(&to)?;
+            return Some((to, Self::entry_feet(dest, door.threshold(), size)?));
+        }
+        let trial = room.trial.as_ref().map(|t| t.id.as_str());
+        let to = match door.kind {
+            Kind::Backtrack if trial.is_some() => *self.region.trial_origins.get(&self.at)?,
+            Kind::Backtrack => self.runs.get(&room.region)?.entrance?,
+            Kind::StageGate if !self.runs.contains_key(&room.region) => return None,
+            _ => self.gate_destination(door)?,
+        };
+        let dest = self.region.rooms.get(&to)?;
+        let feet = if door.kind == Kind::Backtrack {
+            dest.objects
+                .iter()
+                .find(|o| match trial {
+                    Some(id) => o.kind == Kind::Trial && o.label == id,
+                    None => o.kind == Kind::StageGate,
+                })?
+                .threshold()
+        } else {
+            dest.spawn_point()?
+        };
+        Some((to, feet))
     }
 
     #[cfg(feature = "client")]
@@ -1140,53 +1195,19 @@ impl Journey {
         true
     }
 
-    pub(super) fn gate(&mut self, region: &str, door: &Object, trial_id: Option<&str>) -> bool {
-        if !door.enabled || self.room_locked() {
-            return false;
-        }
-        let target = match door.kind {
-            Kind::Backtrack if trial_id.is_some() => {
-                self.region.trial_origins.get(&self.at).copied()
-            }
-            Kind::Backtrack => self.runs.get(region).and_then(|run| run.entrance),
-            _ => self.gate_destination(door),
-        };
-        let Some(to) = target else { return false };
-        let Some(room) = self.region.rooms.get(&to) else {
+    pub(super) fn sweeping_prizes(&self, room: &Room, players: &loot::Recipients) -> bool {
+        let Some(passage) = &self.passage else {
             return false;
         };
-        let feet = if door.kind == Kind::Backtrack {
-            room.objects
-                .iter()
-                .find(|o| match trial_id {
-                    Some(id) => o.kind == Kind::Trial && o.label == id,
-                    None => o.kind == Kind::StageGate,
-                })
-                .map(|o| Vec2::from(o.center) - Vec2::Y * o.size[1] * 0.5)
-        } else {
-            room.spawn_point()
-        };
-        let Some(feet) = feet else { return false };
-        if door.kind == Kind::StageGate {
-            let Some(run) = self.runs.get_mut(region) else {
-                return false;
-            };
-            run.entrance = Some(self.at);
-        }
-        self.passage = Some(Passage {
-            to,
-            feet,
-            arrival: if door.kind == Kind::Backtrack {
-                Arrival::Recall
-            } else {
-                Arrival::Spawn
-            },
-        });
-        true
-    }
-
-    pub(super) fn sweeping_prizes(&self, room: &Room) -> bool {
-        self.passage.is_some() && room.cleared_trial()
+        // A request at a trial door is not yet a departure. Don't vacuum
+        // remote loot while the rest of the party is still in the room.
+        room.cleared_trial()
+            && (players.iter().len() == 1
+                || players.iter().all(|p| {
+                    passage
+                        .accompany(room, self, *p.id, p.actor, p.stats, p.focus)
+                        .is_some()
+                }))
     }
 
     // An explicit land coordinate takes priority over the current checkpoint
@@ -1267,7 +1288,7 @@ impl Journey {
         if room.open_sky || actor.fetter.is_some() {
             return None;
         }
-        self.boundary(room, actor.feet, actor.height(room), actor.outward)
+        self.boundary(room, actor.feet, actor.size(room), actor.outward)
             .filter(|edge| *edge == Boundary::Fall || !focus.busy_at_passage(actor))
     }
 
@@ -1275,12 +1296,11 @@ impl Journey {
         &self,
         room: &Room,
         mut feet: Vec2,
-        height: f32,
+        size: Vec2,
         outward: Vec2,
     ) -> Option<Boundary> {
-        let half = room.player.width * 0.5;
+        let half = size.x * 0.5;
         let [x, y, z] = self.at;
-        let size = vec2(room.player.width, height);
         // Land.gotoLoc treats each trial as a separate map. Its entrance
         // coordinates must never connect two unrelated trial interiors.
         let neighbor = |key| self.region.rooms.get(&key).filter(|_| room.trial.is_none());
@@ -1309,12 +1329,71 @@ impl Journey {
             return (target[1] > y).then_some(Boundary::Fall);
         };
         feet.y = if target[1] > y {
-            dest.rows as f32 - height - 10. / TILE
+            dest.rows as f32 - size.y - 10. / TILE
         } else {
             10. / TILE
         };
         Self::entry_feet(dest, feet, size).map(|at| Boundary::Passage(target, at))
     }
+}
+
+impl Room {
+    // Restored walls and narrow entrances can invalidate a player's old
+    // position. Keep it if possible, otherwise find the nearest clear spot.
+    pub(super) fn safe_feet(&self, feet: Vec2, size: Vec2) -> Option<Vec2> {
+        self.nearest_feet(feet, |at| self.clear_for(at, size).then_some(at))
+    }
+
+    // Shared doors and spawn points have only one marker. Prefer the same
+    // ledge, but never search past a wall or into a pit to separate players.
+    pub(super) fn beside_entry(&self, feet: Vec2, size: Vec2) -> Vec2 {
+        let offset = Vec2::X * size.x;
+        [feet - offset, feet + offset]
+            .into_iter()
+            .find(|&at| {
+                self.clear_for(at, size)
+                    && self
+                        .vertical_contact(at, size, -2. / TILE, crate::terrain::Platforms::All)
+                        .support
+                        .is_some()
+            })
+            .unwrap_or(feet)
+    }
+
+    // A hovering teammate can be directly above the same cliff. Respawning
+    // cancels flight, so prefer a real floor over an empty patch of air.
+    fn rescue_feet(&self, feet: Vec2, size: Vec2) -> Option<Vec2> {
+        self.nearest_feet(feet, |at| {
+            let hit = self.vertical_contact(at, size, -1., crate::terrain::Platforms::All);
+            let landing = vec2(at.x, hit.y);
+            (hit.support.is_some() && hit.y > 0. && self.clear_for(landing, size))
+                .then_some(landing)
+        })
+        .or_else(|| self.safe_feet(feet, size))
+    }
+
+    fn nearest_feet(&self, feet: Vec2, place: impl Fn(Vec2) -> Option<Vec2>) -> Option<Vec2> {
+        if let Some(at) = place(feet) {
+            return Some(at);
+        }
+        (1..self.rows)
+            .flat_map(|y| (1..self.columns).map(move |x| vec2(x as f32, y as f32)))
+            .filter_map(place)
+            .min_by(|a, b| {
+                a.distance_squared(feet)
+                    .total_cmp(&b.distance_squared(feet))
+            })
+    }
+}
+
+#[test]
+fn cliff_rescue_avoids_an_airborne_teammates_pit() {
+    let mut room = crate::creature::tests::arena();
+    room.tiles[..6].fill(default());
+    let anchor = vec2(2., 2.);
+    let size = vec2(1.25, 1.75);
+    assert_eq!(room.safe_feet(anchor, size), Some(anchor));
+    assert_eq!(room.rescue_feet(anchor, size), Some(vec2(6., 1.)));
 }
 
 impl Focus {
@@ -1418,9 +1497,6 @@ pub(super) fn init_transfer(world: &mut World) {
     world.init_resource::<LootRolls>();
     world.init_resource::<Time<Real>>();
     world.init_resource::<ContactGraph>();
-    world.init_resource::<sats::Sats>();
-    world.init_resource::<swing::Swing>();
-    world.init_resource::<ranged::Aim>();
     world.init_resource::<ranged::Flights>();
     world.init_resource::<Messages<burst::Burst>>();
 }
@@ -1446,7 +1522,6 @@ fn adjoining_rooms() -> (World, Entity, Entity, RoomKey) {
     journey.region.rooms.insert(checkpoint, arena());
     world.insert_resource(journey);
     world.insert_resource(source);
-    world.init_resource::<Controls>();
     world.init_resource::<StoryState>();
     world.init_resource::<Messages<Cue>>();
     let avatar = world
@@ -1471,7 +1546,7 @@ fn rapid_round_trip_only_displays_shots_from_the_final_visit() {
     let (mut world, avatar, _, east) = adjoining_rooms();
     world.init_resource::<Messages<ElectricArc>>();
     world.init_resource::<Messages<CombatNumber>>();
-    world.insert_resource(RoomVisit);
+    world.init_resource::<RoomVisit>();
     world.clear_trackers();
     // Same room name and resident index, two fixed updates, no draw between.
     let flash = |x| PulseFx::Cast {
@@ -1506,7 +1581,134 @@ fn rapid_round_trip_only_displays_shots_from_the_final_visit() {
     );
     assert!(world.resource::<Messages<ElectricArc>>().is_empty());
     assert!(world.resource::<Messages<CombatNumber>>().is_empty());
-    assert!(world.resource_ref::<RoomVisit>().is_changed());
+    assert_eq!(world.resource::<RoomVisit>().0, 2);
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+#[ignore = "requires the compiled creature and weapon tables"]
+fn party_crosses_one_opening_once_with_independent_positions_and_controls() {
+    use crate::creature::{Senses, Thrown};
+    use bevy::ecs::system::RunSystemOnce;
+    let (mut world, first, _, east) = adjoining_rooms();
+    let mut rat = Player::new(Vec2::ZERO);
+    rat.reshape(vec2(7.5, 1.), true);
+    rat.outward = Vec2::X;
+    world.entity_mut(first).insert(rat);
+    let other = strike::spawn_guest(&mut world, vec2(4., 1.));
+    world
+        .entity_mut(other)
+        .insert((Position::default(), Collider::rectangle(1.25, 1.75)));
+    world.init_resource::<RoomVisit>();
+    // A cliff is a local rescue. The partner does not leave this room.
+    let at = world.resource::<Journey>().at;
+    for player in [first, other] {
+        world
+            .entity_mut(player)
+            .insert((Senses::alerted(), Thrown::repelled(at)));
+    }
+    world.get_mut::<Player>(other).unwrap().outward = Vec2::NEG_Y;
+    let health = world.get::<Vitals>(other).unwrap().health;
+    world.run_system_once(cross).unwrap();
+    assert_eq!(world.resource::<StoryState>().defeat, 0.);
+    assert_eq!(world.get::<Vitals>(other).unwrap().health, health);
+    assert_eq!(world.get::<Player>(other).unwrap().feet, vec2(7., 1.));
+    assert_eq!(world.get::<Senses>(other).unwrap().indicator(), Some(0.));
+    assert_eq!(world.get::<Senses>(first).unwrap().indicator(), Some(1.));
+    assert!(world.get::<Thrown>(other).is_none());
+    assert!(world.get::<Thrown>(first).is_some());
+    // Two openings on the same edge, separated by a wall. The lower opening
+    // fits the rat but not the standing teammate.
+    world
+        .resource_mut::<Journey>()
+        .region
+        .rooms
+        .get_mut(&east)
+        .unwrap()
+        .tiles[16]
+        .solid = true;
+    for at in [vec2(4., 1.), vec2(7., 3.), vec2(7., 1.)] {
+        world.get_mut::<Player>(other).unwrap().feet = at;
+        world.run_system_once(cross).unwrap();
+        assert_eq!(world.resource::<RoomVisit>().0, 0);
+    }
+    world
+        .resource_mut::<Journey>()
+        .region
+        .rooms
+        .get_mut(&east)
+        .unwrap()
+        .tiles[16]
+        .solid = false;
+    let mut follower = world.get_mut::<Player>(first).unwrap();
+    follower.outward = Vec2::ZERO;
+    follower.velocity.x = 4.;
+    world.get_mut::<Player>(other).unwrap().outward = Vec2::X;
+    for entity in [first, other] {
+        let hand = world.get::<Player>(entity).unwrap().feet + Vec2::Y;
+        world.get_mut::<ranged::Aim>(entity).unwrap().move_to(hand);
+        world.get_mut::<swing::Swing>(entity).unwrap().move_to(hand);
+        world
+            .entity_mut(entity)
+            .insert(Controls::pressing(&[KeyCode::Space, KeyCode::KeyF]));
+        world.get_mut::<ShortcutWait>(entity).unwrap().0[0] = true;
+        world.get_mut::<Pointer>(entity).unwrap().0 = Some(hand);
+    }
+    world.run_system_once(cross).unwrap();
+    assert_eq!(world.resource::<RoomVisit>().0, 1);
+    assert_eq!(world.resource::<Journey>().at, east);
+    assert_eq!(world.get::<Player>(first).unwrap().velocity.x, 4.);
+    assert_eq!(world.get::<Player>(other).unwrap().velocity.x, 1.);
+    for entity in [first, other] {
+        let actor = world.get::<Player>(entity).unwrap();
+        let expected_x = actor.size(world.resource::<Room>()).x * 0.5 + 9. / TILE;
+        assert!((actor.feet.x - expected_x).abs() < 1e-5);
+        let hand = actor.feet + Vec2::Y;
+        assert!(
+            world
+                .get::<ranged::Aim>(entity)
+                .unwrap()
+                .primary()
+                .origin
+                .distance(hand)
+                < 1e-5
+        );
+        assert!(
+            world
+                .get::<swing::Swing>(entity)
+                .unwrap()
+                .display
+                .distance(hand)
+                < 1e-5
+        );
+        let controls = world.get::<Controls>(entity).unwrap();
+        assert!(controls.held(Action::Jump) && !controls.pressed(Action::Jump));
+        assert!(!controls.active(Action::Punch));
+        assert!(!world.get::<ShortcutWait>(entity).unwrap().0[0]);
+        assert!(world.get::<Pointer>(entity).unwrap().0.is_none());
+    }
+    // A kick in its wind-up must not land after the owner goes down.
+    world.get_mut::<Player>(first).unwrap().strike = Some(crate::motor::Strike {
+        stroke: crate::motor::HoofStroke::Front,
+        facing: 1,
+        elapsed: 0.,
+    });
+    world.get_mut::<Focus>(first).unwrap().carried = Some(Entity::PLACEHOLDER);
+    world.get_mut::<Player>(first).unwrap().riding = Some((Entity::PLACEHOLDER, Vec2::ZERO));
+    world.get_mut::<Vitals>(first).unwrap().health = 0.;
+    world.run_system_once(cross).unwrap();
+    assert!(world.get::<Downed>(first).is_some());
+    assert!(world.get::<Player>(first).unwrap().strike.is_none());
+    assert!(world.get::<Player>(first).unwrap().riding.is_none());
+    assert!(world.get::<Focus>(first).unwrap().carried.is_none());
+    world.get_mut::<Player>(other).unwrap().outward = Vec2::NEG_X;
+    world.run_system_once(cross).unwrap();
+    assert_eq!(world.resource::<RoomVisit>().0, 2);
+    assert_eq!(world.resource::<Journey>().at, [0; 3]);
+    let revived = world.get::<Vitals>(first).unwrap();
+    assert!(revived.health > 0. && world.get::<Downed>(first).is_none());
+    assert_eq!(revived.progress.perk("dead"), 1);
+    assert_eq!(world.get::<Vitals>(other).unwrap().progress.perk("dead"), 0);
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -1592,11 +1794,11 @@ fn leaving_a_room_releases_lifts_in_place_and_keeps_only_free_spin() {
         let mut player = Player::new(vec2(7., 1.));
         player.outward = Vec2::X;
         world.entity_mut(avatar).insert(player);
-        world.resource_mut::<Focus>().carried = held.then_some(item);
+        world.get_mut::<Focus>(avatar).unwrap().carried = held.then_some(item);
         world.run_system_once(cross).unwrap();
         let journey = world.resource::<Journey>();
         assert_eq!(journey.at, to);
-        assert!(world.resource::<Focus>().carried.is_none());
+        assert!(world.get::<Focus>(avatar).unwrap().carried.is_none());
         assert!(!journey.boss_fight());
         assert_eq!(
             journey.region.rooms[&[0; 3]].objects[0].center,
@@ -1626,7 +1828,7 @@ fn crossing_before_and_after_reload_transfers_rounds_once() {
     world
         .entity_mut(avatar)
         .insert((bag, Player::new(vec2(7., 1.))));
-    world.resource_mut::<Focus>().pickup_time = 0.25;
+    world.get_mut::<Focus>(avatar).unwrap().pickup_time = 0.25;
     let advance = |world: &mut World, ms| {
         world
             .resource_mut::<Time<Fixed>>()
@@ -1646,16 +1848,25 @@ fn crossing_before_and_after_reload_transfers_rounds_once() {
         let bag = world.get::<Inventory>(avatar).unwrap();
         assert_eq!(bag.reload_progress(), Some(progress));
         assert_eq!(bag.loaded(gun), loaded);
-        assert_eq!(world.resource::<Focus>().pickup_time, 0.25);
+        assert_eq!(world.get::<Focus>(avatar).unwrap().pickup_time, 0.25);
     }
     world.resource_scope(|world, mut journey: Mut<Journey>| {
+        let mut room = world.resource_mut::<Room>();
+        let door = &mut room.objects[0];
+        door.kind = Kind::Passage;
+        door.center = [4., 1. + door.size[1] * 0.5];
         let room = world.resource::<Room>();
         let inside = journey.other_floor();
         journey
             .region
             .rooms
             .insert(inside, crate::creature::tests::arena());
-        assert!(journey.through(room, vec2(4., 1.), room.player.height));
+        assert!(journey.use_door(
+            room,
+            0,
+            PlayerId::HOST,
+            world.get::<Player>(avatar).unwrap().size(room)
+        ));
     });
     world.run_system_once(cross).unwrap();
     assert_eq!(world.resource::<Journey>().at, [0, 0, 1]);
@@ -1686,7 +1897,7 @@ fn collapse_allows_committed_shots_and_reload_to_finish() {
     assert!(bag.reload(catalog, pip, None));
     let mut flights = ranged::Flights::default();
     flights.companion(
-        Entity::PLACEHOLDER,
+        (PlayerId::HOST, Entity::PLACEHOLDER),
         "p10mm",
         &pip.ranged["p10mm"][0],
         vec2(2., 2.),
@@ -1717,7 +1928,7 @@ fn defeat_breaks_contact_in_both_rooms_but_keeps_a_siren_route() {
     let obj = world.resource::<Room>().objects[0].clone();
     let resistance = world.get::<Resistance>(guard).unwrap().clone();
     let mut witness = world.get::<Brain>(guard).unwrap().clone();
-    witness.provoke_player();
+    witness.provoke_player(crate::play::PlayerId::HOST);
     let route = Pursuit::through(east, vec2(8., 1.5));
     let mut listener = Brain::default();
     listener.respond_to_siren(&obj, route, Vec2::X);
@@ -1746,7 +1957,7 @@ fn defeat_breaks_contact_in_both_rooms_but_keeps_a_siren_route() {
     assert!(origin[&1].brain.investigating());
     let mut witness = world.get_mut::<Brain>(guard).unwrap();
     witness.follow_exit(&obj, Some(Pursuit::through([0; 3], Vec2::Y)));
-    assert!(witness.following().is_none() && witness.hostility.player());
+    assert!(witness.following().is_none() && witness.hostility.player(crate::play::PlayerId::HOST));
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -1754,7 +1965,7 @@ fn defeat_breaks_contact_in_both_rooms_but_keeps_a_siren_route() {
 #[ignore = "requires the compiled creature tables"]
 fn adjacent_checkpoint_recall_schedules_the_origin_without_a_pursuit() {
     use bevy::ecs::system::RunSystemOnce;
-    let (mut world, avatar, _, checkpoint) = adjoining_rooms();
+    let (mut world, avatar, guard, checkpoint) = adjoining_rooms();
     let mut falling = Player::new(vec2(4., 0.));
     falling.outward = Vec2::NEG_Y;
     world.entity_mut(avatar).insert(falling);
@@ -1762,6 +1973,13 @@ fn adjacent_checkpoint_recall_schedules_the_origin_without_a_pursuit() {
     world
         .resource_mut::<Time<Fixed>>()
         .advance_by(std::time::Duration::from_millis(10));
+    // Outside a camp challenge, a boss bounces the same fall that would
+    // otherwise start a checkpoint recall.
+    world.resource_mut::<Journey>().boss = Some(guard);
+    world.run_system_once(cross).unwrap();
+    assert!(world.get::<Player>(avatar).unwrap().velocity.y > 0.);
+    world.resource_mut::<Journey>().boss = None;
+    world.get_mut::<Player>(avatar).unwrap().outward = Vec2::NEG_Y;
     world.run_system_once(cross).unwrap();
     assert_ne!(world.resource::<Journey>().at, checkpoint);
     assert!(world.resource::<StoryState>().control_locked());
@@ -1823,7 +2041,10 @@ fn camp_boss_injury_defeat_and_fall_return_to_the_camp() {
         world.entity_mut(avatar).insert(actor);
         world.insert_resource(journey);
         world.insert_resource(room);
-        world.resource_mut::<sats::Sats>().set_available(7.);
+        world
+            .get_mut::<sats::Sats>(avatar)
+            .unwrap()
+            .set_available(7.);
         world.run_system_once(track_encounter).unwrap();
         assert!(world.resource::<Journey>().boss_fight());
         world
@@ -1837,7 +2058,11 @@ fn camp_boss_injury_defeat_and_fall_return_to_the_camp() {
         assert_eq!(journey.at, entrance, "{cause}");
         assert!(!journey.boss_fight() && journey.travel.is_none());
         assert!(world.resource::<Room>().trial.is_none());
-        assert_eq!(world.resource::<sats::Sats>().points(), 7., "{cause}");
+        assert_eq!(
+            world.get::<sats::Sats>(avatar).unwrap().points(),
+            7.,
+            "{cause}"
+        );
 
         // The move at frame 150 is not itself a resurrection. The same
         // blackout clock must leave the reserve alone after a cliff fall.
@@ -1859,7 +2084,11 @@ fn camp_boss_injury_defeat_and_fall_return_to_the_camp() {
         } else {
             stats.bonuses.value("maxOd", crate::pip_data::SATS_MAX_OD)
         };
-        assert_eq!(world.resource::<sats::Sats>().points(), expected, "{cause}");
+        assert_eq!(
+            world.get::<sats::Sats>(avatar).unwrap().points(),
+            expected,
+            "{cause}"
+        );
     }
 }
 
@@ -1917,27 +2146,43 @@ fn indoor_passage_keeps_its_anchor_and_checks_destination_clearance() {
         .iter()
         .find(|(_, r)| r.objects.iter().any(|o| o.id == "doorboss"))
         .unwrap();
-    let door = source.objects.iter().find(|o| o.id == "doorboss").unwrap();
-    let feet = Vec2::from(door.center) - Vec2::Y * (door.size[1] * 0.5);
-    let height = source.player.height;
+    let slot = source
+        .objects
+        .iter()
+        .position(|o| o.id == "doorboss")
+        .unwrap();
+    let feet = source.objects[slot].threshold();
+    let size = Player::new(feet).size(source);
     journey.at = at;
-    let mut source = journey.region.rooms.remove(&at).unwrap();
-    assert!(journey.through(&source, feet, height));
+    let source = journey.region.rooms.remove(&at).unwrap();
+    assert!(journey.use_door(&source, slot, PlayerId::HOST, size));
     journey.passage.take();
     journey.battle = 30.;
-    source.apply_rat_size(true);
     assert!(!journey.boss_fight());
-    source.apply_rat_size(false);
     assert!(journey.exit_blocked());
-    assert!(journey.through(&source, feet, height));
+    assert!(journey.use_door(&source, slot, PlayerId::HOST, size));
     let passage = journey.passage.take().unwrap();
     assert_eq!(passage.feet, feet);
     assert_eq!(passage.to, [at[0], at[1], 1 - at[2]]);
-    assert!(matches!(passage.arrival, Arrival::Indoor));
+    assert!(matches!(
+        passage.arrival,
+        Arrival::Door {
+            kind: Kind::Passage,
+            ..
+        }
+    ));
+    // A fall while waiting for the other player cancels the request.
+    let mut fallen = Vitals::new(crate::content::PIP.physiology);
+    fallen.health = 0.;
+    let mut actor = Player::new(feet);
+    actor.crouched = true;
+    let arrival = |id| passage.accompany(&source, &journey, id, &actor, &fallen, &Focus::default());
+    assert_eq!(arrival(PlayerId::HOST), None);
+    assert!(journey.region.rooms[&passage.to].clear_for(arrival(coop::GUEST).unwrap(), size));
     let destination = journey.region.rooms.get_mut(&passage.to).unwrap();
-    let cell = (feet + Vec2::Y * (height * 0.5)).as_ivec2();
+    let cell = (feet + Vec2::Y * (size.y * 0.5)).as_ivec2();
     destination.tiles[(cell.y * destination.columns + cell.x) as usize].solid = true;
-    assert!(!journey.through(&source, feet, height));
+    assert!(!journey.use_door(&source, slot, PlayerId::HOST, size));
     assert!(journey.passage.is_none());
 }
 
@@ -1974,7 +2219,7 @@ impl ControllerItem<'_, '_> {
 struct LeavingProp {
     active: ActiveProp,
     creature: Option<Controller>,
-    turret: Option<(&'static Turret, &'static Resistance)>,
+    turret: Option<(&'static mut Turret, &'static Resistance)>,
     travel: Option<&'static platforms::Travel>,
     sensor: Option<&'static hazards::Clock>,
     device: Option<&'static devices::Clock>,
@@ -1985,9 +2230,6 @@ struct LeavingProp {
 pub(super) struct Residents<'w, 's> {
     #[cfg(feature = "client")]
     atlas: Option<Res<'w, super::save::Atlas>>,
-    pub(super) sats: ResMut<'w, sats::Sats>,
-    swing: ResMut<'w, swing::Swing>,
-    aim: ResMut<'w, ranged::Aim>,
     flights: ResMut<'w, ranged::Flights>,
     bursts: ResMut<'w, Messages<burst::Burst>>,
     pip: Res<'w, crate::pip_data::PipData>,
@@ -2002,6 +2244,36 @@ pub(super) struct Residents<'w, 's> {
     props: Query<'w, 's, LeavingProp, Without<Player>>,
 }
 
+impl Residents<'_, '_> {
+    // Strike damage follows both mine updates. Resolve the blast and any
+    // chain reaction in this room before consuming an exit.
+    fn pending_blast(&self, room: &Room) -> bool {
+        self.projectiles
+            .iter()
+            .any(|(_, hp)| hp.is_some_and(|hp| !hp.alive()))
+            || self.mines.iter().any(|(prop, hp)| {
+                let obj = &room.objects[prop.0];
+                obj.kind == Kind::Mine && obj.enabled && !obj.broken && !hp.alive()
+            })
+    }
+
+    fn forget_player(&mut self, journey: &mut Journey, id: PlayerId) {
+        for prop in &mut self.props {
+            if let Some(mut unit) = prop.creature {
+                unit.brain.player_vanished(id);
+            }
+            if let Some((mut turret, _)) = prop.turret {
+                turret.player_vanished(id);
+            }
+        }
+        for cache in journey.rooms.values_mut() {
+            for unit in cache.creatures.values_mut() {
+                unit.brain.player_vanished(id);
+            }
+        }
+    }
+}
+
 // Both crossing a seam and leaving for the clinic retire the same ECS state.
 fn park(
     journey: &mut Journey,
@@ -2009,7 +2281,7 @@ fn park(
     residents: &mut Residents,
     drops: &mut loot::FloorItems,
     trail: Option<Pursuit>,
-    held: Option<Entity>,
+    held: &[Entity],
 ) {
     let from = journey.at;
     let mut leaving = ResidentsAtRest::default();
@@ -2092,7 +2364,7 @@ fn park(
         }
         if obj.is_turret()
             && let Some(health) = alive
-            && let Some((mount, resistance)) = prop.turret
+            && let Some((ref mount, resistance)) = prop.turret
         {
             if reset_trial {
                 obj.remember_health(obj.full_health());
@@ -2202,7 +2474,7 @@ fn park(
                     &active,
                     body,
                     Some(rigid::Departure {
-                        held: held == Some(entity),
+                        held: held.contains(&entity),
                         impulse: impulse(entity).is_some(),
                     }),
                 );
@@ -2226,7 +2498,7 @@ fn park(
                     if let Some((velocity, spin)) = impulse(entity) {
                         drop.read_impulse(velocity, spin);
                     }
-                    drop.retire(held == Some(entity))
+                    drop.retire(held.contains(&entity))
                 }),
         );
         floor.sort_unstable_by_key(|drop| drop.stack);
@@ -2361,37 +2633,172 @@ fn bloat_king_locks_on_sighting_and_leaves_stealth_broken_after_death() {
     assert!(!run.boss_fight() && run.discovered("rbl"));
 }
 
+// Solo defeat has a scene clock. In a party the world keeps running, so
+// remember which players have already left combat until the next crossing.
+#[derive(Component)]
+pub(crate) struct Downed;
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(super) struct Passenger {
+    entity: Entity,
+    id: &'static PlayerId,
+    downed: Has<Downed>,
+    actor: &'static mut Player,
+    position: &'static mut Position,
+    stats: &'static mut Vitals,
+    collider: &'static mut Collider,
+    inventory: &'static mut Inventory,
+    input: &'static mut Controls,
+    focus: &'static mut Focus,
+    pointer: &'static mut Pointer,
+    waiting: &'static mut ShortcutWait,
+    aim: &'static mut ranged::Aim,
+    swing: &'static mut swing::Swing,
+    sats: &'static mut sats::Sats,
+}
+
+impl Object {
+    fn threshold(&self) -> Vec2 {
+        Vec2::from(self.center) - Vec2::Y * self.size[1] * 0.5
+    }
+}
+
+impl Passage {
+    fn door_owner(&self) -> Option<PlayerId> {
+        match self.arrival {
+            Arrival::Door { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
+    // The first outward step is the request. Recheck everyone else's
+    // clearance on that step, never latch votes when someone walks away.
+    fn accompany(
+        &self,
+        room: &Room,
+        journey: &Journey,
+        id: PlayerId,
+        actor: &Player,
+        stats: &Vitals,
+        focus: &Focus,
+    ) -> Option<Vec2> {
+        let dest = &journey.region.rooms[&self.to];
+        let owner = self.door_owner();
+        let place = |feet, size| match owner {
+            Some(other) if other != id => dest.beside_entry(feet, size),
+            _ => feet,
+        };
+        if stats.health <= 0. {
+            // A pending door request dies with its author. A fallen teammate
+            // rejoins standing, even if they went down while crawling.
+            if owner == Some(id) {
+                return None;
+            }
+            let size = actor.standing_size(dest);
+            return Some(place(dest.rescue_feet(self.feet, size)?, size));
+        }
+        let size = actor.size(room);
+        let door = match self.arrival {
+            Arrival::Door { slot, .. } => Some(room.objects[slot].threshold()),
+            Arrival::Crossing => None,
+            Arrival::Recall | Arrival::Script => return Some(self.feet),
+        };
+        if actor.fetter.is_some() || focus.busy_at_passage(actor) {
+            return None;
+        }
+        if let Some(door) = door {
+            if actor.feet.distance_squared(door) > REACH * REACH
+                || !room.line_open(actor.feet + Vec2::Y * size.y * 0.5, door + Vec2::Y * 0.5)
+            {
+                return None;
+            }
+            return Some(place(Journey::entry_feet(dest, self.feet, size)?, size));
+        }
+
+        // A teammate may wait up to one tile back from the same opening.
+        // Project the full body onto the rim, then probe the other room
+        // with its own stance, including small forms and low passages.
+        let dir = vec2(
+            (self.to[0] - journey.at[0]) as f32,
+            (journey.at[1] - self.to[1]) as f32,
+        );
+        let extent = vec2(room.columns as f32, room.rows as f32);
+        let outer = actor.feet + Vec2::Y * size.y * 0.5 + dir * size * 0.5;
+        let gap = (extent * dir.max(Vec2::ZERO) - outer).dot(dir);
+        if gap > 1. || !room.clear_for(actor.feet + dir * gap, size) {
+            return None;
+        }
+        let Boundary::Passage(_, feet) = journey.boundary(room, actor.feet, size, dir)? else {
+            return None;
+        };
+        // Several gaps can lead to the same room. A wall separating them
+        // must keep players on their respective sides of the boundary.
+        let rim = |map: &Room, outward: Vec2, feet: Vec2| {
+            let last = vec2(map.columns as f32, map.rows as f32) - 1.;
+            let edge = last * outward.max(Vec2::ZERO);
+            edge + feet.floor() * (Vec2::ONE - outward.abs()) + 0.5
+        };
+        for (map, edge) in [(room, dir), (dest, -dir)] {
+            if !map.line_open(rim(map, edge, feet), rim(map, edge, self.feet)) {
+                return None;
+            }
+        }
+        Some(feet)
+    }
+}
+
 pub(super) fn cross(
     mut commands: Commands,
     mut sounds: MessageWriter<Cue>,
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
-    mut focus: ResMut<Focus>,
-    clock: (
-        Res<Controls>,
-        Res<Time<Fixed>>,
-        Res<Time<Real>>,
-        ResMut<StoryState>,
-    ),
+    clock: (Res<Time<Fixed>>, Res<Time<Real>>, ResMut<StoryState>),
     catalog: Res<Catalog>,
     mut rolls: ResMut<LootRolls>,
     mut residents: Residents,
     mut drops: loot::FloorItems,
-    mut player: Single<(
-        &mut Player,
-        &mut Position,
-        &mut Vitals,
-        &mut Collider,
-        &mut Inventory,
-    )>,
+    mut players: Query<Passenger>,
+    mut pets: Query<(&mut summon::pet::Pet, &summon::Shield)>,
 ) {
-    let (actor, position, stats, collider, inventory) = &mut *player;
-    let (input, time, real, mut story) = clock;
-    let recovered = stats.finish_rescue(&residents.pip, |id| {
-        Focus::queue_effect_end(&mut commands, id, false, position.0);
-    });
-    if let Some(number) = CombatNumber::healing(recovered, position.0, &time) {
-        commands.write_message(number);
+    let (time, real, mut story) = clock;
+    let party = players.iter().len() > 1;
+    let pending = journey.passage.is_some() || journey.cliff_rescue.is_some() || story.defeat > 0.;
+    let door_owner = journey.passage.as_ref().and_then(Passage::door_owner);
+    let mut first = None;
+    for mut player in &mut players {
+        let recovered = player.stats.finish_rescue(&residents.pip, |id| {
+            Focus::queue_effect_end(&mut commands, player.entity, id, false, player.position.0);
+        });
+        if let Some(number) = CombatNumber::healing(recovered, player.position.0, &time) {
+            commands.write_message(number);
+        }
+        if party && player.stats.health <= 0. {
+            if !player.downed {
+                player.leave_combat(&mut journey, &mut residents);
+                player.actor.release_anchors();
+                commands.entity(player.entity).insert(Downed);
+            }
+            continue;
+        }
+        if player.stats.health > 0. && !pending && player.actor.outward == Vec2::ZERO {
+            continue;
+        }
+        let exit = if journey.passage.is_none() && player.actor.outward != Vec2::ZERO {
+            journey.exit(&room, &player.actor, &player.focus)
+        } else {
+            None
+        };
+        // Resolve a fall before any ordinary crossing. Stable IDs break ties
+        // between simultaneous requests, regardless of ECS iteration order.
+        let key = (
+            exit != Some(Boundary::Fall),
+            exit.is_none() && door_owner != Some(*player.id),
+            *player.id,
+        );
+        if first.is_none_or(|(old, _, _)| key < old) {
+            first = Some((key, player.entity, exit));
+        }
     }
     if journey.travel.is_some() || story.game_over() {
         return;
@@ -2400,198 +2807,150 @@ pub(super) fn cross(
     let dt = time.delta_secs() * REFERENCE_HZ;
     journey.battle = (journey.battle - dt).max(0.);
     journey.score.advance(dt);
-    let defeating = story.defeat > 0. || stats.health <= 0.;
+    let Some((_, lead, exit)) = first else { return };
+    let mut leader = players.get_mut(lead).unwrap();
+    let defeating = story.defeat > 0. || leader.stats.health <= 0.;
     if !defeating
-        && (journey.passage.is_some() || actor.outward != Vec2::ZERO)
-        && (residents
-            .projectiles
-            .iter()
-            .any(|(_, hp)| hp.is_some_and(|hp| !hp.alive()))
-            || residents.mines.iter().any(|(prop, hp)| {
-                let obj = &room.objects[prop.0];
-                obj.kind == Kind::Mine && obj.enabled && !obj.broken && !hp.alive()
-            }))
+        && (journey.passage.is_some() || leader.actor.outward != Vec2::ZERO)
+        && residents.pending_blast(&room)
     {
-        // Strike damage follows both mine updates. Resolve the blast and
-        // any chain reaction in this room before consuming the exit.
         return;
     }
-    let exit = if !defeating && journey.passage.is_none() && actor.outward != Vec2::ZERO {
-        journey.exit(&room, actor, &focus)
-    } else {
-        None
-    };
-    if exit == Some(Boundary::Fall) && (!journey.boss_fight() || room.camp_challenge()) {
+    if !defeating && exit == Some(Boundary::Fall) {
+        if journey.boss_fight() && !room.camp_challenge() {
+            leader.block_exit(&room, true);
+            return;
+        }
+        if party {
+            // Only the falling player disappears. The rest of the team stays
+            // in this room, including ongoing fights and their cooldowns.
+            let anchor = players
+                .iter()
+                .filter(|p| p.entity != lead && p.stats.health > 0. && p.actor.feet.y > 0.)
+                .min_by_key(|p| *p.id)
+                .map(|p| p.actor.feet)
+                .or_else(|| room.spawn_point())
+                .unwrap_or(vec2(room.columns as f32, room.rows as f32) * 0.5);
+            let mut fallen = players.get_mut(lead).unwrap();
+            let Some(at) = room.rescue_feet(anchor, fallen.actor.standing_size(&room)) else {
+                return;
+            };
+            residents.forget_player(&mut journey, *fallen.id);
+            commands
+                .entity(lead)
+                .remove::<crate::creature::Thrown>()
+                .entry::<crate::creature::Senses>()
+                .and_modify(|mut senses| senses.clear_detection());
+            // The room key stays the same. Let pet::enter place just
+            // this player's follower at the rescue point.
+            if let Some((mut pet, _)) = pets.iter_mut().find(|(_, body)| body.owner == *fallen.id) {
+                pet.room = None;
+            }
+            fallen.clear_input();
+            fallen.rejoin(&room, at);
+            return;
+        }
         let Some(point) = journey.recall_point(&room) else {
-            actor.stop_at_bottom();
+            leader.actor.stop_at_bottom();
             return;
         };
         journey.cliff_rescue = Some(point);
-        actor.velocity = Vec2::ZERO;
-        actor.outward = Vec2::ZERO;
+        leader.actor.velocity = Vec2::ZERO;
+        leader.actor.outward = Vec2::ZERO;
     }
-    let rescue = journey.cliff_rescue;
-    let Passage { to, feet, arrival } = if defeating || rescue.is_some() {
-        // World.ggDieStep counts 300 original frames. At 150 the camera is
-        // black, at 200 the resurrection starts. Inventory survives the trip.
-        let last = story.defeat;
-        if last == 0. {
-            journey.passage = None;
-            #[cfg(feature = "client")]
-            if rescue.is_none()
-                && stats.progress.rules.hardcore.is_none()
-                && stats.emergency()
-                && (room.camp_challenge()
-                    || journey
-                        .emergency_base(&room, residents.atlas.as_deref())
-                        .is_some())
-            {
-                commands.write_message(StoryRequest::Message {
-                    id: "gameover".into(),
-                    down: false,
-                });
-            }
-            residents.sats.clear();
-            journey.battle = 0.;
-            journey.boss = None;
-            journey.last_spotted = None;
-            journey.score = default();
-            // Death and a cliff rescue both break contact before the blackout,
-            // even when the checkpoint is in this room.
-            for mut unit in residents.props.iter_mut().filter_map(|prop| prop.creature) {
-                unit.brain.player_vanished();
-            }
-            for cache in journey.rooms.values_mut() {
-                for unit in cache.creatures.values_mut() {
-                    unit.brain.player_vanished();
-                }
-            }
-            // UnitPlayer.die ends input. Existing shots and an active reload
-            // keep advancing until the actual checkpoint transfer.
-            inventory.finish_switch();
-            *residents.aim = default();
-            *residents.swing = default();
-            if rescue.is_none() {
-                stats.begin_defeat(&residents.pip);
-            }
-            actor.fall_on_defeat();
-            *focus = Focus::default();
-        }
-        if rescue.is_none() && stats.progress.rules.hardcore.is_some() {
-            // UnitPlayer.animate still finishes its 205 -> 70 fade. There
-            // is no World.t_die countdown, checkpoint transfer or revival.
-            story.defeat = (last + dt).min(135.);
+    let recalling = defeating || journey.cliff_rescue.is_some();
+    let passage = if recalling {
+        let Some(passage) = leader.advance_recall(
+            &room,
+            &mut journey,
+            &mut residents,
+            &mut story,
+            dt,
+            &mut commands,
+            &mut sounds,
+        ) else {
             return;
-        }
-        story.defeat += dt;
-        if rescue.is_none() && stats.alicorn && last < 150. && story.defeat >= 150. {
-            story.fail_finale();
-            return;
-        }
-        if rescue.is_none() && last < 200. && story.defeat >= 200. {
-            if stats.resurrect() {
-                let perk = residents.pip.progression.find("dead").expect("ERS perk");
-                focus.grant_perk(&mut stats.progress, perk, &mut sounds);
-            }
-            residents.sats.refill_for_transition(stats);
-        }
-        if story.defeat >= 299. {
-            story.defeat = 0.;
-            journey.cliff_rescue = None;
-        }
-        if last < 150. && story.defeat >= 150. {
-            journey.respawn_pending = true;
-            #[cfg(feature = "client")]
-            if rescue.is_none()
-                && stats.emergency()
-                && let Some(id) = journey.emergency_base(&room, residents.atlas.as_deref())
-            {
-                journey.travel = Some((id.to_owned(), LandEntry::Transfer(None)));
-                return;
-            }
-        }
-        // A successful evacuation replaces Journey. If the transfer failed,
-        // the old world is still live and reaches this fallback next tick.
-        if !std::mem::take(&mut journey.respawn_pending) {
-            return;
-        }
-        // World.ggDieStep evacuates a collapsed player to the base. When
-        // the challenge is already inside that land, use the normal local
-        // recall without reloading the land or resetting the defeat clock.
-        let (target, foot) = if rescue.is_some() {
-            rescue
-        } else if room.camp_challenge() {
-            journey.recall_point(&room)
-        } else {
-            journey.checkpoint
-        }
-        .unwrap_or_else(|| (from, room.spawn_point().unwrap_or(actor.feet)));
-        **actor = Player::new(foot);
-        **collider = Collider::rectangle(room.player.width, room.player.height);
-        position.0 = foot + Vec2::Y * room.player.height * 0.5;
-        if target == from {
-            inventory.reset_primary();
-            return;
-        }
-        Passage {
-            to: target,
-            feet: foot,
-            arrival: Arrival::Recall,
-        }
+        };
+        passage
     } else if let Some(destination) = journey.passage.take() {
         if journey.room_locked() && !matches!(destination.arrival, Arrival::Script) {
-            focus.notify("info/noOutLoc");
+            leader.focus.notify("info/noOutLoc");
             return;
         }
         destination
-    } else if let Some(exit) = exit {
-        let descending = match &exit {
-            Boundary::Passage(to, _) => to[1] > from[1],
-            Boundary::Fall => true,
-        };
+    } else if let Some(Boundary::Passage(to, feet)) = exit {
         if journey.room_locked() {
-            // A blocked fall rebounds. On a continuous ladder the character
-            // can wait on the last rung, reverse, or keep holding Down.
-            let hanging = descending && actor.ladder != 0;
-            if !hanging || actor.previous.y > 0. || input.pressed(Action::Down) {
-                focus.notify("info/noOutLoc");
-            }
-            if descending && !hanging {
-                actor.jump_from_edge(&room);
-            }
+            leader.block_exit(&room, to[1] > from[1]);
             return;
         }
-        match exit {
-            Boundary::Passage(to, feet) => Passage {
-                to,
-                feet,
-                arrival: Arrival::Crossing,
-            },
-            Boundary::Fall => unreachable!("falls start a rescue before ordinary exits"),
+        Passage {
+            to,
+            feet,
+            arrival: Arrival::Crossing,
         }
     } else {
-        actor.stop_at_bottom();
+        for mut player in &mut players {
+            player.actor.stop_at_bottom();
+        }
         return;
     };
+    let arrivals = players
+        .iter()
+        .map(|p| {
+            let at = if !party || p.entity == lead && matches!(passage.arrival, Arrival::Crossing) {
+                passage.feet
+            } else {
+                passage.accompany(&room, &journey, *p.id, p.actor, p.stats, p.focus)?
+            };
+            Some((p.entity, at))
+        })
+        .collect::<Option<smallvec::SmallVec<[_; 2]>>>();
+    let Some(arrivals) = arrivals else {
+        for mut player in &mut players {
+            if player.entity == lead {
+                player.focus.notify("info/partyExit");
+            }
+            player.actor.stop_at_bottom();
+        }
+        return;
+    };
+    let Passage { to, feet, arrival } = passage;
+    if let Arrival::Door { kind, slot, .. } = arrival {
+        let door = &room.objects[slot];
+        if !door.open_sound.is_empty()
+            && (kind != Kind::Passage || door.action_time <= 0. || door.all_action != "comein")
+        {
+            commands.write_message(SpatialCue(
+                Cue(door.open_sound.clone(), 1.),
+                door.center.into(),
+            ));
+        }
+        match kind {
+            Kind::StageGate => journey.runs.get_mut(&room.region).unwrap().entrance = Some(from),
+            Kind::Backtrack => room.close_trial_exits(),
+            _ => {}
+        }
+    }
+    let held = Focus::held_entities(players.iter().map(|p| p.focus));
+    let mut requester = players.get_mut(lead).unwrap();
     journey.claim_trial(
         &room,
         drops.iter().map(|(_, d)| d),
         (&catalog, &residents.pip, &mut rolls),
-        (inventory, stats),
+        (
+            *requester.id,
+            &mut requester.inventory,
+            &mut requester.stats,
+        ),
         real.elapsed(),
         &mut commands,
         feet,
     );
     // Indoor doors continue the player's actions, but have no edge to climb
     // through or leave as a pursuit target.
-    let walking = matches!(arrival, Arrival::Crossing | Arrival::Indoor);
     let passage_dy = matches!(arrival, Arrival::Crossing).then(|| to[1] - from[1]);
-    let trail = passage_dy.map(|_| {
-        let center = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-        Pursuit::at_edge(&room, from, to, center)
-    });
-    let held = focus.carried;
-    focus.drop_carried();
+    let trail =
+        passage_dy.map(|_| Pursuit::at_edge(&room, from, to, requester.actor.center(&room)));
     for entity in &residents.terrain {
         commands.entity(entity).despawn();
     }
@@ -2607,7 +2966,7 @@ pub(super) fn cross(
         &mut residents,
         &mut drops,
         trail,
-        held,
+        &held,
     );
     journey.schedule.enter(from, to);
     for entity in residents
@@ -2618,22 +2977,15 @@ pub(super) fn cross(
     {
         commands.entity(entity).despawn();
     }
-    let mut next = journey.region.rooms.remove(&to).expect("verified neighbor");
-    let returning_to_base = next.base && !room.base && !defeating && rescue.is_none();
-    if room.standing_size.is_some() {
-        // Store rooms at their authored size and keep the exit collision
-        // probe, the incoming physics body and the player in agreement.
-        room.apply_rat_size(false);
-        next.apply_rat_size(true);
-    }
+    let next = journey.region.rooms.remove(&to).expect("verified neighbor");
+    let returning_to_base = next.base && !room.base && !recalling;
     let old = std::mem::replace(room.as_mut(), next);
     journey.region.rooms.insert(from, old);
     journey.at = to;
-    room.prepare_deliveries(&journey, inventory, &catalog, &residents.pip);
+    room.prepare_deliveries(&journey, &requester.inventory, &catalog, &residents.pip);
     room.refresh_residents(&journey, backtracking);
-    journey.boss = None;
+    journey.clear_encounter();
     journey.surface_ambush = false;
-    journey.last_spotted = None;
     for unit in returning.creatures.values_mut() {
         // Seeing the room is not a stimulus for its residents. Only a chase
         // after the player loses its obsolete exit when the player returns.
@@ -2642,7 +2994,6 @@ pub(super) fn cross(
         }
     }
     journey.alert = std::mem::take(&mut returning.after.alert);
-    journey.score = default();
     {
         let motion = &mut returning.motion;
         returning
@@ -2662,56 +3013,250 @@ pub(super) fn cross(
     spawn_environment(&mut commands, &room, &journey, returning);
     let floor = journey.take_floor();
     loot::restore_floor(&mut commands, floor);
-    let old_feet = actor.feet;
-    actor.enter_room(&room, feet, passage_dy);
-    if returning_to_base {
-        actor.refill_stamina();
-        stats.replenish_for_travel(inventory, &catalog, &residents.pip);
-        residents.sats.refill_for_transition(stats);
-    } else if !walking || room.base {
-        residents.sats.clear();
+    for (entity, at) in arrivals {
+        let mut player = players.get_mut(entity).unwrap();
+        if party {
+            player.clear_input();
+            if player.stats.health <= 0. {
+                commands.entity(entity).remove::<Downed>();
+                player.rejoin(&room, at);
+                player.revive(&residents.pip, &mut sounds);
+                continue;
+            }
+        }
+        player.enter(&room, at, arrival, passage_dy);
+        if returning_to_base {
+            player.actor.refill_stamina();
+            player
+                .stats
+                .replenish_for_travel(&player.inventory, &catalog, &residents.pip);
+            player.sats.refill_for_transition(&player.stats);
+        }
     }
-    match arrival {
-        Arrival::Crossing | Arrival::Recall => {}
-        // UnitPlayer.outLoc(5) keeps vertical velocity and steps forward.
-        Arrival::Indoor => actor.velocity.x = f32::from(actor.facing) * 3. * SPEED_UNIT,
-        // Land.gotoXY calls setGGToSpawnPoint, never the ladder exit logic.
-        Arrival::Spawn | Arrival::Script => actor.velocity = Vec2::X * 3. * SPEED_UNIT,
-    }
-    stats.enter_room();
     if let Some(trial) = &room.trial {
         // Probation.over uses the land-title layer on each entry, including
         // a second visit after the objective has already been completed.
         commands.write_message(StoryRequest::Message {
             id: format!("map/{}", trial.id),
-            down: (room.rows as f32 - actor.feet.y) * TILE < 300.,
+            down: (room.rows as f32 - players.get(lead).unwrap().actor.feet.y) * TILE < 300.,
         });
     }
-    position.0 = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-    if walking {
-        // Practice bursts and swings cannot finish in a no-attack room.
-        // Keep reload progress and hand positions as on any other walk.
-        if room.base {
-            residents.aim.stop_firing();
-            residents.swing.stop_attack();
+}
+
+impl PassengerItem<'_, '_> {
+    fn block_exit(&mut self, room: &Room, descending: bool) {
+        // A locked exit bounces a fall, but lets a climber wait or reverse.
+        let hanging = descending && self.actor.ladder != 0;
+        if !hanging || self.actor.previous.y > 0. || self.input.pressed(Action::Down) {
+            self.focus.notify("info/noOutLoc");
         }
-        // Translate after attaching to the new ladder or landing on the sill.
-        let delta = actor.feet - old_feet;
-        residents.aim.translate(delta, &mut residents.sats);
-        residents.swing.translate(delta);
-    } else {
-        inventory.reset_primary();
-        residents.aim.move_to(position.0);
-        residents.swing.move_to(position.0);
-        focus.pickup_time = 0.;
+        if descending && !hanging {
+            self.actor.jump_from_edge(room);
+        }
     }
-    *focus = Focus {
-        pickup_time: focus.pickup_time,
-        notices: std::mem::take(&mut focus.notices),
-        used: input.held(Action::Interact),
-        tele_key: focus.tele_key,
-        ..default()
-    };
+
+    fn advance_recall(
+        &mut self,
+        room: &Room,
+        journey: &mut Journey,
+        residents: &mut Residents,
+        story: &mut StoryState,
+        dt: f32,
+        _commands: &mut Commands,
+        sounds: &mut MessageWriter<Cue>,
+    ) -> Option<Passage> {
+        // World.ggDieStep counts 300 original frames. At 150 the camera is
+        // black, at 200 the resurrection starts. Inventory survives the trip.
+        let rescue = journey.cliff_rescue;
+        let died = rescue.is_none();
+        let last = story.defeat;
+        if last == 0. {
+            journey.passage = None;
+            #[cfg(feature = "client")]
+            if died
+                && self.stats.progress.rules.hardcore.is_none()
+                && self.stats.emergency()
+                && (room.camp_challenge()
+                    || journey
+                        .emergency_base(room, residents.atlas.as_deref())
+                        .is_some())
+            {
+                _commands.write_message(StoryRequest::Message {
+                    id: "gameover".into(),
+                    down: false,
+                });
+            }
+            journey.battle = 0.;
+            journey.clear_encounter();
+            self.leave_combat(journey, residents);
+        }
+        if died && self.stats.progress.rules.hardcore.is_some() {
+            // UnitPlayer.animate still finishes its 205 -> 70 fade. There
+            // is no World.t_die countdown, checkpoint transfer or revival.
+            story.defeat = (last + dt).min(135.);
+            return None;
+        }
+        story.defeat += dt;
+        let blackout = last < 150. && story.defeat >= 150.;
+        if blackout && died && self.stats.alicorn {
+            story.fail_finale();
+            return None;
+        }
+        if died && last < 200. && story.defeat >= 200. {
+            self.revive(&residents.pip, sounds);
+        }
+        if story.defeat >= 299. {
+            story.defeat = 0.;
+            journey.cliff_rescue = None;
+        }
+        if blackout {
+            journey.respawn_pending = true;
+            #[cfg(feature = "client")]
+            if died
+                && self.stats.emergency()
+                && let Some(id) = journey.emergency_base(room, residents.atlas.as_deref())
+            {
+                journey.travel = Some((id.to_owned(), LandEntry::Transfer(None)));
+                return None;
+            }
+        }
+        // A successful evacuation replaces Journey. If the transfer failed,
+        // the old world is still live and reaches this fallback next tick.
+        if !std::mem::take(&mut journey.respawn_pending) {
+            return None;
+        }
+        // World.ggDieStep evacuates a collapsed player to the base. When
+        // the challenge is already inside that land, use the normal local
+        // recall without reloading the land or resetting the defeat clock.
+        let (target, foot) = rescue
+            .or_else(|| {
+                if room.camp_challenge() {
+                    journey.recall_point(room)
+                } else {
+                    journey.checkpoint
+                }
+            })
+            .unwrap_or_else(|| (journey.at, room.spawn_point().unwrap_or(self.actor.feet)));
+        self.respawn(room, foot);
+        if target == journey.at {
+            self.inventory.reset_primary();
+            return None;
+        }
+        Some(Passage {
+            to: target,
+            feet: foot,
+            arrival: Arrival::Recall,
+        })
+    }
+
+    fn revive(&mut self, pip: &crate::pip_data::PipData, sounds: &mut MessageWriter<Cue>) {
+        if self.stats.resurrect() {
+            let perk = pip.progression.find("dead").expect("ERS perk");
+            self.focus
+                .grant_perk(&mut self.stats.progress, perk, sounds);
+        }
+        self.sats.refill_for_transition(&self.stats);
+    }
+
+    // A downed player and one awaiting recall both lose their actions
+    // and pursuers. Existing shots and a reload can still finish.
+    fn leave_combat(&mut self, journey: &mut Journey, residents: &mut Residents) {
+        self.sats.clear();
+        self.inventory.finish_switch();
+        *self.aim = default();
+        *self.swing = default();
+        self.actor.fall_on_defeat();
+        *self.focus = default();
+        residents.forget_player(journey, *self.id);
+        if journey.cliff_rescue.is_none() {
+            self.stats.begin_defeat(&residents.pip);
+        }
+    }
+
+    fn clear_input(&mut self) {
+        self.input.retain_movement();
+        *self.waiting = default();
+        self.pointer.0 = None;
+    }
+
+    fn respawn(&mut self, room: &Room, at: Vec2) {
+        self.actor.respawn(at);
+        let size = self.actor.size(room);
+        *self.collider = Collider::rectangle(size.x, size.y);
+        self.position.0 = at + Vec2::Y * size.y * 0.5;
+    }
+
+    fn rejoin(&mut self, room: &Room, at: Vec2) {
+        self.respawn(room, at);
+        self.enter(room, at, Arrival::Recall, None);
+    }
+
+    fn enter(&mut self, room: &Room, feet: Vec2, arrival: Arrival, passage_dy: Option<i32>) {
+        let Self {
+            actor,
+            position,
+            inventory,
+            stats,
+            sats,
+            focus,
+            aim,
+            swing,
+            input,
+            ..
+        } = self;
+        let old_feet = actor.feet;
+        actor.enter_room(room, feet, passage_dy);
+        let walking = match arrival {
+            Arrival::Crossing => true,
+            // UnitPlayer.outLoc(5) keeps vertical velocity and steps forward.
+            Arrival::Door {
+                kind: Kind::Passage,
+                ..
+            } => {
+                actor.velocity.x = f32::from(actor.facing) * 3. * SPEED_UNIT;
+                true
+            }
+            Arrival::Recall
+            | Arrival::Door {
+                kind: Kind::Backtrack,
+                ..
+            } => false,
+            // Land.gotoXY calls setGGToSpawnPoint, never the ladder exit logic.
+            Arrival::Door { .. } | Arrival::Script => {
+                actor.velocity = Vec2::X * 3. * SPEED_UNIT;
+                false
+            }
+        };
+        if !walking || room.base {
+            sats.clear();
+        }
+        stats.enter_room();
+        position.0 = actor.center(room);
+        if walking {
+            // Practice bursts and swings cannot finish in a no-attack room.
+            // Keep reload progress and hand positions as on any other walk.
+            if room.base {
+                aim.stop_firing();
+                swing.stop_attack();
+            }
+            // Translate after attaching to the new ladder or landing on the sill.
+            let delta = actor.feet - old_feet;
+            aim.translate(delta, sats);
+            swing.translate(delta);
+        } else {
+            inventory.reset_primary();
+            aim.move_to(position.0);
+            swing.move_to(position.0);
+            focus.pickup_time = 0.;
+        }
+        **focus = Focus {
+            pickup_time: focus.pickup_time,
+            notices: std::mem::take(&mut focus.notices),
+            used: input.held(Action::Interact),
+            tele_key: focus.tele_key,
+            ..default()
+        };
+    }
 }
 
 #[test]

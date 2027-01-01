@@ -156,14 +156,14 @@ impl Brain {
         }
     }
 
-    pub(super) fn evade_grenade(&mut self, stats: &Stats, body: &Body, senses: &Senses) -> bool {
+    pub(super) fn evade_grenade(&mut self, stats: &Stats, body: &Body, grenades: &[Vec2]) -> bool {
         // A second grenade can redirect the escape without a player lock.
         if self.decision % 10 == 1
-            && !senses.grenades.is_empty()
+            && !grenades.is_empty()
             && !stats.ignores_grenades
             && stats.raider()
             && fastrand::f32() < 0.2
-            && let Some(point) = body.visible_grenade(&senses.grenades)
+            && let Some(point) = body.visible_grenade(grenades)
         {
             self.flee_explosive(point.x - body.feet.x);
         }

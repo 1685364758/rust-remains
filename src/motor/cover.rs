@@ -22,7 +22,7 @@ pub(super) struct Cover {
 }
 
 /// Per-step view of the active props. No positions from dormant room data.
-#[derive(Resource, Default)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct Surfaces {
     pub shelves: Vec<Shelf>,
     pub cover: Option<CoverProp>,
@@ -32,6 +32,7 @@ pub(crate) struct Surfaces {
     pub cliff_below: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct CoverProp {
     pub kind: CoverKind,
     pub entity: Entity,
@@ -194,7 +195,7 @@ impl Player {
         use Action::*;
         // UnitPlayer.control excludes rat form from both halves of the
         // Up gesture, including a release after the potion wears off.
-        if room.standing_size.is_some() {
+        if self.rat {
             self.up_frames = 0.;
             return;
         }

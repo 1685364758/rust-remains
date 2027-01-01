@@ -40,7 +40,7 @@ impl Journey {
         // rollback snapshot have both passed validation.
         let mut land = std::mem::take(source);
         let mut room = current.clone();
-        park(&mut land, &mut room, residents, drops, None, None);
+        park(&mut land, &mut room, residents, drops, None, &[]);
         for cache in land.rooms.values_mut() {
             cache.stop_pursuits();
         }

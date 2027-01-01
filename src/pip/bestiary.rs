@@ -14,7 +14,7 @@ impl BestiaryEntry {
     }
 }
 
-impl Content<'_> {
+impl Content<'_, '_> {
     pub(super) fn bestiary_text(&self, index: usize, defeats: u32) -> Vec<(String, Color)> {
         let entry = &self.data.bestiary[index];
         let tier = entry.research(defeats);

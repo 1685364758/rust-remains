@@ -56,7 +56,7 @@ fn platform_audio(
     mut commands: Commands,
     platforms: Query<(Entity, &Travel, &Position)>,
     motors: Query<(Entity, &PlatformMotor)>,
-    camera: Single<&Transform, With<Camera2d>>,
+    camera: Single<&Transform, crate::client::MainCamera>,
     server: Res<AssetServer>,
     mut sounds: ResMut<Sounds>,
     mut variation: Local<Variation>,
@@ -132,8 +132,7 @@ pub(super) struct Stream {
 
 enum StreamMode {
     Hum(Hum),
-    Weapon(Trigger),
-    PlayerWeapon(Trigger),
+    Weapon(Option<PlayerId>, Trigger),
 }
 
 impl WeaponLoop {
@@ -290,8 +289,7 @@ type Ambient = HashMap<String, Option<Request>>;
 struct Incoming<'w, 's> {
     cues: MessageReader<'w, 's, SpatialCue>,
     preparations: MessageReader<'w, 's, MotorCue>,
-    aim: Res<'w, Aim>,
-    swing: Res<'w, Swing>,
+    players: Query<'w, 's, (&'static PlayerId, &'static Aim, &'static Swing)>,
     loaded: MessageReader<'w, 's, Loaded>,
 }
 
@@ -300,12 +298,11 @@ fn queue(
     Incoming {
         mut cues,
         mut preparations,
-        aim,
-        swing,
+        players,
         mut loaded,
     }: Incoming,
     (mix, data, visit, clock): (Res<Mix>, Res<PipData>, Res<RoomVisit>, Res<Time<Virtual>>),
-    camera: Single<&Transform, With<Camera2d>>,
+    camera: Single<&Transform, crate::client::MainCamera>,
     (server, mut sounds): (Res<AssetServer>, ResMut<Sounds>),
     (mut noise, mut requests): (Local<Variation>, Local<Ambient>),
     mut active: Query<(Entity, &mut Stream, Option<&mut Voice>)>,
@@ -335,13 +332,20 @@ fn queue(
             },
         )
     });
-    // Weapon.actions owns a distinct channel per trigger. A guard using
-    // the same clip must never sustain or silence the player's barrel.
-    let spinning = aim.preparing() || swing.spinning;
-    let mut prepared = preparations
-        .read()
-        .reduce(|old, cue| if cue.start_charge.is_some() { cue } else { old })
-        .filter(|cue| spinning && !reset && (!paused || cue.start_charge.is_some()));
+    // A fresh press takes precedence over sustain ticks in the same frame,
+    // independently for each trigger, even with identical weapons.
+    let mut prepared = players
+        .iter()
+        .map(|(&id, aim, swing)| (id, aim.preparing() || swing.spinning, None::<&MotorCue>))
+        .collect::<smallvec::SmallVec<[_; 2]>>();
+    for cue in preparations.read() {
+        if !reset
+            && let Some((_, true, pending)) = prepared.iter_mut().find(|(id, ..)| *id == cue.owner)
+            && (cue.start_charge.is_some() || !paused && pending.is_none())
+        {
+            *pending = Some(cue);
+        }
+    }
     for (key, mut request) in spatial {
         if muted || key.is_empty() || !request.level.is_finite() || request.level <= 0. {
             continue;
@@ -372,21 +376,21 @@ fn queue(
     // simulation and rendering sampling those ticks at different offsets.
     let grace = 2. / f64::from(REFERENCE_HZ);
     for (entity, mut stream, voice) in &mut active {
-        let player = matches!(stream.mode, StreamMode::PlayerWeapon(_));
-        let request = if let StreamMode::PlayerWeapon(trigger) = &stream.mode {
-            if paused && !reset {
-                trigger.pause(true);
-                prepared = None;
-                continue;
-            }
+        let player = matches!(stream.mode, StreamMode::Weapon(Some(_), _));
+        let request = if let StreamMode::Weapon(Some(owner), trigger) = &stream.mode {
             // Even a short release is significant. A new press starts
             // from residual spin while the previous channel plays its tail.
             if !reset
-                && spinning
-                && prepared.is_none_or(|cue| cue.start_charge.is_none() && cue.sample == stream.key)
+                && let Some((_, spinning, pending)) =
+                    prepared.iter_mut().find(|(id, ..)| id == owner)
+                && (paused
+                    || *spinning
+                        && pending.is_none_or(|cue| {
+                            cue.start_charge.is_none() && cue.sample == stream.key
+                        }))
             {
-                trigger.pause(false);
-                prepared = None;
+                trigger.pause(paused);
+                *pending = None;
                 continue;
             }
             None
@@ -409,7 +413,7 @@ fn queue(
         } else if request.is_some() {
             stream.last = now;
         } else if (player || now - stream.last >= grace)
-            && let StreamMode::Weapon(trigger) | StreamMode::PlayerWeapon(trigger) = &stream.mode
+            && let StreamMode::Weapon(_, trigger) = &stream.mode
         {
             if voice.is_some() {
                 trigger.release();
@@ -424,19 +428,22 @@ fn queue(
     }
     let ambient = requests
         .iter_mut()
-        .filter_map(|(key, slot)| Some((key, slot.take()?, false)));
-    let held = prepared.map(|cue| {
-        (
-            &cue.sample,
-            Request {
-                x: cue.x,
-                level: 1.,
-                start_charge: cue.start_charge,
-            },
-            true,
-        )
-    });
-    for (key, request, player) in ambient.chain(held) {
+        .filter_map(|(key, slot)| Some((key, slot.take()?, None)));
+    let held = prepared
+        .into_iter()
+        .filter_map(|(_, _, cue)| cue)
+        .map(|cue| {
+            (
+                &cue.sample,
+                Request {
+                    x: cue.x,
+                    level: 1.,
+                    start_charge: cue.start_charge,
+                },
+                Some(cue.owner),
+            )
+        });
+    for (key, request, owner) in ambient.chain(held) {
         let Request {
             x,
             level,
@@ -452,13 +459,14 @@ fn queue(
                 continue;
             };
             let trigger = Trigger::new(markers);
-            let mode = if player {
+            if owner.is_some() {
                 trigger.pause(paused);
-                StreamMode::PlayerWeapon(trigger)
-            } else {
-                StreamMode::Weapon(trigger)
-            };
-            (mode, effect_gain(level, &mut noise), offset)
+            }
+            (
+                StreamMode::Weapon(owner, trigger),
+                effect_gain(level, &mut noise),
+                offset,
+            )
         };
         let mut pending = Pending::new(
             sounds.effect(&server, key),
@@ -477,6 +485,55 @@ fn queue(
             pending,
         ));
     }
+}
+
+#[test]
+fn releasing_one_of_two_identical_weapons_preserves_the_other_motor() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_resource::<RoomVisit>()
+        .init_resource::<Mix>()
+        .init_resource::<PipData>()
+        .init_resource::<Sounds>()
+        .add_message::<SpatialCue>()
+        .add_message::<MotorCue>()
+        .add_message::<Loaded>()
+        .add_systems(Update, queue);
+    let world = app.world_mut();
+    world.spawn(Camera2d);
+    // Leave the voices pending. No file or audio device is needed.
+    let sample = "barrel";
+    world
+        .resource_mut::<Sounds>()
+        .effects
+        .insert(sample.into(), default());
+    world
+        .resource_mut::<PipData>()
+        .weapon_loops
+        .insert(sample.into(), WeaponLoop { t1: 1030, t2: 3060 });
+    let [host, _] = [PlayerId::HOST, PlayerId(1)].map(|owner| {
+        let actor = world.spawn(owner).id();
+        world.get_mut::<Swing>(actor).unwrap().spinning = true;
+        world.write_message(MotorCue {
+            owner,
+            x: 0.,
+            sample: sample.into(),
+            start_charge: Some(0.),
+        });
+        actor
+    });
+    app.update();
+    let world = app.world_mut();
+    let mut streams = world.query::<(Entity, &Stream)>();
+    assert_eq!(streams.iter(world).count(), 2);
+    let other = streams
+        .iter(world)
+        .find(|(_, stream)| matches!(stream.mode, StreamMode::Weapon(Some(PlayerId(1)), _)))
+        .unwrap()
+        .0;
+    world.get_mut::<Swing>(host).unwrap().spinning = false;
+    app.update();
+    assert_eq!(streams.single(app.world()).unwrap().0, other);
 }
 
 type PendingVoice = (
@@ -502,9 +559,7 @@ pub(super) fn resolve(
                 pan: request.pan,
                 offset: request.offset,
                 trigger: match mode {
-                    Some(StreamMode::Weapon(trigger) | StreamMode::PlayerWeapon(trigger)) => {
-                        Some(trigger.clone())
-                    }
+                    Some(StreamMode::Weapon(_, trigger)) => Some(trigger.clone()),
                     _ => None,
                 },
             });

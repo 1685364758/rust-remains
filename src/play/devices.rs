@@ -326,18 +326,15 @@ impl Residents<'_, '_> {
 
     // PhisBullet.sensor tests the actual projectile position, rather
     // than the larger trigger region of a placed object.
-    pub(crate) fn contains_opponent(
+    pub(crate) fn contains_opponent<'a>(
         &self,
         room: &Room,
         point: Vec2,
         faction: i32,
-        player: &Player,
-        vitals: &Vitals,
+        mut players: impl Iterator<Item = (&'a Player, &'a Vitals)>,
     ) -> bool {
         if faction != hazards::proximity::PLAYER
-            && vitals.health > 0.
-            && (point.x - player.feet.x).abs() <= room.player.width * 0.5
-            && (0.0..=player.height(room)).contains(&(point.y - player.feet.y))
+            && players.any(|(actor, stats)| stats.health > 0. && actor.rect(room).contains(point))
         {
             return true;
         }
@@ -714,14 +711,13 @@ pub(super) fn step(
     (time, mut room): (Res<Time<Fixed>>, ResMut<Room>),
     (mut journey, mut rolls): (ResMut<Journey>, ResMut<LootRolls>),
     mut devices: Query<(&Prop, &Position, &Health, &mut Clock)>,
-    player: Single<(&Player, &Vitals)>,
+    mut players: Query<(&PlayerId, &Player, &Vitals, &mut Focus)>,
     residents: Residents,
     mut out: Feedback,
 ) {
     let frames = time.delta_secs() * REFERENCE_HZ;
-    let (actor, stats) = *player;
-    let size = vec2(room.player.width, actor.height(&room));
-    let middle = actor.feet + Vec2::Y * size.y * 0.5;
+    let can_trip = !out.contact.story.control_locked()
+        && players.iter().any(|(_, _, stats, _)| stats.health > 0.);
     for (prop, pos, hp, mut clock) in &mut devices {
         let index = prop.0;
         let obj = &room.objects[index];
@@ -742,6 +738,24 @@ pub(super) fn step(
                 pos.0 - Vec2::Y * (obj.size[1] * 0.5 + 1. / TILE),
                 obj.size[0],
             );
+        let nearest = |room: &Room, area: Option<Rect>| {
+            players
+                .iter()
+                .filter(|(_, actor, stats, _)| {
+                    stats.health > 0.
+                        && area.is_none_or(|area| {
+                            let (middle, size) = actor.bounds(room);
+                            let tier = stats.trap_tier();
+                            tier > 0
+                                && (kind != DeviceKind::Plate
+                                    || tier > 1 && actor.support.is_some())
+                                && overlaps(area, middle, size)
+                        })
+                })
+                .min_by_key(|(id, actor, ..)| hazards::proximity::priority(**id, actor, pos.0))
+                .map(|(_, actor, ..)| actor.feet)
+        };
+        let mut activator = None;
         if !hp.alive() || lost_support {
             // UnitTrigger.die activates only a still-armed switch. A fired
             // wire or a disarmed plate can be shot away without a signal.
@@ -781,33 +795,29 @@ pub(super) fn step(
                 None => {}
             }
             continue;
-        } else if stats.health <= 0.
-            || out.contact.story.control_locked()
+        } else if !can_trip
             || !clock.press(&mut room, index, pos.0, frames, |room, area, device| {
-                let tier = stats.trap_tier();
-                tier > 0
-                    && (kind != DeviceKind::Plate || tier > 1 && actor.support.is_some())
-                    && overlaps(area, middle, size)
-                    || residents.occupied(room, area, device)
+                activator = nearest(room, Some(area));
+                activator.is_some() || residents.occupied(room, area, device)
             })
         {
             continue;
         }
-        let obj = &mut room.objects[index];
-        obj.revealed = true;
+        room.objects[index].revealed = true;
         // UnitTrigger.activate returns immediately for spawn. In particular
         // this is not an alarm, nor a command to other devices in its group.
-        if obj.all_action == "spawn" {
+        if room.objects[index].all_action == "spawn" {
+            let report = activator.or_else(|| nearest(&room, None));
             encounters::spawn_reinforcement(
                 &mut room,
                 &mut journey,
                 &mut out.contact.commands,
                 &mut rolls.0,
-                ReserveCall::Report(actor.feet),
+                ReserveCall::Report(report.unwrap_or(pos.0)),
             );
             continue;
         }
-        sound_at(&mut out.sounds, pos.0, &obj.open_sound, 1.);
+        sound_at(&mut out.sounds, pos.0, &room.objects[index].open_sound, 1.);
         let alarm = trigger_alarm(kind, pos.0);
         if let Some(call) = alarm {
             out.noises.write(call);
@@ -815,6 +825,7 @@ pub(super) fn step(
         if kind == DeviceKind::Noise {
             out.contact.commands.write_message(crate::creature::Ripple {
                 source: None,
+                unseen: None,
                 name: "noise",
                 feet: pos.0,
                 alpha: 1.,
@@ -824,7 +835,11 @@ pub(super) fn step(
             out.contact.commands.write_message(event);
         });
         if active || alarm.is_some() {
-            out.contact.focus.notify("info/trapActivate");
+            for (_, _, stats, mut focus) in &mut players {
+                if stats.health > 0. {
+                    focus.notify("info/trapActivate");
+                }
+            }
         }
     }
 }

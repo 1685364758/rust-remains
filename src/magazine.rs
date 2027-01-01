@@ -133,6 +133,7 @@ pub(crate) struct Magazines {
     change: Option<Reload>,
     choice: Option<(Id, Id)>,
     key: ReloadKey,
+    equipped: Option<Id>,
     cues: Vec<WeaponCue>,
     notice: Option<(&'static str, Option<Id>)>,
 }
@@ -819,111 +820,118 @@ pub(crate) fn initialize(
 }
 
 fn sync_held(
-    mut bag: Single<&mut Inventory>,
+    mut players: Query<(&mut Inventory, &Controls)>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
-    controls: Res<Controls>,
-    mut previous: Local<Option<Id>>,
 ) {
-    let held = bag.held();
-    if *previous != held || bag.is_added() {
-        bag.magazines.key = default();
-        if let Some(id) = held {
-            bag.remember_hand(&catalog, &data, id);
+    for (mut bag, controls) in &mut players {
+        let previous = bag.magazines.equipped;
+        let held = bag.held();
+        if previous != held || bag.is_added() {
+            bag.magazines.key = default();
+            if let Some(id) = held {
+                bag.remember_hand(&catalog, &data, id);
+            }
+        } else if bag.magazines.key.frames > 0. && controls.released(Action::Reload) {
+            // Read the real edge before route_cover_input masks this step.
+            bag.magazines.key.released = true;
         }
-    } else if bag.magazines.key.frames > 0. && controls.released(Action::Reload) {
-        // Read the real edge before route_cover_input masks this step.
-        bag.magazines.key.released = true;
+        if bag.reloading() || bag.firing_weapon().is_some() {
+            bag.sync_recovery(previous != held && held.is_some());
+        }
+        if bag.magazines.choice.is_some() {
+            bag.commit_ammo(&catalog, &data);
+        }
+        if previous != held {
+            bag.magazines.equipped = held;
+        }
     }
-    if bag.reloading() || bag.firing_weapon().is_some() {
-        bag.sync_recovery(*previous != held && held.is_some());
-    }
-    if bag.magazines.choice.is_some() {
-        bag.commit_ammo(&catalog, &data);
-    }
-    *previous = held;
 }
 
 pub(crate) fn tick(
     time: Res<Time<Fixed>>,
-    controls: Res<Controls>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
-    sats: Res<crate::play::sats::Sats>,
-    player: Single<(&mut Inventory, &crate::play::Vitals)>,
+    mut players: Query<(
+        &mut Inventory,
+        &crate::play::Vitals,
+        &Controls,
+        &crate::play::sats::Sats,
+    )>,
 ) {
-    let (mut bag, stats) = player.into_inner();
-    let ticks = time.delta_secs() * REFERENCE_HZ;
-    let Some(gear) = bag.held() else {
-        if bag.magazines.recovery.is_some() {
-            bag.magazines.advance_recovery(ticks);
-        }
-        return;
-    };
-    if bag.magazines.key.frames > 0.
-        || controls.held(Action::Reload)
-        || controls.pressed(Action::Reload)
-    {
-        match bag.magazines.key.step(&controls, ticks) {
-            Some(ReloadAction::Load) => {
-                bag.reload(&catalog, &data, None);
+    for (mut bag, stats, controls, sats) in &mut players {
+        let ticks = time.delta_secs() * REFERENCE_HZ;
+        let Some(gear) = bag.held() else {
+            if bag.magazines.recovery.is_some() {
+                bag.magazines.advance_recovery(ticks);
             }
-            Some(ReloadAction::Unload) => bag.unload(&catalog, &data, gear),
-            None => {}
+            continue;
+        };
+        if bag.magazines.key.frames > 0.
+            || controls.held(Action::Reload)
+            || controls.pressed(Action::Reload)
+        {
+            match bag.magazines.key.step(controls, ticks) {
+                Some(ReloadAction::Load) => {
+                    bag.reload(&catalog, &data, None);
+                }
+                Some(ReloadAction::Unload) => bag.unload(&catalog, &data, gear),
+                None => {}
+            }
         }
-    }
-    if bag.magazines.recovery.is_some()
-        || bag.reloading()
-        || data.entry(catalog.get(gear)).charge_ticks > 0
-    {
-        let reload = stats.bonuses.value("reloadMult", 1.);
-        // Tap/hold detection stays on the input clock. Advance only the
-        // weapon that owns this recovery or the equipped reload.
-        let owner = bag.firing_weapon().unwrap_or(gear);
-        let ticks = sats.weapon_frames(owner, ticks);
-        bag.advance_magazine(&catalog, &data, gear, ticks, reload);
+        if bag.magazines.recovery.is_some()
+            || bag.reloading()
+            || data.entry(catalog.get(gear)).charge_ticks > 0
+        {
+            let reload = stats.bonuses.value("reloadMult", 1.);
+            // Tap/hold detection stays on the input clock. Advance only the
+            // weapon that owns this recovery or the equipped reload.
+            let owner = bag.firing_weapon().unwrap_or(gear);
+            let ticks = sats.weapon_frames(owner, ticks);
+            bag.advance_magazine(&catalog, &data, gear, ticks, reload);
+        }
     }
 }
 
 // Menu validation reports immediately. Reload cues originate in simulation time.
 fn feedback(
-    mut bag: Single<&mut Inventory>,
+    mut players: Query<(&mut Inventory, &Aim, &mut Focus, Has<crate::RemotePlayer>)>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
-    aim: Res<Aim>,
     mut spatial: MessageWriter<SpatialCue>,
     mut cues: MessageWriter<Cue>,
-    mut focus: ResMut<Focus>,
 ) {
-    if bag.magazines.notice.is_none() && bag.magazines.cues.is_empty() {
-        return;
-    }
-    // A menu can switch gear before the next simulated pose.
-    let held = bag.held();
-    let hand = aim.primary();
-    let origin = (held.is_some() && hand.id == held).then_some(hand.origin);
-    if let Some((key, item)) = bag.magazines.notice.take() {
-        let notice = focus.notify(key);
-        notice.item = item;
-        if matches!(key, "info/brokenWeapon" | "info/imprAmmo" | "info/noAmmo") {
-            notice.at = origin;
-        }
-    }
-    for event in bag.magazines.cues.drain(..) {
-        let (gear, name) = match event {
-            WeaponCue::Reload(id) => (id, data.entry(catalog.get(id)).reload_sound.as_str()),
-            WeaponCue::Failure(id) => (id, "no_ammo"),
-        };
-        if name.is_empty() {
+    for (mut bag, aim, mut focus, remote) in &mut players {
+        if bag.magazines.notice.is_none() && bag.magazines.cues.is_empty() {
             continue;
         }
-        let cue = Cue(name.into(), 1.);
-        if let Some(at) = origin
-            && held == Some(gear)
-        {
-            spatial.write(SpatialCue(cue, at));
-        } else {
-            cues.write(cue);
+        // A menu can switch gear before the next simulated pose.
+        let held = bag.held();
+        let hand = aim.primary();
+        let origin = (held.is_some() && hand.id == held).then_some(hand.origin);
+        if let Some((key, item)) = bag.magazines.notice.take() {
+            let notice = focus.notify(key);
+            notice.item = item;
+            if matches!(key, "info/brokenWeapon" | "info/imprAmmo" | "info/noAmmo") {
+                notice.at = origin;
+            }
+        }
+        for event in bag.magazines.cues.drain(..) {
+            let (gear, name) = match event {
+                WeaponCue::Reload(id) => (id, data.entry(catalog.get(id)).reload_sound.as_str()),
+                WeaponCue::Failure(id) => (id, "no_ammo"),
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let cue = Cue(name.into(), 1.);
+            if let Some(at) = origin
+                && held == Some(gear)
+            {
+                spatial.write(SpatialCue(cue, at));
+            } else if !remote {
+                cues.write(cue);
+            }
         }
     }
 }
@@ -1237,6 +1245,7 @@ fn tap_transfers_once_at_the_reference_frame_and_hold_returns_stock() {
     let player = app
         .world_mut()
         .spawn((
+            crate::motor::Player::new(Vec2::ZERO),
             Inventory::new_game(&catalog, true),
             crate::play::Vitals::new(data.physiology),
         ))
@@ -1244,9 +1253,6 @@ fn tap_transfers_once_at_the_reference_frame_and_hold_returns_stock() {
     let clock = Time::<Fixed>::from_hz(f64::from(crate::SIMULATION_HZ));
     app.add_plugins((MinimalPlugins, crate::input::ControlsPlugin, MagazinePlugin))
         .add_systems(FixedUpdate, advance_switches)
-        .init_resource::<crate::play::sats::Sats>()
-        .init_resource::<Aim>()
-        .init_resource::<Focus>()
         .add_message::<SpatialCue>()
         .add_message::<Cue>()
         .insert_resource(TimeUpdateStrategy::ManualDuration(clock.timestep()))

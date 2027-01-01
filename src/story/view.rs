@@ -340,7 +340,7 @@ struct Canvas<'w, 's> {
     keys: Res<'w, Bindings>,
     options: Res<'w, crate::options::GameOptions>,
     room: Res<'w, crate::room::Room>,
-    player: Single<'w, 's, &'static crate::play::Vitals>,
+    player: crate::LocalActor<'w, 's, &'static crate::play::Vitals>,
 }
 
 impl Canvas<'_, '_> {
@@ -589,7 +589,7 @@ fn animate(
     state: Res<StoryState>,
     modes: (
         Res<Menu>,
-        Res<crate::play::sats::Sats>,
+        crate::LocalActor<&crate::play::sats::Sats>,
         Res<lesson::Lessons>,
     ),
     mouse: Res<MouseFrames>,

@@ -425,6 +425,7 @@ mod tests {
             guard,
             &body,
             &mut Perception {
+                population: &mut default(),
                 player: &player,
                 bonuses: &default(),
                 senses: &mut Senses::alerted(),

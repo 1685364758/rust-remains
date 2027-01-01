@@ -1,6 +1,6 @@
 //! Active camouflage samples only the part of the scene behind the current
 //! pose. The second view texture is scratch space, never the new output.
-use super::{Avatar, AvatarLayers, Player, Projected, title::Title};
+use super::{AvatarLayers, AvatarView, Player, Projected, title::Title};
 use crate::{creature::Senses, play::sats::Sats};
 use bevy::{
     asset::{embedded_asset, load_embedded_asset},
@@ -28,8 +28,8 @@ impl Plugin for RefractionPlugin {
         embedded_asset!(app, "refraction.wgsl");
         app.add_plugins(ExtractComponentPlugin::<Field>::default())
             .add_systems(
-                PostStartup,
-                |mut cameras: Query<&mut CameraMainTextureUsages, With<Camera2d>>| {
+                Update,
+                |mut cameras: Query<&mut CameraMainTextureUsages, Added<Camera2d>>| {
                     for mut usage in &mut cameras {
                         usage.0 |= TextureUsages::COPY_DST;
                     }
@@ -74,10 +74,10 @@ struct Projection {
 fn project(
     mut commands: Commands,
     title: Option<Res<Title>>,
-    sats: Res<Sats>,
+    sats: crate::LocalActor<&Sats>,
     story: Res<crate::story::StoryState>,
-    player: Query<(&Senses, &Player)>,
-    avatars: Query<(&Avatar, &Sprite, &GlobalTransform, &Visibility)>,
+    players: Query<(&Senses, &Player, &AvatarView)>,
+    avatars: Query<(&Sprite, &GlobalTransform, &Visibility)>,
     creatures: Query<(
         &crate::creature::view::Picture,
         &Sprite,
@@ -92,22 +92,7 @@ fn project(
     // A screen-space pass would stamp the hidden silhouette on top of the
     // cabinet. Recesses leave the player in front of the scenery.
     use crate::room::CoverKind;
-    let body = (enabled
-        && player.single().is_ok_and(|(senses, actor)| {
-            senses.cloaked()
-                && !matches!(
-                    AvatarLayers::cover(actor, &story),
-                    Some(CoverKind::Edge | CoverKind::Center)
-                )
-        }))
-    .then(|| {
-        avatars.iter().find(|(part, sprite, _, visible)| {
-            matches!(part, Avatar::Body)
-                && **visible != Visibility::Hidden
-                && sprite.color.alpha() > 0.
-        })
-    })
-    .flatten();
+
     for (entity, camera, camera_pose, active) in &cameras {
         let project_mask = |sprite: &Sprite, pose: &GlobalTransform, strength: f32, atlas: bool| {
             let mut uv_rect = vec4(0., 0., 1., 1.);
@@ -170,11 +155,20 @@ fn project(
                     masks.push(mask);
                 }
             }
-        }
-        if let Some((_, sprite, pose, _)) = body
-            && let Some(mask) = project_mask(sprite, pose, 1., false)
-        {
-            masks.push(mask);
+            for (senses, actor, avatar) in &players {
+                if senses.cloaked()
+                    && !matches!(
+                        AvatarLayers::cover(actor, &story),
+                        Some(CoverKind::Edge | CoverKind::Center)
+                    )
+                    && let Ok((sprite, pose, visible)) = avatars.get(avatar.body)
+                    && *visible != Visibility::Hidden
+                    && sprite.color.alpha() > 0.
+                    && let Some(mask) = project_mask(sprite, pose, 1., false)
+                {
+                    masks.push(mask);
+                }
+            }
         }
         if !masks.is_empty() {
             commands.entity(entity).insert(Field(masks));

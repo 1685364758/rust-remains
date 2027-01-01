@@ -1,4 +1,4 @@
-use crate::client::{PreviousPose, UiFont};
+use crate::client::{LocalMotion, PlayerView, PreviousPose, UiFont, ViewOf, ViewParts};
 use crate::{
     catalog::Catalog,
     input::{Action, Bindings, rebind::binding},
@@ -6,12 +6,12 @@ use crate::{
     motor::Player,
     pip::FitLine,
     pip_data::Align,
-    play::{CriticalHealth, Drop, Focus, Journey, TargetBody, Vitals},
+    play::{CriticalHealth, Drop, Focus, Journey, PlayerId, TargetBody, Vitals},
     room::{HudArt, Kind as ObjectKind, Language, REFERENCE_HZ, Room},
     story::{Content, StoryState},
 };
 use avian2d::prelude::Position;
-use bevy::{prelude::*, text::FontHinting, window::PrimaryWindow};
+use bevy::{prelude::*, text::FontHinting};
 
 mod effects;
 pub(crate) mod favorites;
@@ -25,7 +25,7 @@ mod status;
 mod tele;
 mod vitals;
 pub use observation::Observation;
-pub(crate) use pickup::{CaptiveSpeech, NpcSpeech, Remark, SpeakerLine};
+pub(crate) use pickup::{CaptiveSpeech, NpcSpeech, SpeakerLine, item_name};
 pub use tele::{ThrowArrow, ThrowTrail};
 pub(crate) use vitals::BossFrame;
 
@@ -37,15 +37,14 @@ impl Plugin for HudPlugin {
         favorites::install(app);
         tele::install(app);
         vitals::install(app);
-        app.init_resource::<info::History>()
-            .init_resource::<Sightline>()
-            .add_systems(Startup, (setup, observation::setup))
-            .add_systems(PostStartup, (info::setup, effects::setup))
+        app.register_required_components::<Camera2d, Sightline>()
+            .register_required_components::<Camera2d, numbers::Labels>()
+            .add_systems(PostStartup, effects::load_icons)
+            .add_systems(PreUpdate, (info::setup, setup))
             .add_systems(
                 Update,
                 (
                     scale,
-                    visibility,
                     gauges,
                     effects::update,
                     quick::draw,
@@ -62,7 +61,6 @@ impl Plugin for HudPlugin {
                     project_sightline,
                     (info::update, clear_sightline).after(project_sightline),
                     hover,
-                    progress.after(hover),
                     numbers::draw,
                     observation::update,
                 )
@@ -89,63 +87,21 @@ struct Gauge {
     started: Option<f64>,
 }
 
-type HudElements = Or<(With<Label>, With<Gauge>)>;
-type Widgets<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut Visibility,
-        Option<&'static Label>,
-        Option<&'static Gauge>,
-    ),
-    HudElements,
->;
-
 /// GUI.allOff affects PipBuck readouts independently of the story's HUD
 /// switch. World-space labels and prompts remain available during an EMP.
 #[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct PipDisplay<'w, 's> {
+pub(crate) struct PipDisplay<'w> {
     menu: Res<'w, crate::pip::Menu>,
     story: Res<'w, StoryState>,
-    pub(crate) stats: Single<'w, 's, &'static Vitals>,
 }
 
-impl PipDisplay<'_, '_> {
-    pub(crate) fn visible(&self) -> bool {
-        self.story.hud && !self.menu.covers_gameplay_hud() && !self.stats.pip_off()
+impl PipDisplay<'_> {
+    pub(crate) fn visible(&self, stats: &Vitals) -> bool {
+        self.story.hud && !self.menu.covers_gameplay_hud() && !stats.pip_off()
     }
 
-    pub(crate) fn controls_visible(&self) -> bool {
-        self.visible() && !self.story.input_blocked()
-    }
-
-    fn pet_visible(&self) -> bool {
-        self.visible() && self.stats.pets.selected.is_some()
-    }
-}
-
-fn visibility(hud: PipDisplay, mut widgets: Widgets) {
-    let pet = hud.pet_visible();
-    let recovering = hud.stats.pets.recovery > 0.;
-    for (mut visible, label, gauge) in &mut widgets {
-        let show = match (label, gauge.map(|g| g.key)) {
-            (Some(Label::PetTimer(_)), _) => pet && recovering,
-            (_, Some("pet_icon")) => pet && !recovering,
-            (_, Some("pet_hp")) => {
-                pet && hud
-                    .stats
-                    .pets
-                    .selected
-                    .is_some_and(|kind| hud.stats.pets.fraction(kind) > 0.)
-            }
-            (_, Some("pet_frame")) => pet,
-            _ => hud.visible(),
-        };
-        visible.set_if_neq(if show {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
+    pub(crate) fn controls_visible(&self, stats: &Vitals) -> bool {
+        self.visible(stats) && !self.story.input_blocked()
     }
 }
 
@@ -175,9 +131,15 @@ pub(crate) fn scale_factor(size: Vec2) -> f32 {
     fit_scale(size, vec2(1280., 720.))
 }
 
-pub(crate) fn scale(window: Single<&Window, With<PrimaryWindow>>, mut ui: ResMut<UiScale>) {
-    let ratio = scale_factor(window.size());
-    if ratio > 0. && ui.0 != ratio {
+pub(crate) fn scale(windows: Query<&Window>, mut ui: ResMut<UiScale>) {
+    // Bevy uses one UiScale for all windows. The smallest visible HUD sets the limit.
+    if let Some(ratio) = windows
+        .iter()
+        .map(|w| scale_factor(w.size()))
+        .filter(|s| *s > 0.)
+        .reduce(f32::min)
+        && ui.0 != ratio
+    {
         ui.0 = ratio;
     }
 }
@@ -188,7 +150,7 @@ fn hud_resize_preserves_native_gauges_and_small_window_fit() {
     app.init_resource::<UiScale>().add_systems(Update, scale);
     let id = app
         .world_mut()
-        .spawn((Window::default(), PrimaryWindow))
+        .spawn((Window::default(), bevy::window::PrimaryWindow))
         .id();
     for (width, height, expected) in [
         (960., 540., 0.75),
@@ -214,6 +176,33 @@ fn setup(
     art: Res<HudArt>,
     story: Res<Content>,
     font: Res<UiFont>,
+    mut fills: ResMut<Assets<crate::client::FlashFill>>,
+    cameras: Query<Entity, Added<Camera2d>>,
+) {
+    for camera in &cameras {
+        spawn_gauges(&mut commands, camera, &server, &art);
+        vitals::spawn_boss(&mut commands, camera, &server, &art);
+        spawn_labels(&mut commands, camera, &art, &font);
+        effects::spawn_slots(&mut commands, camera, &art, &font, &server);
+        spawn_target(&mut commands, camera, &server, &art, &story, &font);
+        tele::setup(&mut commands, camera, &art, &server, &mut fills);
+        observation::setup(&mut commands, camera);
+    }
+}
+
+fn spawn_readout<'a>(
+    commands: &'a mut Commands,
+    camera: Entity,
+    bundle: impl Bundle,
+) -> bevy::ecs::system::EntityCommands<'a> {
+    commands.spawn((ViewOf(camera), UiTargetCamera(camera), bundle))
+}
+
+fn spawn_gauges(
+    commands: &mut Commands,
+    camera: Entity,
+    server: &crate::vector::Artwork,
+    art: &HudArt,
 ) {
     let layers = [
         "blood",
@@ -230,17 +219,19 @@ fn setup(
         "xp",
         "xp_frame",
     ];
-    let vitals = gauge_bounds(&art, "hp").union(gauge_bounds(&art, "mana"));
-    let pet_bounds = gauge_bounds(&art, "pet_icon")
-        .union(gauge_bounds(&art, "pet_frame"))
-        .union(gauge_bounds(&art, "pet_timer"));
+
+    let hp = gauge_bounds(art, "hp");
+    let vitals = hp.union(gauge_bounds(art, "mana"));
+    let pet_bounds = gauge_bounds(art, "pet_icon")
+        .union(gauge_bounds(art, "pet_frame"))
+        .union(gauge_bounds(art, "pet_timer"));
     for (depth, key) in layers.into_iter().enumerate() {
         let source = match key {
             "healhp" => "hp",
             "heal_mana" => "mana",
             _ => key,
         };
-        let bounds = gauge_bounds(&art, source);
+        let bounds = gauge_bounds(art, source);
         let canvas = if key == "xp_frame" {
             bounds.inflate(0.5)
         } else {
@@ -261,43 +252,58 @@ fn setup(
             rect: frames.first().copied(),
             ..ImageNode::new(server.load(format!("hud/{source}")))
         };
-        commands.spawn((
-            rect(canvas.min.x, canvas.min.y, canvas.width(), canvas.height()),
-            ZIndex(depth as i32 - layers.len() as i32),
-            image,
-            Gauge {
-                key,
-                width: bounds.width(),
-                bounds: match source {
-                    "hp" | "mana" | "rad" | "frame" => vitals,
-                    _ if key.starts_with("pet_") => pet_bounds,
-                    _ => bounds,
+        spawn_readout(
+            commands,
+            camera,
+            (
+                rect(canvas.min.x, canvas.min.y, canvas.width(), canvas.height()),
+                ZIndex(depth as i32 - layers.len() as i32),
+                image,
+                Gauge {
+                    key,
+                    width: bounds.width(),
+                    bounds: match source {
+                        "hp" | "mana" | "rad" | "frame" => vitals,
+                        _ if key.starts_with("pet_") => pet_bounds,
+                        _ => bounds,
+                    },
+                    opacity,
+                    frames,
+                    started: None,
                 },
-                opacity,
-                frames,
-                started: None,
-            },
-        ));
+            ),
+        );
     }
+}
+
+fn spawn_labels(commands: &mut Commands, camera: Entity, art: &HudArt, font: &UiFont) {
+    let hp = gauge_bounds(art, "hp");
     let mint = TARGET_TEXT;
     let mut label = |role, node: Node, size: f32, color: Color, align| {
         let face = font.text(size);
         let outlined = !matches!(role, Label::Health(_));
-        let mut label = commands.spawn((
-            role,
-            node,
-            Text::default(),
-            TextLayout::default().with_no_wrap(),
-            FitLine::new(align),
-            UiFont::DENSE,
-            face,
-            TextColor(color),
-        ));
+        let status = matches!(role, Label::Status(_));
+        let mut label = spawn_readout(
+            commands,
+            camera,
+            (
+                role,
+                node,
+                Text::default(),
+                TextLayout::default().with_no_wrap(),
+                FitLine::new(align),
+                UiFont::DENSE,
+                face,
+                TextColor(color),
+            ),
+        );
         if outlined {
             label.insert(crate::client::InkOutline);
         }
+        if status {
+            label.insert(quick::Layout::default());
+        }
     };
-    let hp = gauge_bounds(&art, "hp");
     let line = 16. * UiFont::LINE;
     label(
         Label::Health(None),
@@ -327,25 +333,41 @@ fn setup(
         Color::srgb_u8(153, 153, 255),
         Align::Left,
     );
+}
+
+fn spawn_target(
+    commands: &mut Commands,
+    camera: Entity,
+    server: &crate::vector::Artwork,
+    art: &HudArt,
+    story: &Content,
+    font: &UiFont,
+) {
+    let mint = TARGET_TEXT;
     let [x, y, w, h] = art.0["levit_poss"];
-    commands.spawn((
-        LiftMarker(vec2(x, y)),
-        GlobalZIndex(18),
-        rect(0., 0., w, h),
-        Visibility::Hidden,
-        ImageNode {
-            image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-            ..ImageNode::new(server.load("hud/levit_poss"))
-        },
-    ));
+    let marker = commands
+        .spawn((
+            ViewOf(camera),
+            UiTargetCamera(camera),
+            LiftMarker(vec2(x, y)),
+            GlobalZIndex(18),
+            rect(0., 0., w, h),
+            Visibility::Hidden,
+            ImageNode {
+                image_mode: bevy::ui::widget::NodeImageMode::Stretch,
+                ..ImageNode::new(server.load("hud/levit_poss"))
+            },
+        ))
+        .id();
     // visualGUI.celObj is the default 240-twip text field, while
     // the HP counter and equipment readouts are 320 twips.
     let face = font.text(12.);
-    commands
-        // Keep the reticle with its own progress strip above the regular
-        // gauges and info feed, including at the lower viewport boundary.
+    // Keep the reticle with its own progress strip above the regular
+    // gauges and info feed, including at the lower viewport boundary.
+    let root = commands
         .spawn((
-            Target,
+            ViewOf(camera),
+            UiTargetCamera(camera),
             GlobalZIndex(18),
             Visibility::Hidden,
             Node {
@@ -355,83 +377,74 @@ fn setup(
                 ..rect(0., 0., 0., 0.)
             },
         ))
-        .with_children(|target| {
-            // Separate text layouts keep centering and pixel rounding of the
-            // name + status independent of the widest interaction line.
-            let caption = || {
-                (
-                    Node {
-                        position_type: PositionType::Absolute,
-                        ..default()
-                    },
-                    Text::default(),
-                    TextLayout::justify(Justify::Center).with_no_wrap(),
-                    FontHinting::Enabled,
-                    UiFont::DENSE,
-                    face.clone(),
-                    TextColor(mint),
-                    crate::client::InkOutline,
-                )
-            };
-            target
-                .spawn((TargetName, caption()))
-                .with_child((
-                    TargetStatus,
-                    TextSpan::default(),
-                    face.clone(),
-                    TextColor(mint),
-                ))
-                .with_child((
-                    TargetHint::Perception,
-                    TextSpan::default(),
-                    face.clone(),
-                    TextColor(mint),
-                ));
-            // Action spans already start with a newline, reserving the title row.
-            target
-                .spawn(caption())
-                .with_child((
-                    TargetAction,
-                    TextSpan::default(),
-                    face.clone(),
-                    TextColor(mint),
-                ))
-                .with_children(|label| {
-                    for hint in [
-                        TargetHint::QualifierDelimiter("\n("),
-                        TargetHint::Difficulty,
-                        TargetHint::QualifierDelimiter(")"),
-                        TargetHint::PinDelimiter(" {"),
-                        TargetHint::Pins,
-                        TargetHint::PinDelimiter("}"),
-                        TargetHint::RequiredDelimiter("\n("),
-                        TargetHint::Required,
-                        TargetHint::RequiredDelimiter(")"),
-                        TargetHint::Bypass,
-                    ] {
-                        label.spawn((hint, TextSpan::default(), face.clone(), TextColor(mint)));
-                    }
-                });
-            // Both pr_bar children share the object's registration. The
-            // transparent outline stays above the scaling gradient.
-            for key in ["work", "work_frame"] {
-                let bounds = story.rect(key);
-                let [x, y, w, h] = bounds;
-                target.spawn((
-                    WorkBar {
-                        bounds,
-                        fill: key == "work",
-                    },
-                    ZIndex(i32::from(key == "work_frame")),
-                    rect(x, y, w, h),
-                    ImageNode {
-                        image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-                        ..ImageNode::new(server.load(format!("story/{key}")))
-                    },
-                    Visibility::Hidden,
-                ));
-            }
-        });
+        .id();
+    // Separate text layouts keep centering and pixel rounding of the
+    // name + status independent of the widest interaction line.
+    let caption = || {
+        (
+            Node {
+                position_type: PositionType::Absolute,
+                ..default()
+            },
+            Text::default(),
+            TextLayout::justify(Justify::Center).with_no_wrap(),
+            FontHinting::Enabled,
+            UiFont::DENSE,
+            face.clone(),
+            TextColor(mint),
+            crate::client::InkOutline,
+        )
+    };
+    let span = || (TextSpan::default(), face.clone(), TextColor(mint));
+    let name = commands.spawn((ChildOf(root), caption())).id();
+    let status = commands.spawn((ChildOf(name), span())).id();
+    // Action spans already start with a newline, reserving the title row.
+    let details = commands.spawn((ChildOf(root), caption())).id();
+    let action = commands.spawn((ChildOf(details), span())).id();
+    let hints = [
+        (name, TargetHint::Perception),
+        (details, TargetHint::QualifierDelimiter("\n(")),
+        (details, TargetHint::Difficulty),
+        (details, TargetHint::QualifierDelimiter(")")),
+        (details, TargetHint::PinDelimiter(" {")),
+        (details, TargetHint::Pins),
+        (details, TargetHint::PinDelimiter("}")),
+        (details, TargetHint::RequiredDelimiter("\n(")),
+        (details, TargetHint::Required),
+        (details, TargetHint::RequiredDelimiter(")")),
+        (details, TargetHint::Bypass),
+    ]
+    .map(|(parent, hint)| (commands.spawn((ChildOf(parent), span())).id(), hint));
+    // Both pr_bar children share the object's registration. The
+    // transparent outline stays above the scaling gradient.
+    let bars = ["work", "work_frame"].map(|key| {
+        let bounds = story.rect(key);
+        let [x, y, w, h] = bounds;
+        commands
+            .spawn((
+                ChildOf(root),
+                WorkBar {
+                    bounds,
+                    fill: key == "work",
+                },
+                ZIndex(i32::from(key == "work_frame")),
+                rect(x, y, w, h),
+                ImageNode {
+                    image_mode: bevy::ui::widget::NodeImageMode::Stretch,
+                    ..ImageNode::new(server.load(format!("story/{key}")))
+                },
+                Visibility::Hidden,
+            ))
+            .id()
+    });
+    commands.entity(root).insert(Target {
+        marker,
+        name,
+        status,
+        action,
+        hints,
+        bars,
+    });
 }
 
 pub(crate) fn gauge_bounds(art: &HudArt, key: &str) -> Rect {
@@ -455,12 +468,18 @@ pub(crate) fn gauge_bounds(art: &HudArt, key: &str) -> Rect {
 }
 
 #[derive(Component)]
-struct Target;
+struct Target {
+    marker: Entity,
+    name: Entity,
+    status: Entity,
+    action: Entity,
+    hints: [(Entity, TargetHint); 11],
+    bars: [Entity; 2],
+}
 #[derive(Component)]
 struct LiftMarker(Vec2);
-type ActionSpan<'w, 's> =
-    Single<'w, 's, &'static mut TextSpan, (With<TargetAction>, Without<TargetStatus>)>;
-type MarkerWidget<'w, 's> = Single<
+
+type MarkerWidget<'w, 's> = Query<
     'w,
     's,
     (
@@ -470,21 +489,7 @@ type MarkerWidget<'w, 's> = Single<
     ),
     (Without<Target>, Without<WorkBar>),
 >;
-#[derive(Component)]
-struct TargetName;
-type TargetLabel<'w, 's> = Single<
-    'w,
-    's,
-    (&'static mut Text, &'static mut TextColor),
-    (With<TargetName>, Without<TargetStatus>, Without<TargetHint>),
->;
-#[derive(Component)]
-struct TargetStatus;
-#[derive(Component)]
-struct TargetAction;
 const TARGET_TEXT: Color = Color::srgb_u8(0, 255, 153);
-
-#[derive(Component)]
 enum TargetHint {
     QualifierDelimiter(&'static str),
     RequiredDelimiter(&'static str),
@@ -495,20 +500,32 @@ enum TargetHint {
     Bypass,
     Perception,
 }
-type TargetHints<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static TargetHint,
-        &'static mut TextSpan,
-        &'static mut TextColor,
-    ),
-    (Without<TargetStatus>, Without<TargetAction>),
->;
 #[derive(Component)]
 struct WorkBar {
     bounds: [f32; 4],
     fill: bool,
+}
+type WorkBars<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static WorkBar,
+        &'static mut Node,
+        &'static mut UiTransform,
+        &'static mut Visibility,
+    ),
+    Without<Target>,
+>;
+
+#[derive(bevy::ecs::query::QueryData)]
+struct Viewer {
+    id: &'static PlayerId,
+    bag: &'static Inventory,
+    stats: &'static Vitals,
+    actor: &'static Player,
+    senses: &'static crate::creature::Senses,
+    focus: &'static Focus,
+    sats: &'static crate::play::sats::Sats,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -516,8 +533,7 @@ struct HoverInfo<'w, 's> {
     preferences: Res<'w, crate::options::GameOptions>,
     lessons: Res<'w, crate::story::Lessons>,
     dialogue: Res<'w, crate::story::Content>,
-    sats: Res<'w, crate::play::sats::Sats>,
-    focus: Res<'w, Focus>,
+    players: Query<'w, 's, Viewer>,
     room: Res<'w, Room>,
     journey: Res<'w, Journey>,
     props: Query<'w, 's, TargetBody>,
@@ -536,23 +552,21 @@ struct HoverInfo<'w, 's> {
             &'static PreviousPose,
         ),
     >,
-    camera: Single<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera2d>>,
+    cameras: Query<
+        'w,
+        's,
+        (
+            &'static Camera,
+            &'static GlobalTransform,
+            &'static PlayerView,
+        ),
+    >,
     ui: Res<'w, UiScale>,
     menu: Res<'w, crate::pip::Menu>,
     story: Res<'w, StoryState>,
     language: Res<'w, Language>,
     keys: Res<'w, Bindings>,
     catalog: Res<'w, Catalog>,
-    player: Single<
-        'w,
-        's,
-        (
-            &'static Inventory,
-            &'static Vitals,
-            &'static Player,
-            &'static crate::creature::Senses,
-        ),
-    >,
 }
 
 impl HoverInfo<'_, '_> {
@@ -574,11 +588,13 @@ impl HoverInfo<'_, '_> {
         self.dialogue.texts.action_name(&self.keys, action)
     }
 
-    fn targets_visible(&self) -> bool {
-        !self.menu.open
-            && !self.lessons.active()
-            && !self.sats.planning()
-            && !self.story.input_blocked()
+    fn viewer(&self, view: &ViewOf) -> Option<(ViewerItem<'_, '_>, &Camera, &GlobalTransform)> {
+        if self.menu.open || self.lessons.active() || self.story.input_blocked() {
+            return None;
+        }
+        let (camera, transform, actors) = self.cameras.get(view.0).ok()?;
+        let player = self.players.get(actors.owner).ok()?;
+        (player.stats.health > 0. && !player.sats.planning()).then_some((player, camera, transform))
     }
 }
 
@@ -598,263 +614,271 @@ impl crate::room::Object {
 // even when the pointer moves away. Loose loot has an overhead caption.
 fn hover(
     info: HoverInfo,
-    root: Single<(&mut Node, &mut Visibility), With<Target>>,
-    marker: MarkerWidget,
-    name: TargetLabel,
-    status: Single<(&mut TextSpan, &mut TextColor), With<TargetStatus>>,
-    (mut action, mut hints): (ActionSpan, TargetHints),
+    mut roots: Query<(&ViewOf, &Target, &mut Node, &mut Visibility)>,
+    mut markers: MarkerWidget,
+    mut names: Query<(&mut Text, &mut TextColor)>,
+    mut spans: Query<(&mut TextSpan, &mut TextColor), Without<Text>>,
+    mut bars: WorkBars,
 ) {
-    let (mut root, mut visible) = root.into_inner();
-    let (marker, mut marker_node, mut marker_visibility) = marker.into_inner();
-    let mut hide = || {
-        visible.set_if_neq(Visibility::Hidden);
-        marker_visibility.set_if_neq(Visibility::Hidden);
-    };
-    let focus = &info.focus;
-    let active = focus.carried.or(focus.working.map(|w| w.entity));
-    let entity = active.or(focus.selected);
-    let Some(entity) = entity.filter(|_| info.targets_visible()) else {
-        hide();
-        return;
-    };
-    let tr = |key: &str| translate(&info.language, key, &info.keys);
-    let mut drop_top = None;
-    let mut warning = false;
-    let mut perception = None;
-    let mut charge_trap = None;
-    let (feet, title, object, verb) = if let Ok(body) = info.props.get(entity) {
-        let obj = &info.room.objects[body.prop.0];
-        let Some(pose) = body.pose(obj) else {
+    for (view, target, mut root, mut visible) in &mut roots {
+        let (marker, mut marker_node, mut marker_visibility) =
+            markers.get_mut(target.marker).unwrap();
+        let mut hide = || {
+            visible.set_if_neq(Visibility::Hidden);
+            marker_visibility.set_if_neq(Visibility::Hidden);
+        };
+        let Some((viewer, camera, transform)) = info.viewer(view) else {
             hide();
-            return;
-        };
-        let species = info.species.entries.get(&obj.id).map(|entry| &entry.stats);
-        let brain = info.creatures.get(entity).ok();
-        let turret = body.turret;
-        let provoked = brain.is_some_and(|b| b.hostility.player())
-            || turret.is_some_and(|t| t.hostility.player());
-        warning = info
-            .species
-            .target_warning(obj, body.health, info.player.3.pacifies(provoked));
-        if let Some(brain) = brain {
-            perception = species
-                .filter(|stats| stats.tracks_targets())
-                .map(|stats| brain.perception(stats));
-        } else if let Some(turret) = turret {
-            perception = Some(turret.perception());
-        }
-        (
-            pose.feet,
-            match obj.kind {
-                ObjectKind::Fixture if obj.is_turret() || obj.device.is_some() => {
-                    tr(&obj.target_name_key())
-                }
-                ObjectKind::Captive if obj.opened => tr("unit/cage"),
-                ObjectKind::Captive
-                | ObjectKind::Creature
-                | ObjectKind::Npc
-                | ObjectKind::Training
-                | ObjectKind::Snare
-                | ObjectKind::Mine => tr(&obj.target_name_key()),
-                ObjectKind::Terminal if obj.all_action == "see" => tr(&obj.label),
-                ObjectKind::Trial if matches!(obj.id.as_str(), "doorprob" | "doorboss") => {
-                    tr(&format!("map/{}", obj.label))
-                }
-                _ => tr(&format!("obj/{}", obj.label)),
-            },
-            Some(obj),
-            match obj.kind {
-                ObjectKind::Door if obj.opened => "gui/close",
-                _ if obj.kind == ObjectKind::Door || obj.is_loot_container() => "gui/open",
-                ObjectKind::Captive if !obj.opened => "gui/open",
-                ObjectKind::Button if obj.restores_power() => "gui/repair",
-                ObjectKind::Button => "gui/press",
-                ObjectKind::Terminal if obj.all_action == "see" => "gui/see",
-                ObjectKind::Terminal | ObjectKind::Station | ObjectKind::Map => "gui/use",
-                ObjectKind::Passage | ObjectKind::Trial | ObjectKind::StageGate => "gui/comein",
-                ObjectKind::NextStage => "gui/exit",
-                ObjectKind::Backtrack => "gui/return",
-                ObjectKind::Checkpoint if obj.checkpoint_destination(&info.journey).is_some() => {
-                    if obj.main {
-                        "gui/returnm"
-                    } else {
-                        "gui/returnb"
-                    }
-                }
-                ObjectKind::Checkpoint if obj.offers_action(&info.journey) => "gui/activate",
-                ObjectKind::Snare if obj.opened => "gui/rearm",
-                ObjectKind::Fixture if obj.device.is_some() => "gui/disarm",
-                ObjectKind::Snare | ObjectKind::Mine => "gui/disarm",
-                ObjectKind::Npc => info.dialogue.npc_action(
-                    obj,
-                    &info.journey,
-                    &info.player.1.progress,
-                    info.player.0,
-                    &info.catalog,
-                ),
-                _ => "",
-            },
-        )
-    } else if let Ok(bird) = info.birds.get(entity) {
-        (bird.feet, tr("unit/phoenix"), None, "gui/tame")
-    } else if let Ok((charge, hp, _)) = info.charges.get(entity) {
-        // Keep the name in flight. Only an available mechanism offers E.
-        warning = charge.dangerous(hp);
-        charge_trap = charge.mechanism(hp);
-        (
-            charge.label_anchor(),
-            pickup::item_name(&info.language, info.catalog.get(charge.gear)),
-            None,
-            "",
-        )
-    } else if let Ok((drop, position)) = info.drops.get(entity) {
-        // Anchor to the rotated silhouette. Potions and artifacts can have
-        // a much larger illuminated canvas around the actual pickup.
-        drop_top = Some(position.0 + Vec2::Y * drop.top_offset());
-        let title = info
-            .catalog
-            .find(drop.kind, &drop.id, drop.variant)
-            .map_or_else(
-                || tr(&drop.translation_key()),
-                |id| pickup::item_name(&info.language, info.catalog.get(id)),
-            );
-        (drop.feet, title, None, "gui/take")
-    } else {
-        hide();
-        return;
-    };
-    let (camera, transform) = *info.camera;
-    let offset = info.motion_offset(entity);
-    let anchor = drop_top.unwrap_or(feet) + offset;
-    let Ok(point) = camera.world_to_viewport(transform, anchor.extend(0.)) else {
-        hide();
-        return;
-    };
-    visible.set_if_neq(Visibility::Inherited);
-    let pos = point / info.ui.0;
-    let (mut name, mut name_color) = name.into_inner();
-    // GUI.setCelObj retains the warning color while carrying a target.
-    // Timed work replaces its normal caption with a plain progress label.
-    name_color.set_if_neq(TextColor(if warning && focus.working.is_none() {
-        message_color(5)
-    } else {
-        TARGET_TEXT
-    }));
-    let place = |node: &mut Mut<Node>, pos: Vec2| {
-        if node.left != px(pos.x) || node.top != px(pos.y) {
-            node.left = px(pos.x);
-            node.top = px(pos.y);
-        }
-    };
-    // Fixed objects grow down from their feet. Loose pickups keep their
-    // name above the silhouette and the action rows below the name.
-    let y = if drop_top.is_some() {
-        let rows = if info.preferences.telekinesis_hints {
-            3.
-        } else {
-            2.
-        };
-        pos.y - rows * 12. * UiFont::LINE
-    } else {
-        pos.y
-    };
-    place(&mut root, vec2(pos.x, y));
-    let interaction::Caption {
-        state,
-        color,
-        mut description,
-        mut difficulty,
-        pins,
-        bypass,
-        mut required,
-    } = interaction::describe(&info, charge_trap, object, feet, verb);
-    let mut show_marker = Visibility::Hidden;
-    if active.is_none() && focus.can_lift {
-        if let Ok(at) = camera.world_to_viewport(
-            transform,
-            (feet + offset + Vec2::Y * (5. / crate::room::TILE)).extend(0.),
-        ) {
-            place(&mut marker_node, at / info.ui.0 + marker.0);
-            show_marker = Visibility::Inherited;
-        }
-        if info.preferences.telekinesis_hints {
-            description = format!(
-                "\n[{}] - {}{description}",
-                info.key(Action::Telekinesis),
-                tr("gui/tele")
-            );
-        }
-    }
-    marker_visibility.set_if_neq(show_marker);
-    let (mut text, mut tint) = status.into_inner();
-    name.set_if_neq(Text::new(title));
-    if text.0 != state {
-        text.0 = state;
-    }
-    tint.set_if_neq(TextColor(color));
-    if action.0 != description {
-        action.0 = description;
-    }
-    // GUI.dif and GUI.setCelObj color only the words inside the parentheses.
-    let qualifier = matches!(difficulty, Some(interaction::Difficulty::Qualifier(..)));
-    let show_required = required.is_some();
-    for (hint, mut text, mut tint) in &mut hints {
-        let line = match hint {
-            TargetHint::QualifierDelimiter(value) => {
-                qualifier.then(|| (value.to_string(), TARGET_TEXT))
-            }
-            TargetHint::RequiredDelimiter(value) => {
-                show_required.then(|| (value.to_string(), TARGET_TEXT))
-            }
-            TargetHint::Difficulty => difficulty.take().map(|part| match part {
-                interaction::Difficulty::Qualifier(value, color)
-                | interaction::Difficulty::Chance(value, color) => (value, color),
-            }),
-            TargetHint::Required => required.take(),
-            TargetHint::PinDelimiter(value) => (pins > 0).then(|| (value.to_string(), TARGET_TEXT)),
-            TargetHint::Pins => (pins > 0).then(|| (pins.to_string(), message_color(2))),
-            TargetHint::Bypass => bypass.map(|key| {
-                (
-                    format!("\n[{}] - {}", info.key(Action::Crack), tr(key)),
-                    message_color(3),
-                )
-            }),
-            // GUI.setCelObj compares the unit's own perception to the
-            // player's skill, independent of current noise or detection.
-            TargetHint::Perception => (warning
-                && active.is_none()
-                && info.player.3.indicator().is_some()
-                && perception.is_some_and(|v| v > info.player.1.bonuses.value("sneak", 0.) + 1.))
-            .then(|| (" (ʘ)".into(), message_color(1))),
-        };
-        let Some((value, color)) = line else {
-            if !text.0.is_empty() {
-                text.0.clear();
-            }
             continue;
         };
-        if text.0 != value {
-            text.0 = value;
+        let focus = viewer.focus;
+        let active = focus.carried.or(focus.working.map(|w| w.entity));
+        let entity = active.or(focus.selected);
+        let Some(entity) = entity else {
+            hide();
+            continue;
+        };
+        let tr = |key: &str| translate(&info.language, key, &info.keys);
+        let mut drop_top = None;
+        let mut warning = false;
+        let mut perception = None;
+        let mut charge_trap = None;
+        let (feet, title, object, verb) = if let Ok(body) = info.props.get(entity) {
+            let obj = &info.room.objects[body.prop.0];
+            let Some(pose) = body.pose(obj) else {
+                hide();
+                continue;
+            };
+            let species = info.species.entries.get(&obj.id).map(|entry| &entry.stats);
+            let brain = info.creatures.get(entity).ok();
+            let turret = body.turret;
+            let provoked = brain.is_some_and(|b| b.hostility.player(*viewer.id))
+                || turret.is_some_and(|t| t.hostility.player(*viewer.id));
+            warning =
+                info.species
+                    .target_warning(obj, body.health, viewer.senses.pacifies(provoked));
+            if let Some(brain) = brain {
+                perception = species
+                    .filter(|stats| stats.tracks_targets())
+                    .map(|stats| brain.perception(stats));
+            } else if let Some(turret) = turret {
+                perception = Some(turret.perception());
+            }
+            (
+                pose.feet,
+                match obj.kind {
+                    ObjectKind::Fixture if obj.is_turret() || obj.device.is_some() => {
+                        tr(&obj.target_name_key())
+                    }
+                    ObjectKind::Captive if obj.opened => tr("unit/cage"),
+                    ObjectKind::Captive
+                    | ObjectKind::Creature
+                    | ObjectKind::Npc
+                    | ObjectKind::Training
+                    | ObjectKind::Snare
+                    | ObjectKind::Mine => tr(&obj.target_name_key()),
+                    ObjectKind::Terminal if obj.all_action == "see" => tr(&obj.label),
+                    ObjectKind::Trial if matches!(obj.id.as_str(), "doorprob" | "doorboss") => {
+                        tr(&format!("map/{}", obj.label))
+                    }
+                    _ => tr(&format!("obj/{}", obj.label)),
+                },
+                Some(obj),
+                match obj.kind {
+                    ObjectKind::Door if obj.opened => "gui/close",
+                    _ if obj.kind == ObjectKind::Door || obj.is_loot_container() => "gui/open",
+                    ObjectKind::Captive if !obj.opened => "gui/open",
+                    ObjectKind::Button if obj.restores_power() => "gui/repair",
+                    ObjectKind::Button => "gui/press",
+                    ObjectKind::Terminal if obj.all_action == "see" => "gui/see",
+                    ObjectKind::Terminal | ObjectKind::Station | ObjectKind::Map => "gui/use",
+                    ObjectKind::Passage | ObjectKind::Trial | ObjectKind::StageGate => "gui/comein",
+                    ObjectKind::NextStage => "gui/exit",
+                    ObjectKind::Backtrack => "gui/return",
+                    ObjectKind::Checkpoint
+                        if obj.checkpoint_destination(&info.journey).is_some() =>
+                    {
+                        if obj.main {
+                            "gui/returnm"
+                        } else {
+                            "gui/returnb"
+                        }
+                    }
+                    ObjectKind::Checkpoint if obj.offers_action(&info.journey) => "gui/activate",
+                    ObjectKind::Snare if obj.opened => "gui/rearm",
+                    ObjectKind::Fixture if obj.device.is_some() => "gui/disarm",
+                    ObjectKind::Snare | ObjectKind::Mine => "gui/disarm",
+                    ObjectKind::Npc => info.dialogue.npc_action(
+                        obj,
+                        &info.journey,
+                        &viewer.stats.progress,
+                        viewer.bag,
+                        &info.catalog,
+                    ),
+                    _ => "",
+                },
+            )
+        } else if let Ok(bird) = info.birds.get(entity) {
+            (bird.feet, tr("unit/phoenix"), None, "gui/tame")
+        } else if let Ok((charge, hp, _)) = info.charges.get(entity) {
+            // Keep the name in flight. Only an available mechanism offers E.
+            warning = charge.dangerous(hp);
+            charge_trap = charge.mechanism(hp);
+            (
+                charge.label_anchor(),
+                item_name(&info.language, info.catalog.get(charge.gear)),
+                None,
+                "",
+            )
+        } else if let Ok((drop, position)) = info.drops.get(entity) {
+            // Anchor to the rotated silhouette. Potions and artifacts can have
+            // a much larger illuminated canvas around the actual pickup.
+            drop_top = Some(position.0 + Vec2::Y * drop.top_offset());
+            let title = info
+                .catalog
+                .find(drop.kind, &drop.id, drop.variant)
+                .map_or_else(
+                    || tr(&drop.translation_key()),
+                    |id| item_name(&info.language, info.catalog.get(id)),
+                );
+            (drop.feet, title, None, "gui/take")
+        } else {
+            hide();
+            continue;
+        };
+        let offset = info.motion_offset(entity);
+        let anchor = drop_top.unwrap_or(feet) + offset;
+        let Ok(point) = camera.world_to_viewport(transform, anchor.extend(0.)) else {
+            hide();
+            continue;
+        };
+        visible.set_if_neq(Visibility::Inherited);
+        let pos = point / info.ui.0;
+        let (mut name, mut name_color) = names.get_mut(target.name).unwrap();
+        // GUI.setCelObj retains the warning color while carrying a target.
+        // Timed work replaces its normal caption with a plain progress label.
+        name_color.set_if_neq(TextColor(if warning && focus.working.is_none() {
+            message_color(5)
+        } else {
+            TARGET_TEXT
+        }));
+        let place = |node: &mut Mut<Node>, pos: Vec2| {
+            if node.left != px(pos.x) || node.top != px(pos.y) {
+                node.left = px(pos.x);
+                node.top = px(pos.y);
+            }
+        };
+        // Fixed objects grow down from their feet. Loose pickups keep their
+        // name above the silhouette and the action rows below the name.
+        let y = if drop_top.is_some() {
+            let rows = if info.preferences.telekinesis_hints {
+                3.
+            } else {
+                2.
+            };
+            pos.y - rows * 12. * UiFont::LINE
+        } else {
+            pos.y
+        };
+        place(&mut root, vec2(pos.x, y));
+        let interaction::Caption {
+            state,
+            color,
+            mut description,
+            mut difficulty,
+            pins,
+            bypass,
+            mut required,
+        } = interaction::describe(&info, &viewer, charge_trap, object, feet, verb);
+        let mut show_marker = Visibility::Hidden;
+        if active.is_none() && focus.can_lift {
+            if let Ok(at) = camera.world_to_viewport(
+                transform,
+                (feet + offset + Vec2::Y * (5. / crate::room::TILE)).extend(0.),
+            ) {
+                place(&mut marker_node, at / info.ui.0 + marker.0);
+                show_marker = Visibility::Inherited;
+            }
+            if info.preferences.telekinesis_hints {
+                description = format!(
+                    "\n[{}] - {}{description}",
+                    info.key(Action::Telekinesis),
+                    tr("gui/tele")
+                );
+            }
+        }
+        marker_visibility.set_if_neq(show_marker);
+        let (mut text, mut tint) = spans.get_mut(target.status).unwrap();
+        name.set_if_neq(Text::new(title));
+        if text.0 != state {
+            text.0 = state;
         }
         tint.set_if_neq(TextColor(color));
+        let (mut action, _) = spans.get_mut(target.action).unwrap();
+        if action.0 != description {
+            action.0 = description;
+        }
+        // GUI.dif and GUI.setCelObj color only the words inside the parentheses.
+        let qualifier = matches!(difficulty, Some(interaction::Difficulty::Qualifier(..)));
+        let show_required = required.is_some();
+        for (id, hint) in &target.hints {
+            let (mut text, mut tint) = spans.get_mut(*id).unwrap();
+            let line = match hint {
+                TargetHint::QualifierDelimiter(value) => {
+                    qualifier.then(|| (value.to_string(), TARGET_TEXT))
+                }
+                TargetHint::RequiredDelimiter(value) => {
+                    show_required.then(|| (value.to_string(), TARGET_TEXT))
+                }
+                TargetHint::Difficulty => difficulty.take().map(|part| match part {
+                    interaction::Difficulty::Qualifier(value, color)
+                    | interaction::Difficulty::Chance(value, color) => (value, color),
+                }),
+                TargetHint::Required => required.take(),
+                TargetHint::PinDelimiter(value) => {
+                    (pins > 0).then(|| (value.to_string(), TARGET_TEXT))
+                }
+                TargetHint::Pins => (pins > 0).then(|| (pins.to_string(), message_color(2))),
+                TargetHint::Bypass => bypass.map(|key| {
+                    (
+                        format!("\n[{}] - {}", info.key(Action::Crack), tr(key)),
+                        message_color(3),
+                    )
+                }),
+                // GUI.setCelObj compares the unit's own perception to the
+                // player's skill, independent of current noise or detection.
+                TargetHint::Perception => (warning
+                    && active.is_none()
+                    && viewer.senses.indicator().is_some()
+                    && perception
+                        .is_some_and(|v| v > viewer.stats.bonuses.value("sneak", 0.) + 1.))
+                .then(|| (" (ʘ)".into(), message_color(1))),
+            };
+            let Some((value, color)) = line else {
+                if !text.0.is_empty() {
+                    text.0.clear();
+                }
+                continue;
+            };
+            if text.0 != value {
+                text.0 = value;
+            }
+            tint.set_if_neq(TextColor(color));
+        }
+        progress(&mut bars, target, focus, info.ui.0);
     }
 }
 
-fn progress(
-    focus: Res<Focus>,
-    ui: Res<UiScale>,
-    anchor: Single<&Visibility, With<Target>>,
-    mut bars: Query<(&WorkBar, &mut Node, &mut UiTransform, &mut Visibility), Without<Target>>,
-) {
-    let visible = *anchor.into_inner() != Visibility::Hidden;
+fn progress(bars: &mut WorkBars, target: &Target, focus: &Focus, ui: f32) {
     let work = focus
         .working
-        .filter(|work| visible && focus.carried.is_none() && work.duration > 0.);
-    for (bar, mut bounds, mut transform, mut display) in &mut bars {
+        .filter(|work| focus.carried.is_none() && work.duration > 0.);
+    for &part in &target.bars {
+        let (bar, mut bounds, mut transform, mut display) = bars.get_mut(part).unwrap();
         // The AS reticle and work meter are screen-space objects. Keep
         // the outline at least one logical pixel thick in small windows.
-        let [x, top, w, h] = bar.bounds.map(|n| n / ui.0.min(1.));
-        if ui.is_changed() || bounds.is_added() {
+        let [x, top, w, h] = bar.bounds.map(|n| n / ui.min(1.));
+        if bounds.width != px(w) {
             *bounds = rect(x, top, w, h);
         }
         let Some(work) = work else {
@@ -885,7 +909,7 @@ fn translate(language: &Language, key: &str, keys: &Bindings) -> String {
 
 /// Project once per rendered frame. The gauges, exit arrows and notices
 /// use the same cursor and interpolated player as the world camera.
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub(crate) struct Sightline {
     body: Option<Rect>,
     cursor: Option<Vec2>,
@@ -916,166 +940,269 @@ impl Sightline {
 }
 
 pub(crate) fn project_sightline(
-    camera: Single<(&Camera, &GlobalTransform), With<Camera2d>>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    player: Single<&Player>,
+    mut cameras: Query<
+        (
+            &Camera,
+            &GlobalTransform,
+            &ViewOf,
+            &PlayerView,
+            &mut Sightline,
+        ),
+        With<Camera2d>,
+    >,
+    windows: Query<&Window>,
+    players: Query<(&Player, Option<&LocalMotion>)>,
     room: Res<Room>,
     ui: Res<UiScale>,
     (clock, fixed): (Res<Time<Real>>, Res<Time<Fixed>>),
-    mut sight: ResMut<Sightline>,
 ) {
-    let (camera, transform) = *camera;
-    let project = |p: Vec2| {
-        camera
-            .world_to_viewport(transform, p.extend(0.))
-            .ok()
-            .map(|v| v / ui.0)
-    };
-    let feet = player.previous.lerp(player.feet, fixed.overstep_fraction());
-    let half = Vec2::X * room.player.width * 0.5;
-    sight.body = project(feet - half + Vec2::Y * player.height(&room))
-        .zip(project(feet + half))
-        .map(|(a, b)| Rect::from_corners(a, b));
-    sight.cursor = window.cursor_position().map(|v| v / ui.0);
-    sight.screen = window.size() / ui.0;
-    // Two reference frames between normal and obscured, including paused V mode.
-    sight.step = clock.delta_secs() * REFERENCE_HZ * 0.4;
+    for (camera, transform, target, actors, mut sight) in &mut cameras {
+        let window = windows.get(target.0).unwrap();
+        let Ok((player, motion)) = players.get(actors.owner) else {
+            continue;
+        };
+        let project = |p: Vec2| {
+            camera
+                .world_to_viewport(transform, p.extend(0.))
+                .ok()
+                .map(|v| v / ui.0)
+        };
+        let feet = LocalMotion::feet_at(player, motion, fixed.overstep_fraction());
+        let size = player.size(&room);
+        let half = Vec2::X * size.x * 0.5;
+        sight.body = project(feet - half + Vec2::Y * size.y)
+            .zip(project(feet + half))
+            .map(|(a, b)| Rect::from_corners(a, b));
+        sight.cursor = window.cursor_position().map(|v| v / ui.0);
+        sight.screen = window.size() / ui.0;
+        // Two reference frames between normal and obscured, including paused V mode.
+        sight.step = clock.delta_secs() * REFERENCE_HZ * 0.4;
+    }
 }
 
 fn clear_sightline(
-    sight: Res<Sightline>,
     menu: Res<crate::pip::Menu>,
-    mut previous: Local<Option<f32>>,
+    views: Query<(&ViewParts, &Sightline)>,
     mut gauges: Query<(&Gauge, &Visibility, &mut ImageNode)>,
     mut slots: Query<(&effects::Slot, &Visibility, &mut ImageNode), Without<Gauge>>,
     mut labels: Query<(&Label, &mut TextColor)>,
     mut timers: Query<&mut TextColor, Without<Label>>,
 ) {
-    // Each bar's frame represents the full area even when its fill is empty.
-    let bars = gauges.iter().filter_map(|(bar, visible, _)| {
-        (*visible != Visibility::Hidden
-            && (matches!(bar.key, "frame" | "pet_frame") || bar.key == "drad" && bar.opacity > 0.))
-            .then_some(bar.bounds)
-    });
-    let effects = slots
-        .iter()
-        .filter_map(|(slot, visible, _)| (*visible != Visibility::Hidden).then_some(slot.bounds));
-    let alpha = sight.group_opacity(bars.chain(effects), previous.unwrap_or(1.));
-    *previous = Some(alpha);
-    for (gauge, _, mut image) in &mut gauges {
-        if matches!(gauge.key, "blood" | "xp" | "xp_frame") {
-            continue;
-        }
-        let next = alpha * gauge.opacity;
-        if image.color.alpha() != next {
-            image.color.set_alpha(next);
-        }
-    }
-    for (label, mut ink) in &mut labels {
-        if matches!(label, Label::Health(_) | Label::PetTimer(_)) && ink.0.alpha() != alpha {
-            ink.0.set_alpha(alpha);
-        }
-    }
-    let effect_alpha = if menu.open { 0.2 } else { alpha };
-    for (slot, visible, mut image) in &mut slots {
-        if *visible != Visibility::Hidden && image.color.alpha() != effect_alpha {
-            image.color.set_alpha(effect_alpha);
-            timers
-                .get_mut(slot.timer)
-                .expect("status timer")
-                .0
-                .set_alpha(effect_alpha);
+    for (parts, sight) in &views {
+        let previous = parts.iter().find_map(|part| {
+            let (bar, _, image) = gauges.get(part).ok()?;
+            (bar.key == "frame").then_some(image.color.alpha())
+        });
+        // Each bar's frame represents the full area even when its fill is empty.
+        let areas = parts.iter().filter_map(|part| {
+            if let Ok((bar, visible, _)) = gauges.get(part) {
+                return (*visible != Visibility::Hidden
+                    && (matches!(bar.key, "frame" | "pet_frame")
+                        || bar.key == "drad" && bar.opacity > 0.))
+                    .then_some(bar.bounds);
+            }
+            let (slot, visible, _) = slots.get(part).ok()?;
+            (*visible != Visibility::Hidden).then_some(slot.bounds)
+        });
+        let alpha = sight.group_opacity(areas, previous.unwrap_or(1.));
+        let effect_alpha = if menu.open { 0.2 } else { alpha };
+        for part in parts.iter() {
+            if let Ok((gauge, _, mut image)) = gauges.get_mut(part) {
+                if matches!(gauge.key, "blood" | "xp" | "xp_frame") {
+                    continue;
+                }
+                let next = alpha * gauge.opacity;
+                if image.color.alpha() != next {
+                    image.color.set_alpha(next);
+                }
+            } else if let Ok((label, mut ink)) = labels.get_mut(part) {
+                if matches!(label, Label::Health(_) | Label::PetTimer(_)) && ink.0.alpha() != alpha
+                {
+                    ink.0.set_alpha(alpha);
+                }
+            } else if let Ok((slot, visible, mut image)) = slots.get_mut(part)
+                && *visible != Visibility::Hidden
+                && image.color.alpha() != effect_alpha
+            {
+                image.color.set_alpha(effect_alpha);
+                timers
+                    .get_mut(slot.timer)
+                    .expect("status timer")
+                    .0
+                    .set_alpha(effect_alpha);
+            }
         }
     }
 }
 
 fn gauges(
-    mut bars: Query<(&mut Gauge, &mut Node, &mut ImageNode, &ComputedNode)>,
-    stats: Single<&Vitals>,
+    mut bars: Query<(
+        &mut Gauge,
+        &mut Node,
+        &mut ImageNode,
+        &ComputedNode,
+        &mut Visibility,
+    )>,
+    cameras: Query<(&PlayerView, &ViewParts)>,
+    hud: PipDisplay,
+    players: Query<(&PlayerId, &Vitals)>,
     journey: Res<Journey>,
     mut critical: MessageReader<CriticalHealth>,
     clock: Res<Time<Real>>,
 ) {
     let now = clock.elapsed_secs_f64();
     let elapsed = |start: f64| ((now - start) * f64::from(REFERENCE_HZ)) as usize;
-    let restart = critical.read().count() > 0;
-    for (mut bar, mut node, mut image, layout) in &mut bars {
-        let ratio = match bar.key {
-            "blood" => {
-                if restart {
-                    bar.started = Some(now);
-                }
-                if let Some(frame) = bar.started.and_then(|start| bar.frames.get(elapsed(start))) {
-                    if node.display == Display::None {
-                        node.display = Display::Flex;
-                    }
-                    if image.rect != Some(*frame) {
-                        image.rect = Some(*frame);
-                    }
-                } else if node.display != Display::None {
-                    node.display = Display::None;
-                    bar.started = None;
-                }
-                continue;
-            }
-            "hp" => {
-                let fraction = stats.health / stats.max_health;
-                let index = if fraction > 0.
-                    && fraction < Vitals::CRITICAL_FRACTION
-                    && bar.frames.len() > 1
-                {
-                    let start = *bar.started.get_or_insert(now);
-                    1 + elapsed(start) % (bar.frames.len() - 1)
-                } else {
-                    bar.started = None;
-                    0
-                };
-                let frame = bar.frames.get(index).copied();
-                if image.rect != frame {
-                    image.rect = frame;
-                }
-                fraction
-            }
-            "healhp" if stats.health > 0. => (stats.health + stats.healing) / stats.max_health,
-            "healhp" => 0.,
-            "rad" => stats.radiation / stats.max_health,
-            "xp" => stats.progress.fraction(),
-            "heal_mana" => {
-                let target = stats.magic_recovery_target(journey.in_battle());
-                if target > stats.magic_health {
-                    target / stats.max_magic_health
-                } else {
-                    0.
-                }
-            }
-            "mana" => stats.magic_health / stats.max_magic_health,
-            "drad" => {
-                let opacity = stats.exposure.clamp(0., 1.);
-                if bar.opacity != opacity {
-                    bar.opacity = opacity;
-                }
-                continue;
-            }
-            "pet_hp" => stats
-                .pets
-                .selected
-                .map_or(0., |kind| stats.pets.fraction(kind)),
-            _ => continue,
+    let restart = critical
+        .read()
+        .map(|event| event.0)
+        .collect::<smallvec::SmallVec<[_; 2]>>();
+    for (view, parts) in &cameras {
+        let Ok((id, stats)) = players.get(view.owner) else {
+            continue;
         };
-        let mut width = bar.width * ratio.clamp(0., 1.);
-        if bar.key == "rad" && width > 0. {
-            // Keep the first dose visible through the outline.
-            width = width
-                .max(bar.width * 0.005 + layout.inverse_scale_factor())
-                .min(bar.width);
-        }
-        if node.width != px(width) {
-            node.width = px(width);
-            if bar.key == "rad" {
-                node.left = px(bar.bounds.max.x - width);
+        let pet = stats.pets.selected;
+        let enabled = hud.visible(stats);
+        let blood_hit = restart.contains(id);
+        for part in parts.iter() {
+            let Ok((mut bar, mut node, mut image, layout, mut visible)) = bars.get_mut(part) else {
+                continue;
+            };
+            let show = enabled
+                && match bar.key {
+                    "pet_icon" => pet.is_some() && stats.pets.recovery <= 0.,
+                    "pet_hp" => pet.is_some_and(|kind| stats.pets.fraction(kind) > 0.),
+                    "pet_frame" => pet.is_some(),
+                    _ => true,
+                };
+            visible.set_if_neq(if show {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
+            let ratio = match bar.key {
+                "blood" => {
+                    if blood_hit {
+                        bar.started = Some(now);
+                    }
+                    if let Some(frame) =
+                        bar.started.and_then(|start| bar.frames.get(elapsed(start)))
+                    {
+                        if node.display == Display::None {
+                            node.display = Display::Flex;
+                        }
+                        if image.rect != Some(*frame) {
+                            image.rect = Some(*frame);
+                        }
+                    } else if node.display != Display::None {
+                        node.display = Display::None;
+                        bar.started = None;
+                    }
+                    continue;
+                }
+                "hp" => {
+                    let fraction = stats.health / stats.max_health;
+                    let index = if fraction > 0.
+                        && fraction < Vitals::CRITICAL_FRACTION
+                        && bar.frames.len() > 1
+                    {
+                        let start = *bar.started.get_or_insert(now);
+                        1 + elapsed(start) % (bar.frames.len() - 1)
+                    } else {
+                        bar.started = None;
+                        0
+                    };
+                    let frame = bar.frames.get(index).copied();
+                    if image.rect != frame {
+                        image.rect = frame;
+                    }
+                    fraction
+                }
+                "healhp" if stats.health > 0. => (stats.health + stats.healing) / stats.max_health,
+                "healhp" => 0.,
+                "rad" => stats.radiation / stats.max_health,
+                "xp" => stats.progress.fraction(),
+                "heal_mana" => {
+                    let target = stats.magic_recovery_target(journey.in_battle());
+                    if target > stats.magic_health {
+                        target / stats.max_magic_health
+                    } else {
+                        0.
+                    }
+                }
+                "mana" => stats.magic_health / stats.max_magic_health,
+                "drad" => {
+                    let opacity = stats.exposure.clamp(0., 1.);
+                    if bar.opacity != opacity {
+                        bar.opacity = opacity;
+                    }
+                    continue;
+                }
+                "pet_hp" => pet.map_or(0., |kind| stats.pets.fraction(kind)),
+                _ => continue,
+            };
+            let mut width = bar.width * ratio.clamp(0., 1.);
+            if bar.key == "rad" && width > 0. {
+                // Keep the first dose visible through the outline.
+                width = width
+                    .max(bar.width * 0.005 + layout.inverse_scale_factor())
+                    .min(bar.width);
+            }
+            if node.width != px(width) {
+                node.width = px(width);
+                if bar.key == "rad" {
+                    node.left = px(bar.bounds.max.x - width);
+                }
             }
         }
     }
+}
+
+#[test]
+fn second_screen_tracks_its_own_health_magic_and_critical_flash() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    world.init_resource::<crate::pip::Menu>();
+    world.init_resource::<StoryState>();
+    world.init_resource::<Journey>();
+    world.init_resource::<Time<Real>>();
+    world.init_resource::<Messages<CriticalHealth>>();
+    let guest = PlayerId(1);
+    let players = [PlayerId::HOST, guest].map(|owner| {
+        let mut stats = Vitals::new(default());
+        stats.health = if owner == guest { 10. } else { 75. };
+        stats.max_health = 100.;
+        stats.magic_health = 100. - stats.health;
+        stats.max_magic_health = 100.;
+        world.spawn((owner, stats)).id()
+    });
+    let [first, second] = players.map(|owner| {
+        let camera = world.spawn(PlayerView { owner }).id();
+        ["hp", "mana", "blood"].map(|key| {
+            world
+                .spawn((
+                    ViewOf(camera),
+                    Gauge {
+                        key,
+                        width: 100.,
+                        bounds: default(),
+                        opacity: 1.,
+                        frames: Box::new([Rect::default()]),
+                        started: None,
+                    },
+                    Node::default(),
+                    ImageNode::default(),
+                ))
+                .id()
+        })
+    });
+    world.write_message(CriticalHealth(guest));
+    world.run_system_once(gauges).unwrap();
+    let read = |[hp, mana, flash]: [Entity; 3]| {
+        let node = |e| world.get::<Node>(e).unwrap();
+        (node(hp).width, node(mana).width, node(flash).display)
+    };
+    assert_eq!(read(first), (px(75.), px(25.), Display::None));
+    assert_eq!(read(second), (px(10.), px(90.), Display::Flex));
 }
 
 #[derive(Default, PartialEq)]
@@ -1182,25 +1309,40 @@ fn mana_readout_matches_gui_rounding_and_exhaustion() {
 }
 
 fn update(
-    mut labels: Query<(&mut Label, &mut Text, &mut TextColor)>,
-    actor: Single<(&Vitals, &Inventory)>,
-    player: Single<&Player>,
-    focus: Res<Focus>,
+    mut labels: Query<(
+        &mut Label,
+        &mut Text,
+        &mut TextColor,
+        &mut Visibility,
+        &ViewOf,
+    )>,
+    hud: PipDisplay,
+    cameras: Query<&PlayerView>,
+    players: Query<(&Vitals, &Inventory, &Player, &Focus)>,
     language: Res<Language>,
     keys: Res<Bindings>,
 ) {
-    let (stats, bag) = *actor;
-    for (mut label, mut text, mut color) in &mut labels {
+    for (mut label, mut text, mut color, mut visible, view) in &mut labels {
+        let owner = cameras.get(view.0).unwrap().owner;
+        let Ok((stats, bag, player, focus)) = players.get(owner) else {
+            continue;
+        };
         let next = match *label {
             Label::Health(_) => Label::Health(
                 (stats.health > 0.).then(|| [stats.health.ceil(), stats.max_health.ceil()]),
             ),
             Label::PetTimer(_) => Label::PetTimer(
-                (stats.pets.recovery > 0.)
+                (stats.pets.selected.is_some() && stats.pets.recovery > 0.)
                     .then(|| (stats.pets.recovery / REFERENCE_HZ).floor() as u32),
             ),
-            Label::Status(_) => Label::Status(StatusReading::read(stats, bag, &player, &focus)),
+            Label::Status(_) => Label::Status(StatusReading::read(stats, bag, player, focus)),
         };
+        let show = hud.visible(stats) && !matches!(next, Label::PetTimer(None));
+        visible.set_if_neq(if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
         if !label.set_if_neq(next)
             && !label.is_added()
             && !language.is_changed()

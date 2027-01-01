@@ -55,37 +55,39 @@ impl Bodies<'_, '_> {
 }
 
 pub(super) fn observe(
-    focus: Res<crate::play::Focus>,
+    players: Query<(&crate::play::Focus, &mut Senses), With<Player>>,
     journey: Res<crate::play::Journey>,
     room: Res<Room>,
     bodies: Bodies,
     sticky: Query<&flight::Droplet, With<flight::Sticky>>,
     items: Query<&Drop>,
-    mut senses: Single<&mut Senses, With<Player>>,
+    mut population: ResMut<opponents::Population>,
 ) {
     // WThrow registers grenades separately from placed charges. Snapshot
     // only live explosives, including ones that the player caught in flight.
-    senses.grenades.clear();
+    population.grenades.clear();
     for (item, _) in &bodies.thrown {
         if item.is_grenade() {
-            senses.grenades.push(item.center());
+            population.grenades.push(item.center());
         }
     }
     // WThrow also registers grenades thrown by mercenaries and soldiers.
     for item in &sticky {
         if item.room == journey.at {
-            senses.grenades.push(item.position);
+            population.grenades.push(item.position);
         }
     }
-    senses.carried = focus.carried.and_then(|entity| {
-        bodies.get(&room, entity).or_else(|| {
-            items.get(entity).ok().map(|item| Lift {
-                center: item.center(),
-                mine: None,
-                half: Vec2::ZERO,
+    for (focus, mut senses) in players {
+        senses.carried = focus.carried.and_then(|entity| {
+            bodies.get(&room, entity).or_else(|| {
+                items.get(entity).ok().map(|item| Lift {
+                    center: item.center(),
+                    mine: None,
+                    half: Vec2::ZERO,
+                })
             })
-        })
-    });
+        });
+    }
 }
 
 impl Lift {

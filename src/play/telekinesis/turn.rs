@@ -16,6 +16,13 @@ pub(in crate::play) enum TeleKey {
 }
 
 impl TeleKey {
+    pub(in crate::play) fn cancels_targeting(self, input: &Controls) -> bool {
+        // Once a grip is established the same key can rotate the held object.
+        self != Self::Grip
+            && (input.chord(Action::Attack, Action::Telekinesis)
+                || input.automatic() && input.active(Action::Telekinesis))
+    }
+
     pub(in crate::play) fn sample(
         &mut self,
         input: &Controls,
@@ -233,13 +240,12 @@ fn carrying_claims_one_press_even_if_the_grip_is_broken() {
     let held = Controls::holding(&[Telekinesis, Attack]);
     assert!(!focus.tele_key.sample(&held, false, false));
     let mut world = World::new();
-    world.insert_resource(focus);
-    world.insert_resource(held);
+    world.spawn((focus, held));
     let mut step = Schedule::default();
     step.add_systems(cancel_targeting);
     step.run(&mut world);
-    assert!(world.resource::<Controls>().held(Attack));
-    let mut focus = world.resource_mut::<Focus>();
+    assert!(crate::local::<Controls>(&world).held(Attack));
+    let mut focus = crate::local_mut::<Focus>(&mut world);
     assert!(
         focus
             .tele_key

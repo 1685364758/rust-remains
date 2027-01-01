@@ -962,7 +962,6 @@ mod tests {
         world.init_resource::<Time<Real>>();
         world.init_resource::<Messages<Cue>>();
         world.init_resource::<Messages<ItemTaken>>();
-        world.init_resource::<vision::Vision>();
         world.resource_mut::<crate::options::GameOptions>().dialogue = false;
         world
             .resource_mut::<Time<Fixed>>()
@@ -979,7 +978,7 @@ mod tests {
             &base,
             journey,
             world.resource::<Room>(),
-            world.resource::<vision::Vision>(),
+            crate::local::<vision::Vision>(world),
         )
         .unwrap();
         let native = postcard::from_bytes(&postcard::to_allocvec(&save).unwrap()).unwrap();

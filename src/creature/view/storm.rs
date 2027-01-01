@@ -78,7 +78,7 @@ pub(super) fn attach(
 pub(super) fn animate(
     art: Res<Artwork>,
     fixed: Res<Time<Fixed>>,
-    senses: Query<&Senses, With<Player>>,
+    population: Res<opponents::Population>,
     sources: Query<(&Brain, &Health)>,
     mut pictures: Query<(&Picture, &mut Lights, &mut Sprite)>,
     mut sparks: Query<(&mut Sprite, &mut Transform), Without<Picture>>,
@@ -133,7 +133,7 @@ pub(super) fn animate(
                     // The original ramps red for ten ticks, then cools as the ship falls.
                     *collapse = collapse.saturating_add(elapsed).min(150);
                     let age =
-                        (f32::from(*collapse) + control_phase(&senses, &fixed)).clamp(0., 150.);
+                        (f32::from(*collapse) + control_phase(&population, &fixed)).clamp(0., 150.);
                     let red = |tick: f32| if tick > 10. { 10. - tick / 10. } else { tick };
                     let t = red(age.floor()).lerp(red(age.ceil()), age.fract());
                     let mut tint = body.color.to_srgba();

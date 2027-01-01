@@ -7,7 +7,8 @@ use crate::{
     pip_data::{Affliction, Flare, PipData},
     play::health::{DirectHit, Protection, Susceptible, shock},
     play::{
-        CombatNumber, Critical, Cue, Drop, Health, LootRolls, NumberKind, Prop, SpatialCue, Vitals,
+        CombatNumber, Critical, Cue, Drop, Health, LootRolls, NumberKind, PlayerId, Prop,
+        SpatialCue, Vitals,
     },
     progression::Bonuses,
     room::{Frame, Kind, REFERENCE_HZ, Room, TILE},
@@ -795,8 +796,8 @@ impl Resistance {
         self.enabled && !self.exhausted
     }
 
-    fn tick(&mut self, held: bool, limit: f32) {
-        if held {
+    fn tick(&mut self, held_limit: Option<f32>) {
+        if let Some(limit) = held_limit {
             self.strain = self.strain.saturating_add(1);
             self.exhausted = limit > 0. && f32::from(self.strain) > limit;
         } else {
@@ -1007,9 +1008,8 @@ pub(crate) struct Brain {
     pub(crate) ailments: Ailments,
     contact_immunity: u8,
     door_recovery: f32,
-    pub(crate) retaliating: bool,
     thrown: u8,
-    player_throw: bool,
+    pub(crate) player_throw: Option<PlayerId>,
     noise_timer: u8,
     swimming: u8,
     immersion: Immersion,
@@ -1022,6 +1022,7 @@ pub(crate) struct Brain {
     ground_mat: u8,
     ride: Option<support::Ride>,
     tracking: bool,
+    quarry: PlayerId,
     target: Vec2,
     aimed_at_pet: bool,
     pub(super) rival: Option<Entity>,
@@ -1029,6 +1030,7 @@ pub(crate) struct Brain {
     shooter_id: Option<Offender>,
     pub(crate) hostility: Hostility,
     pub(crate) killed_by_rival: bool,
+    pub(crate) reward_owner: PlayerId,
     pub(crate) hit_alarm: bool,
     retaliation: Option<(Offender, u8)>,
     last_hp: f32,
@@ -1082,7 +1084,11 @@ impl Brain {
     }
 
     pub(crate) fn tracks_player(&self) -> bool {
-        self.tracking && self.rival.is_none() && !self.aimed_at_pet
+        self.tracked_player().is_some()
+    }
+
+    pub(crate) fn tracked_player(&self) -> Option<PlayerId> {
+        (self.tracking && self.rival.is_none() && !self.aimed_at_pet).then_some(self.quarry)
     }
 
     // Area.step checks UnitRaider.areaTestTip. Hearing a noise is
@@ -1091,7 +1097,7 @@ impl Brain {
         self.rival.is_none() && self.combat.siren_ready && stats.raider()
     }
 
-    pub(crate) fn telekinetic_blast(&mut self, velocity: Vec2, stun: u8, player: bool) {
+    pub(crate) fn telekinetic_blast(&mut self, velocity: Vec2, stun: u8, player: Option<PlayerId>) {
         self.player_throw = player;
         self.velocity = velocity;
         self.ground = None;
@@ -1999,6 +2005,7 @@ impl Body<'_> {
 // Noise and exposure are shared stimuli. Each observer evaluates them independently.
 #[derive(Message)]
 pub(crate) struct Disturbance {
+    pub owner: PlayerId,
     pub noise: f32,
     pub shine: f32,
 }
@@ -2069,11 +2076,8 @@ fn unit_target(center: Vec2, width: f32, facing: f32) -> Vec2 {
 }
 
 fn player_target(room: &Room, player: &Player) -> Vec2 {
-    unit_target(
-        player.feet + Vec2::Y * (player.height(room) * 0.5),
-        room.player.width,
-        f32::from(player.facing),
-    )
+    let (center, size) = player.bounds(room);
+    unit_target(center, size.x, f32::from(player.facing))
 }
 
 // A boss can track the companion without spotting the player.
@@ -2117,28 +2121,42 @@ impl Suspicion {
     }
 }
 
+// Hearing and sight share one meter, in that order. Preselection only
+// compares the scores. The controller commits the update on its own cadence.
+struct Observation {
+    signal: Detection,
+    strength: f32,
+    noise_alert: bool,
+    update: Option<Suspicion>,
+}
+
 struct Perception<'a> {
     player: &'a Player,
     bonuses: &'a Bonuses,
     senses: &'a mut Senses,
+    population: &'a mut opponents::Population,
     journey: &'a mut crate::play::Journey,
 }
 
 #[derive(Component, Default)]
 pub(crate) struct Senses {
-    population: opponents::Population,
+    observer: Option<Entity>,
     signature: Signature,
     carried: Option<levitation::Lift>,
-    grenades: Vec<Vec2>,
     suspicion: std::collections::HashMap<Option<Entity>, Suspicion>,
+    pub(crate) hoof_hits: Vec<Entity>,
     immune: u8,
     immune_limit: Option<u8>,
-    phase: f32,
     noise: f32,
     demask: Demask,
 }
 
 impl Senses {
+    pub(crate) fn clear_detection(&mut self) {
+        self.suspicion.clear();
+        self.noise = 0.;
+    }
+
     #[cfg(test)]
     pub(crate) fn with_socks() -> Self {
         Self {
@@ -2154,11 +2172,22 @@ impl Senses {
         Relation::Rival.effective(self.signature.socks, provoked) == Relation::Neutral
     }
 
-    fn pacify(&mut self, brain: &mut Brain) -> bool {
-        if self.population.boss || !self.pacifies(brain.hostility.player()) {
+    pub(crate) fn party_pacifies<'a>(
+        players: impl Iterator<Item = (&'a PlayerId, &'a Vitals, &'a Self)>,
+        hostility: Option<&Hostility>,
+    ) -> bool {
+        let mut players = players.peekable();
+        players.peek().is_some()
+            && players.all(|(&id, stats, senses)| {
+                stats.health <= 0. || senses.pacifies(hostility.is_some_and(|h| h.player(id)))
+            })
+    }
+
+    fn pacify(&mut self, brain: &mut Brain, population: &opponents::Population) -> bool {
+        if !population.pacified(brain, brain.quarry, self) {
             return false;
         }
-        self.suspicion.remove(&self.population.observer);
+        self.suspicion.remove(&self.observer);
         if brain.remembers_player() || brain.aimed_at_pet {
             brain.lose_departed_player();
             brain.aimed_at_pet = false;
@@ -2176,15 +2205,18 @@ impl Senses {
             .then(|| self.suspicion.values().map(|m| m.amount).fold(0., f32::max) / SPOTTED)
     }
 
+    #[cfg(test)]
     fn observed(&self) -> f32 {
-        self.suspicion
-            .get(&self.population.observer)
-            .map_or(0., |m| m.amount)
+        self.suspicion.get(&self.observer).map_or(0., |m| m.amount)
     }
 
     #[cfg(test)]
-    fn alerted() -> Self {
+    pub(crate) fn alerted() -> Self {
         let mut senses = Self::default();
+        #[cfg(feature = "client")]
+        {
+            senses.signature.indicator = true;
+        }
         senses.suspicion.insert(
             None,
             Suspicion {
@@ -2208,12 +2240,7 @@ impl Senses {
         }
     }
 
-    fn tick(&mut self, dt: f32, player: &Player) -> bool {
-        self.phase += dt * REFERENCE_HZ;
-        if self.phase < 1. {
-            return false;
-        }
-        self.phase -= 1.;
+    fn tick(&mut self, player: &Player) {
         self.noise = (self.noise - 20.).max(0.);
         self.demask.fade();
         let velocity = player.velocity.abs() / SPEED;
@@ -2226,18 +2253,17 @@ impl Senses {
                 .max(hearing::running(velocity.x, player.exertion.run_noise));
         }
         self.immune = self.immune.saturating_sub(1);
-        true
     }
 
     // Unit.findCel passes observ only to the visual check. A sound uses
     // the same meter and stance penalty, but skips the skill comparison.
-    fn observe(
-        &mut self,
+    fn gain(
+        &self,
         mut gain: f32,
         player: &Player,
         bonuses: &Bonuses,
         perception: Option<f32>,
-    ) -> bool {
+    ) -> f32 {
         if let Some(perception) = perception {
             let stealth = (bonuses.value("sneak", 0.) - self.demask.0 / 20.).max(0.);
             if perception > stealth {
@@ -2253,14 +2279,7 @@ impl Senses {
         if player.crouched {
             gain -= bonuses.value("sneakLurk", 2.5) / 5.;
         }
-        if gain > 0. {
-            let meter = self.suspicion.entry(self.population.observer).or_default();
-            meter.hold = 30;
-            meter.amount = (meter.amount + gain).min(2. * SPOTTED);
-            meter.amount >= SPOTTED
-        } else {
-            self.observed() >= SPOTTED
-        }
+        gain
     }
 
     fn detect(
@@ -2280,10 +2299,62 @@ impl Senses {
         bonuses: &Bonuses,
         observer: Observer,
     ) -> (Detection, bool) {
+        let scan = self.preview_scan(room, player, bonuses, observer, self.observer);
+        if let Some(meter) = scan.update {
+            self.suspicion.insert(self.observer, meter);
+        }
+        let contact = if scan.strength >= SPOTTED {
+            scan.signal
+        } else {
+            Detection::None
+        };
+        (contact, contact == Detection::Seen || scan.noise_alert)
+    }
+
+    fn preview_scan(
+        &self,
+        room: &Room,
+        player: &Player,
+        bonuses: &Bonuses,
+        observer: Observer,
+        source: Option<Entity>,
+    ) -> Observation {
+        let (noise, sight) = self.signal(room, player, observer);
+        let mut scan = Observation {
+            signal: Detection::None,
+            strength: 0.,
+            noise_alert: sight <= 0. && noise > 1.,
+            update: None,
+        };
+        if noise <= 0. && sight <= 0. {
+            return scan;
+        }
+        let mut amount = self.suspicion.get(&source).map_or(0., |m| m.amount);
+        for (channel, stimulus, perception) in [
+            (Detection::Heard, noise, None),
+            (Detection::Seen, sight, Some(observer.perception)),
+        ] {
+            if stimulus <= 0. {
+                continue;
+            }
+            let gain = self.gain(stimulus, player, bonuses, perception);
+            if gain > 0. {
+                amount = (amount + gain).min(2. * SPOTTED);
+                scan.update = Some(Suspicion { amount, hold: 30 });
+            } else if amount < SPOTTED {
+                continue;
+            }
+            scan.signal = channel;
+            scan.strength = amount.min(SPOTTED);
+        }
+        scan
+    }
+
+    fn signal(&self, room: &Room, player: &Player, observer: Observer) -> (f32, f32) {
         // Unit.findCel suspends both senses on arrival. The resident can
         // still patrol, fall or receive an alarm while the clock runs.
         if observer.delay > 0 {
-            return (Detection::None, false);
+            return (0., 0.);
         }
         let height = player.height(room);
         let center = player.feet + Vec2::Y * height * 0.6;
@@ -2299,7 +2370,7 @@ impl Senses {
             * observer.vision;
         // Hearing raises the same observation meter. A sound heard through a
         // wall is insufficient to give a creature a visible attack target.
-        let mut sound = (Detection::None, false);
+        let mut sound = 0.;
         let mut scent = false;
         let audible = (self.noise * observer.hearing * player.exertion.ear_mult / TILE).powi(2);
         if audible > 0. || observer.scent_range > 0. {
@@ -2309,11 +2380,7 @@ impl Senses {
             let sound_distance = source.distance_squared(observer.center);
             scent = sound_distance < observer.scent_range * observer.scent_range;
             if sound_distance < audible {
-                let heard = (1. - sound_distance / audible) * 4.;
-                if heard > 0. && self.observe(heard, player, bonuses, None) {
-                    sound.0 = Detection::Heard;
-                }
-                sound.1 = heard > 1.;
+                sound = (1. - sound_distance / audible) * 4.;
             }
         }
         if observer.facing.is_some() && -d.y > d.x.abs() {
@@ -2328,7 +2395,7 @@ impl Senses {
                     && distance > REACH * REACH)
                 || !room.line_open(observer.eye, center))
         {
-            return sound;
+            return (sound, 0.);
         }
         // Cover zeros the target's instant detection radius. The observer's
         // own rear vision radius above is independent of that.
@@ -2341,20 +2408,17 @@ impl Senses {
         } else {
             4. * range * range / distance
         };
-        if self.observe(gain, player, bonuses, Some(observer.perception)) {
-            (Detection::Seen, true)
-        } else {
-            (Detection::None, false)
-        }
+        (sound, gain)
     }
 
     fn touch(&mut self, body: &Body, player: &Player) -> bool {
         let Body {
             room, feet, size, ..
         } = *body;
-        if (player.feet.x - feet.x).abs() > (room.player.width + size.x) * 0.5
+        let player_size = player.size(room);
+        if (player.feet.x - feet.x).abs() > (player_size.x + size.x) * 0.5
             || feet.y + size.y < player.feet.y
-            || player.feet.y + player.height(room) < feet.y
+            || player.feet.y + player_size.y < feet.y
         {
             return false;
         }
@@ -2363,6 +2427,10 @@ impl Senses {
 
     pub(crate) fn accepts_box(&self) -> bool {
         self.immune == 0
+    }
+
+    pub(crate) fn take_counter(&mut self, source: Entity) -> bool {
+        self.hoof_hits.contains(&source) && self.take_contact()
     }
 
     // Unit.udarUnit consumes this window even on a miss. Spikes and
@@ -2406,11 +2474,12 @@ impl WoundFx {
 pub(crate) enum HitFx {
     Contact {
         contact: Option<Vec2>,
-        center: Vec2,
+        body: Option<Rect>,
         scale: f32,
         wound: WoundFx,
     },
     Projectile {
+        body: Rect,
         at: Vec2,
         direction: Vec2,
         wound: WoundFx,
@@ -2419,10 +2488,33 @@ pub(crate) enum HitFx {
 
 #[cfg(feature = "client")]
 impl HitFx {
-    fn projectile(commands: &mut Commands, at: Vec2, direction: Vec2, hit: DirectHit, amount: f32) {
+    // Keep the victim's pose at contact. The next draw may run after a
+    // teleport, a transformation or a change of room.
+    pub(crate) fn body(player: &Player, stats: &Vitals, room: &Room) -> Option<Rect> {
+        if stats.alicorn {
+            return None;
+        }
+        let size = player.size(room);
+        Some(Rect::from_center_size(
+            player.feet + Vec2::Y * (size.y * 0.5),
+            size,
+        ))
+    }
+
+    fn projectile(
+        commands: &mut Commands,
+        body: Option<Rect>,
+        at: Vec2,
+        direction: Vec2,
+        hit: DirectHit,
+        amount: f32,
+    ) {
         let wound = WoundFx::direct(hit, amount);
-        if wound.bleeds() {
+        if let Some(body) = body
+            && wound.bleeds()
+        {
             commands.write_message(Self::Projectile {
+                body,
                 at,
                 direction,
                 wound,
@@ -2453,7 +2545,7 @@ pub(crate) fn contact_feedback(
     commands: &mut Commands,
     (feet, _center, _attacker): (Vec2, Vec2, Vec2),
     hit: DirectHit,
-    _amount: f32,
+    _victim: Option<(&Player, &Vitals, &Room, f32)>,
     slime: bool,
 ) {
     let kind = hit.kind;
@@ -2464,11 +2556,14 @@ pub(crate) fn contact_feedback(
             to: _attacker,
         });
     } else {
+        let (body, amount) = _victim.map_or((None, 0.), |(actor, stats, room, amount)| {
+            (HitFx::body(actor, stats, room), amount)
+        });
         commands.write_message(HitFx::Contact {
             contact: Some((_center + _attacker) * 0.5),
-            center: _center,
+            body,
             scale: HitFx::contact_scale(hit.raw),
-            wound: WoundFx::direct(hit, _amount),
+            wound: WoundFx::direct(hit, amount),
         });
     }
     let sound = match kind {
@@ -2483,6 +2578,7 @@ pub(crate) fn contact_feedback(
 }
 
 struct Victim<'a> {
+    id: PlayerId,
     player: &'a mut Player,
     vitals: &'a mut Vitals,
     bag: &'a mut Inventory,
@@ -2569,7 +2665,7 @@ impl Victim<'_> {
         (room, catalog, pip): (&Room, &Catalog, &PipData),
         time: f64,
     ) -> bool {
-        let player_center = self.player.feet + Vec2::Y * self.player.height(room) * 0.5;
+        let player_center = self.player.center(room);
         let protection = Protection::equipped(self.bag, catalog, pip);
         let undodge = f32::from(matches!(
             species.stats.rig,
@@ -2577,7 +2673,7 @@ impl Victim<'_> {
         ));
         let (kind, amount) =
             if ballistics::dodges_contact(self.player, self.vitals, &protection, undodge) {
-                (NumberKind::Miss, 0.)
+                (NumberKind::Miss(self.id), 0.)
             } else {
                 let (impact, amount) = self.bite(
                     brain,
@@ -2618,10 +2714,10 @@ impl Victim<'_> {
                     commands,
                     (self.player.feet, player_center, center),
                     DirectHit::new(impact, damage),
-                    amount,
+                    Some((self.player, self.vitals, room, amount)),
                     species.stats.slime,
                 );
-                (NumberKind::Player, amount)
+                (NumberKind::Player(self.id), amount)
             };
         commands.write_message(CombatNumber {
             kind,
@@ -2629,7 +2725,7 @@ impl Victim<'_> {
             amount,
             time,
         });
-        kind != NumberKind::Miss
+        !matches!(kind, NumberKind::Miss(_))
     }
 
     fn bite(
@@ -2694,6 +2790,7 @@ impl Plugin for CreaturePlugin {
         // Take the initial HP snapshot before a strike on the first frame of
         // a visit. Resolve deaths before FixedLast persists the room's drops.
         app.add_observer(hearing::witness)
+            .init_resource::<opponents::Population>()
             .add_message::<ghoul::Wave>()
             .add_message::<raider::Attack>()
             .add_message::<Ripple>()
@@ -2827,7 +2924,7 @@ fn spikes(
             species,
             weapons: (&pip, &catalog),
         }
-        .damage(&mut commands, time.elapsed_secs_f64(), amount, kind);
+        .damage(&mut commands, time.elapsed_secs_f64(), amount, kind, None);
     }
 }
 
@@ -3037,14 +3134,10 @@ fn attach(
     journey: Option<Res<crate::play::Journey>>,
     data: Res<CreatureData>,
     mut props: Query<NewProp, Added<Prop>>,
-    players: Query<Entity, Added<Player>>,
     vitals: Query<&Vitals, With<Player>>,
 ) {
-    for entity in &players {
-        commands.entity(entity).insert(Senses::default());
-    }
-    let highest_difficulty = vitals.single().is_ok_and(|v| v.difficulty == 4);
-    let grace = arrival_grace(vitals.single().is_ok_and(|v| v.alicorn));
+    let highest_difficulty = vitals.iter().any(|v| v.difficulty == 4);
+    let grace = arrival_grace(vitals.iter().any(|v| v.alicorn));
     for (entity, prop, mut position, mut hp, returning) in &mut props {
         let obj = &room.objects[prop.0];
         if obj.kind != Kind::Creature || !hp.alive() {
@@ -3146,10 +3239,10 @@ impl CreatureItem<'_, '_> {
     fn react_to_damage(
         &mut self,
         interact: &mut Interactions,
-        avatar: &AvatarItem,
+        players: &[AvatarItem],
         room: &Room,
         species: &Species,
-        loot_at: Option<Vec2>,
+        fell: bool,
     ) {
         // Unit.die defers the reward for a recoverable body. Keep last_hp
         // positive so removing it later can commit the final defeat once.
@@ -3163,6 +3256,10 @@ impl CreatureItem<'_, '_> {
             return;
         }
         let commands = &mut interact.commands;
+        let avatar = players
+            .iter()
+            .find(|p| *p.id == self.brain.reward_owner)
+            .unwrap_or(&players[0]);
         let vitals = &avatar.vitals;
         let player_attack = !self.brain.killed_by_rival;
         if player_attack && obj.id == "bossraider" && self.brain.calls_backup(obj, self.health.0) {
@@ -3194,7 +3291,11 @@ impl CreatureItem<'_, '_> {
                 commands.write_message(view::Flash("necrblast", self.pos.0));
             }
             // UnitBossNecr.spawn clears the generated loot on its children.
-            let loot_at = loot_at.unwrap_or(self.pos.0);
+            let loot_at = if fell {
+                avatar.player.center(room)
+            } else {
+                self.pos.0
+            };
             if obj.conjurer().is_none() {
                 interact.rolls.actor(
                     commands,
@@ -3226,8 +3327,6 @@ struct Interactions<'w, 's> {
     ghost_tiles: Query<'w, 's, &'static crate::play::summon::Ghost>,
     companion: crate::play::summon::Companion<'w, 's>,
     noises: Noises<'w>,
-    focus: ResMut<'w, crate::play::Focus>,
-    lift_aim: crate::play::LiftAim<'w>,
     journey: ResMut<'w, crate::play::Journey>,
     commands: Commands<'w, 's>,
     sounds: MessageWriter<'w, SpatialCue>,
@@ -3244,58 +3343,73 @@ struct Interactions<'w, 's> {
 /// Collect the immutable targeting snapshot before any actor advances.
 /// The pulse is piped directly to motion, never stored as a second clock.
 fn perceive(
-    avatar: Single<(&Player, &mut Vitals, &mut Senses, &Inventory)>,
+    mut players: Query<(
+        &PlayerId,
+        &Player,
+        &mut Vitals,
+        &mut Senses,
+        &Inventory,
+        &crate::play::Focus,
+    )>,
     units: opponents::Units,
     mounts: opponents::Mounts,
     companion: crate::play::summon::Companion,
-    focus: Res<crate::play::Focus>,
+    mut population: ResMut<opponents::Population>,
     story: Res<crate::story::StoryState>,
     (room, data): (Res<Room>, Res<CreatureData>),
     (catalog, pip): (Res<Catalog>, Res<PipData>),
     time: Res<Time<Fixed>>,
     mut disturbances: MessageReader<Disturbance>,
-    mut motion: MessageReader<MotionEvent>,
 ) -> bool {
-    let (player, mut vitals, mut senses, bag) = avatar.into_inner();
-    let dt = time.delta_secs();
-    senses.signature =
-        Signature::from_gear(&vitals.bonuses, &Protection::equipped(bag, &catalog, &pip));
-    senses.immune_limit = match vitals.difficulty {
-        3 => Some(20),
-        4 => Some(15),
-        _ => None,
-    };
-    let pulse = senses.tick(dt, player);
-    if story.defeat > 0. {
-        senses.suspicion.clear();
-        senses.noise = 0.;
-    }
-    if pulse {
-        senses.suspicion.retain(|id, meter| {
-            meter.fade()
-                && id.is_some_and(|id| {
-                    units.get(id).is_ok_and(|unit| unit.health.alive())
-                        || mounts.get(id).is_ok_and(|(_, _, _, hp, _)| hp.alive())
-                })
-        });
-        senses.population.collect(&room, &data, &units, &mounts);
-        if let Some(target) = companion.target(&room, &vitals) {
-            senses.population.add_companion(target);
+    let pulse = population.tick(time.delta_secs());
+    for (_, player, mut vitals, mut senses, bag, focus) in &mut players {
+        senses.signature =
+            Signature::from_gear(&vitals.bonuses, &Protection::equipped(bag, &catalog, &pip));
+        senses.immune_limit = match vitals.difficulty {
+            3 => Some(20),
+            4 => Some(15),
+            _ => None,
+        };
+        if pulse {
+            senses.tick(player);
         }
-    }
-    senses.notice_hit(&mut vitals);
-    if focus.carried.is_some() || player.hovering().is_some() || (pulse && player.exertion.lifted) {
-        senses.demask.expose(200.);
-    }
-    for signal in disturbances.read() {
-        senses.noise = senses.noise.max(signal.noise);
-        senses.demask.expose(signal.shine);
-    }
-    for &event in motion.read() {
-        if let MotionEvent::Land { speed, .. } = event {
+        if story.defeat > 0. || vitals.health <= 0. {
+            senses.clear_detection();
+        }
+        if pulse {
+            senses.suspicion.retain(|id, meter| {
+                meter.fade()
+                    && id.is_some_and(|id| {
+                        units.get(id).is_ok_and(|unit| unit.health.alive())
+                            || mounts.get(id).is_ok_and(|(_, _, _, hp, _)| hp.alive())
+                    })
+            });
+        }
+        senses.notice_hit(&mut vitals);
+        if focus.carried.is_some()
+            || player.hovering().is_some()
+            || (pulse && player.exertion.lifted)
+        {
+            senses.demask.expose(200.);
+        }
+        if let Some(speed) = player.audible_landing() {
             senses.noise = senses
                 .noise
                 .max(hearing::landing(speed / SPEED, player.exertion.run_noise));
+        }
+    }
+    if pulse {
+        population.collect(&room, &data, &units, &mounts);
+        for (&id, _, vitals, ..) in &players {
+            if let Some(target) = companion.target(&room, (id, vitals)) {
+                population.add_companion(target);
+            }
+        }
+    }
+    for signal in disturbances.read() {
+        if let Some((_, _, _, mut senses, ..)) = players.iter_mut().find(|p| *p.0 == signal.owner) {
+            senses.noise = senses.noise.max(signal.noise);
+            senses.demask.expose(signal.shine);
         }
     }
     pulse
@@ -3305,6 +3419,9 @@ fn perceive(
 #[query_data(mutable)]
 struct Avatar {
     entity: Entity,
+    id: &'static PlayerId,
+    focus: &'static mut crate::play::Focus,
+    aim: crate::play::LiftAim,
     player: &'static mut Player,
     vitals: &'static mut Vitals,
     senses: &'static mut Senses,
@@ -3312,22 +3429,28 @@ struct Avatar {
 }
 
 impl AvatarItem<'_, '_> {
-    fn perception<'a>(&'a mut self, journey: &'a mut crate::play::Journey) -> Perception<'a> {
+    fn perception<'a>(
+        &'a mut self,
+        journey: &'a mut crate::play::Journey,
+        population: &'a mut opponents::Population,
+    ) -> Perception<'a> {
         Perception {
             player: &self.player,
             bonuses: &self.vitals.bonuses,
             senses: &mut self.senses,
+            population,
             journey,
         }
     }
 
-    fn victim<'a>(&'a mut self, focus: &'a mut crate::play::Focus) -> Victim<'a> {
+    fn victim(&mut self) -> Victim<'_> {
         Victim {
+            id: *self.id,
             player: &mut self.player,
             vitals: &mut self.vitals,
             senses: &mut self.senses,
             bag: &mut self.bag,
-            focus,
+            focus: &mut self.focus,
         }
     }
 }
@@ -3344,7 +3467,7 @@ impl CreatureItem<'_, '_> {
         &mut self,
         body: Body,
         interact: &mut Interactions,
-        avatar: &AvatarItem,
+        players: &[AvatarItem],
         species: &Species,
         pulse: bool,
         patrol: bool,
@@ -3403,7 +3526,7 @@ impl CreatureItem<'_, '_> {
                 dt,
             },
             interact,
-            avatar,
+            players,
             species,
             size,
         ) {
@@ -3430,7 +3553,8 @@ impl CreatureItem<'_, '_> {
             }
             if matches!(stats.rig, Rig::Vortex | Rig::Dron) {
                 let audible_gain = || {
-                    let listener = avatar.player.feet + Vec2::Y * avatar.player.height(room) * 0.75;
+                    let player = &players[0].player;
+                    let listener = player.feet + Vec2::Y * player.height(room) * 0.75;
                     let gain = ((1. - next.distance(listener) * TILE / 800.) * 2.).min(1.);
                     (gain > 0.).then_some(gain)
                 };
@@ -3488,7 +3612,7 @@ impl CreatureItem<'_, '_> {
                 if !self.health.alive() && stats.resurrects {
                     return;
                 }
-                self.react_to_damage(interact, avatar, room, species, None);
+                self.react_to_damage(interact, players, room, species, false);
                 if !self.health.alive() {
                     return;
                 }
@@ -3538,7 +3662,7 @@ impl CreatureItem<'_, '_> {
         if let Some(step) = self.brain.footstep(
             stats,
             Brain::feet_at(next, size),
-            avatar.player.feet,
+            players[0].player.feet,
             falling,
             pulse,
         ) {
@@ -3551,55 +3675,88 @@ fn simulate(
     In(pulse): In<bool>,
     mut interact: Interactions,
     (room, data): (Res<Room>, Res<CreatureData>),
-    player: Single<Avatar>,
+    mut players: Query<Avatar>,
+    mut population: ResMut<opponents::Population>,
     mut creatures: Query<Creature>,
     mut coord: Local<enclave::Coord>,
     mut carrier: Query<(Entity, &mut thunder::Carrier)>,
 ) {
-    let mut avatar = player.into_inner();
+    let mut players = players.iter_mut().collect::<smallvec::SmallVec<[_; 2]>>();
+    if players.is_empty() {
+        return;
+    }
+    // A living player supplies the listener and friendly controller
+    // context when the host is down.
+    players.sort_unstable_by_key(|p| (p.vitals.health <= 0., *p.id));
     let dt = interact.time.delta_secs();
     let control = !interact.story.control_locked();
     if pulse {
         interact.targets.pending.clear();
+        population.players.clear();
     }
+    interact.targets.carried.clear();
+    for (owner, player) in players.iter().enumerate() {
+        if player.vitals.health <= 0. {
+            continue;
+        }
+        if let Some(body) = player.focus.carried {
+            interact.targets.carried.push(grip::Held {
+                body,
+                owner,
+                recoil: 0.,
+            });
+        }
+        if pulse {
+            let rect = player.player.rect(&room);
+            population
+                .players
+                .push((player.entity, opponents::MeleeTarget::Player(rect)));
+        }
+    }
+    interact
+        .shelves
+        .sample(&room, |id| interact.targets.holder(id).is_some());
+    let inhibitor = inhibitor::Field::new(
+        &room,
+        players.iter().map(|p| (&*p.player, &*p.vitals)),
+        pulse,
+    );
     // Weapon.step closes one fifth of the gap per reference frame.
     let grip_weight = 1. - 0.8_f32.powf(dt * REFERENCE_HZ);
     if pulse && control {
         coord.step(
-            (avatar.entity, interact.journey.at),
+            (players[0].entity, interact.journey.at),
             &creatures,
             &mut interact.commands,
         );
     }
-    let inhibitor = inhibitor::Field::new(&room, &avatar.player, &avatar.vitals, pulse);
     let commands = &mut interact.commands;
     for launch in interact.throws.read() {
         if let Ok(mut target) = creatures.get_mut(launch.entity) {
             let brain = &mut target.brain;
             brain.velocity += launch.impulse;
             brain.thrown = 45;
-            brain.player_throw = true;
+            brain.player_throw = Some(launch.owner);
             brain.ground = None;
             brain.slope = 0;
         }
     }
-    interact.shelves.sample(&room, interact.focus.carried);
     let formation = carrier.single_mut().ok().and_then(|(entity, mut carrier)| {
         let mut hull = creatures.get_mut(entity).ok()?;
         Some(carrier.advance(
             &mut hull,
             &room,
-            &mut avatar.player,
+            &mut players,
             commands,
             pulse,
-            avatar.senses.phase,
+            population.phase,
         ))
     });
     for mut creature in &mut creatures {
         let commands = &mut interact.commands;
         let obj = &room.objects[creature.prop.0];
-        avatar.senses.population.observer = Some(creature.entity);
-        avatar.senses.population.boss = obj.is_boss();
+        population.boss = obj.is_boss();
+        let mut holder = interact.targets.holder(creature.entity);
         let species = &data.entries[&obj.id];
         let stats = &species.stats;
         if pulse {
@@ -3613,32 +3770,31 @@ fn simulate(
             carrier.lost_gun();
         }
         if creature.collapse_step(commands, pulse, obj, species) {
-            if interact.focus.carried == Some(creature.entity) {
-                interact.focus.drop_carried();
+            if let Some(index) = holder {
+                players[index].focus.drop_carried();
             }
             continue;
         }
-        // Unit.udarBullet calls back before applying damage, even when this
-        // blow kills the attacker. Consume the response exactly once.
-        if std::mem::take(&mut creature.brain.retaliating)
-            && avatar.vitals.health > 0.
-            && control
-            && avatar.senses.take_contact()
-        {
-            avatar.victim(&mut interact.focus).contact(
-                commands,
-                Contact::Retaliation,
-                (
-                    &mut creature.brain,
-                    species,
-                    obj.actor.as_ref(),
-                    creature.pos.0,
-                ),
-                (&room, &interact.catalog, &interact.pip),
-                interact.time.elapsed_secs_f64(),
-            );
+        // Unit.udarBullet can counter each kicker even on a killing blow.
+        if control && stats.retaliates {
+            for avatar in &mut players {
+                if avatar.vitals.health > 0. && avatar.senses.take_counter(creature.entity) {
+                    avatar.victim().contact(
+                        commands,
+                        Contact::Retaliation,
+                        (
+                            &mut creature.brain,
+                            species,
+                            obj.actor.as_ref(),
+                            creature.pos.0,
+                        ),
+                        (&room, &interact.catalog, &interact.pip),
+                        interact.time.elapsed_secs_f64(),
+                    );
+                }
+            }
         }
-        creature.react_to_damage(&mut interact, &avatar, &room, species, None);
+        creature.react_to_damage(&mut interact, &players, &room, species, false);
         let commands = &mut interact.commands;
         let sounds = &mut interact.sounds;
         // Mounted guns can fire before the common movement pass.
@@ -3685,23 +3841,15 @@ fn simulate(
                 let key = (brain.clip, brain.pose_frame(species) as u16);
                 brain.poses.push(Some(key));
             }
-            avatar
-                .senses
-                .population
-                .observe(creature.entity, group, brain);
+            population.observe(creature.entity, group, brain);
         }
         let hostile = group.rival(Group::Player);
-        let pacified = hostile && avatar.senses.pacify(brain);
-        // A pacified actor still uses its combat controller against other factions.
-        let patrol = pacified && !avatar.senses.population.has_rival(group, brain);
-        let friendly = patrol || !hostile;
-        let mut lifted = interact.focus.carried == Some(creature.entity);
         if !creature.health.alive() && creature.remains.is_none() {
             if creature.emergence.is_some() {
                 commands.entity(creature.entity).remove::<Emergence>();
             }
-            if lifted {
-                interact.focus.drop_carried();
+            if let Some(index) = holder {
+                players[index].focus.drop_carried();
             }
             continue;
         }
@@ -3731,10 +3879,13 @@ fn simulate(
             }
             brain.contact_immunity = brain.contact_immunity.saturating_sub(1);
             let resistance = &mut creature.resistance;
-            resistance.tick(lifted, stats.levit_max * avatar.vitals.lift_duration);
-            if lifted && resistance.exhausted {
-                interact.focus.drop_carried();
-                lifted = false;
+            let limit = holder.map(|i| stats.levit_max * players[i].vitals.lift_duration);
+            resistance.tick(limit);
+            if let Some(index) = holder
+                && resistance.exhausted
+            {
+                players[index].focus.drop_carried();
+                holder = None;
             }
         }
         let (grip_center, stance) = if creature.remains.is_some() {
@@ -3743,19 +3894,20 @@ fn simulate(
             obj.stance_bounds(center, brain.low_profile(stats).as_ref())
         };
         let mut body = Body {
-            lifted,
+            lifted: holder.is_some(),
             room: &room,
             feet,
             size,
             wet: room.swimming_at(feet, stance.y),
         };
-        if body.lifted {
+        if let Some(index) = holder {
+            let caster = &players[index];
             brain.ground = None;
             brain.slope = 0;
-            let target = interact.lift_aim.point().unwrap_or(grip_center);
+            let target = caster.aim.point().unwrap_or(grip_center);
             // Unit.forces combines lift and immersion, each retaining 0.8.
             let drag = if body.wet { 0.8 * 0.8 } else { 0.8 };
-            interact.focus.guide.carry(
+            caster.focus.guide.carry(
                 &mut brain.velocity,
                 target - grip_center,
                 dt * REFERENCE_HZ,
@@ -3763,12 +3915,38 @@ fn simulate(
             );
         }
         brain.check_mount(&room, &mut creature.resistance);
+        let index = if !hostile || creature.remains.is_some() {
+            0
+        } else if pulse {
+            let observer = body.observer(
+                stats,
+                brain.look_direction(),
+                brain.level,
+                brain.notice_delay,
+            );
+            population.choose(brain, &room, observer, &players, |id| {
+                interact.companion.owner(id)
+            })
+        } else {
+            players
+                .iter()
+                .position(|p| *p.id == brain.quarry)
+                .unwrap_or(0)
+        };
+        let holder_entity = holder.map(|i| players[i].entity);
+        let avatar = &mut players[index];
+        avatar.senses.observer = Some(creature.entity);
+        let pacified = hostile && avatar.senses.pacify(brain, &population);
+        // A pacified actor still uses its combat controller against other factions.
+        let patrol = pacified && !population.has_rival(group, brain);
+        let friendly = patrol || !hostile;
         let enabled = obj.enabled && control;
         let can_act = enabled && avatar.vitals.health > 0.;
         if let Some(field) = brain.field {
             if pulse && !pacified && can_act {
-                avatar.victim(&mut interact.focus).field_step(
-                    brain,
+                brain.field_step(
+                    &mut players,
+                    index,
                     &body,
                     species,
                     creature.entity,
@@ -3822,7 +4000,7 @@ fn simulate(
                     brain.ambush(
                         &body,
                         (stats.observ, stats.combat_track.as_ref()),
-                        &mut avatar.perception(&mut interact.journey),
+                        &mut avatar.perception(&mut interact.journey, &mut population),
                     );
                     if !brain.veil.underground() {
                         creature.resistance.enabled = stats.levit;
@@ -3832,7 +4010,11 @@ fn simulate(
                 continue;
             }
             if brain.veil.slime() {
-                if can_act && brain.stepped_on(&body, &avatar.player) {
+                if enabled
+                    && players
+                        .iter()
+                        .any(|p| p.vitals.health > 0. && brain.stepped_on(&body, &p.player))
+                {
                     // UnitSlime.activate is exclusive to a floor trap (tr >= 10).
                     // It ruptures into a lingering cloud, without a weapon hit,
                     // knockback or XP. Killing it before activation is safe.
@@ -3865,7 +4047,7 @@ fn simulate(
                 &interact.pip,
             );
         if creature.remains.is_some() {
-            creature.advance_motion(body, &mut interact, &avatar, species, pulse, patrol);
+            creature.advance_motion(body, &mut interact, &players, species, pulse, patrol);
             continue;
         }
         #[cfg(feature = "client")]
@@ -3942,11 +4124,11 @@ fn simulate(
                 source: creature.prop.0,
                 catalog: &interact.catalog,
                 actor: &avatar.player,
-                pet: interact.companion.aim(&room, &avatar.vitals),
-                vitals: &mut avatar.vitals,
-                guard: &mut interact.targets.guard,
-                carried: interact.focus.carried,
+                pet: interact.companion.aim(&room, (*avatar.id, &avatar.vitals)),
+                vitals: &avatar.vitals,
+                targets: &mut interact.targets,
                 senses: &mut avatar.senses,
+                population: &mut population,
                 journey: &mut interact.journey,
                 content: &interact.pip,
                 commands,
@@ -3993,8 +4175,13 @@ fn simulate(
                         commands.entity(creature.entity).remove::<Intangible>();
                     } else {
                         commands.entity(creature.entity).insert(Intangible);
-                        if body.lifted {
-                            interact.focus.drop_carried();
+                        if body.lifted
+                            && let Some(id) = holder_entity
+                        {
+                            commands
+                                .entity(id)
+                                .entry::<crate::play::Focus>()
+                                .and_modify(|mut focus| focus.drop_carried());
                             body.lifted = false;
                         }
                     }
@@ -4038,8 +4225,11 @@ fn simulate(
             brain.pause_control();
             Some(false)
         } else if stats.nest() {
-            let awake =
-                brain.tend_nest(stats, &body, &mut avatar.perception(&mut interact.journey));
+            let awake = brain.tend_nest(
+                stats,
+                &body,
+                &mut avatar.perception(&mut interact.journey, &mut population),
+            );
             if let Some(request) = obj.nest_tick(creature.prop.0, awake, creature.health.0) {
                 commands.write_message(request);
             }
@@ -4051,18 +4241,23 @@ fn simulate(
                 source: creature.entity,
                 index: creature.prop.0,
                 avatar: avatar.entity,
-                pet: interact.companion.aim(&room, &avatar.vitals),
+                pet: interact.companion.aim(&room, (*avatar.id, &avatar.vitals)),
                 player: &mut avatar.player,
                 vitals: &avatar.vitals,
                 journey: &mut interact.journey,
                 commands,
                 targets: &mut interact.targets,
                 faction,
-                carried: interact.focus.carried,
                 control_locked: !control,
             };
             if stats.ghoul {
-                brain.ghoul_step(&body, species, &mut battle, &mut avatar.senses)
+                brain.ghoul_step(
+                    &body,
+                    species,
+                    &mut battle,
+                    &mut avatar.senses,
+                    &mut population,
+                )
             } else if stats.rig == Rig::Alicorn {
                 if !pacified && brain.rival.is_none() {
                     brain.alicorn_lift(&body, stats, &mut battle);
@@ -4098,7 +4293,7 @@ fn simulate(
             scripted.then_some(direct_contact)
         };
         let attacking = special.unwrap_or_else(|| {
-            let mut view = avatar.perception(&mut interact.journey);
+            let mut view = avatar.perception(&mut interact.journey, &mut population);
             brain.decide(species, &body, &mut view) && !patrol
         });
         if pulse {
@@ -4120,8 +4315,8 @@ fn simulate(
                 && matches!(stats.rig, Rig::Eqd | Rig::Alicorn)
                 && let Some(destination) = brain.blink(&body, &avatar.player)
             {
-                if interact.focus.carried == Some(creature.entity) {
-                    interact.focus.drop_carried();
+                if let Some(index) = holder {
+                    players[index].focus.drop_carried();
                 }
                 #[cfg(feature = "client")]
                 warp_effects(commands, creature.entity, center, destination);
@@ -4129,9 +4324,7 @@ fn simulate(
                 brain.finish_shock(decay_shock, burn_tick);
                 continue;
             }
-            if stats.rig == Rig::Msp
-                && brain.spider_triggered(&body, &avatar.player, &avatar.senses)
-            {
+            if stats.rig == Rig::Msp && brain.spider_triggered(&body, &avatar.player, &population) {
                 crate::play::support_hit(
                     commands,
                     creature.entity,
@@ -4165,7 +4358,7 @@ fn simulate(
         if pulse
             && active
             && let Some(slime) = SlimeSurface::touch(
-                &avatar.senses.population.surfaces,
+                &population.surfaces,
                 brain,
                 stats,
                 group,
@@ -4175,8 +4368,7 @@ fn simulate(
         {
             slime.hit(commands, creature.entity, attack_center, body.size * 0.5);
         }
-        let surface =
-            stats.slime && active && !avatar.player.in_cover() && brain.can_make_contact(stats);
+        let surface = stats.slime && active && brain.can_make_contact(stats);
         let departing = pulse
             && !body.lifted
             && brain.stun == 0
@@ -4185,7 +4377,7 @@ fn simulate(
                     creature.prop.0,
                     attack_center,
                     size.x,
-                    &avatar.senses.population.rotors,
+                    &population.rotors,
                     stats.acceleration * SPEED / 10.,
                     &mut brain.velocity,
                 )
@@ -4195,7 +4387,7 @@ fn simulate(
         let rival = brain
             .rival
             .filter(|_| attacking)
-            .and_then(|id| avatar.senses.population.get(id).map(|target| (id, target)));
+            .and_then(|id| population.get(id).map(|target| (id, target)));
         if let Some(target) = rival.filter(|(_, target)| target.group != Group::Companions) {
             connected = brain.hit_rival(
                 obj.offender(creature.prop.0),
@@ -4210,7 +4402,7 @@ fn simulate(
             let (damage, kind) = brain.body_attack(stats, obj.actor.as_ref(), &interact.pip);
             interact.companion.contact(
                 &room,
-                &mut avatar.vitals,
+                (*avatar.id, &mut avatar.vitals),
                 attack_center,
                 body.size * 0.5,
                 kind,
@@ -4222,21 +4414,31 @@ fn simulate(
             if connected {
                 brain.after_body_contact(stats.rig);
             }
-        } else if (attacking && !pacified || surface)
-            && avatar.vitals.health > 0.
-            && control
-            && avatar.senses.touch(&body, &avatar.player)
-        {
-            connected = avatar.victim(&mut interact.focus).contact(
-                commands,
-                creature
-                    .blade
-                    .as_ref()
-                    .map_or(Contact::Body, |b| Contact::Blade(b.scale)),
-                (brain, species, obj.actor.as_ref(), attack_center),
-                (&room, &interact.catalog, &interact.pip),
-                interact.time.elapsed_secs_f64(),
-            );
+        } else if control && (attacking && !pacified || surface) {
+            // A slime is a surface hazard. A bite is aimed at a single target.
+            let recipients = if surface {
+                &mut players[..]
+            } else {
+                &mut players[index..=index]
+            };
+            for victim in recipients {
+                if victim.vitals.health <= 0.
+                    || surface && victim.player.in_cover()
+                    || !victim.senses.touch(&body, &victim.player)
+                {
+                    continue;
+                }
+                connected |= victim.victim().contact(
+                    commands,
+                    creature
+                        .blade
+                        .as_ref()
+                        .map_or(Contact::Body, |b| Contact::Blade(b.scale)),
+                    (brain, species, obj.actor.as_ref(), attack_center),
+                    (&room, &interact.catalog, &interact.pip),
+                    interact.time.elapsed_secs_f64(),
+                );
+            }
         }
         if connected && let Some(rotor) = &mut creature.rotor {
             let facing = brain.facing;
@@ -4282,7 +4484,12 @@ fn simulate(
             }
             continue;
         }
-        creature.advance_motion(body, &mut interact, &avatar, species, pulse, patrol);
+        creature.advance_motion(body, &mut interact, &players, species, pulse, patrol);
+    }
+    if pulse {
+        for held in interact.targets.carried.iter().filter(|h| h.recoil > 0.) {
+            players[held.owner].vitals.guard_recoil(held.recoil);
+        }
     }
 }
 
@@ -4373,6 +4580,7 @@ pub(crate) mod tests {
                 &body,
                 (0., None),
                 &mut Perception {
+                    population: &mut default(),
                     player: &player,
                     bonuses: &Bonuses::default(),
                     senses: &mut senses,
@@ -4508,6 +4716,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hearing_can_complete_a_sighting_on_the_same_scan() {
+        let room = arena();
+        let player = Player::new(vec2(6., 1.));
+        let observer = Observer::test_at(vec2(1., 2.), None);
+        let mut senses = Senses {
+            noise: 500.,
+            ..default()
+        };
+        let mut scan = || senses.find_target(&room, &player, &default(), observer);
+        // On the third scan the visual check needs that scan's sound
+        // to reach the threshold. Earlier scans grant no alert.
+        for _ in 0..2 {
+            assert_eq!(scan(), (Detection::None, false));
+        }
+        assert_eq!(scan(), (Detection::Seen, true));
+    }
+
+    #[test]
     #[ignore = "requires the compiled 1.04 skill curves"]
     fn sneak_compares_sight_only_and_crouching_reduces_both_channels() {
         let pip = &crate::content::PIP;
@@ -4520,13 +4746,11 @@ pub(crate) mod tests {
         // Five points reduce sight from 4 to 1.6. Tier two removes another
         // 0.7 while crouched. Neither sound nor fully exposed sight gets
         // that initial reduction.
-        senses.observe(4., &player, &bonuses, Some(0.));
-        assert!((senses.observed() - 0.9).abs() < 0.001);
-        senses.observe(4., &player, &bonuses, None);
-        assert!((senses.observed() - 4.2).abs() < 0.001);
+        let gain = |senses: &Senses, perception| senses.gain(4., &player, &bonuses, perception);
+        assert!((gain(&senses, Some(0.)) - 0.9).abs() < 0.001);
+        assert!((gain(&senses, None) - 3.3).abs() < 0.001);
         senses.demask.expose(100.);
-        senses.observe(4., &player, &bonuses, Some(0.));
-        assert!((senses.observed() - 7.5).abs() < 0.001);
+        assert!((gain(&senses, Some(0.)) - 3.3).abs() < 0.001);
     }
 
     #[test]
@@ -4555,7 +4779,7 @@ pub(crate) mod tests {
         assert_eq!(watch(&mut senses, &player, &stats), 4.);
         assert_eq!(senses.noise, 0.);
         for _ in 0..40 {
-            senses.tick(1. / REFERENCE_HZ, &player);
+            senses.tick(&player);
             senses.notice_hit(&mut stats);
         }
         assert_eq!(watch(&mut senses, &player, &stats), 0.);
@@ -4564,23 +4788,26 @@ pub(crate) mod tests {
     #[cfg(feature = "client")]
     #[test]
     fn detection_uses_peak_without_combining_observers() {
+        let room = arena();
         let player = Player::new(vec2(6., 1.));
         let mut senses = Senses::default();
         senses.signature.indicator = true;
         let mut world = World::new();
         let a = world.spawn_empty().id();
         let b = world.spawn_empty().id();
-        senses.population.observer = Some(a);
-        senses.observe(12., &player, &Bonuses::default(), None);
-        senses.population.observer = Some(b);
-        senses.observe(10., &player, &Bonuses::default(), None);
-        assert_eq!(senses.observed(), 10.);
-        assert_eq!(senses.indicator(), Some(12. / SPOTTED));
-        senses.population.observer = Some(a);
-        senses.observe(8., &player, &Bonuses::default(), None);
-        assert_eq!(senses.observed(), SPOTTED);
-        senses.population.observer = Some(b);
-        assert_eq!(senses.observed(), 10.);
+        let observer = Observer::test_at(vec2(1., 2.), None);
+        let scan = |senses: &mut Senses, entity| {
+            senses.observer = Some(entity);
+            senses.detect(&room, &player, &default(), observer)
+        };
+        for _ in 0..4 {
+            assert_eq!(scan(&mut senses, a), Detection::None);
+        }
+        assert_eq!(scan(&mut senses, b), Detection::None);
+        assert_eq!(senses.indicator(), Some(16. / SPOTTED));
+        assert_eq!(scan(&mut senses, a), Detection::Seen);
+        assert_eq!(scan(&mut senses, b), Detection::None);
+        assert_eq!(senses.observed(), 8.);
     }
 
     #[test]
@@ -4599,8 +4826,7 @@ pub(crate) mod tests {
         senses.signature.visibility = 0.8;
         senses.detect(&room, &player, &bonuses, observer);
         assert!((senses.observed() - 1.44).abs() < 0.001);
-        senses.observe(4., &player, &bonuses, None);
-        assert!((senses.observed() - 2.08).abs() < 0.001);
+        assert!((senses.gain(4., &player, &bonuses, None) - 0.64).abs() < 0.001);
     }
 
     #[test]
@@ -4633,11 +4859,9 @@ pub(crate) mod tests {
             Detection::Seen
         );
         assert_eq!(senses.observed(), 21.5);
-        senses.observe(4., &player, &bonuses, None);
-        assert_eq!(senses.observed(), 23.);
+        assert_eq!(senses.gain(4., &player, &bonuses, None), 1.5);
         player.crouched = true;
-        senses.observe(4., &player, &bonuses, None);
-        assert_eq!(senses.observed(), 24.);
+        assert_eq!(senses.gain(4., &player, &bonuses, None), 1.);
         player.crouched = false;
 
         // At this distance, halving the base range brings the gain below
@@ -4649,7 +4873,7 @@ pub(crate) mod tests {
             senses.detect(&room, &player, &bonuses, observer),
             Detection::Seen
         );
-        assert_eq!(senses.observed(), 24.);
+        assert_eq!(senses.observed(), 21.5);
         senses = Senses::default();
         assert_eq!(
             senses.detect(&room, &player, &bonuses, observer),
@@ -4740,13 +4964,13 @@ pub(crate) mod tests {
         let body = Body::dry(&room, vec2(3.65, 1.001), Vec2::splat(0.625));
         let mut brain = Brain {
             thrown: 45,
-            player_throw: true,
+            player_throw: Some(crate::play::PlayerId::HOST),
             velocity: vec2(25., -1.) * SPEED,
             ..default()
         };
         let (_, hit) = brain.travel(&body, 1. / crate::SIMULATION_HZ as f32, 4.);
         let wall = hit.impact.unwrap();
-        assert!(wall.player_throw);
+        assert_eq!(wall.player_throw, Some(crate::play::PlayerId::HOST));
         assert_eq!(wall.face, Vec2::X);
         assert_eq!(brain.thrown, 0);
     }
@@ -4759,7 +4983,7 @@ pub(crate) mod tests {
         let mut body = Body::dry(&room, vec2(3.5, 2.03125), Vec2::splat(0.625));
         let mut brain = Brain {
             thrown: 45,
-            player_throw: true,
+            player_throw: Some(crate::play::PlayerId::HOST),
             velocity: vec2(15., -20.) * SPEED,
             ..default()
         };
@@ -4770,7 +4994,7 @@ pub(crate) mod tests {
         body.feet.y = 1.03125;
         let (_, hit) = brain.travel(&body, dt, 4.);
         let wall = hit.impact.unwrap();
-        assert!(wall.player_throw && !brain.player_throw);
+        assert!(wall.player_throw.is_some() && brain.player_throw.is_none());
         assert!((wall.amount - 25. / 12. * 2.).abs() < 0.001);
         assert_eq!(brain.thrown, 0);
         brain.velocity.y = -20. * SPEED;
@@ -4948,6 +5172,7 @@ pub(crate) mod tests {
                 if brain.can_make_contact(&species.stats) && senses.touch(&body, &player) {
                     hits += 1;
                     Victim {
+                        id: PlayerId::HOST,
                         player: &mut player,
                         vitals: &mut vitals,
                         bag: &mut bag,
@@ -4998,12 +5223,11 @@ pub(crate) mod tests {
         body.feet.x = 2.;
         assert!(senses.touch(&body, &player));
         // No damage call here. Dodging still consumes the shared window.
-        let dt = 1. / crate::SIMULATION_HZ as f32;
-        for _ in 1..crate::SIMULATION_HZ {
-            senses.tick(dt, &player);
+        for _ in 1..REFERENCE_HZ as u32 {
+            senses.tick(&player);
         }
         assert!(!senses.touch(&body, &player));
-        senses.tick(dt, &player);
+        senses.tick(&player);
         assert!(senses.touch(&body, &player));
     }
 }

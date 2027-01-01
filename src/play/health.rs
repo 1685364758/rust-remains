@@ -15,7 +15,7 @@ pub(super) use radiation::Field as ExposureField;
 pub(crate) use radiation::Susceptible;
 
 #[derive(Message)]
-pub struct CriticalHealth;
+pub struct CriticalHealth(pub PlayerId);
 
 #[derive(Message)]
 pub struct Bubble(pub Vec2);
@@ -64,11 +64,18 @@ pub struct ActiveEffect {
 
 impl Focus {
     // Travel replaces Focus. Queue the notice after the destination is installed.
-    pub(super) fn queue_effect_end(commands: &mut Commands, id: &str, meal: bool, center: Vec2) {
+    pub(super) fn queue_effect_end(
+        commands: &mut Commands,
+        entity: Entity,
+        id: &str,
+        meal: bool,
+        center: Vec2,
+    ) {
         let id = id.to_owned();
         commands.queue(move |world: &mut World| {
             let fx = world
-                .resource_mut::<Focus>()
+                .get_mut::<Focus>(entity)
+                .unwrap()
                 .effect_ended(&id, meal, center);
             if let Some(fx) = fx {
                 world.write_message(fx);
@@ -160,16 +167,16 @@ pub struct Vitals {
     pub(super) mana_recovery: f32,
     rules: Physiology,
     severity: [usize; 5],
+    reported_severity: [usize; 5],
 }
 
 pub(super) fn weigh(
     pip: Res<PipData>,
     catalog: Res<Catalog>,
     room: Res<Room>,
-    mut focus: ResMut<Focus>,
-    mut players: Query<(&Inventory, &mut Vitals), Changed<Inventory>>,
+    mut players: Query<(&Inventory, &mut Vitals, &mut Focus), Changed<Inventory>>,
 ) {
-    for (bag, mut stats) in &mut players {
+    for (bag, mut stats, mut focus) in &mut players {
         if stats.progress.rules.limited_weight {
             let was = stats.load.burden;
             stats.update_load(bag, &catalog, &pip);
@@ -313,6 +320,7 @@ impl Vitals {
             mana_recovery: 1.,
             rules,
             severity: [0; 5],
+            reported_severity: [0; 5],
         }
     }
 
@@ -990,56 +998,61 @@ impl Vitals {
 /// independently. The first control pass uses the authored autoAttack value.
 pub(super) fn compulsion(
     time: Res<Time<Fixed>>,
-    (room, story, pointer): (Res<Room>, Res<StoryState>, Res<Pointer>),
-    actor: Single<(&Player, &mut Vitals, &mut Inventory)>,
-    mut controls: ResMut<Controls>,
-    mut sats: ResMut<sats::Sats>,
+    (room, story): (Res<Room>, Res<StoryState>),
+    mut players: Query<(
+        &Player,
+        &mut Vitals,
+        &mut Inventory,
+        &Pointer,
+        &mut Controls,
+        &mut sats::Sats,
+    )>,
 ) {
-    let (player, mut stats, mut bag) = actor.into_inner();
-    if !stats.can_attack() {
-        controls.suppress_attacks(stats.rat_form() || stats.alicorn);
-        if bag.selected().is_some() {
-            bag.stow();
+    for (player, mut stats, mut bag, pointer, mut controls, mut sats) in &mut players {
+        if !stats.can_attack() {
+            controls.suppress_attacks(stats.rat_form() || stats.alicorn);
+            if bag.selected().is_some() {
+                bag.stow();
+            }
+            if sats.planning() || sats.queued() > 0 {
+                sats.clear();
+            }
+            continue;
         }
-        if sats.planning() || sats.queued() > 0 {
-            sats.clear();
+        if room.base || story.input_blocked() || stats.health <= 0. || !stats.forced_attack() {
+            controls.compulsion = None;
+            continue;
         }
-        return;
+        let previous = controls.compulsion;
+        let mut attack = crate::input::Compulsion {
+            aim: previous
+                .map(|last| last.aim)
+                .or(pointer.0)
+                .unwrap_or(player.feet + Vec2::X * f32::from(player.facing)),
+            active: stats.auto_attack,
+        };
+        let frames = f64::from(REFERENCE_HZ);
+        if previous.is_some()
+            && (time.elapsed_secs_f64() * frames).fract() < time.delta_secs_f64() * frames
+        {
+            if sats.queued() == 0 && fastrand::f32() < 0.05 {
+                attack.aim = vec2(
+                    fastrand::f32() * room.columns as f32,
+                    fastrand::f32() * room.rows as f32,
+                );
+            }
+            if fastrand::f32() < 0.1 {
+                // UnitPlayer.actions toggles the next trigger after control.
+                stats.auto_attack = !attack.active;
+            }
+        }
+        controls.compel(attack, stats.alicorn);
     }
-    if room.base || story.input_blocked() || stats.health <= 0. || !stats.forced_attack() {
-        controls.compulsion = None;
-        return;
-    }
-    let previous = controls.compulsion;
-    let mut attack = crate::input::Compulsion {
-        aim: previous
-            .map(|last| last.aim)
-            .or(pointer.0)
-            .unwrap_or(player.feet + Vec2::X * f32::from(player.facing)),
-        active: stats.auto_attack,
-    };
-    let frames = f64::from(REFERENCE_HZ);
-    if previous.is_some()
-        && (time.elapsed_secs_f64() * frames).fract() < time.delta_secs_f64() * frames
-    {
-        if sats.queued() == 0 && fastrand::f32() < 0.05 {
-            attack.aim = vec2(
-                fastrand::f32() * room.columns as f32,
-                fastrand::f32() * room.rows as f32,
-            );
-        }
-        if fastrand::f32() < 0.1 {
-            // UnitPlayer.actions toggles the next trigger after control.
-            stats.auto_attack = !attack.active;
-        }
-    }
-    controls.compel(attack, stats.alicorn);
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ExperienceFeedback<'w> {
     time: Res<'w, Time<Fixed>>,
-    focus: ResMut<'w, Focus>,
     numbers: MessageWriter<'w, CombatNumber>,
     levels: MessageWriter<'w, LevelUp>,
     sounds: MessageWriter<'w, Cue>,
@@ -1048,21 +1061,23 @@ pub(crate) struct ExperienceFeedback<'w> {
 pub(super) fn award(
     pip: Res<PipData>,
     room: Res<Room>,
-    player: Single<(&Player, &mut Vitals)>,
+    mut players: Query<(&PlayerId, &Player, &mut Vitals, &mut Focus)>,
     mut rewards: MessageReader<Experience>,
     mut feedback: ExperienceFeedback,
 ) {
-    let (actor, mut stats) = player.into_inner();
+    // Quest and defeat events are room rewards. Grant each once to each
+    // participant, but emit floating numbers and announcements only once.
     for reward in rewards.read() {
-        feedback.grant(actor, &mut stats, &pip, &room, reward);
+        for (&id, actor, mut stats, mut focus) in &mut players {
+            feedback.grant((id, actor, &mut stats, &mut focus), &pip, &room, reward);
+        }
     }
 }
 
 impl ExperienceFeedback<'_> {
     pub(crate) fn grant(
         &mut self,
-        actor: &Player,
-        stats: &mut Vitals,
+        (owner, actor, stats, focus): (PlayerId, &Player, &mut Vitals, &mut Focus),
         pip: &PipData,
         room: &Room,
         reward: &Experience,
@@ -1074,25 +1089,31 @@ impl ExperienceFeedback<'_> {
         let (granted, learned) = stats
             .progress
             .gain_with(reward.amount, Some(&pip.progression));
-        self.numbers.write(CombatNumber {
-            kind: NumberKind::Experience,
-            center: reward
-                .center
-                .unwrap_or_else(|| actor.feet + Vec2::Y * actor.height(room)),
-            amount: reward.amount as f32,
-            time: self.time.elapsed_secs_f64(),
-        });
+        if owner == PlayerId::HOST {
+            self.numbers.write(CombatNumber {
+                kind: NumberKind::Experience,
+                center: reward
+                    .center
+                    .unwrap_or_else(|| actor.feet + Vec2::Y * actor.height(room)),
+                amount: reward.amount as f32,
+                time: self.time.elapsed_secs_f64(),
+            });
+        }
         if stats.progress.level != old_level {
             stats.recalculate(pip);
-            self.levels.write(LevelUp(stats.progress.level));
-            audible(&mut self.sounds, "levelup", 1.);
+            self.levels.write(LevelUp {
+                owner,
+                level: stats.progress.level,
+            });
+            if owner == PlayerId::HOST {
+                audible(&mut self.sounds, "levelup", 1.);
+            }
             let levels = stats.progress.level - old_level;
             if granted > 0 {
-                self.focus
-                    .reward("info/skillPoints", String::new(), granted);
+                focus.reward("info/skillPoints", String::new(), granted);
             }
-            self.focus.report_growth(learned, &mut self.sounds);
-            self.focus.reward("info/perkPoint", String::new(), levels);
+            focus.report_growth(learned, &mut self.sounds);
+            focus.reward("info/perkPoint", String::new(), levels);
         }
     }
 }
@@ -1114,13 +1135,15 @@ impl InternalHit {
             .get_mut::<Player>(entity)
             .is_some_and(|mut actor| actor.impact(0., self.shock))
         {
-            world.resource_mut::<Focus>().drop_carried();
+            world.get_mut::<Focus>(entity).unwrap().drop_carried();
         }
         // Unit.damage hides small internal hits and groups the others
         // with ordinary hits on the player.
-        if CombatNumber::show_damage(100, self.amount) {
+        if CombatNumber::show_damage(100, self.amount)
+            && let Some(&id) = world.get::<PlayerId>(entity)
+        {
             world.write_message(CombatNumber {
-                kind: NumberKind::Player,
+                kind: NumberKind::Player(id),
                 center,
                 amount: self.amount,
                 time,
@@ -1148,11 +1171,11 @@ pub(crate) struct DirectHit {
 }
 
 impl DirectHit {
-    pub(crate) fn number(self) -> NumberKind {
+    pub(crate) fn number(self, target: PlayerId) -> NumberKind {
         if self.critical.is_some() {
-            NumberKind::PlayerCritical
+            NumberKind::PlayerCritical(target)
         } else {
-            NumberKind::Player
+            NumberKind::Player(target)
         }
     }
 
@@ -1576,7 +1599,7 @@ fn periodic_impact(
             .get_mut::<Player>(entity)
             .is_some_and(|mut player| player.impact(fraction, if kind == 3 { 33 } else { 0 }))
         {
-            let mut focus = world.resource_mut::<Focus>();
+            let mut focus = world.get_mut::<Focus>(entity).unwrap();
             focus.drop_carried();
         }
     });
@@ -1585,7 +1608,7 @@ fn periodic_impact(
 pub(super) fn advance(
     time: Res<Time<Fixed>>,
     (room, story): (Res<Room>, Res<StoryState>),
-    player: Single<(Entity, &Player, &mut Inventory, &mut Vitals)>,
+    mut players: Query<(Entity, &Player, &mut Inventory, &mut Vitals)>,
     (catalog, pip): (Res<Catalog>, Res<PipData>),
     mut environment: radiation::Environment,
     mut commands: Commands,
@@ -1596,264 +1619,275 @@ pub(super) fn advance(
         MessageWriter<Cue>,
     ),
 ) {
-    let (entity, actor, mut bag, mut stats) = player.into_inner();
     if story.defeat > 0. {
         return;
     }
     let frames = time.delta_secs() * REFERENCE_HZ;
-    if stats.health > 0.
-        && let Some(effect) = stats.advance_armor(
-            &bag,
-            &catalog,
-            &pip,
-            story.control && actor.armor_requested,
-            frames,
-        )
-    {
-        let key = format!("eff_start/{effect}");
-        commands.queue(move |world: &mut World| {
-            world.resource_mut::<Focus>().notify(key);
-        });
-    }
     // Roll once on each original animation frame, independent of display FPS.
     let now = time.elapsed_secs_f64() * f64::from(REFERENCE_HZ);
     let pulse = now.fract() < f64::from(frames);
-    let mut clouds = [0.; 3];
-    if stats.health <= 0. {
-        stats.exposure = 0.;
-    } else if pulse {
+    if pulse && players.iter().any(|(_, _, _, stats)| stats.health > 0.) {
         environment.refresh(&room);
         if story.control && !room.protects_player() {
             environment.affect_creatures(&room, &mut commands);
         }
-        let size = vec2(room.player.width, actor.height(&room));
-        let body = Rect::from_center_size(actor.feet + Vec2::Y * size.y * 0.5, size);
-        // UnitPlayer emits one droplet per reference frame only while
-        // spending alicorn sprint mana under a roof.
-        if stats.alicorn && actor.boosting_flight() && !room.open_sky && stats.mana_recovery < 0. {
-            feedback.1.write(PlayerEmission::FlightTrail {
-                center: body.center(),
-                velocity: actor.velocity / SPEED_UNIT,
+    }
+    for (entity, actor, mut bag, mut stats) in &mut players {
+        if stats.health > 0.
+            && let Some(effect) = stats.advance_armor(
+                &bag,
+                &catalog,
+                &pip,
+                story.control && actor.armor_requested,
+                frames,
+            )
+        {
+            let key = format!("eff_start/{effect}");
+            commands.queue(move |world: &mut World| {
+                world.get_mut::<Focus>(entity).unwrap().notify(key);
             });
         }
-        let (rate, damage) = stats
-            .sources
-            .sample(&environment.field, body, actor.immersed);
-        clouds = damage;
-        stats.exposure = rate;
-        stats.feed_radiation(rate);
-        if !story.control_locked() && rate > 0. {
-            let gear = Protection::equipped(&bag, &catalog, &pip);
-            stats.irradiate(1. / REFERENCE_HZ, gear.radiation_transmission());
+        let mut clouds = [0.; 3];
+        if stats.health <= 0. {
+            stats.exposure = 0.;
+        } else if pulse {
+            let size = actor.size(&room);
+            let body = Rect::from_center_size(actor.feet + Vec2::Y * size.y * 0.5, size);
+            // UnitPlayer emits one droplet per reference frame only while
+            // spending alicorn sprint mana under a roof.
+            if stats.alicorn
+                && actor.boosting_flight()
+                && !room.open_sky
+                && stats.mana_recovery < 0.
+            {
+                feedback.1.write(PlayerEmission::FlightTrail {
+                    center: body.center(),
+                    velocity: actor.velocity / SPEED_UNIT,
+                });
+            }
+            let (rate, damage) = stats
+                .sources
+                .sample(&environment.field, body, actor.immersed);
+            clouds = damage;
+            stats.exposure = rate;
+            stats.feed_radiation(rate);
+            if !story.control_locked() && rate > 0. {
+                let gear = Protection::equipped(&bag, &catalog, &pip);
+                stats.irradiate(1. / REFERENCE_HZ, gear.radiation_transmission());
+            }
+            if rate > 0.1 && fastrand::f32() < (rate / 10.).min(0.5) {
+                feedback
+                    .3
+                    .write(Cue(format!("geiger{}", fastrand::u8(1..=3)), 1.));
+            }
         }
-        if rate > 0.1 && fastrand::f32() < (rate / 10.).min(0.5) {
-            feedback
-                .3
-                .write(Cue(format!("geiger{}", fastrand::u8(1..=3)), 1.));
+        if pulse
+            && stats.health > 0.
+            && stats.soaking.tick(actor.swimming)
+            && let Some(rule) = pip.timed_effects.get("namok")
+        {
+            stats.add_effect(&pip, "namok", rule.seconds);
         }
-    }
-    if pulse
-        && stats.health > 0.
-        && stats.soaking.tick(actor.swimming)
-        && let Some(rule) = pip.timed_effects.get("namok")
-    {
-        stats.add_effect(&pip, "namok", rule.seconds);
-    }
-    if actor.swimming && stats.health > 0. && pulse {
-        let chance = if stats.breath > 0. { 0.1 } else { 0.5 };
-        if fastrand::f32() < chance {
-            let mouth = vec2(23. * f32::from(actor.facing), 58.) / TILE;
-            feedback.0.write(Bubble(actor.feet + mouth));
+        if actor.swimming && stats.health > 0. && pulse {
+            let chance = if stats.breath > 0. { 0.1 } else { 0.5 };
+            if fastrand::f32() < chance {
+                let mouth = vec2(23. * f32::from(actor.facing), 58.) / TILE;
+                feedback.0.write(Bubble(actor.feet + mouth));
+            }
         }
-    }
-    let drowning = stats.sustain(
-        frames,
-        actor.swimming,
-        room.protects_player() || story.control_locked(),
-    );
-    if drowning > 0. {
-        periodic_impact(&mut commands, entity, actor, &stats, drowning, 100);
-    }
-    if pulse {
-        stats.passive_regeneration(actor.exertion.battle);
-    }
-    let immersion = actor.immersed.then_some(effects::Immersion {
-        swimming: actor.swimming,
-        damage: room.radiation.contact,
-    });
-    if stats.health > 0.
-        && (immersion.is_some_and(|water| water.damage.is_some())
-            || clouds != [0.; 3]
-            || !stats.effects.is_empty()
-            || stats.bleeding > 0.
-            || stats.poison > 0.
-            || stats.wound_cooldown > 0.)
-    {
-        // Expiry is infrequent. Queue the notice at the existing pre-attack
-        // flush so ticking vitals never locks the focus used by body motion.
-        let center = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-        let tick = stats.tick_effects(time.delta_secs(), &pip, immersion, |id, meal| {
-            Focus::queue_effect_end(&mut commands, id, meal, center);
+        let drowning = stats.sustain(
+            frames,
+            actor.swimming,
+            room.protects_player() || story.control_locked(),
+        );
+        if drowning > 0. {
+            periodic_impact(&mut commands, entity, actor, &stats, drowning, 100);
+        }
+        if pulse {
+            stats.passive_regeneration(actor.exertion.battle);
+        }
+        let immersion = actor.immersed.then_some(effects::Immersion {
+            swimming: actor.swimming,
+            damage: room.radiation.contact,
         });
-        if tick.fetter
-            && let Some(origin) = actor.fetter
+        if stats.health > 0.
+            && (immersion.is_some_and(|water| water.damage.is_some())
+                || clouds != [0.; 3]
+                || !stats.effects.is_empty()
+                || stats.bleeding > 0.
+                || stats.poison > 0.
+                || stats.wound_cooldown > 0.)
         {
-            feedback.1.write(PlayerEmission::Fetter(origin));
-        }
-        if tick.blind {
-            feedback.1.write(PlayerEmission::Blind(actor.feet));
-        }
-        if tick.drip {
-            commands.write_message(MotionEvent::drip(actor.feet, actor.height(&room)));
-        }
-        if tick.fire.is_some() {
-            feedback.1.write(PlayerEmission::Flame(center));
-        }
-        // Effect.secEffect and Unit.step can both fire on the same tick.
-        // Only the drink originates at the mouth. Toxic water has no emitter.
-        if tick.intoxication > 0. {
-            let mouth = vec2(20. * f32::from(actor.facing), 40.) / TILE;
-            feedback.1.write(PlayerEmission::Poison(actor.feet + mouth));
-        }
-        if tick.poison > 0. {
-            feedback.1.write(PlayerEmission::Poison(center));
-        }
-        if let Some(number) = CombatNumber::healing(tick.recovered, center, &time) {
-            feedback.2.write(number);
-        }
-        if tick.sacrifice > 0. && !room.protects_player() {
-            feedback
-                .1
-                .write(PlayerEmission::Blood { center, count: 50 });
-            if !story.control_locked() {
-                let hit = stats.internal_hit(tick.sacrifice);
-                let time = time.elapsed_secs_f64();
-                commands.queue(move |world: &mut World| hit.report(world, entity, center, time));
+            // Expiry is infrequent. Queue the notice at the existing pre-attack
+            // flush so ticking vitals never locks the focus used by body motion.
+            let center = actor.center(&room);
+            let tick = stats.tick_effects(time.delta_secs(), &pip, immersion, |id, meal| {
+                Focus::queue_effect_end(&mut commands, entity, id, meal, center);
+            });
+            if tick.fetter
+                && let Some(origin) = actor.fetter
+            {
+                feedback.1.write(PlayerEmission::Fetter(origin));
             }
-        }
-        for (kind, raw) in radiation::cloud_damage(clouds)
-            .into_iter()
-            .chain([
-                (19, tick.pink),
-                (10, tick.acid),
-                (3, tick.fire.unwrap_or_default()),
-                (12, tick.intoxication),
-                (13, tick.bleeding),
-                (12, tick.poison),
-            ])
-            .chain(tick.water)
-        {
-            if raw <= 0. || stats.health <= 0. {
-                continue;
+            if tick.blind {
+                feedback.1.write(PlayerEmission::Blind(actor.feet));
             }
-            if !room.protects_player() {
-                periodic_impact(&mut commands, entity, actor, &stats, raw, kind);
-                let amount = if matches!(kind, 3 | 7 | 10 | 16 | 19) {
-                    let gear = Protection::equipped(&bag, &catalog, &pip).during(&story);
-                    gear.apply(
-                        (actor, &mut stats),
-                        raw,
-                        kind,
-                        Delivery::Periodic,
-                        &mut bag,
-                        |id| {
-                            commands.queue(move |world: &mut World| {
-                                world
-                                    .resource_mut::<Focus>()
-                                    .notify("info/brokenArmor")
-                                    .item = Some(id);
-                            });
-                        },
-                    )
-                    .wound
-                    .amount()
-                } else if story.control_locked() {
-                    0.
-                } else {
-                    stats.wound(raw, kind, 0.)
-                };
-                if amount <= 0. {
+            if tick.drip {
+                commands.write_message(MotionEvent::drip(actor.feet, actor.height(&room)));
+            }
+            if tick.fire.is_some() {
+                feedback.1.write(PlayerEmission::Flame(center));
+            }
+            // Effect.secEffect and Unit.step can both fire on the same tick.
+            // Only the drink originates at the mouth. Toxic water has no emitter.
+            if tick.intoxication > 0. {
+                let mouth = vec2(20. * f32::from(actor.facing), 40.) / TILE;
+                feedback.1.write(PlayerEmission::Poison(actor.feet + mouth));
+            }
+            if tick.poison > 0. {
+                feedback.1.write(PlayerEmission::Poison(center));
+            }
+            if let Some(number) = CombatNumber::healing(tick.recovered, center, &time) {
+                feedback.2.write(number);
+            }
+            if tick.sacrifice > 0. && !room.protects_player() {
+                feedback
+                    .1
+                    .write(PlayerEmission::Blood { center, count: 50 });
+                if !story.control_locked() {
+                    let hit = stats.internal_hit(tick.sacrifice);
+                    let time = time.elapsed_secs_f64();
+                    commands
+                        .queue(move |world: &mut World| hit.report(world, entity, center, time));
+                }
+            }
+            for (kind, raw) in radiation::cloud_damage(clouds)
+                .into_iter()
+                .chain([
+                    (19, tick.pink),
+                    (10, tick.acid),
+                    (3, tick.fire.unwrap_or_default()),
+                    (12, tick.intoxication),
+                    (13, tick.bleeding),
+                    (12, tick.poison),
+                ])
+                .chain(tick.water)
+            {
+                if raw <= 0. || stats.health <= 0. {
                     continue;
                 }
-                #[cfg(feature = "client")]
-                if kind == 13 {
-                    commands.write_message(crate::creature::HitFx::Contact {
-                        center,
-                        contact: None,
-                        scale: 1.,
-                        wound: crate::creature::WoundFx {
+                if !room.protects_player() {
+                    periodic_impact(&mut commands, entity, actor, &stats, raw, kind);
+                    let amount = if matches!(kind, 3 | 7 | 10 | 16 | 19) {
+                        let gear = Protection::equipped(&bag, &catalog, &pip).during(&story);
+                        gear.apply(
+                            (actor, &mut stats),
+                            raw,
                             kind,
-                            amount,
-                            boosted: false,
+                            Delivery::Periodic,
+                            &mut bag,
+                            |id| {
+                                commands.queue(move |world: &mut World| {
+                                    world
+                                        .get_mut::<Focus>(entity)
+                                        .unwrap()
+                                        .notify("info/brokenArmor")
+                                        .item = Some(id);
+                                });
+                            },
+                        )
+                        .wound
+                        .amount()
+                    } else if story.control_locked() {
+                        0.
+                    } else {
+                        stats.wound(raw, kind, 0.)
+                    };
+                    if amount <= 0. {
+                        continue;
+                    }
+                    #[cfg(feature = "client")]
+                    if kind == 13 {
+                        commands.write_message(crate::creature::HitFx::Contact {
+                            body: crate::creature::HitFx::body(actor, &stats, &room),
+                            contact: None,
+                            scale: 1.,
+                            wound: crate::creature::WoundFx {
+                                kind,
+                                amount,
+                                boosted: false,
+                            },
+                        });
+                    }
+                    feedback.2.write(CombatNumber {
+                        kind: if kind == 19 {
+                            NumberKind::PinkCloud
+                        } else {
+                            NumberKind::Periodic
                         },
+                        center,
+                        amount,
+                        time: time.elapsed_secs_f64(),
                     });
                 }
-                feedback.2.write(CombatNumber {
-                    kind: if kind == 19 {
-                        NumberKind::PinkCloud
-                    } else {
-                        NumberKind::Periodic
-                    },
-                    center,
-                    amount,
-                    time: time.elapsed_secs_f64(),
-                });
             }
         }
     }
 }
 
 pub(super) fn feedback(
-    victim: Single<(Entity, &Player, &mut Vitals)>,
+    mut players: Query<(Entity, &PlayerId, &Player, &mut Vitals, &mut Focus)>,
     (time, room, mut numbers): (Res<Time<Fixed>>, Res<Room>, MessageWriter<CombatNumber>),
-    mut previous: Local<[usize; 5]>,
-    #[cfg(feature = "client")] mut commands: Commands,
-    mut focus: ResMut<Focus>,
     mut critical: MessageWriter<CriticalHealth>,
     mut sounds: MessageWriter<Cue>,
 ) {
-    let (entity, player, mut stats) = victim.into_inner();
-    if stats.is_added() {
-        *previous = stats.severity;
-    }
-    // Unit.damage shares a 45-frame label cooldown across status names.
-    // The number renderer already groups these by victim, including refreshes.
-    if let Some(key) = stats.hurt.status {
-        stats.hurt.status = None;
-        if stats.health > 0. {
-            numbers.write(CombatNumber {
-                center: player.feet + Vec2::Y * player.height(&room) * 0.5,
-                kind: NumberKind::Status(entity, key),
-                amount: 0.,
-                time: time.elapsed_secs_f64(),
-            });
+    let mut low_health = false;
+    for (entity, &owner, player, mut stats, mut focus) in &mut players {
+        if stats.is_added() {
+            stats.reported_severity = stats.severity;
         }
-    }
-    #[cfg(feature = "client")]
-    if stats.hurt.remark {
-        stats.hurt.remark = false;
-        if stats.health > 0. {
-            commands.write_message(crate::hud::Remark("dam"));
+        // Unit.damage shares a 45-frame label cooldown across status names.
+        // The number renderer already groups these by victim, including refreshes.
+        if let Some(key) = stats.hurt.status {
+            stats.hurt.status = None;
+            if stats.health > 0. {
+                numbers.write(CombatNumber {
+                    center: player.center(&room),
+                    kind: NumberKind::Status(entity, key),
+                    amount: 0.,
+                    time: time.elapsed_secs_f64(),
+                });
+            }
         }
+        #[cfg(feature = "client")]
+        if stats.hurt.remark {
+            stats.hurt.remark = false;
+            if stats.health > 0. {
+                focus.remark.get_or_insert("dam");
+            }
+        }
+        if stats.hurt.critical {
+            stats.hurt.critical = false;
+            critical.write(CriticalHealth(owner));
+            low_health = true;
+        }
+        for (index, &level) in stats.severity.iter().enumerate() {
+            if level <= stats.reported_severity[index] {
+                continue;
+            }
+            let message = match index {
+                4 if level < 2 => continue,
+                4 => "tmana",
+                3 => "blood",
+                _ => "trauma",
+            };
+            focus.notify(format!("info/{message}{level}"));
+        }
+        stats.reported_severity = stats.severity;
     }
-    if stats.hurt.critical {
-        stats.hurt.critical = false;
-        critical.write(CriticalHealth);
+    if low_health {
         audible(&mut sounds, "lowhp", 1.);
     }
-    for (index, &level) in stats.severity.iter().enumerate() {
-        if level <= previous[index] {
-            continue;
-        }
-        let message = match index {
-            4 if level < 2 => continue,
-            4 => "tmana",
-            3 => "blood",
-            _ => "trauma",
-        };
-        focus.notify(format!("info/{message}{level}"));
-    }
-    *previous = stats.severity;
 }
 
 #[test]

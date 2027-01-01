@@ -26,7 +26,7 @@ struct Trace {
 fn advance(
     time: Res<Time<Fixed>>,
     room: Res<Room>,
-    controls: Res<Controls>,
+    controls: rust_remains::LocalActor<&Controls>,
     mut player: Single<&mut Player>,
     mut trace: ResMut<Trace>,
 ) {
@@ -37,7 +37,11 @@ fn advance(
     trace.ticks.push((
         player.feet,
         player.velocity,
-        player.pose.clip,
+        // Random idle flourishes aren't movement transitions.
+        match player.pose.clip {
+            Clip::FreeOne | Clip::FreeTwo | Clip::FreeThree => Clip::Idle,
+            clip => clip,
+        },
         player.support,
     ));
 }
@@ -124,7 +128,6 @@ fn floor(shelf: bool) -> Session {
         power_sources: Vec::new(),
         last_spawn: 0,
         flow: None,
-        standing_size: None,
         open_sky: false,
         tremor: 0,
         artillery: None,

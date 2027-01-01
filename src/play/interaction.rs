@@ -528,29 +528,31 @@ impl crate::room::Object {
 pub(super) fn overlaps_door(
     room: &Room,
     index: usize,
-    actor: &Player,
+    mut players: impl Iterator<Item = Rect>,
     props: &Props<'_, '_>,
 ) -> bool {
     let door = &room.objects[index];
-    let overlaps = |center: Vec2, size: Vec2| {
-        (center - Vec2::from(door.center))
-            .abs()
-            .cmplt((size + Vec2::from(door.size)) * 0.5)
-            .all()
-    };
-    let height = actor.height(room);
-    overlaps(
-        actor.feet + Vec2::Y * height * 0.5,
-        vec2(room.player.width, height),
-    ) || props.iter().any(|(_, body, _)| {
-        let obj = &room.objects[body.prop.0];
-        obj.blocks_door(
-            door,
-            body.position.0,
-            body.rotation,
-            body.health.is_some_and(Health::alive),
-        )
-    })
+    let bounds = Rect::from_center_size(door.center.into(), door.size.into());
+    players.any(|body| !bounds.intersect(body).is_empty())
+        || props.iter().any(|(_, body, _)| {
+            let obj = &room.objects[body.prop.0];
+            obj.blocks_door(
+                door,
+                body.position.0,
+                body.rotation,
+                body.health.is_some_and(Health::alive),
+            )
+        })
+}
+
+impl Focus {
+    pub(super) fn interrupt(&mut self) {
+        self.drop_carried();
+        self.working = None;
+        self.selected = None;
+        self.can_use = false;
+        self.can_lift = false;
+    }
 }
 
 fn update_focus(focus: &mut Focus, input: &Controls, walking: bool, dt: f32) {
@@ -775,37 +777,146 @@ fn pick(
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct InteractionContext<'w> {
+pub(super) struct InteractionContext<'w, 's> {
+    commands: Commands<'w, 's>,
+    room: ResMut<'w, Room>,
     time: Res<'w, Time<Fixed>>,
-    pointer: Res<'w, Pointer>,
-    input: Res<'w, Controls>,
     catalog: Res<'w, Catalog>,
-    sats: ResMut<'w, sats::Sats>,
-    vision: Res<'w, vision::Vision>,
     journey: ResMut<'w, Journey>,
+    tick: loot::LootContext<'w>,
+    props: Props<'w, 's>,
+    loose: LooseItems<'w, 's>,
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(super) struct Interactor {
+    entity: Entity,
+    id: &'static PlayerId,
+    actor: &'static mut Player,
+    vitals: &'static mut Vitals,
+    bag: &'static mut Inventory,
+    focus: &'static mut Focus,
+    input: &'static Controls,
+    pointer: &'static Pointer,
+    sats: &'static mut sats::Sats,
+    vision: &'static vision::Vision,
+}
+
+pub(super) struct Occupant {
+    entity: Entity,
+    id: PlayerId,
+    bounds: Rect,
+    subject: Option<Entity>,
+}
+
+impl Occupant {
+    fn busy(occupants: &[Self], owner: PlayerId, target: Entity) -> bool {
+        occupants
+            .iter()
+            .any(|p| p.id != owner && p.subject == Some(target))
+    }
 }
 
 pub(super) fn interact(
-    mut commands: Commands,
-    mut room: ResMut<Room>,
-    controls: InteractionContext,
-    mut tick: loot::LootContext,
-    player: Single<(&mut Player, &mut Vitals, &mut Inventory)>,
-    props: Props<'_, '_>,
-    mut loose: LooseItems,
+    mut ctx: InteractionContext,
+    mut players: Query<Interactor>,
+    mut occupants: Local<Vec<Occupant>>,
 ) {
-    let focus = &mut tick.focus;
+    // Held objects and work stay reserved through the last tick, including
+    // deferred throw and disarm commands. Only new requests compete by ID.
+    occupants.clear();
+    for mut p in &mut players {
+        // Suppressed input alone keeps a timed action alive under cover.
+        // A downed player must release both the object and the reservation.
+        if p.vitals.health <= 0. {
+            p.focus.interrupt();
+            continue;
+        }
+        occupants.push(Occupant {
+            entity: p.entity,
+            id: *p.id,
+            bounds: p.actor.rect(&ctx.room),
+            subject: p.focus.carried.or(p.focus.working.map(|w| w.entity)),
+        });
+    }
+    occupants.sort_unstable_by_key(|p| p.id);
+    for i in 0..occupants.len() {
+        let player = players.get_mut(occupants[i].entity).unwrap();
+        interact_one(&mut ctx, player, &mut occupants, i);
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled research department and inventory"]
+fn a_failed_use_does_not_block_the_keyholder_in_the_same_step() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let (_, mut room) = Journey::enter(crate::content::test_land("nio"), None).unwrap();
+    room.sight.clear = true;
+    let (index, door) = room
+        .objects
+        .iter()
+        .enumerate()
+        .find(|(_, o)| o.lock_key == "key_sewer" && o.lock.level > 0)
+        .unwrap();
+    let center = Vec2::from(door.center);
+    let feet = door.target_feet(center, door.size.into(), None) - Vec2::X;
+    let mut world = World::new();
+    events::init_switch_world(&mut world, crate::content::test_game(), room, feet);
+    world.init_resource::<Silhouettes>();
+    world.spawn((Prop(index), Position(center)));
+    let mut bag = Inventory::default();
+    let key = world.resource::<Catalog>().grant_id("key_sewer").unwrap();
+    bag.add_stack(key, 1);
+    let guest = world
+        .spawn((PlayerId(1), Player::new(feet), Vitals::new(default()), bag))
+        .id();
+    let mut actors = world.query::<(&Player, &mut vision::Vision, &mut Controls, &mut Pointer)>();
+    world.resource_scope(|world, room: Mut<Room>| {
+        for (actor, mut sight, mut controls, mut pointer) in actors.iter_mut(world) {
+            sight.enter(&room, [0; 3], actor);
+            *controls = Controls::holding(&[Action::Interact]);
+            pointer.0 = Some(center);
+        }
+    });
+    world.run_system_once(interact).unwrap();
+    let mut focus = world.get_mut::<Focus>(guest).unwrap();
+    focus.working.as_mut().unwrap().remaining = 0.;
+    world.run_system_once(interact).unwrap();
+    assert_eq!(world.resource::<Room>().objects[index].lock.level, 0);
+}
+
+fn interact_one(
+    ctx: &mut InteractionContext,
+    player: InteractorItem<'_, '_>,
+    occupants: &mut [Occupant],
+    current: usize,
+) {
     let InteractionContext {
+        commands,
+        room,
         time,
-        pointer,
-        input,
         catalog,
+        journey,
+        tick,
+        props,
+        loose,
+    } = ctx;
+    let InteractorItem {
+        entity: player_entity,
+        id,
+        mut actor,
+        mut vitals,
+        mut bag,
+        focus,
+        input,
+        pointer,
         mut sats,
         vision,
-        mut journey,
-    } = controls;
+    } = player;
+    let focus = focus.into_inner();
     let dt = time.delta_secs();
-    let (mut actor, mut vitals, mut bag) = player.into_inner();
     // UnitPlayer uses the current attack target, including queued shots.
     let gaze = if sats.queued() > 0 {
         if !bag.is_switching() && sats.ready() {
@@ -818,8 +929,8 @@ pub(super) fn interact(
     };
     actor.look_at(gaze, dt);
     let stats = &*vitals;
-    let eye = actor.feet + Vec2::Y * actor.height(&room) * 0.75;
-    update_focus(focus, &input, actor.walking, dt);
+    let eye = actor.feet + Vec2::Y * actor.height(room) * 0.75;
+    update_focus(focus, input, actor.walking, dt);
     let press = |action| {
         input
             .edges()
@@ -830,65 +941,55 @@ pub(super) fn interact(
     let using = action.is_some() || input.held(Action::Interact);
     let tele = press(Action::Telekinesis).filter(|e| !e.held(Action::Interact));
     let carrying = focus.carried.is_some();
-    let lift = focus.tele_key.sample(&input, carrying, using);
+    let lift = focus.tele_key.sample(input, carrying, using);
     let request = using && !focus.used;
     if sats.queued() > 0 && (lift || request && focus.carried.is_none()) {
         sats.clear();
     }
     let pick_at = |room: &Room, cursor, lift| {
-        pick(
-            cursor,
-            lift,
-            &vision,
-            (room, &journey),
-            stats,
-            &props,
-            &loose,
-        )
+        pick(cursor, lift, vision, (room, journey), stats, props, loose)
     };
     // Crack is a single direct hit at the key edge. E takes precedence, and
     // the nearest-object fallback for telekinesis must never spend an item.
     if !using
         && let Some(edge) = press(Action::Crack).filter(|e| !e.held(Action::Interact))
         && let Some(cursor) = edge.cursor.or(pointer.0)
-        && let Some((hit, _)) = pick_at(&room, cursor, false)
+        && let Some((hit, _)) = pick_at(room, cursor, false)
         && let Some(i) = hit.prop
-        && let Some(shortcut) = room.objects[i].bypass(
-            hit.feet.distance(actor.feet),
-            &journey,
-            stats,
-            &bag,
-            &catalog,
-        )
+        && !Occupant::busy(occupants, *id, hit.entity)
+        && let Some(shortcut) =
+            room.objects[i].bypass(hit.feet.distance(actor.feet), journey, stats, &bag, catalog)
     {
+        occupants[current].subject.get_or_insert(hit.entity);
         match shortcut {
             Bypass::Alarm => {
                 if let Some(trap) = &mut room.objects[i].trap {
-                    trap.trigger(i, hit.center, &mut commands);
+                    trap.trigger(i, hit.center, commands);
                 }
                 if room.objects[i].activates_after_unlock() && !room.objects[i].alarm_panel() {
                     activate(
                         (i, hit.center),
                         (
+                            *id,
                             &actor,
                             loot::Opener {
                                 stats,
                                 bag: &bag,
-                                catalog: &catalog,
+                                catalog,
                             },
                         ),
-                        &mut room,
-                        &mut journey,
-                        &props,
-                        &mut commands,
-                        &mut tick,
+                        room,
+                        journey,
+                        (props, occupants.iter().map(|p| p.bounds)),
+                        commands,
+                        (tick, focus),
                     );
                     return;
                 }
             }
             Bypass::Item { id, notice, .. } => {
                 if bag.consume_one(id) {
-                    room.objects[i].remote_unlock(Some(hit.entity), &mut commands);
+                    room.objects[i].remote_unlock(Some(hit.entity), commands);
                     focus.notify(notice).at = Some(hit.feet);
                 }
             }
@@ -903,7 +1004,7 @@ pub(super) fn interact(
             || loose.turnable.contains(entity)
             || loose.drops.contains(entity)
             || loose.flying.contains(entity);
-        let command = focus.grip_input(entity, can_turn, &input, dt);
+        let command = focus.grip_input(entity, can_turn, input, dt);
         if let Some(i) = mine
             && focus.turn_rate(entity) != 0.
             && !room.objects[i].opened
@@ -913,7 +1014,10 @@ pub(super) fn interact(
             focus.end_interaction(entity);
         }
         if command == Some(Grip::Throw) {
-            commands.write_message(telekinesis::Release(entity));
+            commands.write_message(telekinesis::Release {
+                actor: player_entity,
+                target: entity,
+            });
         }
         if command.is_some() || stats.mana <= 0. {
             focus.drop_carried();
@@ -937,14 +1041,14 @@ pub(super) fn interact(
                 .is_none_or(|(_, item, hp)| item.mechanism(hp).is_some())
             && hit
                 .prop
-                .is_none_or(|i| room.objects[i].offers_action(&journey));
+                .is_none_or(|i| room.objects[i].offers_action(journey));
         reachable
     };
     let (entity, index, operation, center, foot) = if let Some(work) = focus.working.take() {
         // UnitPlayer.actAction rechecks distance only on a control step.
         // The target itself can still disappear during a cover transition.
         let check_from = (!input.suppressed()).then_some(actor.feet);
-        let target = work.target(&props, &loose, &room, &journey, stats, check_from);
+        let target = work.target(props, loose, room, journey, stats, check_from);
         if target.is_some() && work.remaining > 0. {
             focus.selected = Some(work.entity);
             focus.working = Some(work);
@@ -953,7 +1057,7 @@ pub(super) fn interact(
         // Return to the current pointer on this tick, even if E is still
         // held. The original subject alone can receive the completed action.
         if let Some(cursor) = pointer.0
-            && let Some((hit, _)) = pick_at(&room, cursor, false)
+            && let Some((hit, _)) = pick_at(room, cursor, false)
         {
             hover(focus, hit);
         }
@@ -962,24 +1066,17 @@ pub(super) fn interact(
                 (work.entity, index, work.action, center, foot)
             }
             Some(work::Subject::Feed(bird)) => {
-                bird.feed(
-                    &mut commands,
-                    &room,
-                    &mut journey,
-                    &tick.data,
-                    &catalog,
-                    &mut bag,
-                );
+                bird.feed(commands, room, journey, &tick.data, catalog, &mut bag);
                 return;
             }
             Some(work::Subject::Placed { foot, skill }) => {
                 if let Ok((_, mut item, health)) = loose.flying.get_mut(work.entity)
                     && let Some(mut trap) = item.mechanism(health)
                 {
-                    match trap.disarm(skill, foot, &mut tick, &mut commands) {
+                    match trap.disarm(skill, foot, (tick, focus)) {
                         trap::Outcome::Triggered => {
                             item.trigger();
-                            tick.focus.end_interaction(work.entity);
+                            focus.end_interaction(work.entity);
                         }
                         trap::Outcome::Retry => item.disarm_failures = trap.failures,
                         trap::Outcome::Cleared => {
@@ -987,9 +1084,9 @@ pub(super) fn interact(
                             if let Some(reward) =
                                 work::Recovery::mine(&def.name, room.practice(), &tick.data)
                             {
-                                tick.focus.forget(work.entity);
+                                focus.forget(work.entity);
                                 commands.entity(work.entity).despawn();
-                                reward.spill(foot, &mut commands, &mut tick);
+                                reward.spill(foot, commands, (tick, focus));
                             }
                         }
                     }
@@ -1007,12 +1104,12 @@ pub(super) fn interact(
         // A second press can always put an object down. The mana threshold
         // applies only to starting a new lift, including the nearby search.
         let attempt = lift && !room.base && stats.mana >= 200.;
-        let Some((hit, near)) = pick_at(&room, cursor, attempt) else {
+        let Some((hit, near)) = pick_at(room, cursor, attempt) else {
             return;
         };
         let range_squared = stats.tele_range_squared();
         if near {
-            let middle = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
+            let middle = actor.center(room);
             if cursor.distance_squared(middle) > range_squared || !room.line_open(eye, cursor) {
                 return;
             }
@@ -1024,6 +1121,11 @@ pub(super) fn interact(
         }
         if request && reachable {
             focus.used = true;
+        }
+        if Occupant::busy(occupants, *id, hit.entity) {
+            focus.can_lift = false;
+            focus.can_use = false;
+            return;
         }
         let grabbing = attempt && (near || focus.can_lift);
         if !(grabbing || request && reachable) {
@@ -1043,11 +1145,12 @@ pub(super) fn interact(
             return;
         }
         if let Some(i) = hit.prop
-            && electrical::touch(&mut commands, &room, i, hit.center)
+            && electrical::touch(commands, room, i, hit.center, *id)
         {
             return;
         }
         if let Some(mass) = hit.lift_mass.filter(|_| grabbing) {
+            occupants[current].subject = Some(hit.entity);
             focus.grip_mass = mass;
             focus.carried_mass = mass;
             if let Some(i) = hit.prop {
@@ -1078,12 +1181,16 @@ pub(super) fn interact(
                     sound: None,
                 });
             } else if let Ok((_, mut drop)) = loose.drops.get_mut(hit.entity) {
-                drop.take();
+                // E on a loose pickup competes by reach in loot::collect.
+                drop.take(*id);
             } else if input.held(Action::Interact)
                 && let Ok((_, item, hp)) = loose.flying.get(hit.entity)
                 && let Some(trap) = item.mechanism(hp)
             {
                 focus.working = Some(Work::disarm(hit.entity, time.elapsed(), trap, stats, 0.));
+            }
+            if focus.working.is_some() {
+                occupants[current].subject = Some(hit.entity);
             }
             return;
         };
@@ -1091,20 +1198,22 @@ pub(super) fn interact(
         // A held key cannot immediately open the moving reward as well.
         let obj = &room.objects[index];
         if obj.script_on_touch && journey.triggers.insert(format!("touch/{}", obj.script)) {
+            occupants[current].subject = Some(hit.entity);
             commands.write_message(StoryRequest::Script {
                 id: obj.script.clone(),
                 owner: obj.code.clone(),
             });
             return;
         }
+        // Reserve only a real action. A teammate may hold the missing key.
         let Some(work) = Work::begin(
             hit.entity,
             time.elapsed(),
             obj,
-            &journey,
+            journey,
             stats,
             &bag,
-            &catalog,
+            catalog,
         ) else {
             return;
         };
@@ -1118,6 +1227,7 @@ pub(super) fn interact(
                     commands.entity(work.entity).insert(Entering(work.started));
                 }
                 focus.working = Some(work);
+                occupants[current].subject = Some(work.entity);
             }
             return;
         }
@@ -1130,10 +1240,10 @@ pub(super) fn interact(
             let training = room.practice();
             let obj = &mut room.objects[index];
             let Some(trap) = &mut obj.trap else { return };
-            match trap.disarm(skill, foot, &mut tick, &mut commands) {
+            match trap.disarm(skill, foot, (tick, focus)) {
                 trap::Outcome::Triggered if obj.kind == Kind::Mine => {
                     obj.arm_countdown();
-                    tick.focus.end_interaction(entity);
+                    focus.end_interaction(entity);
                     false
                 }
                 trap::Outcome::Triggered => {
@@ -1146,7 +1256,7 @@ pub(super) fn interact(
                         && !trap.alarm
                         && let Some(reward) = work::Recovery::charge(training, &tick.data)
                     {
-                        reward.spill(foot, &mut commands, &mut tick);
+                        reward.spill(foot, commands, (tick, focus));
                     }
                     obj.kind == Kind::Mine || obj.activates_after_unlock()
                 }
@@ -1154,41 +1264,40 @@ pub(super) fn interact(
         }
         WorkAction::Lock(LockAccess::Requires(name)) => {
             let mastery = room.objects[index].lock.mastery;
-            tick.focus
-                .reward("info/needSkill", name.into(), u32::from(mastery));
+            focus.reward("info/needSkill", name.into(), u32::from(mastery));
             false
         }
         WorkAction::Lock(LockAccess::Key) => {
             // A key releases only the lock. Activation and any @cons cost
             // belong to a subsequent action, not to this reusable key.
             let obj = &mut room.objects[index];
-            if obj.unlock_with_key(&bag, &catalog) {
-                lock::Outcome::Key.report(obj.lock.kind, foot, &mut tick.focus, &mut commands);
+            if obj.unlock_with_key(&bag, catalog) {
+                lock::Outcome::Key.report(obj.lock.kind, foot, focus);
             }
             false
         }
         WorkAction::Lock(LockAccess::Attempt(skill)) => {
             let lock = &mut room.objects[index].lock;
-            let outcome = unlock(lock, skill, stats, &mut bag, &catalog, &mut tick.rolls.0);
-            outcome.report(lock.kind, foot, &mut tick.focus, &mut commands);
+            let outcome = unlock(lock, skill, stats, &mut bag, catalog, &mut tick.rolls.0);
+            outcome.report(lock.kind, foot, focus);
             if outcome == lock::Outcome::Discharged {
-                let difficulty = journey.room_difficulty(&room, &tick.data);
+                let difficulty = journey.room_difficulty(room, &tick.data);
                 let power = room.objects[index].lock.discharge_power(difficulty);
                 let voltage = power * (0.8 + tick.rolls.0.f32() * 0.4);
-                let gear = health::Protection::equipped(&bag, &catalog, &tick.data);
+                let gear = health::Protection::equipped(&bag, catalog, &tick.data);
                 electrical::discharge(
-                    &mut commands,
-                    (&room, &time),
+                    commands,
+                    (room, time),
                     (&mut actor, &mut vitals, &mut bag),
                     &gear,
-                    &mut tick.focus,
+                    focus,
                     voltage,
                     Some(center),
                 );
             } else if outcome == lock::Outcome::Jammed
                 && room.objects[index].all_action == "robocell"
             {
-                super::traps::activate_cells(&mut room, &journey, &mut commands, &mut tick.rolls.0);
+                super::traps::activate_cells(room, journey, commands, &mut tick.rolls.0);
             }
             outcome == lock::Outcome::Opened && room.objects[index].activates_after_unlock()
         }
@@ -1196,10 +1305,9 @@ pub(super) fn interact(
             // Interact.act checks needSkill only after the full hold.
             let required = if opened { 3 } else { 1 };
             if rank < required {
-                tick.focus
-                    .reward("info/needSkill", "eff/repair".into(), u32::from(required));
+                focus.reward("info/needSkill", "eff/repair".into(), u32::from(required));
             } else {
-                hazards::operate(entity, &mut room.objects[index], foot, &mut commands);
+                hazards::operate(entity, &mut room.objects[index], foot, commands);
             }
             false
         }
@@ -1212,11 +1320,11 @@ pub(super) fn interact(
     if !room.objects[index].consumes.is_empty() {
         let name = &room.objects[index].consumes;
         let Some(item) = catalog.find(GoodKind::Item, name, 0) else {
-            tick.focus.notify("info/noPoss");
+            focus.notify("info/noPoss");
             return;
         };
         let paid = bag.consume_one(item);
-        tick.focus
+        focus
             .notify(if paid {
                 "info/usedCons"
             } else {
@@ -1235,21 +1343,23 @@ pub(super) fn interact(
             });
         }
     }
+    occupants[current].subject = Some(entity);
     activate(
         (index, center),
         (
+            *id,
             &actor,
             loot::Opener {
                 stats: &vitals,
                 bag: &bag,
-                catalog: &catalog,
+                catalog,
             },
         ),
-        &mut room,
-        &mut journey,
-        &props,
-        &mut commands,
-        &mut tick,
+        room,
+        journey,
+        (props, occupants.iter().map(|p| p.bounds)),
+        commands,
+        (tick, focus),
     );
 }
 
@@ -1257,62 +1367,62 @@ pub(super) fn interact(
 // over unrelated objects. The release margin applies to squared distance.
 pub(super) fn sustain(
     time: Res<Time<Fixed>>,
-    input: Res<Controls>,
     room: Res<Room>,
-    mut focus: ResMut<Focus>,
     props: Props<'_, '_>,
     (drops, flying): (Query<&Drop>, Query<&toss::Toss>),
-    player: Single<(&Player, &mut Vitals)>,
+    mut players: Query<(&Player, &mut Vitals, &Controls, &mut Focus)>,
     journey: Res<Journey>,
 ) {
-    let (actor, mut stats) = player.into_inner();
     let frames = time.delta_secs() * REFERENCE_HZ;
-    let mut strain = 0.;
-    let target = focus.carried.and_then(|entity| {
-        if let Ok((_, body, unit)) = props.get(entity) {
-            let obj = &room.objects[body.prop.0];
-            let feet = body.pose(obj)?.feet;
-            let mass = unit.map_or(obj.mass, |(unit, _)| unit.mass);
-            Some((feet, mass, false))
-        } else if let Ok(item) = flying.get(entity) {
-            Some((item.foot(), item.mass(), true))
+    for (actor, mut stats, input, mut focus) in &mut players {
+        let mut strain = 0.;
+        let target = focus.carried.and_then(|entity| {
+            if let Ok((_, body, unit)) = props.get(entity) {
+                let obj = &room.objects[body.prop.0];
+                let feet = body.pose(obj)?.feet;
+                let mass = unit.map_or(obj.mass, |(unit, _)| unit.mass);
+                Some((feet, mass, false))
+            } else if let Ok(item) = flying.get(entity) {
+                Some((item.foot(), item.mass(), true))
+            } else {
+                drops
+                    .get(entity)
+                    .ok()
+                    .map(|drop| (drop.feet, drop.mass, true))
+            }
+        });
+        if let Some((_, mass, item)) = target.filter(|(feet, _, _)| {
+            stats.mana > 0.
+                && actor.feet.distance_squared(*feet) <= stats.tele_range_squared() * 1.2
+        }) {
+            focus.carried_mass = mass;
+            let guide = telekinesis::Guidance::new(actor, &stats, input, time.delta_secs());
+            focus.guide = if item { guide } else { guide.world_space() };
         } else {
-            drops
-                .get(entity)
-                .ok()
-                .map(|drop| (drop.feet, drop.mass, true))
+            focus.drop_carried();
         }
-    });
-    if let Some((_, mass, item)) = target.filter(|(feet, _, _)| {
-        stats.mana > 0. && actor.feet.distance_squared(*feet) <= stats.tele_range_squared() * 1.2
-    }) {
-        focus.carried_mass = mass;
-        let guide = telekinesis::Guidance::new(actor, &stats, &input, time.delta_secs());
-        focus.guide = if item { guide } else { guide.world_space() };
-    } else {
-        focus.drop_carried();
-    }
-    let hover = actor.hovering();
-    if focus.carried.is_some() || hover.is_some() || stats.spells.crystal > 0. {
-        stats.mana_recovery = 0.;
-        let drain = stats.lift_drain(focus.grip_mass, hover) * frames;
-        stats.mana = (stats.mana - drain).max(0.);
-        // UnitPlayer combines both costs before applying magic strain.
-        // The 3x factor applies only while carrying without self-levitation.
-        if !room.practice() {
-            let tele_mana = stats.telekinetic_strain();
-            strain = drain * tele_mana * 0.04 * if hover.is_some() { 1. } else { 3. };
+        let hover = actor.hovering();
+        if focus.carried.is_some() || hover.is_some() || stats.spells.crystal > 0. {
+            stats.mana_recovery = 0.;
+            let drain = stats.lift_drain(focus.grip_mass, hover) * frames;
+            stats.mana = (stats.mana - drain).max(0.);
+            // UnitPlayer combines both costs before applying magic strain.
+            // The 3x factor applies only while carrying without self-levitation.
+            if !room.practice() {
+                let tele_mana = stats.telekinetic_strain();
+                strain = drain * tele_mana * 0.04 * if hover.is_some() { 1. } else { 3. };
+            }
+        } else if actor.boosting_flight() {
+            stats.mana_recovery = -stats.bonuses.value("alicornRunMana", 2.);
+            stats.mana = (stats.mana + stats.mana_recovery * frames).max(0.);
+        } else {
+            let rate = stats.mana_recovery_factor();
+            let minimum = stats.bonuses.value("recManaMin", 0.) * rate;
+            stats.mana_recovery = stats.mana_recovery.max(minimum) + 0.025 * rate * frames;
+            stats.mana = (stats.mana + stats.mana_recovery * frames).min(Vitals::MAX_MANA);
         }
-    } else if actor.boosting_flight() {
-        stats.mana_recovery = -stats.bonuses.value("alicornRunMana", 2.);
-        stats.mana = (stats.mana + stats.mana_recovery * frames).max(0.);
-    } else {
-        let rate = stats.mana_recovery_factor();
-        let minimum = stats.bonuses.value("recManaMin", 0.) * rate;
-        stats.mana_recovery = stats.mana_recovery.max(minimum) + 0.025 * rate * frames;
-        stats.mana = (stats.mana + stats.mana_recovery * frames).min(Vitals::MAX_MANA);
+        stats.strain(strain, time.delta_secs(), journey.in_battle());
     }
-    stats.strain(strain, time.delta_secs(), journey.in_battle());
 }
 
 // UnitTurret.hack(0) cuts power. An expert can bring the same gun back
@@ -1358,16 +1468,15 @@ fn security_takeover_wakes_shutdown_mounts_and_pays_only_once() {
 
 fn activate(
     (index, center): (usize, Vec2),
-    (actor, opener): (&Player, loot::Opener),
+    (owner, actor, opener): (PlayerId, &Player, loot::Opener),
     room: &mut Room,
     journey: &mut Journey,
-    props: &Props<'_, '_>,
+    (props, players): (&Props<'_, '_>, impl Iterator<Item = Rect>),
     commands: &mut Commands,
-    tick: &mut loot::LootContext,
+    (tick, focus): (&mut loot::LootContext, &mut Focus),
 ) {
     let stats = opener.stats;
-    let loot::LootContext { focus, spatial, .. } = tick;
-    let height = actor.height(room);
+    let spatial = &mut tick.spatial;
     let practice = room.practice();
     let obj = &mut room.objects[index];
     let foot = center - Vec2::Y * obj.size[1] * 0.5;
@@ -1400,17 +1509,25 @@ fn activate(
         if devices::disarm(obj, stats, focus, &tick.data) {
             if charge {
                 if let Some(reward) = work::Recovery::charge(practice, &tick.data) {
-                    reward.spill(center, commands, tick);
+                    reward.spill(center, commands, (tick, focus));
                 }
             } else {
-                loot::empty(room, index, center, commands, opener, tick, journey);
+                loot::empty(
+                    room,
+                    index,
+                    center,
+                    commands,
+                    opener,
+                    (tick, focus),
+                    journey,
+                );
             }
         }
         return;
     }
     if obj.kind == Kind::Mine {
         if let Some(reward) = obj.finish_recovery(practice, &tick.data) {
-            reward.spill(foot, commands, tick);
+            reward.spill(foot, commands, (tick, focus));
         }
         return;
     }
@@ -1431,34 +1548,21 @@ fn activate(
                 center: Some(actor.feet + Vec2::Y * (100. / TILE)),
             });
             if !person.quest_id.is_empty() {
-                tick.triggers.write(Trigger::Take(person.quest_id.clone()));
+                tick.triggers
+                    .write(Trigger::Take(person.quest_id.clone(), owner));
                 commands.write_message(quests::Change::Count(person.quest_id.clone()));
             }
         }
         return;
     }
-    if obj.kind == Kind::Passage {
-        if actor.fetter.is_some() || focus.busy_at_passage(actor) {
+    if matches!(
+        obj.kind,
+        Kind::Passage | Kind::Backtrack | Kind::StageGate | Kind::Trial
+    ) {
+        if obj.kind == Kind::Passage && (actor.fetter.is_some() || focus.busy_at_passage(actor)) {
             return;
         }
-        if journey.through(room, foot, height) {
-            let obj = &mut room.objects[index];
-            if obj.action_time <= 0. || obj.all_action != "comein" {
-                sound_at(spatial, center, &obj.open_sound, 1.);
-            }
-        } else {
-            focus.notify("info/noOutLoc");
-        }
-        return;
-    }
-    if matches!(obj.kind, Kind::Backtrack | Kind::StageGate | Kind::Trial) {
-        let trial_id = room.trial.as_ref().map(|trial| trial.id.as_str());
-        if journey.gate(&room.region, obj, trial_id) {
-            sound_at(spatial, center, &obj.open_sound, 1.);
-            if obj.kind == Kind::Backtrack {
-                room.close_trial_exits();
-            }
-        } else {
+        if !journey.use_door(room, index, owner, actor.size(room)) {
             focus.notify("info/noOutLoc");
         }
         return;
@@ -1486,13 +1590,13 @@ fn activate(
         (Kind::Checkpoint, _) => {
             focus.can_use = false;
             if obj.checkpoint_destination(journey).is_some() {
-                tick.triggers.write(Trigger::Teleport(index));
+                tick.triggers.write(Trigger::Teleport(index, owner));
                 return;
             }
             if obj.opened {
                 // Reactivation updates the destination without re-running the
                 // point's first-visit actions or rewards.
-                tick.triggers.write(Trigger::ReopenCheckpoint(index));
+                tick.triggers.write(Trigger::ReopenCheckpoint(index, owner));
                 return;
             }
         }
@@ -1572,22 +1676,31 @@ fn activate(
         }
         _ => {}
     }
-    loot::empty(room, index, center, commands, opener, tick, journey);
-    let loot::LootContext { focus, spatial, .. } = tick;
+    loot::empty(
+        room,
+        index,
+        center,
+        commands,
+        opener,
+        (tick, focus),
+        journey,
+    );
+    let spatial = &mut tick.spatial;
     if room.objects[index].kind == Kind::Door {
         let open = !room.objects[index].opened;
-        if !open && overlaps_door(room, index, actor, props) {
+        if !open && overlaps_door(room, index, players, props) {
             focus.notify("info/noClose");
             return;
         }
         set_door(room, index, open, entity_at(index), commands, spatial);
         // Interact.door makes player noise only for manual operation.
         commands.write_message(crate::creature::Disturbance {
+            owner,
             noise: stats.bonuses.value("noiseDoorOpen", 300.),
             shine: 0.,
         });
     }
-    tick.triggers.write(Trigger::Use(index));
+    tick.triggers.write(Trigger::Interact(index, owner));
 }
 
 #[cfg(test)]
@@ -1601,12 +1714,14 @@ pub(super) fn activate_trial_object(world: &mut World, index: usize) {
                   mut tick: loot::LootContext,
                   props: Props,
                   catalog: Res<Catalog>,
-                  player: Single<(&Player, &Vitals, &Inventory)>| {
-                let (actor, stats, bag) = *player;
+                  player: Single<(&Player, &Vitals, &Inventory, &mut Focus)>| {
+                let (actor, stats, bag, mut focus) = player.into_inner();
                 assert!(room.objects[index].offers_action(&journey));
+                let bounds = actor.rect(&room);
                 activate(
                     (index, room.objects[index].center.into()),
                     (
+                        PlayerId::HOST,
                         actor,
                         loot::Opener {
                             stats,
@@ -1616,9 +1731,9 @@ pub(super) fn activate_trial_object(world: &mut World, index: usize) {
                     ),
                     &mut room,
                     &mut journey,
-                    &props,
+                    (&props, std::iter::once(bounds)),
                     &mut commands,
-                    &mut tick,
+                    (&mut tick, &mut focus),
                 );
             },
         )
@@ -1660,7 +1775,7 @@ pub(super) fn take_trial_drop(world: &mut World, id: &str) {
         .find(|d| d.id == id)
         .unwrap();
     assert!(drop.prize);
-    drop.take();
+    drop.take(PlayerId::HOST);
     let center = drop.center();
     let mut actors = world.query::<&mut Player>();
     let height = actors

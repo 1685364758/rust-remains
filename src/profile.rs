@@ -3,7 +3,7 @@ use crate::{
     client::title::{Files, Title},
     content::{LANGUAGES, language_code},
     input::Bindings,
-    options::{GameOptions, PickupRule},
+    options::GameOptions,
     pip::Menu,
     play::Focus,
     room::Appearance,
@@ -55,7 +55,7 @@ impl Settings {
         (rest.is_empty()
             && language_code(&settings.language).is_some()
             && settings.appearance.valid()
-            && settings.game.disabled_pickups >> PickupRule::ALL.len() == 0
+            && settings.game.pickups.valid()
             && settings.audio.valid())
         .then_some(settings)
     }
@@ -145,7 +145,11 @@ fn report_write_failure(world: &mut World) {
     } else if let Some(mut title) = world.get_resource_mut::<Title>() {
         title.report(key);
     } else {
-        world.resource_mut::<Focus>().notify(key);
+        world
+            .query_filtered::<&mut Focus, Without<crate::RemotePlayer>>()
+            .single_mut(world)
+            .unwrap()
+            .notify(key);
     }
 }
 

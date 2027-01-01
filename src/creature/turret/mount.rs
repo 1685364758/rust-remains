@@ -12,6 +12,7 @@ pub(super) struct Chassis {
     slow_frames: u8,
     pub(super) rigid: bool,
     motion: Option<Motion>,
+    thrower: Option<PlayerId>,
 }
 
 impl Chassis {
@@ -54,14 +55,14 @@ fn ceiling_mount_resists_then_loses_power_while_a_floor_gun_stays_operational() 
         let obj = crate::content::LIBRARIES["random_plant"].encounters[id].clone();
         let spec = &data.turrets[id];
         let mut turret = Turret::mounted(&obj, spec, "", obj.hp);
-        turret.set_held(&obj, true, Vec2::ZERO);
+        turret.set_held(&obj, Some((PlayerId::HOST, Vec2::ZERO)));
         let load = spec.resistance(&obj);
         (obj, spec, turret, load)
     };
     let (mut obj, spec, mut turret, mut load) = spawn("turret0");
     let xp = obj.defeat_xp();
     assert!(obj.tearable_mount());
-    assert!(turret.hostility.player() && turret.in_combat());
+    assert!(turret.hostility.player(crate::play::PlayerId::HOST) && turret.in_combat());
     assert!(xp > 0 && load.available_for_lift());
     for _ in 0..75 {
         assert!(!turret.pull(&obj, spec, &mut load));
@@ -81,7 +82,7 @@ fn ceiling_mount_resists_then_loses_power_while_a_floor_gun_stays_operational() 
     turret.angle = 175_f32.to_radians();
     let bearing = turret.display_angle(1.);
     assert_eq!(turret.detach(&mut obj), Some(xp));
-    assert!(!turret.in_combat() && !turret.hostility.player());
+    assert!(!turret.in_combat() && !turret.hostility.player(crate::play::PlayerId::HOST));
     assert!(obj.combat_target() && Group::of(&obj).is_none());
     assert!((-PI..=PI).contains(&obj.barrel_angle()));
     assert!(angle_delta(bearing, obj.barrel_angle()).abs() < 1e-6);
@@ -107,7 +108,7 @@ fn ceiling_mount_resists_then_loses_power_while_a_floor_gun_stays_operational() 
     assert!(!turret.pull(&obj, spec, &mut load));
     let (mut obj, spec, mut turret, mut load) = spawn("turret1");
     assert!(!obj.tearable_mount());
-    assert!(!turret.hostility.player() && !turret.in_combat());
+    assert!(!turret.hostility.player(crate::play::PlayerId::HOST) && !turret.in_combat());
     assert!(turret.pull(&obj, spec, &mut load));
     assert_eq!(turret.detach(&mut obj), None);
     assert!(obj.turret_loose() && !obj.turret_sleeping() && !obj.turret_xp_claimed());
@@ -117,14 +118,17 @@ fn ceiling_mount_resists_then_loses_power_while_a_floor_gun_stays_operational() 
 }
 
 impl Turret {
-    fn set_held(&mut self, obj: &Object, held: bool, source: Vec2) {
+    fn set_held(&mut self, obj: &Object, holder: Option<(PlayerId, Vec2)>) {
         // Gripping a portable chassis is harmless. A real impact still
         // goes through the same damage/retaliation path as other attacks.
-        if held && !self.chassis.held && obj.tearable_mount() {
-            self.provoke_player();
+        if let Some((owner, source)) = holder
+            && !self.chassis.held
+            && obj.tearable_mount()
+        {
+            self.provoke_player(owner);
             self.alarm(Some(source));
         }
-        self.chassis.held = held;
+        self.chassis.held = holder.is_some();
     }
 
     // Unit.step skips run() on fixed mounts, so they never acquire
@@ -160,9 +164,10 @@ impl Turret {
         Some(&mut self.chassis.motion.as_mut()?.velocity)
     }
 
-    pub(crate) fn telekinetic_blast(&mut self, velocity: Vec2, stun: u8) {
+    pub(crate) fn telekinetic_blast(&mut self, velocity: Vec2, stun: u8, player: Option<PlayerId>) {
         if let Some(motion) = self.chassis.motion.as_mut() {
             motion.launch(velocity, 30);
+            self.chassis.thrower = player;
             self.stun = self.stun.saturating_add(stun);
         }
     }
@@ -182,7 +187,7 @@ impl Turret {
     // Unit.actions switches to the free mass on the first held frame,
     // even while the fasteners are still resisting the pull.
     fn pull(&self, obj: &Object, spec: &TurretSpec, resistance: &mut Resistance) -> bool {
-        resistance.tick(self.chassis.held, 0.);
+        resistance.tick(self.chassis.held.then_some(0.));
         if !self.chassis.held || !resistance.available_for_lift() {
             return false;
         }
@@ -233,7 +238,7 @@ type MobileTurrets<'w, 's> = Query<
 pub(in crate::creature) fn move_turrets(
     mut commands: Commands,
     (time, mut room, data): (Res<Time<Fixed>>, ResMut<Room>, Res<CreatureData>),
-    (mut focus, aim, player): (ResMut<Focus>, LiftAim, Single<(&Player, &Vitals)>),
+    mut players: Query<(&PlayerId, &Player, &Vitals, &mut Focus, LiftAim)>,
     mut launches: MessageReader<TeleThrow>,
     mut turrets: MobileTurrets,
     mut shelves: support::Shelves,
@@ -241,13 +246,17 @@ pub(in crate::creature) fn move_turrets(
     let dt = time.delta_secs();
     let frames = dt * REFERENCE_HZ;
     let pulse = inhibitor::actor_tick(&time);
-    let (player, stats) = *player;
-    let inhibitor = inhibitor::Field::new(&room, player, stats, pulse);
+    let inhibitor = inhibitor::Field::new(
+        &room,
+        players.iter().map(|(_, player, stats, ..)| (player, stats)),
+        pulse,
+    );
     for launch in launches.read() {
         if let Ok((_, _, _, _, mut turret, ..)) = turrets.get_mut(launch.entity)
             && let Some(motion) = &mut turret.chassis.motion
         {
             motion.launch(motion.velocity + launch.impulse, 45);
+            turret.chassis.thrower = Some(launch.owner);
         }
     }
     let mut sampled = false;
@@ -256,14 +265,19 @@ pub(in crate::creature) fn move_turrets(
     {
         let obj = &room.objects[prop.0];
         if !obj.enabled || !health.alive() {
-            if focus.carried == Some(entity) {
-                focus.drop_carried();
+            for (_, _, _, mut focus, _) in &mut players {
+                if focus.carried == Some(entity) {
+                    focus.drop_carried();
+                }
             }
             continue;
         }
         let spec = &data.turrets[&obj.id];
-        let held = focus.carried == Some(entity);
-        turret.set_held(obj, held, player.feet);
+        let holder = players
+            .iter()
+            .find(|(.., focus, _)| focus.carried == Some(entity));
+        let held = holder.is_some();
+        turret.set_held(obj, holder.as_ref().map(|h| (*h.0, h.1.feet)));
         let unsupported = pulse
             && matches!(spec.body, 0 | 4)
             && !turret.detached()
@@ -326,10 +340,14 @@ pub(in crate::creature) fn move_turrets(
             continue;
         };
         if !sampled {
-            shelves.sample(&room, focus.carried);
+            shelves.sample(&room, |id| {
+                players
+                    .iter()
+                    .any(|(.., focus, _)| focus.carried == Some(id))
+            });
             sampled = true;
         }
-        if held {
+        if let Some((.., focus, aim)) = holder {
             let delta = aim.point().unwrap_or(pos.0) - pos.0;
             let drag = if body.wet { 0.8 * 0.8 } else { 0.8 };
             focus.guide.carry(&mut motion.velocity, delta, frames, drag);
@@ -362,7 +380,9 @@ pub(in crate::creature) fn move_turrets(
             let obj = &mut room.objects[prop.0];
             obj.hp = health.0;
             obj.fall_in_pit();
-            focus.forget(entity);
+            for (_, _, _, mut focus, _) in &mut players {
+                focus.forget(entity);
+            }
             commands.entity(entity).despawn();
             continue;
         }
@@ -373,7 +393,12 @@ pub(in crate::creature) fn move_turrets(
         }
         if let Some(wall) = impact {
             let at = center + wall.face * size * 0.5;
-            crate::play::support_hit(&mut commands, entity, at, wall.amount, 2);
+            crate::play::HitEffects::thrown_by(chassis.thrower.take()).wall_impact(
+                &mut commands,
+                entity,
+                at,
+                wall.amount,
+            );
             // The damage resolver owns sparks after armor has been applied.
         }
     }

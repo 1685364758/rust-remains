@@ -1,5 +1,7 @@
 //! Passage guides use room coordinates, never the camera's visible edges.
+use super::{GuestView, PlayerView, ViewOf, view_layer};
 use crate::{
+    hud::Sightline,
     motor::{CROUCH_RATIO, Player},
     play::{Boundary, Journey},
     room::{Room, TILE},
@@ -21,11 +23,11 @@ impl Plugin for Signposts {
 struct Marker;
 
 // One marker per contiguous passable opening, including authored entrances.
-fn openings(room: &Room, journey: &Journey, mut mark: impl FnMut(Vec2, Vec2)) {
-    if room.open_sky || room.trial.is_some() || journey.room_locked() {
+fn openings(room: &Room, journey: &Journey, actor: &Player, mut mark: impl FnMut(Vec2, Vec2)) {
+    if room.open_sky || room.trial.is_some() || journey.room_locked() || actor.fetter.is_some() {
         return;
     }
-    let height = room.player.height * CROUCH_RATIO;
+    let size = actor.standing_size(room) * vec2(1., CROUCH_RATIO);
     let [x, y, z] = journey.at;
     for dir in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
         if !journey
@@ -47,14 +49,14 @@ fn openings(room: &Room, journey: &Journey, mut mark: impl FnMut(Vec2, Vec2)) {
         let mut first = None;
         for i in 0..=count {
             let feet = if side {
-                edge + vec2(-dir.x * room.player.width * 0.5, i as f32)
+                edge + vec2(-dir.x * size.x * 0.5, i as f32)
             } else {
-                edge + vec2((i + 1) as f32 * 0.5, -height * dir.y.max(0.))
+                edge + vec2((i + 1) as f32 * 0.5, -size.y * dir.y.max(0.))
             };
             if i < count
-                && room.clear(feet, height)
+                && room.clear_for(feet, size)
                 && matches!(
-                    journey.boundary(room, feet, height, dir),
+                    journey.boundary(room, feet, size, dir),
                     Some(Boundary::Passage(..))
                 )
             {
@@ -72,16 +74,17 @@ fn openings(room: &Room, journey: &Journey, mut mark: impl FnMut(Vec2, Vec2)) {
 }
 
 fn fade(
-    sight: Res<crate::hud::Sightline>,
-    camera: Single<(&Camera, &GlobalTransform), With<Camera2d>>,
+    cameras: Query<(&Camera, &GlobalTransform, &Sightline), With<Camera2d>>,
     ui: Res<UiScale>,
-    mut markers: Query<(&GlobalTransform, &Visibility, &mut Sprite), With<Marker>>,
+    mut markers: Query<(&ViewOf, &GlobalTransform, &Visibility, &mut Sprite), With<Marker>>,
 ) {
-    let (camera, view) = *camera;
-    for (pose, visible, mut sprite) in &mut markers {
+    for (owner, pose, visible, mut sprite) in &mut markers {
         if *visible == Visibility::Hidden {
             continue;
         }
+        let Ok((camera, view, sight)) = cameras.get(owner.0) else {
+            continue;
+        };
         let screen = |x, y| {
             camera
                 .world_to_viewport(view, pose.transform_point(vec3(x / TILE, y / TILE, 0.)))
@@ -105,44 +108,49 @@ fn draw(
     mut commands: Commands,
     room: Res<Room>,
     journey: Res<Journey>,
-    actor: Single<&Player>,
+    cameras: Query<(Entity, Has<GuestView>, &PlayerView)>,
+    players: Query<&Player>,
     server: Res<crate::vector::Artwork>,
-    mut markers: Query<(&mut Transform, &mut Visibility, &mut Sprite), With<Marker>>,
+    mut markers: Query<(&ViewOf, &mut Transform, &mut Visibility, &mut Sprite), With<Marker>>,
 ) {
     let tint = journey.tint().to_srgba();
     let color = Color::srgb(tint.red * 0.9, tint.green * 0.9, tint.blue * 0.9);
-    let mut pool = markers.iter_mut();
-    if actor.fetter.is_none() {
-        openings(&room, &journey, |at, dir| {
-            let pose = Transform::from_translation(at.extend(super::PASSAGE_Z))
-                .with_rotation(Quat::from_rotation_z(dir.to_angle()));
-            if let Some((mut transform, mut visibility, mut sprite)) = pool.next() {
-                let next = color.with_alpha(sprite.color.alpha());
-                if sprite.color != next {
-                    sprite.color = next;
+    for (camera, guest, view) in &cameras {
+        let mut pool = markers.iter_mut().filter(|(owner, ..)| owner.0 == camera);
+        if let Ok(actor) = players.get(view.owner) {
+            openings(&room, &journey, actor, |at, dir| {
+                let pose = Transform::from_translation(at.extend(super::PASSAGE_Z))
+                    .with_rotation(Quat::from_rotation_z(dir.to_angle()));
+                if let Some((_, mut transform, mut visibility, mut sprite)) = pool.next() {
+                    let next = color.with_alpha(sprite.color.alpha());
+                    if sprite.color != next {
+                        sprite.color = next;
+                    }
+                    transform.set_if_neq(pose);
+                    visibility.set_if_neq(Visibility::Inherited);
+                } else {
+                    commands.spawn((
+                        Marker,
+                        ViewOf(camera),
+                        view_layer(guest),
+                        Sprite {
+                            color,
+                            custom_size: Some(vec2(54., 22.) / TILE),
+                            ..Sprite::from_image(server.load("hud/signpost/1"))
+                        },
+                        pose,
+                    ));
                 }
-                transform.set_if_neq(pose);
-                visibility.set_if_neq(Visibility::Inherited);
-            } else {
-                commands.spawn((
-                    Marker,
-                    Sprite {
-                        color,
-                        custom_size: Some(vec2(54., 22.) / TILE),
-                        ..Sprite::from_image(server.load("hud/signpost/1"))
-                    },
-                    pose,
-                ));
-            }
-        });
-    }
-    for (_, mut visibility, _) in pool {
-        visibility.set_if_neq(Visibility::Hidden);
+            });
+        }
+        for (_, _, mut visibility, _) in pool {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
     }
 }
 
 #[test]
-fn signs_find_two_tile_vertical_openings() {
+fn vertical_passage_signs_use_each_viewers_body_width() {
     let mut room = crate::creature::tests::arena();
     room.player.width = 50. / TILE;
     for (i, tile) in room.tiles.iter_mut().enumerate() {
@@ -153,7 +161,8 @@ fn signs_find_two_tile_vertical_openings() {
         journey.region.rooms.insert([0, y, 0], room.clone());
     }
     let mut exits = Vec::new();
-    openings(&room, &journey, |p, d| exits.push((p, d)));
+    let actor = Player::new(Vec2::ZERO);
+    openings(&room, &journey, &actor, |p, d| exits.push((p, d)));
     assert_eq!(
         exits,
         [
@@ -161,6 +170,22 @@ fn signs_find_two_tile_vertical_openings() {
             (vec2(4., 0.), Vec2::NEG_Y)
         ]
     );
+    // Closing one column leaves a shaft only the rat can enter.
+    for (i, tile) in room.tiles.iter_mut().enumerate() {
+        tile.solid = i % room.columns as usize != 3;
+    }
+    let mut rat = actor.clone();
+    rat.reshape(Vec2::ZERO, true);
+    exits.clear();
+    openings(&room, &journey, &rat, |p, d| exits.push((p, d)));
+    assert_eq!(
+        exits,
+        [
+            (vec2(3.5, room.rows as f32), Vec2::Y),
+            (vec2(3.5, 0.), Vec2::NEG_Y)
+        ]
+    );
+    openings(&room, &journey, &actor, |_, _| panic!("rat-only shaft"));
 }
 
 #[test]
@@ -171,13 +196,14 @@ fn signs_follow_the_actual_passage_and_ignore_ordinary_battle() {
     journey.region.rooms.insert([1, 0, 0], room.clone());
     journey.engage(None);
     let mut exits = Vec::new();
-    openings(&room, &journey, |p, d| exits.push((p, d)));
+    let actor = Player::new(Vec2::ZERO);
+    openings(&room, &journey, &actor, |p, d| exits.push((p, d)));
     assert_eq!(exits, [(vec2(room.columns as f32, 1.), Vec2::X)]);
     room.open_sky = true;
-    openings(&room, &journey, |_, _| panic!("script-only exit"));
+    openings(&room, &journey, &actor, |_, _| panic!("script-only exit"));
     room.open_sky = false;
     for tile in &mut journey.region.rooms.get_mut(&[1, 0, 0]).unwrap().tiles {
         tile.solid = true;
     }
-    openings(&room, &journey, |_, _| panic!("sealed exit"));
+    openings(&room, &journey, &actor, |_, _| panic!("sealed exit"));
 }

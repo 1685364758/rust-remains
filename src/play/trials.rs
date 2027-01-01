@@ -351,7 +351,7 @@ pub(super) fn settle<'a>(
     let mut scripts = Vec::new();
     let mut focus = Focus::default();
     for drop in prizes.into_iter().chain(&unopened) {
-        let id = collector.identify(drop);
+        let id = drop.item(collector.catalog);
         let taken = collector
             .credit(drop, id, bag, now, &mut focus, false)
             .expect("collectible trial prize");
@@ -381,7 +381,7 @@ impl Journey {
         room: &Room,
         floor: impl Iterator<Item = &'a Drop>,
         (catalog, data, rolls): (&Catalog, &PipData, &mut LootRolls),
-        (bag, stats): (&mut Inventory, &Vitals),
+        (owner, bag, stats): (PlayerId, &mut Inventory, &Vitals),
         now: std::time::Duration,
         commands: &mut Commands,
         feet: Vec2,
@@ -393,6 +393,7 @@ impl Journey {
             room,
             floor,
             loot::Collector {
+                owner,
                 rolls,
                 data,
                 catalog,
@@ -473,8 +474,6 @@ pub(super) fn trial_world(game: &crate::content::Pack, room: Room, journey: Jour
     events::init_switch_world(&mut world, game, room, Vec2::ZERO);
     world.init_resource::<Messages<RemoteUnlock>>();
     world.init_resource::<Messages<Cue>>();
-    #[cfg(feature = "client")]
-    world.init_resource::<Messages<crate::hud::Remark>>();
     world.insert_resource(journey);
     world.flush();
     world
@@ -548,14 +547,14 @@ fn first_clear_recovers_only_outstanding_trial_deliveries() {
                  catalog: Res<Catalog>,
                  data: Res<PipData>,
                  mut rolls: ResMut<LootRolls>,
-                 mut player: Single<(&mut Inventory, &Vitals)>,
+                 mut player: crate::LocalActor<(&mut Inventory, &Vitals)>,
                  mut commands: Commands| {
                     let (bag, stats) = &mut *player;
                     journey.claim_trial(
                         &room,
                         drops.iter(),
                         (&catalog, &data, &mut rolls),
-                        (bag, stats),
+                        (crate::play::PlayerId::HOST, bag, stats),
                         default(),
                         &mut commands,
                         Vec2::ONE,

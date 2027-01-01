@@ -62,7 +62,7 @@ struct HighlightOf(Entity);
 #[relationship_target(relationship = HighlightOf, linked_spawn)]
 struct Highlight(Entity);
 
-fn show_highlights(sats: Res<Sats>, active: Query<(), With<HighlightOf>>) -> bool {
+fn show_highlights(sats: crate::LocalActor<&Sats>, active: Query<(), With<HighlightOf>>) -> bool {
     sats.planning() || !active.is_empty()
 }
 
@@ -79,9 +79,9 @@ type TargetSprite<'a> = (
 
 fn highlight(
     mut commands: Commands,
-    sats: Res<Sats>,
+    sats: crate::LocalActor<&Sats>,
     ui: Res<UiScale>,
-    camera: Single<(&Camera, &GlobalTransform), With<Camera2d>>,
+    camera: Single<(&Camera, &GlobalTransform), crate::client::MainCamera>,
     pictures: Query<TargetSprite<'static>, Or<(With<Picture>, With<View>, With<TargetPart>)>>,
     images: Res<Assets<Image>>,
     flash: Res<Assets<FlashBlend>>,

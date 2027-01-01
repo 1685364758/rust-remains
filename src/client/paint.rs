@@ -144,10 +144,14 @@ impl Supplies<'_, '_> {
 fn spray(
     mut supplies: Supplies,
     mut cans: Query<(Entity, &mut Can, &mut Sprite, &mut Transform)>,
-    player: Single<(&Player, &Inventory, &Vitals)>,
+    player: crate::LocalActor<(&Player, &Inventory, &Vitals)>,
     (catalog, pip, room): (Res<Catalog>, Res<PipData>, Res<Room>),
     story: Res<crate::story::StoryState>,
-    (input, pointer, time): (Res<Controls>, Res<Pointer>, Res<Time>),
+    (input, pointer, time): (
+        crate::LocalActor<&Controls>,
+        crate::LocalActor<&Pointer>,
+        Res<Time>,
+    ),
 ) {
     let (actor, bag, stats) = *player;
     let active = bag

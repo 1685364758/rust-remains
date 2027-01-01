@@ -135,7 +135,7 @@ pub(super) fn update(
         let mut pixels = vec![0; stride * (size.y + 1) as usize];
         for (y, row) in data.chunks_exact(image.width() as usize * 4).enumerate() {
             let start = (y + radius.y as usize + 1) * stride + radius.x as usize + 1;
-            for (pixel, rgba) in pixels[start..].iter_mut().zip(row.chunks_exact(4)) {
+            for (pixel, rgba) in pixels[start..].iter_mut().zip(row.as_chunks::<4>().0) {
                 *pixel = u32::from(rgba[3]);
             }
         }

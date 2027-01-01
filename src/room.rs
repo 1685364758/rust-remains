@@ -53,7 +53,7 @@ pub(crate) fn tint_rgb(name: &str) -> [f32; 3] {
 pub type RoomKey = [i32; 3];
 
 /// Appear.save uses one-based indices and 24-bit sRGB swatches in editor order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Appearance {
     /// Coat, mane, secondary streak, iris and magic.
     pub colors: [u32; 5],
@@ -991,10 +991,6 @@ pub struct Room {
     #[serde(skip)]
     pub last_spawn: u32,
     pub trial: Option<Box<expedition::Trial>>,
-    /// The active room shares one body size across movement, targeting and
-    /// collision. Keep the authored standing size only during a transformation.
-    #[serde(skip)]
-    pub standing_size: Option<[f32; 2]>,
     pub open_sky: bool,
     pub tremor: u8,
     /// A land-wide sound and camera effect until this trigger is set.
@@ -1074,7 +1070,6 @@ impl Room {
             apertures: Vec::new(),
             power_sources: Vec::new(),
             flow: None,
-            standing_size: None,
             last_spawn: 0,
             open_sky: false,
             tremor: 0,

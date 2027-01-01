@@ -62,7 +62,11 @@ pub(crate) struct PipInput;
 pub(crate) struct OpenPanels;
 
 pub(crate) fn open_panels(world: &mut World) {
-    world.run_schedule(OpenPanels);
+    // All modal pages, including automatic lessons, must have a local
+    // pause owner. The factory session advances while either seat is idle.
+    if !world.contains_resource::<crate::play::coop::Session>() {
+        world.run_schedule(OpenPanels);
+    }
 }
 
 fn pause_between_steps(world: &mut World) {
@@ -201,13 +205,6 @@ impl PipData {
     }
 }
 
-fn cancel_weapon_orders(world: &mut World) {
-    let mut sats = world.resource_mut::<crate::play::sats::Sats>();
-    if sats.queued() > 0 {
-        sats.clear();
-    }
-}
-
 pub(crate) struct PipPlugin {
     pub watch_focus: bool,
 }
@@ -220,7 +217,7 @@ impl Plugin for PipPlugin {
             watch_focus: self.watch_focus,
             ..default()
         })
-        .init_resource::<selector::Selector>()
+        .register_required_components::<Inventory, Selector>()
         .init_resource::<crate::client::console::Console>()
         .add_message::<OpenStation>()
         .add_message::<OpenTrade>()
@@ -236,7 +233,10 @@ impl Plugin for PipPlugin {
         )
         .add_systems(
             First,
-            process.in_set(PipInput).before(bevy::time::TimeSystems),
+            process
+                .in_set(PipInput)
+                .before(bevy::time::TimeSystems)
+                .run_if(not(any_with_component::<crate::input::Streamed>)),
         )
         // Resolve the final step's requests before any view samples the menu.
         // This also runs on paused frames when gear can still change.
@@ -400,6 +400,7 @@ enum InventoryAction {
 // A refused rune keeps the previous confirmation intact.
 enum Activation {
     UpdateRow,
+    Painted,
     CloseMenu,
     ConfirmReturn,
     Unchanged,
@@ -460,7 +461,7 @@ pub(crate) struct Menu {
 }
 
 #[derive(SystemParam)]
-pub(crate) struct Content<'w> {
+pub(crate) struct Content<'w, 's> {
     pub(crate) data: Res<'w, PipData>,
     pub(crate) catalog: Res<'w, Catalog>,
     lang: Res<'w, Language>,
@@ -469,7 +470,7 @@ pub(crate) struct Content<'w> {
     atlas: Res<'w, crate::play::save::Atlas>,
     room: Res<'w, Room>,
     story: Res<'w, crate::story::Content>,
-    history: Res<'w, crate::hud::info::History>,
+    history: Single<'w, 's, &'static crate::hud::info::History, Without<crate::client::GuestView>>,
 }
 
 impl Entry {
@@ -485,7 +486,7 @@ impl Entry {
     }
 }
 
-impl Content<'_> {
+impl Content<'_, '_> {
     fn owned_owl(&self, bag: &Inventory) -> Option<Id> {
         self.catalog
             .find(Kind::Item, "owl", 0)
@@ -673,10 +674,10 @@ impl Menu {
         if !self.browsing_saves() {
             return;
         }
-        if let Some(browser) = &mut self.saves {
-            if browser.selection().is_none() {
-                browser.selected = None;
-            }
+        if let Some(browser) = &mut self.saves
+            && browser.selection().is_none()
+        {
+            browser.selected = None;
         }
         // A write or rescan can remove the row preview or the OK button
         // without a CursorMoved event.
@@ -1444,6 +1445,9 @@ fn selecting_a_linked_throwable_reveals_it_only_if_the_order_succeeds() {
     bag.take(&catalog, stack("frag"), default()).unwrap();
     assert_eq!(bag.gear().filter(|(id, _)| *id == grenade).count(), 1);
     assert_eq!(bag.shortcut(grenade), Some(1));
+    bag.take(&catalog, stack("frag"), default()).unwrap();
+    assert!(bag.contents().eq([(stack("frag"), 2)]));
+    assert_eq!(bag.shortcut(stack("frag")), Some(1));
 }
 
 #[test]
@@ -1606,7 +1610,7 @@ impl Interaction<'_, '_> {
                 }
                 bag.equip_paint(id);
                 focus.notify("info/inUse").item = Some(id);
-                self.commands.queue(cancel_weapon_orders);
+                return Painted;
             }
             Rollup => {
                 if !c.room.base {
@@ -1735,7 +1739,7 @@ impl Interaction<'_, '_> {
             }
         };
         let it = c.entry(id);
-        let center = player.feet + Vec2::Y * player.height(&c.room) * 0.5;
+        let center = player.center(&c.room);
         if let Some((key, value)) = recovery.notice {
             let n = focus.notify(key);
             n.item = Some(id);
@@ -1832,7 +1836,7 @@ impl Interaction<'_, '_> {
         id: Id,
         secondary: bool,
         (player, bag, stats): (&Player, &mut Inventory, &mut Vitals),
-        focus: &mut Focus,
+        (focus, sats): (&mut Focus, &mut crate::play::sats::Sats),
     ) {
         let role = c.catalog.get(id).role;
         if secondary {
@@ -1865,10 +1869,13 @@ impl Interaction<'_, '_> {
             SelectionSource::Ordinary
         };
         let request = c.data.item_use(&c.catalog, id, source);
-        if matches!(request.1, ItemUse::Weapon(_)) {
-            self.commands.queue(cancel_weapon_orders);
+        let result = self.activate(c, request, player, bag, stats, focus);
+        if (matches!(request.1, ItemUse::Weapon(_)) || matches!(result, Activation::Painted))
+            && sats.queued() > 0
+        {
+            sats.clear();
         }
-        match self.activate(c, request, player, bag, stats, focus) {
+        match result {
             Activation::Unchanged => return,
             Activation::ConfirmReturn => {
                 m.inventory_action = InventoryAction::ReturnRune;
@@ -1876,7 +1883,7 @@ impl Interaction<'_, '_> {
                 return;
             }
             Activation::CloseMenu => return m.close(),
-            Activation::UpdateRow => {}
+            Activation::UpdateRow | Activation::Painted => {}
         }
         bag.read_mark(id);
         if m.tab <= 3 {
@@ -1902,7 +1909,7 @@ impl Interaction<'_, '_> {
         m: &mut Menu,
         button: MouseButton,
         actor: (&Player, &mut Inventory, &mut Vitals),
-        focus: &mut Focus,
+        (focus, sats): (&mut Focus, &mut crate::play::sats::Sats),
     ) {
         let (player, bag, stats) = actor;
         let right = button == MouseButton::Right || m.control();
@@ -1964,7 +1971,7 @@ impl Interaction<'_, '_> {
                     let (paid, recovery) = treatment.treat(service, &c.catalog, bag, stats);
                     m.trade.collect(paid, &mut self.commands);
                     if let Some((kind, amount)) = recovery {
-                        let center = player.feet + Vec2::Y * player.height(&c.room) * 0.5;
+                        let center = player.center(&c.room);
                         self.recovery_number(center, kind, amount);
                     }
                     self.cue(1);
@@ -1982,7 +1989,7 @@ impl Interaction<'_, '_> {
                 return;
             }
             Target::Row(Line::Item(id)) => {
-                return self.inventory_row(c, m, id, right, (player, bag, stats), focus);
+                return self.inventory_row(c, m, id, right, (player, bag, stats), (focus, sats));
             }
             Target::Tab(_) if m.showing(Section::Status) && button == MouseButton::Right => {
                 m.inspect(Target::Outside);
@@ -2229,7 +2236,7 @@ impl Interaction<'_, '_> {
                 let InventoryAction::Discard(items) = &m.inventory_action else {
                     return;
                 };
-                let pos = player.feet + Vec2::Y * player.height(&c.room) * 0.5;
+                let pos = player.center(&c.room);
                 for (&id, &count) in items {
                     let it = c.entry(id);
                     let n = bag.remove_up_to(id, count);
@@ -2261,7 +2268,6 @@ impl Interaction<'_, '_> {
 
 #[derive(SystemParam)]
 struct WorldInput<'w, 's> {
-    controls: Res<'w, Controls>,
     sats: crate::play::sats::Planner<'w, 's>,
     events: MessageReader<'w, 's, WindowEvent>,
     window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
@@ -2271,7 +2277,6 @@ struct WorldInput<'w, 's> {
     clock: ResMut<'w, Time<Virtual>>,
     title: Option<Res<'w, crate::client::title::Title>>,
     story: Res<'w, StoryState>,
-    selector: ResMut<'w, selector::Selector>,
 }
 
 // Read the fixed-step script commands after the player and journey have
@@ -2294,11 +2299,11 @@ struct PageRequests<'w, 's> {
 fn scripted_page(
     mut requests: PageRequests,
     mut menu: ResMut<Menu>,
-    mut selector: ResMut<selector::Selector>,
     mut clock: ResMut<Time<Virtual>>,
     c: Content,
-    actor: Single<(&Inventory, &Vitals)>,
+    actor: crate::LocalActor<(&Inventory, &Vitals, &mut Selector)>,
 ) {
+    let (bag, stats, mut selector) = actor.into_inner();
     let mut requested = false;
     // First submits the click and PreUpdate settles it. Refresh from the
     // resulting journey, or release the clock so a dialogue can actually run.
@@ -2309,7 +2314,6 @@ fn scripted_page(
         .last()
         .is_some();
     if requests.tasks.read().last().is_some() && menu.open && menu.showing(Section::Trade) {
-        let (bag, stats) = *actor;
         if dialogue {
             menu.close();
             menu.pause(&mut clock, false);
@@ -2321,7 +2325,7 @@ fn scripted_page(
         // Accepting jobs re-sorts the journal. Its old row index can now
         // point to an unrelated quest.
         menu.inspect(Target::Outside);
-        menu.refresh(&c, actor.0, actor.1);
+        menu.refresh(&c, bag, stats);
     }
     for cmd in requests.story.read() {
         let &StoryCommand::Pip(page, subpage) = cmd else {
@@ -2329,7 +2333,7 @@ fn scripted_page(
         };
         if (page, subpage) == (5, 1) {
             selector.close();
-            menu.open_defeat_load(&c, actor.0, actor.1);
+            menu.open_defeat_load(&c, bag, stats);
             menu.pause(&mut clock, false);
             return;
         }
@@ -2341,7 +2345,7 @@ fn scripted_page(
             menu.work.at = None;
             menu.trade = default();
             menu.vault.available = false;
-            menu.mirror = Some(Mirror::new(actor.1.appearance));
+            menu.mirror = Some(Mirror::new(stats.appearance));
         }
         requested = true;
     }
@@ -2358,7 +2362,7 @@ fn scripted_page(
             &c.room.objects[prop.0],
             shop,
             &c,
-            actor.1,
+            stats,
             &mut requests.commands,
         )
     {
@@ -2385,7 +2389,6 @@ fn scripted_page(
         menu.filters[filter] = 0;
     }
     if requested || rune.is_some() {
-        let (bag, stats) = *actor;
         selector.close();
         menu.open(&c, bag, stats);
         if let Some(&OpenReturnRune(id)) = rune {
@@ -2404,10 +2407,16 @@ fn process(
     mut state: ResMut<Menu>,
     mut io: Interaction,
     c: Content,
-    mut actor: Single<(&Player, &mut Inventory, &mut Vitals)>,
+    mut actor: crate::LocalActor<(
+        &Player,
+        &mut Inventory,
+        &mut Vitals,
+        &Controls,
+        &mut Selector,
+    )>,
 ) {
     let m = &mut *state;
-    let (player, bag, stats) = &mut *actor;
+    let (player, bag, stats, controls, selector) = &mut *actor;
     m.played_secs = io.real.elapsed().as_secs();
     input.capture.through = None;
     input.capture.selector_through = None;
@@ -2447,20 +2456,20 @@ fn process(
         let lesson = input.lessons.blocks_play(&input.story);
         if input.title.is_some() || m.open || input.sats.active() || lesson {
             input.capture.through = Some(id.id);
-            input.selector.close();
+            selector.close();
         }
         match event {
             WindowEvent::WindowFocused(focus) if m.watch_focus => {
                 m.unfocused = !focus.focused;
                 if m.unfocused {
-                    input.selector.close();
+                    selector.close();
                     m.keys.clear();
                     m.stop_listening();
                     m.pressed = None;
                 }
             }
             WindowEvent::KeyboardFocusLost(_) => {
-                input.selector.close();
+                selector.close();
                 m.changed_items.extend(m.vault.editing.take());
                 scroll::cancel(m);
                 m.stop_listening();
@@ -2480,7 +2489,7 @@ fn process(
             {
                 input.capture.through = Some(id.id);
                 input.capture.console = true;
-                input.selector.close();
+                selector.close();
                 m.keys.clear();
                 m.pressed = None;
                 if !input.console.open {
@@ -2620,7 +2629,7 @@ fn process(
                         m,
                         button.button,
                         (player, bag, stats),
-                        &mut input.sats.focus,
+                        input.sats.inventory_controls(),
                     );
                 }
             }
@@ -2671,10 +2680,10 @@ fn process(
                 }
                 let action = c.keys.0.get(&button).copied();
                 if !m.open
-                    && !input.controls.automatic()
+                    && !controls.automatic()
                     && stats.can_attack()
                     && (!input.clock.is_paused() || m.paused_here)
-                    && input.selector.press(
+                    && selector.press(
                         (button, action),
                         m,
                         &c,
@@ -2778,19 +2787,17 @@ fn process(
         || lesson
         || input.title.is_some()
     {
-        input.selector.close();
-    } else if input.selector.expired(io.real.elapsed_secs_f64()) {
-        input
-            .selector
-            .confirm(&c.catalog, &c.data, bag, weapon_rules(stats));
+        selector.close();
+    } else if selector.expired(io.real.elapsed_secs_f64()) {
+        selector.confirm(&c.catalog, &c.data, bag, weapon_rules(stats));
     }
-    input.capture.selecting = input.selector.active();
+    input.capture.selecting = selector.active();
     let overlay = input.title.is_some()
         || input.console.open
         || input.story.can_reopen_load()
         || input.sats.active()
         || lesson
-        || input.selector.active();
+        || selector.active();
     m.pause(&mut input.clock, waiting || overlay);
 }
 

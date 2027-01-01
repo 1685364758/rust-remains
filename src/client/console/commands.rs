@@ -21,7 +21,9 @@ pub(super) struct Actions<'w, 's> {
             &'static mut Player,
             &'static mut Vitals,
             &'static mut Inventory,
+            &'static mut crate::play::Focus,
         ),
+        Without<crate::RemotePlayer>,
     >,
     commands: Commands<'w, 's>,
     experience: crate::play::health::ExperienceFeedback<'w>,
@@ -36,8 +38,8 @@ pub(super) struct Actions<'w, 's> {
         ),
         Without<crate::creature::Intangible>,
     >,
-    pointer: Option<Res<'w, Pointer>>,
-    sats: ResMut<'w, Sats>,
+    pointer: Option<crate::LocalActor<'w, 's, &'static Pointer>>,
+    sats: crate::LocalActor<'w, 's, &'static mut Sats>,
     vision: ResMut<'w, debug::FullVision>,
     overlay: ResMut<'w, super::overlay::Enabled>,
     room: Res<'w, Room>,
@@ -92,7 +94,7 @@ impl Actions<'_, '_> {
         if name == "debug" {
             return switch(&name, arg, &mut self.overlay.0).ok_or_else(invalid);
         }
-        let (mut player, mut stats, mut inventory) =
+        let (mut player, mut stats, mut inventory, mut focus) =
             self.player.single_mut().map_err(|_| unavailable())?;
         match name.as_str() {
             "vision" => switch(&name, arg, &mut self.vision.0).ok_or_else(invalid),
@@ -269,8 +271,7 @@ impl Actions<'_, '_> {
                 if let Some(arg) = arg {
                     let amount = arg.parse::<u32>().map_err(|_| invalid())?;
                     self.experience.grant(
-                        &player,
-                        &mut stats,
+                        (crate::play::PlayerId::HOST, &player, &mut stats, &mut focus),
                         &self.pip,
                         &self.room,
                         &crate::play::Experience {
@@ -419,11 +420,9 @@ fn console_commands_update_live_player_state() {
     world.insert_resource(catalog);
     world.init_resource::<Language>();
     world.init_resource::<Time<Fixed>>();
-    world.init_resource::<crate::play::Focus>();
     world.init_resource::<Messages<crate::play::CombatNumber>>();
     world.init_resource::<Messages<crate::play::LevelUp>>();
     world.init_resource::<Messages<crate::play::Cue>>();
-    world.init_resource::<Sats>();
     world.init_resource::<debug::FullVision>();
     world.init_resource::<super::overlay::Enabled>();
     let mut stats = Vitals::new(data.physiology);
@@ -456,7 +455,7 @@ fn console_commands_update_live_player_state() {
         (stats.health, stats.magic_health, stats.mana),
         (75., 70., 900.)
     );
-    assert_eq!(world.resource::<Sats>().available(), 12.5);
+    assert_eq!(crate::local::<Sats>(&world).available(), 12.5);
     assert_eq!(world.get::<Inventory>(id).unwrap().quantity(caps), 35);
     world.get_mut::<Vitals>(id).unwrap().poison = 15.;
     state.get_mut(&mut world).unwrap().run("recover").unwrap();

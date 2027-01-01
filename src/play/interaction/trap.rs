@@ -102,8 +102,7 @@ impl Trap {
         &mut self,
         skill: i32,
         foot: Vec2,
-        tick: &mut loot::LootContext,
-        _commands: &mut Commands,
+        (tick, focus): (&mut loot::LootContext, &mut Focus),
     ) -> Outcome {
         let outcome = self.outcome(skill, &mut tick.rolls.0);
         let notice = match (self.alarm, outcome) {
@@ -114,7 +113,7 @@ impl Trap {
             (false, Outcome::Retry) => "info/remineFail",
             (false, Outcome::Cleared) => "info/remine",
         };
-        tick.focus.notify(notice).at = Some(foot);
+        focus.notify(notice).at = Some(foot);
         #[cfg(feature = "client")]
         if fastrand::f32() < 0.25 {
             let text = match outcome {
@@ -122,7 +121,7 @@ impl Trap {
                 Outcome::Retry => "fail",
                 Outcome::Cleared => "success",
             };
-            _commands.write_message(crate::hud::Remark(text));
+            focus.remark.get_or_insert(text);
         }
         if outcome != Outcome::Retry {
             self.level = 0;

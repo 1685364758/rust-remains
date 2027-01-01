@@ -89,7 +89,7 @@ impl Brain {
 
     fn spectre_step(&mut self, body: &Body, stats: &Stats, target: &mut Victim, pip: &PipData) {
         let center = body.feet + Vec2::Y * body.size.y * 0.5;
-        let player = target.player.feet + Vec2::Y * target.player.height(body.room) * 0.5;
+        let player = target.player.center(body.room);
         if self.decision.is_multiple_of(10) {
             let observer = body.observer(stats, self.facing, self.level, self.notice_delay);
             // UnitSpectre keeps aiState=1 after findCel clears celUnit.
@@ -130,33 +130,30 @@ impl Brain {
     }
 }
 
-impl Victim<'_> {
+impl Brain {
     pub(super) fn field_step(
         &mut self,
-        brain: &mut Brain,
+        players: &mut [AvatarItem],
+        index: usize,
         body: &Body,
         species: &Species,
         source: Entity,
         events: &mut FieldEvents,
     ) {
-        let tick = brain.decision;
+        let tick = self.decision;
         let stats = &species.stats;
-        match brain.field {
+        match self.field {
             Some(Field::Spectre { .. }) => {
-                brain.spectre_step(body, stats, self, events.pip);
-                if brain.tracking
+                let mut victim = players[index].victim();
+                self.spectre_step(body, stats, &mut victim, events.pip);
+                if self.tracking
                     && !body.room.protects_player()
-                    && self.senses.touch(body, self.player)
+                    && victim.senses.touch(body, victim.player)
                 {
-                    self.contact(
+                    victim.contact(
                         events.commands,
                         Contact::Body,
-                        (
-                            brain,
-                            species,
-                            None,
-                            body.feet + Vec2::Y * body.size.y * 0.5,
-                        ),
+                        (self, species, None, body.feet + Vec2::Y * body.size.y * 0.5),
                         (body.room, events.catalog, events.pip),
                         events.time,
                     );
@@ -165,47 +162,57 @@ impl Victim<'_> {
             Some(Field::Transmitter { ref mut gain }) if tick.is_multiple_of(3) => {
                 *gain = (*gain + 0.05).min(1.);
                 let emitter = body.feet + Vec2::Y * body.size.y * 0.5;
-                let target = self.player.feet + Vec2::Y * self.player.height(body.room) * 0.75;
-                let distance = emitter.distance(target) * TILE;
-                let volume = attenuation(distance, 1000.).min(*gain);
-                if volume > 0. {
-                    events
-                        .sounds
-                        .write(SpatialCue(Cue("transmitter".into(), volume), body.feet));
-                    if tick.is_multiple_of(15) {
-                        events.noises.transmitter(
-                            source,
-                            body.feet + Vec2::Y * (10. / TILE),
-                            volume,
-                        );
+                for (index, player) in players.iter_mut().enumerate() {
+                    if player.vitals.health <= 0.
+                        || player.senses.pacifies(self.hostility.player(*player.id))
+                    {
+                        continue;
                     }
-                }
-                let intensity = attenuation(distance, 400.);
-                if tick == 0 && intensity > 0. && !body.room.protects_player() {
-                    let protection = Protection::equipped(self.bag, events.catalog, events.pip);
-                    let raw = stats.damage * brain.level.contact() * intensity;
-                    let amount = protection.hit_with_impact(
-                        self.player,
-                        self.vitals,
-                        raw,
-                        stats.contact,
-                        self.bag,
-                        self.focus,
-                    );
-                    if amount > 0. {
-                        events.commands.write_message(CombatNumber {
-                            kind: NumberKind::Player,
-                            center: self.player.feet
-                                + Vec2::Y * self.player.height(body.room) * 0.5,
-                            amount,
-                            time: events.time,
-                        });
+                    let target =
+                        player.player.feet + Vec2::Y * player.player.height(body.room) * 0.75;
+                    let distance = emitter.distance(target) * TILE;
+                    let volume = attenuation(distance, 1000.).min(*gain);
+                    if index == 0 && volume > 0. {
+                        events
+                            .sounds
+                            .write(SpatialCue(Cue("transmitter".into(), volume), body.feet));
+                        if tick.is_multiple_of(15) {
+                            events.noises.transmitter(
+                                source,
+                                body.feet + Vec2::Y * (10. / TILE),
+                                volume,
+                            );
+                        }
+                    }
+                    let intensity = attenuation(distance, 400.);
+                    if tick == 0 && intensity > 0. && !body.room.protects_player() {
+                        let victim = player.victim();
+                        let protection =
+                            Protection::equipped(victim.bag, events.catalog, events.pip);
+                        let raw = stats.damage * self.level.contact() * intensity;
+                        let amount = protection.hit_with_impact(
+                            victim.player,
+                            victim.vitals,
+                            raw,
+                            stats.contact,
+                            victim.bag,
+                            victim.focus,
+                        );
+                        if amount > 0. {
+                            events.commands.write_message(CombatNumber {
+                                kind: NumberKind::Player(victim.id),
+                                center: victim.player.feet
+                                    + Vec2::Y * victim.player.height(body.room) * 0.5,
+                                amount,
+                                time: events.time,
+                            });
+                        }
                     }
                 }
             }
             _ => {}
         }
-        brain.decision = (tick + 1) % 30;
+        self.decision = (tick + 1) % 30;
     }
 }
 pub(super) struct FieldEvents<'a, 'w, 's> {
@@ -225,6 +232,7 @@ fn spectre_keeps_pursuing_but_cannot_refresh_horror_through_walls() {
     let stats = &data.entries["spectre"].stats;
     let mut room = super::tests::arena();
     let mut target = Victim {
+        id: PlayerId::HOST,
         player: &mut Player::new(vec2(6., 1.)),
         vitals: &mut Vitals::new(pip.physiology),
         bag: &mut Inventory::default(),

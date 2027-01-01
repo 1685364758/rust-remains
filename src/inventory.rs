@@ -275,6 +275,16 @@ impl Inventory {
             .filter_map(|(id, hidden)| (!hidden).then_some(id))
     }
 
+    /// All carried gear and stacks. Each throwable or scroll appears once
+    /// with its stack count, even when bound to a weapon slot.
+    pub fn contents(&self) -> impl Iterator<Item = (Id, u32)> + '_ {
+        self.gear
+            .values()
+            .filter(|owned| owned.item.is_none())
+            .map(|owned| (owned.id, 1))
+            .chain(self.stacks())
+    }
+
     /// Carried stacks only. Removing the last unit also removes the entry.
     pub fn stacks(&self) -> impl Iterator<Item = (Id, u32)> + '_ {
         self.quantities.iter().map(|(&id, &count)| (id, count))
@@ -1096,15 +1106,15 @@ impl Inventory {
 
 pub(crate) fn advance_switches(
     time: Res<Time<Fixed>>,
-    mut inventories: Query<(Has<crate::motor::Player>, &mut Inventory)>,
-    #[cfg(feature = "physics")] sats: Option<Res<crate::play::sats::Sats>>,
+    mut inventories: Query<(Entity, &mut Inventory)>,
+    #[cfg(feature = "physics")] sats: Query<&crate::play::sats::Sats>,
 ) {
     for (_player, mut inventory) in &mut inventories {
         if inventory.is_switching() {
             let delta = time.delta();
             #[cfg(feature = "physics")]
-            let delta = match (_player, sats.as_deref(), inventory.selected()) {
-                (true, Some(sats), Some(id)) => sats.switch_time(id, delta),
+            let delta = match (sats.get(_player), inventory.selected()) {
+                (Ok(sats), Some(id)) => sats.switch_time(id, delta),
                 _ => delta,
             };
             inventory.advance(delta);

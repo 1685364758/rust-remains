@@ -108,16 +108,38 @@ pub enum InputButton {
     WheelDown,
 }
 
+// Window::cursor_position already contains the final position for the
+// frame. Resolve a button with the last pointer event preceding it.
+pub(crate) fn cursor_event(event: &WindowEvent) -> Option<(Entity, Option<Vec2>)> {
+    match event {
+        WindowEvent::CursorMoved(moved) => Some((moved.window, Some(moved.position))),
+        WindowEvent::CursorLeft(left) => Some((left.window, None)),
+        _ => None,
+    }
+}
+
+pub(crate) fn lost_focus(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::KeyboardFocusLost(_))
+        || matches!(event, WindowEvent::WindowFocused(focus) if !focus.focused)
+}
+
 impl InputButton {
-    fn is_wheel(self) -> bool {
+    pub(crate) fn is_wheel(self) -> bool {
         matches!(self, Self::WheelUp | Self::WheelDown)
     }
 
     pub(crate) fn event(event: &WindowEvent) -> Option<(Self, ButtonState)> {
+        Self::window_event(event).map(|(_, button, state)| (button, state))
+    }
+
+    pub(crate) fn window_event(event: &WindowEvent) -> Option<(Entity, Self, ButtonState)> {
         match event {
-            WindowEvent::KeyboardInput(k) if !k.repeat => Some((Self::Key(k.key_code), k.state)),
-            WindowEvent::MouseButtonInput(b) => Some((Self::Mouse(b.button), b.state)),
+            WindowEvent::KeyboardInput(k) if !k.repeat => {
+                Some((k.window, Self::Key(k.key_code), k.state))
+            }
+            WindowEvent::MouseButtonInput(b) => Some((b.window, Self::Mouse(b.button), b.state)),
             WindowEvent::MouseWheel(w) if w.y != 0. => Some((
+                w.window,
                 if w.y > 0. {
                     Self::WheelUp
                 } else {
@@ -135,6 +157,12 @@ pub struct Bindings(
     pub HashMap<InputButton, Action>,
     pub(crate) HashMap<Action, InputButton>,
 );
+
+impl Bindings {
+    pub(crate) fn separate_hover(&self) -> bool {
+        self.0.values().any(|&action| action == Action::Hover)
+    }
+}
 
 impl Default for Bindings {
     fn default() -> Self {
@@ -216,8 +244,15 @@ impl Edge {
     }
 }
 
-#[derive(Resource, Debug, Default)]
+/// This seat receives fixed steps from its client instead of this window.
+#[derive(Component, Default)]
+pub(crate) struct Streamed;
+
+#[derive(Component, Debug, Default, Clone)]
+#[require(Pending)]
 pub struct Controls {
+    #[cfg(feature = "physics")]
+    pub(crate) pickups: crate::options::PickupFilter,
     held: u64,
     edges: Vec<Edge>,
     consumed: u64,
@@ -240,6 +275,33 @@ pub(crate) struct Compulsion {
 }
 
 impl Controls {
+    /// Resolve a fixed step from action edges in arrival order. A release also
+    /// ends a consumed hold, even when a new press follows it in the same step.
+    fn read_step(&mut self, held: u64, edges: &[Edge]) {
+        self.edges.clear();
+        self.edges.extend_from_slice(edges);
+        let mut consumed = self.consumed;
+        if consumed != 0 {
+            self.edges.retain_mut(|edge| {
+                let visible = edge.visible_without(consumed);
+                if !edge.state.is_pressed() {
+                    consumed &= !edge.action.bit();
+                }
+                visible
+            });
+        }
+        self.consumed = consumed & held;
+        self.held = held & !consumed;
+    }
+
+    #[cfg(feature = "physics")]
+    pub(crate) fn retain_movement(&mut self) {
+        let keep = Action::mask(MOVEMENT);
+        self.held &= keep;
+        self.consumed &= keep;
+        self.edges.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn holding(actions: &[Action]) -> Self {
         Self {
@@ -515,7 +577,48 @@ impl Controls {
     }
 }
 
-#[derive(Resource, Default)]
+// Only ongoing locomotion survives a gap in the command stream. Jump
+// and hover are sustained actions too; a new jump still requires an edge.
+#[cfg(feature = "physics")]
+const MOVEMENT: &[Action] = {
+    use Action::*;
+    &[Left, Right, Up, Down, Run, Jump, Hover]
+};
+
+#[cfg(feature = "physics")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Step {
+    pickups: crate::options::PickupFilter,
+    held: u64,
+    edges: Vec<Edge>,
+    pub cursor: Option<Vec2>,
+    separate_hover: bool,
+}
+
+#[cfg(feature = "physics")]
+impl Step {
+    pub fn apply(&self, controls: &mut Controls) {
+        controls.suppressed = false;
+        controls.separate_hover = self.separate_hover;
+        controls.pickups = self.pickups;
+        controls.read_step(self.held, &self.edges);
+    }
+
+    pub fn release(&mut self) {
+        self.held = 0;
+        self.cursor = None;
+        self.edges.clear();
+    }
+
+    pub fn movement_only(&mut self) {
+        self.held &= Action::mask(MOVEMENT);
+        self.edges.clear();
+    }
+}
+
+// Button history belongs to a single actor, including taps between fixed
+// steps. A camera can outlive that actor when loading another save.
+#[derive(Component, Default)]
 pub(crate) struct Pending {
     // Remember each binding until release, even if remapped while held.
     down: HashMap<InputButton, Action>,
@@ -524,23 +627,29 @@ pub(crate) struct Pending {
     edges: Vec<Edge>,
     unfocused: bool,
     story_blocked: bool,
-    pub(crate) cursor: Option<Vec2>,
-    #[cfg(feature = "client")]
-    view: ViewButtons,
 }
 
 // Camera.calc keeps running when S.A.T.S. has stopped the world clock.
 // Track its buttons in the original event stream, independently of fixed ticks.
-#[cfg(feature = "client")]
-#[derive(Default)]
-struct ViewButtons {
+#[derive(Component, Default)]
+pub(crate) struct ViewButtons {
     down: HashMap<InputButton, Action>,
-    zooms: usize,
+    pub(crate) zooms: usize,
+    pub(crate) cursor: Option<Vec2>,
 }
 
-#[cfg(feature = "client")]
 impl ViewButtons {
-    fn button(&mut self, button: InputButton, state: ButtonState, bindings: &Bindings) {
+    pub(crate) fn release(&mut self) {
+        self.down.clear();
+        self.zooms = 0;
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn looking(&self) -> bool {
+        self.down.values().any(|a| *a == Action::Look)
+    }
+
+    pub(crate) fn button(&mut self, button: InputButton, state: ButtonState, bindings: &Bindings) {
         if !state.is_pressed() {
             self.down.remove(&button);
             return;
@@ -558,28 +667,34 @@ impl ViewButtons {
 }
 
 impl Pending {
-    #[cfg(feature = "client")]
-    pub(crate) fn looking(&self) -> bool {
-        self.view.down.values().any(|a| *a == Action::Look)
+    #[cfg(feature = "physics")]
+    pub(crate) fn cross_room(&mut self) {
+        self.down.retain(|_, a| MOVEMENT.contains(a));
+        self.held &= Action::mask(MOVEMENT);
+        self.last_release.clear();
+        self.edges.clear();
     }
 
-    #[cfg(feature = "client")]
-    pub(crate) fn zooms(&self) -> usize {
-        self.view.zooms
+    #[cfg(feature = "physics")]
+    pub(crate) fn take_step(
+        &mut self,
+        cursor: Option<Vec2>,
+        separate_hover: bool,
+        pickups: crate::options::PickupFilter,
+    ) -> Step {
+        Step {
+            pickups,
+            held: self.held,
+            edges: std::mem::take(&mut self.edges),
+            cursor,
+            separate_hover,
+        }
     }
 
     fn cancel(&mut self, controls: &mut Controls) {
         self.down.clear();
         self.held = 0;
         self.clear_step(controls);
-    }
-
-    fn cancel_all(&mut self, controls: &mut Controls) {
-        self.cancel(controls);
-        #[cfg(feature = "client")]
-        {
-            self.view = default();
-        }
     }
 
     fn clear_step(&mut self, controls: &mut Controls) {
@@ -615,7 +730,22 @@ impl Pending {
         controls.consumed &= !mask;
     }
 
-    fn button(
+    pub(crate) fn button(
+        &mut self,
+        button: InputButton,
+        state: ButtonState,
+        bindings: &Bindings,
+        now: Duration,
+        cursor: Option<Vec2>,
+    ) {
+        self.record(button, state, bindings, now, cursor);
+        // A wheel notch is a complete click in a single window event.
+        if button.is_wheel() && state.is_pressed() {
+            self.record(button, ButtonState::Released, bindings, now, cursor);
+        }
+    }
+
+    fn record(
         &mut self,
         button: InputButton,
         state: ButtonState,
@@ -688,11 +818,19 @@ impl Pending {
 /// window's pointer and focus, and the hover mode derived from the profile.
 #[cfg(feature = "client")]
 pub(crate) fn reset_session(world: &mut World) {
-    world.resource_scope(|world, mut pending: Mut<Pending>| {
-        let mut controls = world.resource_mut::<Controls>();
-        pending.cancel_all(&mut controls);
-        controls.compulsion = None;
-    });
+    let separate = world
+        .get_resource::<Bindings>()
+        .is_some_and(Bindings::separate_hover);
+    let (mut controls, mut pending) = world
+        .query_filtered::<(&mut Controls, &mut Pending), Without<crate::RemotePlayer>>()
+        .single_mut(world)
+        .unwrap();
+    controls.separate_hover = separate;
+    controls.compulsion = None;
+    pending.cancel(&mut controls);
+    for mut view in world.query::<&mut ViewButtons>().iter_mut(world) {
+        view.release();
+    }
 }
 
 /// First and PreUpdate read the same event stream. The event closing a menu
@@ -712,30 +850,50 @@ pub(crate) struct UiCapture {
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-struct Capture<'w> {
+struct Capture<'w, 's> {
     ui: Res<'w, UiCapture>,
+    input:
+        crate::LocalActor<'w, 's, (&'static mut Controls, &'static mut Pending), Without<Streamed>>,
+    view: Option<
+        Single<
+            'w,
+            's,
+            (&'static Window, &'static mut ViewButtons),
+            With<bevy::window::PrimaryWindow>,
+        >,
+    >,
     #[cfg(feature = "physics")]
     story: Option<Res<'w, crate::story::StoryState>>,
+    #[cfg(feature = "physics")]
+    options: Option<Res<'w, crate::options::GameOptions>>,
     #[cfg(feature = "client")]
-    sats: Option<Res<'w, crate::play::sats::Sats>>,
+    sats: Option<crate::LocalActor<'w, 's, &'static crate::play::sats::Sats>>,
     #[cfg(feature = "client")]
-    pointer: Option<ResMut<'w, crate::play::Pointer>>,
+    pointer: Option<crate::LocalActor<'w, 's, &'static mut crate::play::Pointer>>,
 }
 
 fn collect(
     mut events: MessageReader<WindowEvent>,
     time: Res<Time<Virtual>>,
     bindings: Res<Bindings>,
-    mut pending: ResMut<Pending>,
-    mut controls: ResMut<Controls>,
     capture: Capture,
-    #[cfg(feature = "client")] camera: Query<(&Camera, &GlobalTransform)>,
+    #[cfg(feature = "client")] camera: Query<
+        (&Camera, &GlobalTransform),
+        crate::client::MainCamera,
+    >,
 ) {
+    let (mut controls, mut pending) = capture.input.into_inner();
+    let (window, mut view) = capture.view.map(Single::into_inner).unzip();
     let paused = time.is_paused() && !capture.ui.selecting && !capture.ui.streaming;
     #[cfg(feature = "physics")]
-    pending.gate_story(&mut controls, capture.story.as_deref());
+    {
+        pending.gate_story(&mut controls, capture.story.as_deref());
+        if let Some(options) = capture.options {
+            controls.pickups = options.pickups;
+        }
+    }
     if bindings.is_changed() {
-        controls.separate_hover = bindings.0.values().any(|&action| action == Action::Hover);
+        controls.separate_hover = bindings.separate_hover();
     }
     #[cfg(feature = "client")]
     let planning = capture.sats.as_ref().is_some_and(|sats| sats.planning());
@@ -748,11 +906,12 @@ fn collect(
         let (view, transform) = camera?;
         view.viewport_to_world_2d(transform, pos).ok()
     };
-    #[cfg(feature = "client")]
-    {
-        pending.view.zooms = 0;
+    #[cfg(not(feature = "client"))]
+    let (planning, project) = (false, |_: Vec2| None);
+    if let Some(view) = &mut view {
+        view.zooms = 0;
         if !planning && (paused || pending.story_blocked || capture.ui.through.is_some()) {
-            pending.view.down.clear();
+            view.down.clear();
         }
     }
     if paused || capture.ui.through.is_some() {
@@ -762,28 +921,30 @@ fn collect(
     }
     // Use the unified stream to preserve ordering between keyboard and mouse.
     for (event, id) in events.read_with_id() {
-        match event {
-            WindowEvent::CursorMoved(motion) => {
-                pending.cursor = Some(motion.position);
-                continue;
+        if let Some((_, point)) = cursor_event(event) {
+            if let Some(view) = &mut view {
+                view.cursor = point;
             }
-            WindowEvent::CursorLeft(_) => {
-                pending.cursor = None;
-                continue;
+            continue;
+        }
+        if let WindowEvent::WindowFocused(focus) = event {
+            pending.unfocused = !focus.focused;
+            // Returning with Alt-Tab may not send a cursor move before a click.
+            if focus.focused
+                && let (Some(window), Some(view)) = (window, &mut view)
+            {
+                view.cursor = window.cursor_position();
             }
-            WindowEvent::WindowFocused(focus) => {
-                pending.unfocused = !focus.focused;
+        }
+        if lost_focus(event) {
+            pending.cancel(&mut controls);
+            if let Some(view) = &mut view {
+                view.release();
                 if pending.unfocused {
-                    pending.cursor = None;
-                    pending.cancel_all(&mut controls);
+                    view.cursor = None;
                 }
-                continue;
             }
-            WindowEvent::KeyboardFocusLost(_) => {
-                pending.cancel_all(&mut controls);
-                continue;
-            }
-            _ => {}
+            continue;
         }
         if pending.unfocused {
             continue;
@@ -800,40 +961,29 @@ fn collect(
             continue;
         }
         let playable = !paused && capture.ui.through.is_none_or(|end| id.id > end);
-        #[cfg(feature = "client")]
-        if playable && !pending.story_blocked || planning {
-            pending.view.button(button, state, &bindings);
+        if (playable && !pending.story_blocked || planning)
+            && let Some(view) = &mut view
+        {
+            view.button(button, state, &bindings);
         }
         if playable {
-            #[cfg(feature = "client")]
-            let point = pending.cursor.and_then(project);
-            #[cfg(not(feature = "client"))]
-            let point = None;
+            let point = view.as_ref().and_then(|v| v.cursor).and_then(project);
             pending.button(button, state, &bindings, time.elapsed(), point);
-            if button.is_wheel() {
-                pending.button(
-                    button,
-                    ButtonState::Released,
-                    &bindings,
-                    time.elapsed(),
-                    point,
-                );
-            }
         }
     }
     #[cfg(feature = "client")]
     if let Some(mut pointer) = capture.pointer
         && camera.is_some()
     {
-        pointer.0 = pending.cursor.and_then(project);
+        pointer.0 = view.as_ref().and_then(|v| v.cursor).and_then(project);
     }
 }
 
 fn apply(
-    mut pending: ResMut<Pending>,
-    mut controls: ResMut<Controls>,
+    input: crate::LocalActor<(&mut Controls, &mut Pending), Without<Streamed>>,
     #[cfg(feature = "physics")] story: Option<Res<crate::story::StoryState>>,
 ) {
+    let (mut controls, mut pending) = input.into_inner();
     #[cfg(feature = "physics")]
     {
         controls.suppressed = false;
@@ -843,20 +993,8 @@ fn apply(
             return;
         }
     }
-    std::mem::swap(&mut controls.edges, &mut pending.edges);
+    controls.read_step(pending.held, &pending.edges);
     pending.edges.clear();
-    let mut consumed = controls.consumed;
-    if consumed != 0 {
-        controls.edges.retain_mut(|edge| {
-            let visible = edge.visible_without(consumed);
-            if !edge.state.is_pressed() {
-                consumed &= !edge.action.bit();
-            }
-            visible
-        });
-    }
-    controls.consumed = consumed;
-    controls.held = pending.held & !consumed;
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -993,24 +1131,25 @@ fn compulsion_keeps_its_aim_and_trigger_through_pause_and_cover() {
     app.init_resource::<Time<Virtual>>()
         .add_plugins(ControlsPlugin);
     let world = app.world_mut();
+    world.spawn(Controls::default());
     for active in [false, true] {
         let attack = Compulsion {
             aim: vec2(9., 4.),
             active,
         };
-        world.resource_mut::<Controls>().compel(attack, false);
+        crate::local_mut::<Controls>(world).compel(attack, false);
         world.resource_mut::<Time<Virtual>>().pause();
         world.run_schedule(PreUpdate);
         world.resource_mut::<Time<Virtual>>().unpause();
         world.run_schedule(FixedUpdate);
         {
-            let mut controls = world.resource_mut::<Controls>();
+            let mut controls = crate::local_mut::<Controls>(world);
             assert_eq!(controls.attacking(), active);
             controls.suppress_step();
             assert!(controls.suppressed() && !controls.attacking());
         }
         world.run_schedule(FixedUpdate);
-        let controls = world.resource::<Controls>();
+        let controls = crate::local::<Controls>(world);
         assert!(!controls.suppressed());
         assert_eq!(controls.attacking(), active);
         assert_eq!(controls.compulsion.unwrap().aim, attack.aim);
@@ -1066,8 +1205,6 @@ impl Plugin for ControlsPlugin {
         app.add_message::<WindowEvent>()
             .init_resource::<Bindings>()
             .init_resource::<UiCapture>()
-            .init_resource::<Pending>()
-            .init_resource::<Controls>()
             .add_systems(PreUpdate, collect)
             .add_systems(FixedUpdate, apply.in_set(ReadButtons).in_set(ApplyControls));
     }
@@ -1120,6 +1257,7 @@ fn control_lock_resumes_new_movement_without_replaying_buttons() {
         .init_resource::<StoryState>()
         .add_plugins(ControlsPlugin);
     let world = app.world_mut();
+    world.spawn(Controls::default());
     for (key, action) in [
         (Back, Action::Left),
         (Forward, Action::Right),
@@ -1135,7 +1273,7 @@ fn control_lock_resumes_new_movement_without_replaying_buttons() {
     }
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
-    assert!(world.resource::<Controls>().held(Action::Left));
+    assert!(crate::local::<Controls>(world).held(Action::Left));
 
     // Defeat can start or end between two ticks in the same render frame.
     world.resource_mut::<StoryState>().defeat = 200.;
@@ -1147,17 +1285,17 @@ fn control_lock_resumes_new_movement_without_replaying_buttons() {
     world.write_message(mouse(Left, Pressed));
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
-    assert_eq!(world.resource::<Controls>().held, 0);
+    assert_eq!(crate::local::<Controls>(world).held, 0);
     #[cfg(feature = "client")]
     {
         world.insert_resource(StoryState::loaded(true));
         world.run_schedule(PreUpdate);
         world.run_schedule(FixedUpdate);
-        assert_eq!(world.resource::<Controls>().held, 0);
+        assert_eq!(crate::local::<Controls>(world).held, 0);
     }
     world.insert_resource(StoryState::default());
     world.run_schedule(FixedUpdate);
-    let input = world.resource::<Controls>();
+    let input = crate::local::<Controls>(world);
     assert_eq!(input.held, Action::Right.bit() | Action::Run.bit());
     assert!(input.edges().is_empty());
 
@@ -1171,7 +1309,7 @@ fn control_lock_resumes_new_movement_without_replaying_buttons() {
     world.resource_mut::<Time<Virtual>>().unpause();
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
-    assert_eq!(world.resource::<Controls>().held, 0);
+    assert_eq!(crate::local::<Controls>(world).held, 0);
 }
 
 #[test]
@@ -1181,6 +1319,7 @@ fn streaming_keeps_held_controls_and_releases_but_never_queues_an_attack() {
     app.init_resource::<Time<Virtual>>()
         .add_plugins(ControlsPlugin);
     let world = app.world_mut();
+    world.spawn(Controls::default());
     world
         .resource_mut::<Bindings>()
         .0
@@ -1199,7 +1338,7 @@ fn streaming_keeps_held_controls_and_releases_but_never_queues_an_attack() {
     world.resource_mut::<Time<Virtual>>().unpause();
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
-    let controls = world.resource::<Controls>();
+    let controls = crate::local::<Controls>(world);
     assert!(controls.held(Action::Right) && !controls.pressed(Action::Right));
     assert!(controls.released(Action::Telekinesis));
     assert!(!controls.held(Action::Attack) && !controls.pressed(Action::Attack));
@@ -1212,6 +1351,7 @@ fn selector_click_does_not_fire_on_resume_or_interrupt_an_interaction() {
     app.init_resource::<Time<Virtual>>()
         .add_plugins(ControlsPlugin);
     let world = app.world_mut();
+    world.spawn(Controls::default());
     let mut keys = Bindings::default();
     let hold = InputButton::Mouse(MouseButton::Back);
     keys.0.insert(hold, Action::Interact);
@@ -1220,7 +1360,7 @@ fn selector_click_does_not_fire_on_resume_or_interrupt_an_interaction() {
     world.write_message(mouse(MouseButton::Left, Pressed));
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
-    assert!(world.resource::<Controls>().held(Action::Attack));
+    assert!(crate::local::<Controls>(world).held(Action::Attack));
 
     world.resource_mut::<Time<Virtual>>().pause();
     let release = world
@@ -1237,7 +1377,7 @@ fn selector_click_does_not_fire_on_resume_or_interrupt_an_interaction() {
     world.resource_mut::<Time<Virtual>>().unpause();
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
-    let controls = world.resource::<Controls>();
+    let controls = crate::local::<Controls>(world);
     assert!(controls.held(Action::Interact));
     assert!(!controls.held(Action::Attack) && !controls.pressed(Action::Attack));
 
@@ -1246,6 +1386,6 @@ fn selector_click_does_not_fire_on_resume_or_interrupt_an_interaction() {
     world.write_message(mouse(MouseButton::Left, Pressed));
     world.run_schedule(PreUpdate);
     world.run_schedule(FixedUpdate);
-    let controls = world.resource::<Controls>();
+    let controls = crate::local::<Controls>(world);
     assert!(controls.pressed(Action::Attack) && !controls.released(Action::Attack));
 }

@@ -317,7 +317,6 @@ fn debug_magic_preview_matches_out_of_combat_recovery() {
     world.insert_resource(room);
     world.insert_resource(data);
     world.insert_resource(catalog);
-    world.init_resource::<Focus>();
     let id = world.spawn((stats, bag)).id();
     world.run_system_once(crate::play::health::carried).unwrap();
     let mut stats = world.get_mut::<Vitals>(id).unwrap();
@@ -460,11 +459,7 @@ fn debug_save_restores_without_completing_quests() {
         };
         assert!(begin(door, &ordinary).is_none());
         begin(door, &stats).expect("debug trial entry without key");
-        assert!(journey.gate(&room.region, door, None), "{}", door.label);
-        let to = journey
-            .region
-            .trial_destination(lobby, &door.label)
-            .unwrap();
+        let (to, _) = journey.door_entry(&room, door, Vec2::ONE).unwrap();
         assert!(
             targets.insert(to),
             "duplicate destination for {}",

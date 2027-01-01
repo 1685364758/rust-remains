@@ -44,7 +44,7 @@ impl Sample {
 
 /// Active and previously visited rooms share the same exploration history
 /// through the current journey. Neither the UI nor the camera owns these values.
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub struct Vision {
     at: Option<crate::room::RoomKey>,
     size: IVec2,
@@ -264,7 +264,7 @@ impl Vision {
         actor.feet
             + vec2(
                 12. * f32::from(actor.facing) / TILE,
-                actor.height(room) - room.player.height * 0.247,
+                actor.height(room) - actor.standing_size(room).y * 0.247,
             )
     }
 
@@ -382,28 +382,30 @@ fn transmit(room: &Room, origin: IVec2, mut delta: IVec2, mut light: f64) -> f64
 }
 
 pub(super) fn start(
-    mut vision: ResMut<Vision>,
     room: Res<Room>,
     journey: Res<Journey>,
-    actor: Single<&Player>,
+    mut players: Query<(&Player, &mut Vision)>,
 ) {
-    if vision.at != Some(journey.at) {
-        vision.enter(&room, journey.at, &actor);
+    for (actor, mut vision) in &mut players {
+        if vision.at != Some(journey.at) {
+            vision.enter(&room, journey.at, actor);
+        }
     }
 }
 
 pub(super) fn update(
-    mut vision: ResMut<Vision>,
     room: Res<Room>,
     journey: Res<Journey>,
-    actor: Single<&Player>,
+    mut players: Query<(&Player, &mut Vision)>,
     time: Res<Time<Fixed>>,
 ) {
-    if vision.at != Some(journey.at) {
-        vision.enter(&room, journey.at, &actor);
-        return;
+    for (actor, mut vision) in &mut players {
+        if vision.at != Some(journey.at) {
+            vision.enter(&room, journey.at, actor);
+        } else {
+            vision.step(&room, actor, time.delta_secs());
+        }
     }
-    vision.step(&room, &actor, time.delta_secs());
 }
 
 #[test]

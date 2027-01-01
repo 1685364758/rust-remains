@@ -245,7 +245,7 @@ impl Brain {
                 source: Source::Ranged(projectile::Volley {
                     mount: stats.weapon_mount(),
                     gunner: crate::pulse::Gunner::Resident(ctx.source),
-                    rival: ctx.senses.population.shot_target(self.rival),
+                    rival: ctx.population.shot_target(self.rival),
                     id: spec.id.clone(),
                     variant: gear.variant,
                     faction: stats.faction_for(obj),

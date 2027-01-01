@@ -113,6 +113,7 @@ fn a_nearby_companion_keeps_its_order_and_perch_when_the_owner_turns() {
     let room = Room::test_grid(24, 10);
     let mut actor = Player::new(vec2(7., 3.));
     let mut body = Shield {
+        owner: PlayerId::HOST,
         center: vec2(10., 4.5),
         half: Vec2::splat(19. / TILE),
         power: None,

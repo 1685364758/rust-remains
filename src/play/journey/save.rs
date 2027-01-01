@@ -2433,10 +2433,10 @@ fn room_edges_and_fallen_boxes_keep_a_valid_checkpoint() {
     world.insert_resource(pip);
     world.insert_resource(journey);
     world.insert_resource(room);
-    world.insert_resource(Focus {
+    *crate::local_mut::<Focus>(&mut world) = Focus {
         carried: Some(entity),
         ..Default::default()
-    });
+    };
     world.entity_mut(entity).insert((
         Position::from_xy(24., 0.),
         LinearVelocity(Vec2::NEG_Y),
@@ -2445,8 +2445,8 @@ fn room_edges_and_fallen_boxes_keep_a_valid_checkpoint() {
     world.run_system_once(boxes::room_edges).unwrap();
     assert!(world.get::<Position>(entity).unwrap().y > 0.);
     assert_eq!(world.get::<LinearVelocity>(entity).unwrap().y, 0.);
-    assert_eq!(world.resource::<Focus>().carried, Some(entity));
-    world.resource_mut::<Focus>().carried = None;
+    assert_eq!(crate::local::<Focus>(&world).carried, Some(entity));
+    crate::local_mut::<Focus>(&mut world).carried = None;
     world.entity_mut(entity).insert(Layer::Movable.layers());
     world.run_system_once(boxes::room_edges).unwrap();
     assert!(world.get::<Prop>(entity).is_some());
@@ -3748,7 +3748,7 @@ fn fridge_ambush_survives_reload_only_until_its_drop() {
                 bag: &Default::default(),
                 catalog: &catalog,
             },
-            &mut tick,
+            (&mut tick, &mut play::Focus::default()),
             &mut journey,
         );
     };
@@ -3766,8 +3766,6 @@ fn fridge_ambush_survives_reload_only_until_its_drop() {
         .insert_resource(catalog)
         .insert_resource(play::LootRolls(fastrand::Rng::with_seed(394)))
         .init_resource::<Time<Fixed>>()
-        .init_resource::<play::Focus>()
-        .init_resource::<play::Pointer>()
         .add_message::<play::SpatialCue>()
         .add_message::<creature::Alarm>()
         .add_message::<play::Trigger>()

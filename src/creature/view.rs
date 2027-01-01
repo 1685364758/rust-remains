@@ -1,6 +1,12 @@
 //! Original creature motion, particles and S.A.T.S. presentation.
 use super::*;
-use crate::{client::ScreenBlend, motion::ControlHistory, story::StoryState};
+use crate::{
+    client::{GuestView, PlayerView, ScreenBlend, view_layer},
+    motion::ControlHistory,
+    play::vision::Vision,
+    story::StoryState,
+};
+use bevy::camera::visibility::RenderLayers;
 use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
 use std::sync::Arc;
@@ -132,7 +138,7 @@ fn radiation_mask() -> Image {
 pub(crate) enum PictureFilter {
     #[default]
     Material,
-    Grab,
+    Grab(Entity),
     Weapon([u8; 3]),
     Shadow(f32),
     Ghost(f32),
@@ -599,10 +605,10 @@ fn barrel(brain: &Brain, deck: Option<&thunder::Gun>) -> Option<Vec2> {
 
 fn remember_aim(
     time: Res<Time<Fixed>>,
-    senses: Single<&Senses, With<Player>>,
+    population: Res<opponents::Population>,
     mut actors: Query<(&Brain, &Position, Option<&thunder::Gun>, &mut PreviousAim)>,
 ) {
-    let turning = senses.phase + time.delta_secs() * REFERENCE_HZ >= 1.;
+    let turning = population.phase + time.delta_secs() * REFERENCE_HZ >= 1.;
     for (brain, pos, gun, mut prev) in &mut actors {
         if turning {
             let target = brain.tracking.then_some(brain.target);
@@ -622,10 +628,8 @@ fn remember_aim(
     }
 }
 
-fn control_phase(senses: &Query<&Senses, With<Player>>, fixed: &Time<Fixed>) -> f32 {
-    senses.single().map_or(1., |s| {
-        crate::motion::control_phase(s.phase, fixed.overstep_fraction())
-    })
+fn control_phase(population: &opponents::Population, fixed: &Time<Fixed>) -> f32 {
+    crate::motion::control_phase(population.phase, fixed.overstep_fraction())
 }
 
 impl PreviousAim {
@@ -728,8 +732,8 @@ type CarriedSprites<'w, 's> = Query<
 
 fn carry(
     mut commands: Commands,
-    senses: Query<&Senses, With<Player>>,
-    focus: Res<crate::play::Focus>,
+    population: Res<opponents::Population>,
+    players: Query<&crate::play::Focus>,
     journey: Res<crate::play::Journey>,
     fixed: Res<Time<Fixed>>,
     (room, data): (Res<Room>, Res<CreatureData>),
@@ -747,7 +751,8 @@ fn carry(
 ) {
     // Interpolate the same control-frame poses for the weapon and trail.
     // Never feed presentation transforms back into the strike trace.
-    let phase = control_phase(&senses, &fixed);
+    let phase = control_phase(&population, &fixed);
+    let grips = crate::play::Focus::held_entities(players);
     for (entity, held, muzzle, action, mut sprite, mut pose, mut visibility) in &mut items {
         let Ok((prop, pos, brain, hp, depth, previous)) = agents.get(held.source) else {
             commands.entity(entity).despawn();
@@ -835,7 +840,7 @@ fn carry(
         };
         offset.x *= facing;
         sprite.flip_x = facing < 0.;
-        let carried = focus.carried == Some(held.source);
+        let carried = grips.contains(&held.source);
         sprite.color = if carried {
             Color::WHITE
         } else {
@@ -875,13 +880,13 @@ fn creature_layer(rig: Rig, carried: bool, rank: usize, part: usize) -> f32 {
 fn draw(
     mut commands: Commands,
     mut frames: crate::vector::actor::Frames<128>,
-    (room, journey, focus): (
+    (room, journey, players): (
         Res<Room>,
         Res<crate::play::Journey>,
-        Res<crate::play::Focus>,
+        Query<&crate::play::Focus>,
     ),
     fixed: Res<Time<Fixed>>,
-    senses: Query<&Senses, With<Player>>,
+    population: Res<opponents::Population>,
     data: Res<CreatureData>,
     creatures: Query<(
         &Prop,
@@ -894,7 +899,8 @@ fn draw(
     mut views: Query<Drawable>,
     mut lights: Query<(&mut Sprite, &mut Transform), Without<Picture>>,
 ) {
-    let phase = control_phase(&senses, &fixed);
+    let phase = control_phase(&population, &fixed);
+    let grips = crate::play::Focus::held_entities(players);
     for (entity, picture, tracks, mut sprite, mut transform, corpse, form, light) in &mut views {
         let Ok((prop, position, brain, hp, remains, depth)) = creatures.get(picture.0) else {
             commands.entity(entity).despawn();
@@ -992,7 +998,7 @@ fn draw(
         // UnitPlayer.actTele brings the held object to the front of its
         // world layer. Keep the atlas untouched for S.A.T.S. and particles.
         let rig = species.stats.rig;
-        let carried = rig != Rig::Thunderhead && focus.carried == Some(picture.0);
+        let carried = rig != Rig::Thunderhead && grips.contains(&picture.0);
         let color = if carried {
             Color::WHITE
         } else {
@@ -1178,6 +1184,7 @@ struct Cast {
     scale: f32,
     mirror: bool,
     defeat_frame: Option<u8>,
+    layers: Option<RenderLayers>,
 }
 
 impl Default for Cast {
@@ -1191,6 +1198,7 @@ impl Default for Cast {
             scale: 1.,
             mirror: false,
             defeat_frame: None,
+            layers: None,
         }
     }
 }
@@ -1209,11 +1217,13 @@ fn emit(
         Res<crate::play::RoomVisit>,
     ),
     data: Res<CreatureData>,
-    (actor, story): (Single<(&Player, &Vitals)>, Res<StoryState>),
+    player: crate::LocalActor<&Player>,
+    story: Res<StoryState>,
+    cameras: Query<(&PlayerView, Has<GuestView>)>,
+    players: Query<(&PlayerId, &Vision, &Player)>,
     messages: Emissions,
     mut flashes: MessageWriter<Flash>,
 ) {
-    let (player, vitals) = *actor;
     let Emissions {
         mut events,
         mut metal,
@@ -1340,6 +1350,9 @@ fn emit(
             if e.cloud {
                 entity.insert(Cloud::new(position, vec2(w, h) * scale));
             }
+            if let Some(layers) = &cast.layers {
+                entity.insert(layers.clone());
+            }
             if let Some(handle) = material {
                 entity.insert(SpriteMaterial(handle.clone()));
             }
@@ -1380,10 +1393,11 @@ fn emit(
             );
         }
     }
-    for _ in levels.read() {
-        // Unit.newPart emits at the center of the current stance.
-        let center = player.feet + Vec2::Y * player.height(&room) * 0.5;
-        spray("gold_spark", 25, center, default());
+    for level in levels.read() {
+        if let Some((_, _, actor)) = players.iter().find(|(id, ..)| **id == level.owner) {
+            let center = actor.center(&room);
+            spray("gold_spark", 25, center, default());
+        }
     }
     for bubble in bubbles.read() {
         spray("bubble", 1, bubble.0, default());
@@ -1411,13 +1425,13 @@ fn emit(
                 spray("redray", 40, center, default());
                 continue;
             }
-            PlayerEmission::Teleport { from, to } => {
+            PlayerEmission::Teleport { from, to, size } => {
                 spray(
                     "tele",
                     30,
                     from,
                     Cast {
-                        spread: vec2(room.player.width, room.player.height),
+                        spread: size,
                         ..default()
                     },
                 );
@@ -1618,46 +1632,58 @@ fn emit(
     for ripple in ripples.read() {
         if ripple
             .source
-            .is_none_or(|source| creatures.contains(source))
+            .is_some_and(|source| !creatures.contains(source))
         {
-            spray(
-                ripple.name,
-                1,
-                ripple.feet,
-                Cast {
-                    spread: Vec2::splat(40. / TILE),
-                    alpha: ripple.alpha,
-                    ..default()
-                },
-            );
+            continue;
         }
+        // Footsteps draw above the exploration mask. Share a single ring
+        // only between cameras whose observer cannot see its source.
+        let layers = if let Some(at) = ripple.unseen {
+            let visible_to = cameras.iter().filter_map(|(view, guest)| {
+                let (_, vision, _) = players.get(view.owner).ok()?;
+                (!vision.sees_unit(at)).then(|| view_layer(guest))
+            });
+            let Some(layers) = visible_to.reduce(|a, b| a | b) else {
+                continue;
+            };
+            Some(layers)
+        } else {
+            None
+        };
+        spray(
+            ripple.name,
+            1,
+            ripple.feet,
+            Cast {
+                spread: Vec2::splat(40. / TILE),
+                alpha: ripple.alpha,
+                layers,
+                ..default()
+            },
+        );
     }
-    let size = vec2(room.player.width, player.height(&room));
-    let avatar = wounds::Body {
-        center: player.feet + Vec2::Y * size.y * 0.5,
-        size,
+    let avatar = |body: Rect| wounds::Body {
+        center: body.center(),
+        size: body.size(),
         mass: Player::MASS,
         blood: "blood",
     };
     for hit in hits.read() {
         match *hit {
             HitFx::Projectile {
+                body,
                 at,
                 direction,
                 wound,
-            } => {
-                if !vitals.alicorn {
-                    avatar.emit(wound, Some((at, direction)), &mut spray);
-                }
-            }
+            } => avatar(body).emit(wound, Some((at, direction)), &mut spray),
             HitFx::Contact {
                 contact,
                 wound,
-                center,
+                body,
                 scale,
             } => {
-                if !vitals.alicorn {
-                    wounds::Body { center, ..avatar }.emit(wound, None, &mut spray);
+                if let Some(body) = body {
+                    avatar(body).emit(wound, None, &mut spray);
                 }
                 if let Some(contact) = contact {
                     let effect = match wound.kind {

@@ -27,7 +27,7 @@ impl Secretion {
         }
         matches!(
             contact,
-            Contact::Player | Contact::Surface(_) | Contact::Body(..) | Contact::Switch(_)
+            Contact::Player(_) | Contact::Surface(_) | Contact::Body(..) | Contact::Switch(_)
         )
         .then_some(Residue {
             left: 1.,
@@ -96,7 +96,7 @@ fn enemy_weapons_resolve_default_explicit_and_empty_contact_effects() {
     let plasma = &data.turret_shots[&3];
     let spark = shots.clone().find(|s| s.model == "robospark").unwrap();
     for spec in [plasma, spark] {
-        for contact in [Contact::Player, Contact::Wall(1)] {
+        for contact in [Contact::Player(PlayerId::HOST), Contact::Wall(1)] {
             let tail = spec.residue(contact, Some(1)).unwrap();
             assert_eq!(tail.left, 4.);
             assert!(!tail.impact);
@@ -158,14 +158,24 @@ impl Homing {
 
     // SmartBullet retains its own target. If the lock is lost, fly
     // toward the last observed point instead of switching to the player.
-    fn aim(&mut self, obstacles: &Obstacles, room: &Room, group: Group, player: Vec2) -> Vec2 {
+    fn aim(
+        &mut self,
+        obstacles: &Obstacles,
+        room: &Room,
+        drop: &Droplet,
+        players: &ballistics::Victims,
+    ) -> Option<Vec2> {
         let Some((entity, aim)) = &mut self.rival else {
-            return player;
+            let Some(Offender::Player(id)) = drop.travel.rival else {
+                return None;
+            };
+            let (_, actor, _) = players.living().find(|(owner, ..)| *owner == id)?;
+            return Some(actor.center(room));
         };
-        if let Some(point) = obstacles.aim(room, group, *entity) {
+        if let Some(point) = obstacles.aim(room, drop.group, *entity) {
             *aim = point;
         }
-        *aim
+        Some(*aim)
     }
 
     fn integrate(
@@ -275,10 +285,9 @@ impl Droplet {
     fn step(
         &mut self,
         spec: &Secretion,
-        center: Vec2,
         dt: f32,
         faction: i32,
-        homing: Option<&mut Homing>,
+        homing: Option<(&mut Homing, Vec2)>,
     ) -> Shot {
         // Source frames rarely end on a fixed tick. Clip the final sweep
         // to the remaining lifetime, including WPunch's five-frame reach.
@@ -289,7 +298,7 @@ impl Droplet {
         };
         let start = self.age;
         self.age += dt * REFERENCE_HZ;
-        let to = if let Some(guide) = homing {
+        let to = if let Some((guide, center)) = homing {
             guide.integrate(
                 self.position,
                 &mut self.velocity,
@@ -378,13 +387,13 @@ fn hidden_beam_keeps_its_range_but_restarts_the_visible_segment() {
     let obstacles = state.get_mut(&mut empty).unwrap();
     let rules = (&obstacles, &Vitals::new(default()));
     drop.velocity = Vec2::X * 128.;
-    let mut hidden = drop.step(weapon, Vec2::ZERO, 2. / 128., 1, None);
+    let mut hidden = drop.step(weapon, 2. / 128., 1, None);
     assert!(matches!(
         drop.approach(&mut hidden, &mut journey, &room, weapon, rules),
         ballistics::Approach::Flying
     ));
     assert_eq!(drop.visible_from, drop.position);
-    let mut arriving = drop.step(weapon, Vec2::ZERO, 3. / 128., 1, None);
+    let mut arriving = drop.step(weapon, 3. / 128., 1, None);
     assert!(matches!(
         drop.approach(&mut arriving, &mut journey, &room, weapon, rules),
         ballistics::Approach::Entered(_)
@@ -421,7 +430,7 @@ fn scorpion_launches_one_directed_sting_and_stops_at_its_authored_reach() {
     let origin = body.feet + vec2(-70. / 3., 39. * 0.75) / TILE;
     assert!(origin.distance(drop.start) < 1e-6);
     for _ in 0..22 {
-        let shot = drop.step(weapon, Vec2::ZERO, 1. / 128., 1, None);
+        let shot = drop.step(weapon, 1. / 128., 1, None);
         assert!(shot.to.x < shot.from.x);
         drop.position = shot.to;
     }
@@ -541,15 +550,9 @@ pub(in crate::creature) fn droplets(
         Res<crate::story::StoryState>,
     ),
     (data, catalog, pip): (Res<CreatureData>, Res<Catalog>, Res<PipData>),
-    (mut victim, mut focus): (
-        Single<(&mut Player, &mut Vitals, &mut Inventory)>,
-        ResMut<crate::play::Focus>,
-    ),
+    mut players: ballistics::Victims,
     (mut commands, mut numbers): (Commands, MessageWriter<CombatNumber>),
 ) {
-    let (player, vitals, bag) = &mut *victim;
-    let center = player.feet + Vec2::Y * player.height(&room) * 0.5;
-    let player_rect = Rect::from_center_size(center, vec2(room.player.width, player.height(&room)));
     let dt = time.delta_secs();
     for (entity, mut drop, sticky, fuse, guide) in &mut drops {
         let away = drop.room != journey.at;
@@ -595,9 +598,12 @@ pub(in crate::creature) fn droplets(
             if expired
                 || drop.room == journey.at
                     && room.open_sky
-                    && contacts
-                        .p1()
-                        .contains_opponent(&room, at, faction, player, vitals)
+                    && contacts.p1().contains_opponent(
+                        &room,
+                        at,
+                        faction,
+                        players.0.iter().map(|(_, actor, stats, ..)| (actor, stats)),
+                    )
             {
                 let effects = crate::play::HitEffects::secretion(spec, drop.critical);
                 if drop.room == journey.at {
@@ -611,17 +617,18 @@ pub(in crate::creature) fn droplets(
         }
         let mut obstacles = contacts.p0();
         let previous = drop.age;
-        // No steering toward the player's unrelated local coordinates in
-        // the next room while the missile is still behind the doorway.
-        if away && guide.is_some() {
-            commands.entity(entity).remove::<Homing>();
-        }
-        let mut guide = guide.filter(|_| !away).map(Mut::into_inner);
-        let aim = guide
-            .as_deref_mut()
-            .map_or(center, |g| g.aim(&obstacles, &room, drop.group, center));
+        // Leaving the room or losing a player lock ends guidance. A missile
+        // already in flight must not turn toward another party member.
+        let guide = guide.and_then(|mut guide| {
+            if !away && let Some(point) = guide.aim(&obstacles, &room, &drop, &players) {
+                Some((guide.into_inner(), point))
+            } else {
+                commands.entity(entity).remove::<Homing>();
+                None
+            }
+        });
         let guide_was_active = guide.is_some();
-        let mut shot = drop.step(spec, aim, dt, faction, guide);
+        let mut shot = drop.step(spec, dt, faction, guide);
         shot.effects.resident_attacker = drop.source;
         let expired = spec.lifetime > 0 && drop.age >= f32::from(spec.lifetime)
             || drop.stream.as_ref().is_some_and(|s| s.expired(drop.age));
@@ -641,7 +648,13 @@ pub(in crate::creature) fn droplets(
             shot.to = at;
         }
         if away {
-            match drop.approach(&mut shot, &mut journey, &room, spec, (&obstacles, vitals)) {
+            match drop.approach(
+                &mut shot,
+                &mut journey,
+                &room,
+                spec,
+                (&obstacles, players.host()),
+            ) {
                 ballistics::Approach::Entered(_) => {}
                 ballistics::Approach::Flying if !expired && burst.is_none() => continue,
                 _ => {
@@ -666,14 +679,15 @@ pub(in crate::creature) fn droplets(
                 &room,
                 &mut shot,
                 &mut drop.travel,
-                player_rect,
-                (focus.carried, vitals),
+                &mut players,
                 &mut commands,
             );
             drop.damage = shot.damage;
-            if hit.contact != Contact::Player {
+            let Contact::Player(id) = hit.contact else {
                 break hit;
-            }
+            };
+            let (_, player, vitals, bag, focus) = players.get(id);
+            let center = player.center(&room);
             let dexter = if drop.precision > 0. {
                 ballistics::dexterity(vitals, &Protection::equipped(bag, &catalog, &pip))
             } else {
@@ -689,12 +703,12 @@ pub(in crate::creature) fn droplets(
                 if spec.stream == 0 {
                     numbers.write(CombatNumber {
                         center,
-                        kind: NumberKind::Miss,
+                        kind: NumberKind::Miss(id),
                         amount: 0.,
                         time: time.elapsed_secs_f64(),
                     });
                 }
-                drop.travel.passed_player = true;
+                drop.travel.passed.push(ballistics::Passed::Player(id));
                 continue;
             }
             if room.protects_player() || vitals.health <= 0. || drop.damage <= 0. {
@@ -702,7 +716,7 @@ pub(in crate::creature) fn droplets(
             }
             let at = hit.at;
             if spec.effect == Some(ProjectileEffect::Psy) {
-                vitals.psychic_hit(&pip, &mut focus);
+                vitals.psychic_hit(&pip, focus);
             }
             let protection = Protection::equipped(bag, &catalog, &pip).during(&story);
             let impact = DirectHit::projectile(
@@ -710,13 +724,14 @@ pub(in crate::creature) fn droplets(
                 shot.kind,
                 shot.effects,
             );
-            let crate::play::health::ResolvedHit { wound, armor } =
-                protection.resolve_hit(player, vitals, impact, bag, &mut focus);
-            let amount = wound.amount();
-            ballistics::push(&protection, player, shot.direction(), spec.knock);
-            #[cfg(feature = "client")]
-            HitFx::projectile(&mut commands, at, shot.direction(), impact, amount);
-            if wound.allows_effects(vitals)
+            let (result, number) = ballistics::hit_player(
+                (&id, player, vitals, bag, focus),
+                &protection,
+                impact,
+                (at, shot.direction(), shot.knock),
+                (time.elapsed_secs_f64(), &room, &mut commands),
+            );
+            if result.wound.allows_effects(vitals)
                 && let Some(effect) = spec.effect
                 && (spec.effect_chance >= 1. || fastrand::f32() < spec.effect_chance)
                 && let Some(key) = vitals.projectile_effect(
@@ -728,20 +743,9 @@ pub(in crate::creature) fn droplets(
             {
                 focus.notify(key);
             }
-            numbers.write(CombatNumber {
-                center: at,
-                kind: impact.number(),
-                amount,
-                time: time.elapsed_secs_f64(),
-            });
-            let material = if amount > 0. { 10 } else { 1 };
-            let left = crate::play::ranged::remaining(
-                shot.damage,
-                shot.pierce,
-                armor,
-                amount,
-                vitals.max_health,
-            );
+            numbers.write(number);
+            let material = result.projectile_material();
+            let left = result.remaining_power(shot.damage, shot.pierce, vitals);
             if left <= 0. {
                 player_material = Some(material);
                 break hit;
@@ -755,7 +759,7 @@ pub(in crate::creature) fn droplets(
                 shot.damage,
                 None,
             );
-            drop.travel.passed_player = true;
+            drop.travel.passed.push(ballistics::Passed::Player(id));
             shot.damage = left;
         };
         if hit.contact == Contact::Outside && !spec.punch {
@@ -777,8 +781,13 @@ pub(in crate::creature) fn droplets(
                 if guide_was_active {
                     commands.entity(entity).remove::<Homing>();
                 }
-                let result =
-                    missile.approach(&mut shot, &mut journey, &room, spec, (&obstacles, vitals));
+                let result = missile.approach(
+                    &mut shot,
+                    &mut journey,
+                    &room,
+                    spec,
+                    (&obstacles, players.host()),
+                );
                 if !matches!(result, ballistics::Approach::Flying) || expired || burst.is_some() {
                     if spec.radius > 0. {
                         journey.resident_explosion(
@@ -823,7 +832,7 @@ pub(in crate::creature) fn droplets(
             }
             Contact::Switch(index) => Some(room.objects[index].mat),
             Contact::Body(_, mat) | Contact::Surface(mat) => Some(mat),
-            Contact::Player => player_material,
+            Contact::Player(_) => player_material,
         };
         // After contact the sprite may finish playing but the projectile
         // must never test for damage again.

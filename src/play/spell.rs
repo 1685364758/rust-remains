@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 mod repulsion;
 pub(super) use repulsion::{Repulsion, repel};
 mod blink;
-pub(super) use blink::{alicorn_blink_input, blink, blink_input};
+pub(super) use blink::blink;
 
 #[cfg(feature = "client")]
 mod view;
@@ -182,53 +182,64 @@ impl Cost {
 
 pub(super) fn advance(
     mut tick: AttackInput,
-    mut input: ResMut<Controls>,
+    mut players: Query<(
+        &PlayerId,
+        &mut Player,
+        &Inventory,
+        &mut Vitals,
+        &mut Controls,
+        &mut sats::Sats,
+        &ranged::Aim,
+        &Pointer,
+        &mut Focus,
+    )>,
     (catalog, room): (Res<Catalog>, Res<Room>),
-    mut actor: Single<(&mut Player, &Inventory, &mut Vitals)>,
-    (mut sats, aim): (ResMut<sats::Sats>, Res<ranged::Aim>),
     occupied: summon::Occupied,
     mut commands: Commands,
 ) {
-    let (player, bag, stats) = &mut *actor;
     let duration = tick.time.delta_secs();
-    stats.spells.step(duration);
-    // UnitPlayer.control checks the equipped defense and then all four
-    // independent quick spells. Direct casts never replace the equipped one.
-    let keys = std::iter::once((Action::Defend, 31))
-        .chain(crate::input::SPELL_ACTIONS.into_iter().zip(25..=28));
-    for (action, slot) in keys {
-        let press = input.press_edge(action);
-        if press.is_none() && !input.held(action) {
-            continue;
-        }
-        let Some(id) = bag.slot(slot) else {
-            if action == Action::Defend && !bag.rat_form() {
-                sats.clear();
+    for (&owner, mut player, bag, mut stats, mut input, mut sats, aim, pointer, mut focus) in
+        &mut players
+    {
+        stats.spells.step(duration);
+        // UnitPlayer.control checks the equipped defense and then all four
+        // independent quick spells. Direct casts never replace the equipped one.
+        let keys = std::iter::once((Action::Defend, 31))
+            .chain(crate::input::SPELL_ACTIONS.into_iter().zip(25..=28));
+        for (action, slot) in keys {
+            let press = input.press_edge(action);
+            if press.is_none() && !input.held(action) {
+                continue;
             }
-            input.consume(&[action]);
-            continue;
-        };
-        sats.clear();
-        if !cast(
-            id,
-            press,
-            (&catalog, &room),
-            (player, bag, stats),
-            &mut tick,
-            &occupied,
-            &mut commands,
-        ) {
-            input.consume(&[action]);
-        }
-    }
-    // UnitPlayer.control checks the primary after independent spells.
-    // A click consumed by the remaining S.A.T.S. order cannot also fire.
-    if input.attacking() {
-        if sats.queued() > 0 {
+            let Some(id) = bag.slot(slot) else {
+                if action == Action::Defend && !bag.rat_form() {
+                    sats.clear();
+                }
+                input.consume(&[action]);
+                continue;
+            };
             sats.clear();
-            input.consume_attack();
-        } else if aim.primary_pull() {
-            input.consume_after_step(Action::Defend);
+            if !cast(
+                id,
+                press,
+                (&catalog, &room),
+                (owner, &mut player, bag, &mut stats, pointer, &mut focus),
+                &mut tick,
+                &occupied,
+                &mut commands,
+            ) {
+                input.consume(&[action]);
+            }
+        }
+        // UnitPlayer.control checks the primary after independent spells.
+        // A click consumed by the remaining S.A.T.S. order cannot also fire.
+        if input.attacking() {
+            if sats.queued() > 0 {
+                sats.clear();
+                input.consume_attack();
+            } else if aim.primary_pull() {
+                input.consume_after_step(Action::Defend);
+            }
         }
     }
 }
@@ -237,7 +248,14 @@ fn cast(
     id: Id,
     press: Option<crate::input::Edge>,
     (catalog, room): (&Catalog, &Room),
-    (player, bag, stats): (&mut Player, &Inventory, &mut Vitals),
+    (owner, player, bag, stats, pointer, focus): (
+        PlayerId,
+        &mut Player,
+        &Inventory,
+        &mut Vitals,
+        &Pointer,
+        &mut Focus,
+    ),
     tick: &mut AttackInput,
     occupied: &summon::Occupied,
     commands: &mut Commands,
@@ -260,10 +278,7 @@ fn cast(
         }
     }
     let caster = tick.origins.position(player, room);
-    let cursor = press
-        .and_then(|e| e.cursor)
-        .or(tick.pointer.0)
-        .unwrap_or(caster);
+    let cursor = press.and_then(|e| e.cursor).or(pointer.0).unwrap_or(caster);
     let cost = Cost::new(stats, spec.magic, spec.mana);
     let remaining = stats.spells.remaining(id);
     let reason = if bag.hidden(id) {
@@ -277,7 +292,7 @@ fn cast(
     };
     if let Some(reason) = reason {
         if reason != "info/spellCuld" || spec.cooldown * REFERENCE_HZ >= 100. {
-            let notice = tick.focus.notify(reason);
+            let notice = focus.notify(reason);
             // Spell.cast uses GUI.bulb for temporary exhaustion, long
             // cooldowns and a blocked cast. Permanent strain is HUD-only.
             if matches!(reason, "info/spellCuld" | "info/overMana") {
@@ -293,7 +308,7 @@ fn cast(
         return false;
     }
     if spec.line && !room.line_open(caster, cursor) {
-        tick.focus.notify("info/noVisible");
+        focus.notify("info/noVisible");
         return false;
     }
     if spec.sustain && stats.spells.crystal > 0. {
@@ -335,12 +350,17 @@ fn cast(
             );
             // Effect.setEff emits at the body center, independently of HP damage.
             commands.write_message(PlayerEmission::Blood {
-                center: player.feet + Vec2::Y * (player.height(room) * 0.5),
+                center: player.center(room),
                 count: 30,
             });
             stats.apply_injury(spec.dam, 13);
         }
-        "sp_blast" => commands.trigger(Repulsion::new(player.feet, 100, spec, power)),
+        "sp_blast" => commands.trigger(Repulsion::new(
+            player.feet,
+            Lifter::Player(owner),
+            spec,
+            power,
+        )),
         "sp_kdash" if !room.levit_off => {
             let start = player.feet + Vec2::Y * player.height(room);
             player.kinetic_dash(target - start, spec.dam * (1. + (power - 1.) * 0.5));
@@ -350,8 +370,9 @@ fn cast(
         }
         "sp_mshit" => stats.spells.shield = spec.hp * power,
         "sp_cryst" => stats.spells.refresh_crystal(true),
-        "sp_mwall" | "sp_gwall" | "sp_moon"
-            if summon::cast(commands, room, spec, power, target, occupied) => {}
+        "sp_moon" => summon::pet::call(stats, room, focus),
+        "sp_mwall" | "sp_gwall"
+            if summon::cast(commands, owner, room, spec, power, target, occupied) => {}
         _ => {
             sound_at(&mut tick.spatial, caster, "nomagic", 1.);
             return false;
@@ -362,8 +383,8 @@ fn cast(
         let seconds = stats.spell_cooldown(spec.cooldown);
         stats.spells.cooldowns.insert(id, seconds);
     }
-    if let Some(entity) = tick.focus.carried {
-        tick.focus.forget(entity);
+    if let Some(entity) = focus.carried {
+        focus.forget(entity);
     }
     sound_at(&mut tick.spatial, caster, &spec.sound, 1.);
     spec.sustain
@@ -376,7 +397,7 @@ pub(crate) struct CastOrigins(pub(crate) BTreeMap<crate::room::Clip, Vec<[Vec2; 
 impl CastOrigins {
     pub(super) fn position(&self, actor: &Player, room: &Room) -> Vec2 {
         let Some(track) = self.0.get(&actor.pose.clip) else {
-            return actor.feet + Vec2::Y * actor.height(room) * 0.5;
+            return actor.center(room);
         };
         let index = actor.pose.frame(actor.velocity, actor.facing, track.len());
         let [pivot, x, y] = track[index];

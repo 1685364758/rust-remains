@@ -1,9 +1,10 @@
 //! GUI.showSelector and GUI.setFavs use the same row. Hovering at the bottom
 //! only reveals the bindings and status, without entering selection mode.
-use super::{UiFont, rect};
+use super::{PlayerId, PlayerView, UiFont, ViewOf, rect, spawn_readout};
 use crate::{
     catalog::{Id, Role},
-    input::{Pending, SHORTCUT_ACTIONS, rebind::shortcut_label},
+    client::GuestView,
+    input::{SHORTCUT_ACTIONS, ViewButtons, rebind::shortcut_label},
     inventory::Inventory,
     pip::{Content, FitLine, Selector},
     pip_data::Align,
@@ -11,7 +12,7 @@ use crate::{
     story::Lessons,
     vector::Artwork,
 };
-use bevy::{prelude::*, window::PrimaryWindow};
+use bevy::prelude::*;
 
 const SLOTS: usize = 31;
 const STEP: f32 = 30.;
@@ -55,8 +56,12 @@ fn shortcut_banks_clear_the_injury_diagram_and_bottom_readouts() {
     }
 }
 
-#[derive(Resource, Default, PartialEq, Eq)]
+#[derive(Component, Default, PartialEq, Eq)]
+#[require(Rows, super::status::Diagram)]
 pub(super) struct Overview(pub bool);
+
+#[derive(Component, Default)]
+struct Rows([Option<Cached>; SLOTS]);
 
 #[derive(Component, Default)]
 pub(crate) struct BottomReadout;
@@ -65,6 +70,7 @@ type Readouts<'w, 's> = Query<
     'w,
     's,
     (
+        Option<&'static GuestView>,
         Option<&'static Text>,
         &'static InheritedVisibility,
         &'static ComputedNode,
@@ -73,48 +79,66 @@ type Readouts<'w, 's> = Query<
     With<BottomReadout>,
 >;
 
-fn free_edge(cursor: Vec2, window: &Window, scale: f32, readouts: &Readouts) -> bool {
+fn free_edge(
+    cursor: Vec2,
+    window: &Window,
+    scale: f32,
+    readouts: &Readouts,
+    seat: PlayerId,
+) -> bool {
     // Ctr.onMouseMove1 uses the bottom 15 pixels. The equipment text overlaps
     // this strip. Test its laid-out fields so translations and DPI can vary.
     if cursor.y <= window.height() - 15. * scale {
         return false;
     }
     let physical = cursor * window.scale_factor();
-    !readouts.iter().any(|(text, visible, node, transform)| {
-        visible.get()
-            && text.is_none_or(|t| !t.0.is_empty())
-            && node.contains_point(*transform, physical)
-    })
+    !readouts
+        .iter()
+        .any(|(guest, text, visible, node, transform)| {
+            GuestView::seat(guest) == seat
+                && visible.get()
+                && text.is_none_or(|t| !t.0.is_empty())
+                && node.contains_point(*transform, physical)
+        })
 }
 
 pub(super) fn install(app: &mut App) {
-    app.init_resource::<Overview>().add_systems(
-        Update,
-        (visibility.after(super::scale), draw.after(visibility)),
-    );
+    app.register_required_components::<Camera2d, Overview>()
+        .add_systems(
+            Update,
+            (visibility.after(super::scale), draw.after(visibility)),
+        );
 }
 
 pub(super) fn visibility(
-    mut overview: ResMut<Overview>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    mut views: Query<(&ViewOf, &PlayerView, &mut Overview)>,
+    windows: Query<(&Window, &ViewButtons)>,
     readouts: Readouts,
-    (input, ui): (Res<Pending>, Res<UiScale>),
+    ui: Res<UiScale>,
     options: Res<crate::options::GameOptions>,
-    (hud, selector): (super::PipDisplay, Res<Selector>),
-    (sats, lessons): (Res<Sats>, Res<Lessons>),
+    hud: super::PipDisplay,
+    (players, lessons): (Query<(&PlayerId, &Sats, &Vitals, &Selector)>, Res<Lessons>),
 ) {
-    let edge = options.show_favorites
-        && !selector.showing_ammo()
-        && input
-            .cursor
-            .is_some_and(|p| free_edge(p, &window, ui.0, &readouts));
-    overview.set_if_neq(Overview(
-        (edge || !hud.menu.open && selector.showing_gear())
-            && hud.controls_visible()
-            && !hud.menu.unfocused
-            && !lessons.active()
-            && !sats.planning(),
-    ));
+    for (view, actors, mut overview) in &mut views {
+        let Ok((window, input)) = windows.get(view.0) else {
+            continue;
+        };
+        let Ok((&seat, sats, stats, selector)) = players.get(actors.owner) else {
+            continue;
+        };
+        let edge = options.show_favorites
+            && !selector.showing_ammo()
+            && input
+                .cursor
+                .is_some_and(|p| free_edge(p, window, ui.0, &readouts, seat));
+        overview.set_if_neq(Overview(
+            (edge || !hud.menu.open && selector.showing_gear())
+                && hud.controls_visible(stats)
+                && !hud.menu.unfocused
+                && !lessons.active()
+                && !sats.planning(),
+        ));
+    }
 }
 
 #[test]
@@ -145,8 +169,15 @@ fn bottom_edge_overview_skips_visible_equipment_text() {
                 resolution: WindowResolution::new(3840, 2160).with_scale_factor_override(2.),
                 ..default()
             };
-            let edge = |x, y| free_edge(vec2(x, y), &window, 1.5, &readouts);
+            let edge = |x, y| free_edge(vec2(x, y), &window, 1.5, &readouts, PlayerId::HOST);
             assert!(!edge(150., 1060.));
+            assert!(free_edge(
+                vec2(150., 1060.),
+                &window,
+                1.5,
+                &readouts,
+                PlayerId(1)
+            ));
             assert!(edge(300., 1060.) && edge(450., 1060.));
             assert!(edge(150., 1079.) && edge(960., 1060.));
             assert!(!edge(960., 1050.));
@@ -168,69 +199,74 @@ enum Readout {
 
 fn draw(
     mut commands: Commands,
-    overview: Res<Overview>,
+    mut views: Query<(Entity, &PlayerView, Ref<Overview>, &mut Rows)>,
     c: Content,
-    actor: Single<(Ref<Inventory>, Ref<Vitals>)>,
+    players: Query<(Ref<Inventory>, Ref<Vitals>)>,
     server: Res<Artwork>,
     font: Res<UiFont>,
-    mut rows: Local<[Option<Cached>; SLOTS]>,
 ) {
-    let (bag, stats) = actor.into_inner();
     let keys_changed = c.keys.is_changed();
-    let cooldowns_only = !overview.is_changed() && !bag.is_changed() && !keys_changed;
-    if (!overview.0 && !overview.is_changed()) || (cooldowns_only && !stats.is_changed()) {
-        return;
-    }
-    let quantities = c.item_counts(&bag, (1..=SLOTS as u8).filter_map(|slot| bag.slot(slot)));
-    for (i, previous) in rows.iter_mut().enumerate() {
-        if cooldowns_only
-            && !matches!(
-                previous.as_ref().and_then(|row| row.count),
-                Some(Readout::Cooldown(_))
-            )
-        {
+    for (camera, actors, overview, mut rows) in &mut views {
+        if !overview.0 && !overview.is_changed() {
             continue;
         }
-        let slot = i as u8 + 1;
-        let next = overview.0.then(|| bag.slot(slot)).flatten().map(|id| {
-            let row = Row {
-                id,
-                slot: Some(slot),
-                offset: bank_offset(slot),
-            };
-            let count = if c.catalog.get(id).role == Role::Spell {
-                Some(Readout::Cooldown(stats.spells.remaining(id).ceil() as u32))
-            } else {
-                quantities(id).map(Readout::Quantity)
-            };
-            (row, count)
-        });
-        if !keys_changed
-            && previous.as_ref().map(|old| (old.id, old.count))
-                == next.as_ref().map(|(row, count)| (row.id, *count))
-        {
+        let Ok((bag, stats)) = players.get(actors.owner) else {
+            continue;
+        };
+        let cooldowns_only = !overview.is_changed() && !bag.is_changed() && !keys_changed;
+        if cooldowns_only && !stats.is_changed() {
             continue;
         }
-        if let Some(old) = previous.take() {
-            commands.entity(old.root).despawn();
+        let quantities = c.item_counts(&bag, (1..=SLOTS as u8).filter_map(|slot| bag.slot(slot)));
+        for (i, previous) in rows.0.iter_mut().enumerate() {
+            if cooldowns_only
+                && !matches!(
+                    previous.as_ref().and_then(|row| row.count),
+                    Some(Readout::Cooldown(_))
+                )
+            {
+                continue;
+            }
+            let slot = i as u8 + 1;
+            let next = overview.0.then(|| bag.slot(slot)).flatten().map(|id| {
+                let row = Row {
+                    id,
+                    slot: Some(slot),
+                    offset: bank_offset(slot),
+                };
+                let count = if c.catalog.get(id).role == Role::Spell {
+                    Some(Readout::Cooldown(stats.spells.remaining(id).ceil() as u32))
+                } else {
+                    quantities(id).map(Readout::Quantity)
+                };
+                (row, count)
+            });
+            if !keys_changed
+                && previous.as_ref().map(|old| (old.id, old.count))
+                    == next.as_ref().map(|(row, count)| (row.id, *count))
+            {
+                continue;
+            }
+            if let Some(old) = previous.take() {
+                commands.entity(old.root).despawn();
+            }
+            let Some((row, count)) = next else { continue };
+            // Preserve the slot's authored vertical position. Put the second
+            // bank against the opposite edge so it clears the centered wheel.
+            let mut origin = rect(224., BANK_TOP, 0., 0.);
+            if (13..=28).contains(&slot) {
+                origin.right = origin.left;
+                origin.left = Val::Auto;
+            }
+            let root = spawn_readout(&mut commands, camera, (origin, GlobalZIndex(19)))
+                .with_children(|parent| row.paint(parent, &c, &server, &font, count, false))
+                .id();
+            *previous = Some(Cached {
+                root,
+                id: row.id,
+                count,
+            });
         }
-        let Some((row, count)) = next else { continue };
-        // Preserve the slot's authored vertical position. Put the second
-        // bank against the opposite edge so it clears the centered wheel.
-        let mut origin = rect(224., BANK_TOP, 0., 0.);
-        if (13..=28).contains(&slot) {
-            origin.right = origin.left;
-            origin.left = Val::Auto;
-        }
-        let root = commands
-            .spawn((origin, GlobalZIndex(19)))
-            .with_children(|parent| row.paint(parent, &c, &server, &font, count, false))
-            .id();
-        *previous = Some(Cached {
-            root,
-            id: row.id,
-            count,
-        });
     }
 }
 

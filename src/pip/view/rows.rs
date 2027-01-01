@@ -85,7 +85,7 @@ pub(in crate::pip) fn sync_rows(
     server: Res<crate::vector::Artwork>,
     font: Res<UiFont>,
     mut portraits: crate::client::title::PortraitView,
-    actor: Single<(&Inventory, &Vitals)>,
+    actor: crate::LocalActor<(&Inventory, &Vitals)>,
 ) {
     let Some(rows) = rows else { return };
     let (entity, mut rows, children) = rows.into_inner();

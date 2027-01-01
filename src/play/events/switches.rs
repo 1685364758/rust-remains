@@ -9,7 +9,7 @@ pub(in crate::play) fn auto_close(
     mut room: ResMut<Room>,
     time: Res<Time<Fixed>>,
     mut timers: Query<(Entity, &Prop, &mut AutoClose)>,
-    actor: Single<&Player>,
+    actors: Query<(&Player, &Vitals)>,
     props: interaction::Props,
     mut commands: Commands,
     mut sound: MessageWriter<SpatialCue>,
@@ -22,7 +22,11 @@ pub(in crate::play) fn auto_close(
         let object = &mut room.objects[prop.0];
         if object.opened && !object.broken {
             if object.kind == Kind::Door {
-                if interaction::overlaps_door(&room, prop.0, &actor, &props) {
+                let occupants = actors
+                    .iter()
+                    .filter(|(_, stats)| stats.health > 0.)
+                    .map(|(actor, _)| actor.rect(&room));
+                if interaction::overlaps_door(&room, prop.0, occupants, &props) {
                     // Interact.command retries rather than closing over a body.
                     clock.0 = 150. / REFERENCE_HZ;
                     continue;
@@ -101,11 +105,11 @@ impl ObjectFeedback<'_, '_> {
         changed
     }
 
-    pub(super) fn door(&mut self, room: &mut Room, index: usize, actor: &Player, open: bool) {
+    pub(super) fn door(&mut self, room: &mut Room, index: usize, open: bool) {
         let entity = self.entity(index);
         if !open
             && room.objects[index].opened
-            && interaction::overlaps_door(room, index, actor, &self.props)
+            && interaction::overlaps_door(room, index, self.occupants.iter().copied(), &self.props)
         {
             if let Some(entity) = entity {
                 self.commands
@@ -128,16 +132,16 @@ impl ObjectFeedback<'_, '_> {
 pub(super) fn activate(
     room: &mut Room,
     source: usize,
-    checkpoint: &mut Checkpoint,
+    (actor, stats): (&mut Player, &mut Vitals),
+    data: &PipData,
     feedback: &mut ObjectFeedback,
 ) {
-    let (actor, stats) = &mut *checkpoint.player;
     let button = &room.objects[source];
     if button.all_action == "bind" {
         // Interact.allAct attaches the chain 20 pixels above the base
         // on both open and close. The physical switch has no group.
         let pin = Vec2::from(button.center) + Vec2::Y * (20. / TILE - button.size[1] * 0.5);
-        stats.bind_chain(&checkpoint.data, actor, pin);
+        stats.bind_chain(data, actor, pin);
         return;
     }
     if button.all_action == "electro_check" {
@@ -160,14 +164,14 @@ pub(super) fn activate(
             }
             SwitchLink::Open(ids) if opened => {
                 for index in ids {
-                    feedback.door(room, index, actor, true);
+                    feedback.door(room, index, true);
                 }
             }
             SwitchLink::Open(_) | SwitchLink::Barrier(_) => {}
             SwitchLink::Toggle(ids) => {
                 for index in ids {
                     let open = !room.objects[index].opened;
-                    feedback.door(room, index, actor, open);
+                    feedback.door(room, index, open);
                 }
             }
         }
@@ -175,18 +179,13 @@ pub(super) fn activate(
     if !group.is_empty()
         && let Some(action) = action
     {
-        self::group(room, &group, action, Some(source), actor, feedback);
+        self::group(room, &group, action, Some(source), feedback);
     }
 }
 
 /// UnitAlicorn releases only its own field, even if several fields or
 /// activation groups share the room. Do not add an E action to an energy wall.
-pub(super) fn release_barrier(
-    room: &mut Room,
-    caster: usize,
-    actor: &Player,
-    feedback: &mut ObjectFeedback,
-) {
+pub(super) fn release_barrier(room: &mut Room, caster: usize, feedback: &mut ObjectFeedback) {
     for n in 0..room.objects[caster].barriers().len() {
         let index = room.objects[caster].barriers()[n];
         let door = &room.objects[index];
@@ -196,7 +195,7 @@ pub(super) fn release_barrier(
         if let Some(entity) = feedback.entity(index) {
             feedback.commands.write_message(RemoteUnlock(entity));
         }
-        feedback.door(room, index, actor, true);
+        feedback.door(room, index, true);
     }
 }
 
@@ -207,7 +206,6 @@ pub(super) fn group(
     id: &str,
     action: crate::story::GroupAction,
     source: Option<usize>,
-    actor: &Player,
     feedback: &mut ObjectFeedback,
 ) {
     use crate::story::GroupAction;
@@ -261,7 +259,7 @@ pub(super) fn group(
                 let open =
                     action == GroupAction::Open || action == GroupAction::Swap && !member.opened;
                 if member.kind == Kind::Door {
-                    feedback.door(room, index, actor, open);
+                    feedback.door(room, index, open);
                 } else {
                     feedback.button(index, member, open);
                 }
@@ -278,7 +276,7 @@ pub(super) fn group(
             (GroupAction::Unlock | GroupAction::Hack, Kind::Door) => {
                 member.remote_unlock(feedback.entity(index), &mut feedback.commands);
                 if action == GroupAction::Hack && member.unlock_activates {
-                    feedback.door(room, index, actor, true);
+                    feedback.door(room, index, true);
                 }
             }
             (GroupAction::Unlock, Kind::Captive | Kind::Container | Kind::Terminal)
@@ -352,7 +350,6 @@ pub(super) mod tests {
         world.insert_resource(data);
         world.insert_resource(here);
         world.init_resource::<Journey>();
-        world.init_resource::<Focus>();
         world.init_resource::<LootRolls>();
         world.init_resource::<Time<Fixed>>();
         world.init_resource::<StoryState>();
@@ -440,7 +437,7 @@ pub(super) mod tests {
         for i in 0..2 {
             let mut drop = Drop::spill(item.clone(), torso, &mut fastrand::Rng::new());
             drop.feet.y -= drop.radius();
-            drop.take();
+            drop.take(crate::play::PlayerId::HOST);
             let item = world.spawn(drop).id();
             if i == 0 {
                 // A map transfer can interrupt attraction. Never consume
@@ -450,7 +447,10 @@ pub(super) mod tests {
                 pickup.run(&mut world);
                 assert!(world.resource::<Messages<StoryRequest>>().is_empty());
                 world.resource_mut::<Journey>().travel = None;
-                world.get_mut::<Drop>(item).unwrap().take();
+                world
+                    .get_mut::<Drop>(item)
+                    .unwrap()
+                    .take(crate::play::PlayerId::HOST);
             }
             pickup.run(&mut world);
         }
@@ -629,7 +629,7 @@ pub(super) mod tests {
             assert_eq!(stats.effects.len(), 1);
             assert_eq!(stats.effects[0].seconds, 10.);
             assert_eq!(stats.exertion(false).fetter_radius, 130. / TILE);
-            assert!(world.resource::<Focus>().notices.is_empty());
+            assert!(crate::local::<Focus>(&world).notices.is_empty());
         }
     }
 
@@ -675,12 +675,12 @@ pub(super) mod tests {
         step.run(&mut world);
         assert_eq!(world.resource::<Room>().electro_damage(), 100.);
         step.run(&mut world);
-        assert_eq!(world.resource::<Focus>().notices.len(), 1);
+        assert_eq!(crate::local::<Focus>(&world).notices.len(), 1);
         world.write_message(Trigger::Use(panel));
         step.run(&mut world);
         assert_eq!(world.resource::<Room>().electro_damage(), 0.);
         step.run(&mut world);
-        assert_eq!(world.resource::<Focus>().notices.len(), 2);
+        assert_eq!(crate::local::<Focus>(&world).notices.len(), 2);
 
         // Two exits are linked to the same guardian. Both should be open
         // after a single event, while other guardians' blocks stay solid.

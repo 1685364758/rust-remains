@@ -44,7 +44,7 @@ pub(in crate::play) struct Targets<'w, 's> {
 #[derive(Event)]
 pub(in crate::play) struct Repulsion {
     origin: Vec2,
-    faction: i32,
+    caster: Lifter,
     radius: f32,
     force: f32,
 }
@@ -52,13 +52,13 @@ pub(in crate::play) struct Repulsion {
 impl Repulsion {
     pub(in crate::play) fn new(
         origin: Vec2,
-        faction: i32,
+        caster: Lifter,
         spec: &crate::pip_data::SpellSpec,
         power: f32,
     ) -> Self {
         Self {
             origin,
-            faction,
+            caster,
             radius: spec.radius / TILE,
             force: spec.dam * power,
         }
@@ -86,28 +86,30 @@ pub(in crate::play) fn repel(
     journey: Res<Journey>,
     data: Res<CreatureData>,
     mut targets: Targets,
-    mut player: Single<(Entity, &mut Player, &Vitals)>,
+    mut players: Query<(Entity, &mut Player, &Vitals)>,
 ) {
     #[cfg(feature = "client")]
     view::blast(&mut commands, blast.origin);
     commands.write_message(PulseFx::Quake(blast.origin));
-    if blast.faction == 100 {
+    let faction = blast.caster.faction();
+    if faction == hazards::proximity::PLAYER {
         commands.write_message(Alarm::at(blast.origin, 500.));
     } else {
-        let (entity, actor, stats) = &mut *player;
-        let center = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-        if stats.health > 0.
-            && let Some(velocity) = blast.impulse(center, Player::MASS, actor.exertion.knocked)
-        {
-            // UnitPlayer clears stun each frame. t_throw still lets the
-            // impulse carry the player through shelves for one second.
-            actor.velocity = velocity;
-            actor.support = None;
-            actor.riding = None;
-            actor.ladder = 0;
-            commands
-                .entity(*entity)
-                .insert(crate::creature::Thrown::repelled(journey.at));
+        for (entity, mut actor, stats) in &mut players {
+            let center = actor.center(&room);
+            if stats.health > 0.
+                && let Some(velocity) = blast.impulse(center, Player::MASS, actor.exertion.knocked)
+            {
+                // UnitPlayer clears stun each frame. t_throw still lets the
+                // impulse carry the player through shelves for one second.
+                actor.velocity = velocity;
+                actor.support = None;
+                actor.riding = None;
+                actor.ladder = 0;
+                commands
+                    .entity(entity)
+                    .insert(crate::creature::Thrown::repelled(journey.at));
+            }
         }
     }
     // UnitTrap, Mine and mobile training targets use Avian. Do not
@@ -117,11 +119,12 @@ pub(in crate::play) fn repel(
         if obj.enabled
             && hp.alive()
             && let Some((side, knocked)) = obj.movable_unit()
-            && side != blast.faction
+            && side != faction
             && let Some(velocity) = blast.impulse(position.0, obj.mass, knocked)
         {
             speed.0 = velocity;
             body.through_ledges = 30. / REFERENCE_HZ;
+            body.lifter = Some(blast.caster);
             // This cast may follow move_objects. Ignore a beam beneath the
             // unit now, before this step's solver cancels a downward throw.
             let mut airborne = *layers;
@@ -133,7 +136,7 @@ pub(in crate::play) fn repel(
     }
     // A placed charge has Health. Projectiles share Toss but never enter
     // loc.units, and cannot be redirected by cast_blast.
-    if blast.faction != toss::Body::CHARGE_FACTION {
+    if faction != toss::Body::CHARGE_FACTION {
         for (mut charge, hp) in &mut targets.placed {
             if hp.alive()
                 && let Some(velocity) = blast.impulse(charge.center(), charge.mass(), 1.)
@@ -147,12 +150,12 @@ pub(in crate::play) fn repel(
         let obj = &room.objects[prop.0];
         if obj.enabled
             && hp.alive()
-            && obj.turret_faction() != Some(blast.faction)
+            && obj.turret_faction() != Some(faction)
             && turret.free_velocity().is_some()
             && let Some(velocity) =
                 blast.impulse(position.0, load.mass, data.turrets[&obj.id].knocked)
         {
-            turret.telekinetic_blast(velocity, blast.stun_frames());
+            turret.telekinetic_blast(velocity, blast.stun_frames(), blast.caster.player());
         }
     }
     for (prop, pose, hp, remains, mut brain) in &mut targets.units {
@@ -162,16 +165,13 @@ pub(in crate::play) fn repel(
         };
         let stats = &unit.stats;
         // Unit.die leaves a neutral seated body until exterminate.
-        if stats.fixed
-            || !obj.enabled
-            || remains.is_none() && stats.faction_for(obj) == blast.faction
-        {
+        if stats.fixed || !obj.enabled || remains.is_none() && stats.faction_for(obj) == faction {
             continue;
         }
         if let Some((center, _)) = obj.impact_bounds(pose, Some(hp), remains)
             && let Some(velocity) = blast.impulse(center, stats.mass / 50., stats.knocked)
         {
-            brain.telekinetic_blast(velocity, blast.stun_frames(), blast.faction == 100);
+            brain.telekinetic_blast(velocity, blast.stun_frames(), blast.caster.player());
         }
     }
 }
@@ -187,21 +187,27 @@ fn repulsion_uses_the_casters_faction_and_launches_without_damaging_the_player()
         .single(&world)
         .unwrap();
     let before = world.get::<Vitals>(player).unwrap().health;
+    let rules = world.resource::<crate::pip_data::PipData>().physiology;
+    let guest = world
+        .spawn((PlayerId(1), Player::new(at), Vitals::new(rules)))
+        .id();
     let origin = at - Vec2::X;
-    let cast = |world: &mut World, faction| {
+    let cast = |world: &mut World, caster| {
         let spec = &world.resource::<crate::pip_data::PipData>().spells["sp_blast"];
-        world.trigger(Repulsion::new(origin, faction, spec, 2.));
+        world.trigger(Repulsion::new(origin, caster, spec, 2.));
         world.flush();
     };
     let obj = &world.resource::<Room>().objects[0];
     let side = world.resource::<CreatureData>().entries[&obj.id]
         .stats
         .faction_for(obj);
-    cast(&mut world, side);
+    cast(&mut world, Lifter::Resident(side));
     assert_eq!(world.get::<Vitals>(player).unwrap().health, before);
     assert!(world.get::<crate::creature::Thrown>(player).is_some());
     let launch = world.get::<Player>(player).unwrap().velocity;
     assert!(launch.x < 0. && launch.y < 0.);
+    assert!(world.get::<crate::creature::Thrown>(guest).is_some());
+    assert!(world.get::<Player>(guest).unwrap().velocity.x > 0.);
     assert_eq!(world.get::<Brain>(target).unwrap().velocity(), Vec2::ZERO);
     assert!(world.resource::<Messages<Alarm>>().is_empty());
     let region: crate::room::Region = crate::content::test_game().decode("region").unwrap();
@@ -226,11 +232,13 @@ fn repulsion_uses_the_casters_faction_and_launches_without_damaging_the_player()
             Layer::Movable.layers(),
         ))
         .id();
-    cast(&mut world, mine_side);
+    cast(&mut world, Lifter::Resident(mine_side));
     assert_eq!(world.get::<LinearVelocity>(mine).unwrap().0, incoming);
     assert_eq!(world.get::<Falling>(mine).unwrap().through_ledges, 0.);
     let launch = world.get::<Player>(player).unwrap().velocity;
-    cast(&mut world, 100);
+    let guest_launch = world.get::<Player>(guest).unwrap().velocity;
+    cast(&mut world, Lifter::Player(PlayerId(1)));
+    assert_eq!(world.get::<Player>(guest).unwrap().velocity, guest_launch);
     assert_eq!(world.get::<Player>(player).unwrap().velocity, launch);
     assert!(world.get::<LinearVelocity>(mine).unwrap().x > 0.);
     assert_eq!(world.get::<Falling>(mine).unwrap().through_ledges, 1.);

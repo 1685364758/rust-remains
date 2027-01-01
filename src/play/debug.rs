@@ -69,13 +69,13 @@ pub(crate) enum Teleport {
 }
 
 fn fits(room: &Room, actor: &Player, p: Vec2) -> bool {
-    let height = actor.height(room);
+    let size = actor.size(room);
     p.is_finite()
-        && p.x >= room.player.width * 0.5
-        && p.x + room.player.width * 0.5 <= room.columns as f32
+        && p.x >= size.x * 0.5
+        && p.x + size.x * 0.5 <= room.columns as f32
         && p.y >= 0.
-        && p.y + height <= room.rows as f32
-        && room.clear(p, height)
+        && p.y + size.y <= room.rows as f32
+        && room.clear_for(p, size)
 }
 
 fn destination(
@@ -110,7 +110,8 @@ fn destination(
                 (1..dest.rows)
                     .flat_map(|y| (1..dest.columns).map(move |x| vec2(x as f32, y as f32)))
                     .filter(|&p| {
-                        fits(dest, actor, p) && !dest.clear(p - Vec2::Y / TILE, actor.height(dest))
+                        fits(dest, actor, p)
+                            && !dest.clear_for(p - Vec2::Y / TILE, actor.size(dest))
                     })
                     .min_by(|a, b| {
                         a.distance_squared(center)
@@ -127,11 +128,11 @@ fn teleport(
     mut story: ResMut<StoryState>,
     room: Res<Room>,
     mut journey: ResMut<Journey>,
-    player: Single<(&mut Player, &mut Position, &Vitals)>,
-    mut focus: ResMut<Focus>,
-    mut aim: ResMut<ranged::Aim>,
-    mut swing: ResMut<swing::Swing>,
-    mut sats: ResMut<sats::Sats>,
+    player: crate::LocalActor<(&mut Player, &mut Position, &Vitals)>,
+    mut focus: crate::LocalActor<&mut Focus>,
+    mut aim: crate::LocalActor<&mut ranged::Aim>,
+    mut swing: crate::LocalActor<&mut swing::Swing>,
+    mut sats: crate::LocalActor<&mut sats::Sats>,
 ) {
     let Some(&request) = events.read().last() else {
         return;
@@ -211,8 +212,9 @@ impl FreshRoom {
         floor.extend(initial.take_floor());
         let color = initial.region.colors.remove(&journey.at);
         room.refresh_residents(journey, false);
-        room.apply_rat_size(current.standing_size.is_some());
-        let feet = safe_feet(&room, actor).ok_or("no free position in the restored room")?;
+        let feet = room
+            .safe_feet(actor.feet, actor.size(&room))
+            .ok_or("no free position in the restored room")?;
         Ok(Self {
             room,
             floor,
@@ -220,21 +222,6 @@ impl FreshRoom {
             feet,
         })
     }
-}
-
-fn safe_feet(room: &Room, actor: &Player) -> Option<Vec2> {
-    let fits = |p| fits(room, actor, p);
-    if fits(actor.feet) {
-        return Some(actor.feet);
-    }
-    // A broken floor, secret wall or open door may have just become solid.
-    (1..room.rows)
-        .flat_map(|y| (1..room.columns).map(move |x| vec2(x as f32, y as f32)))
-        .filter(|&p| fits(p))
-        .min_by(|a, b| {
-            a.distance_squared(actor.feet)
-                .total_cmp(&b.distance_squared(actor.feet))
-        })
 }
 
 type LocalEntities = Or<(With<Terrain>, With<Prop>, With<Drop>, With<Transient>)>;
@@ -245,22 +232,22 @@ fn reset(
     data: Res<crate::pip_data::PipData>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
-    mut vision: ResMut<vision::Vision>,
+    mut vision: crate::LocalActor<&mut vision::Vision>,
     story: Res<StoryState>,
     entities: Query<(Entity, Option<&Drop>), LocalEntities>,
     catalog: Res<Catalog>,
     mut rolls: ResMut<LootRolls>,
     real: Res<Time<Real>>,
-    player: Single<(
+    player: crate::LocalActor<(
         Entity,
         &mut Player,
         &mut Position,
         &mut Vitals,
         &mut Inventory,
     )>,
-    mut aim: ResMut<ranged::Aim>,
-    mut swing: ResMut<swing::Swing>,
-    mut sats: ResMut<sats::Sats>,
+    mut aim: crate::LocalActor<&mut ranged::Aim>,
+    mut swing: crate::LocalActor<&mut swing::Swing>,
+    mut sats: crate::LocalActor<&mut sats::Sats>,
 ) {
     let (entity, mut actor, mut position, mut stats, mut inventory) = player.into_inner();
     if !story.can_travel() || journey.travel.is_some() || stats.health <= 0. {
@@ -280,7 +267,7 @@ fn reset(
         &room,
         entities.iter().filter_map(|(_, drop)| drop),
         (&catalog, &data, &mut rolls),
-        (&mut inventory, &stats),
+        (crate::play::PlayerId::HOST, &mut inventory, &stats),
         real.elapsed(),
         &mut commands,
         fresh.feet,
@@ -303,7 +290,7 @@ fn reset(
     actor.outward = Vec2::ZERO;
     actor.strike = None;
     actor.enter_room(&room, fresh.feet, None);
-    position.0 = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
+    position.0 = actor.center(&room);
     stats.enter_room();
     inventory.reset_primary();
     aim.move_to(position.0);
@@ -312,7 +299,7 @@ fn reset(
     commands
         .entity(entity)
         .insert(crate::creature::Senses::default());
-    commands.insert_resource(Focus::default());
+    commands.entity(entity).insert(Focus::default());
     commands.insert_resource(ranged::Flights::default());
     vision.rediscover(&room, journey.at, &actor);
     // The room key has not changed. Explicitly invalidate the terrain,

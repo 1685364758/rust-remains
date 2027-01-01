@@ -2,6 +2,7 @@
 //! timeline moves between fully alerted frames, then stops blank.
 use super::rect;
 use crate::{
+    client::{LocalMotion, PlayerView, ViewOf},
     creature::Senses,
     motor::Player,
     pip::Menu,
@@ -34,8 +35,10 @@ impl Observation {
     }
 }
 
-pub(super) fn setup(mut commands: Commands) {
+pub(super) fn setup(commands: &mut Commands, camera: Entity) {
     commands.spawn((
+        ViewOf(camera),
+        UiTargetCamera(camera),
         Observation::default(),
         Visibility::Hidden,
         rect(0., 0., 0., 0.),
@@ -47,50 +50,61 @@ pub(super) fn setup(mut commands: Commands) {
 }
 
 pub(super) fn update(
-    player: Single<(&Player, &Senses)>,
+    players: Query<(&Player, &Senses, Option<&LocalMotion>), Without<crate::play::Downed>>,
     journey: Res<crate::play::Journey>,
-    camera: Single<(&Camera, &GlobalTransform), With<Camera2d>>,
+    cameras: Query<(&Camera, &GlobalTransform, &PlayerView)>,
     (ui, menu, story): (Res<UiScale>, Res<Menu>, Res<StoryState>),
     (time, fixed): (Res<Time<Virtual>>, Res<Time<Fixed>>),
     (art, server): (Res<HudArt>, Res<Artwork>),
-    widget: Single<(&mut Observation, &mut Node, &mut Visibility, &mut ImageNode)>,
+    mut widgets: Query<(
+        &ViewOf,
+        &mut Observation,
+        &mut Node,
+        &mut Visibility,
+        &mut ImageNode,
+    )>,
 ) {
-    let (mut meter, mut node, mut visible, mut image) = widget.into_inner();
-    let (actor, senses) = *player;
-    let ratio = senses.indicator().filter(|_| !journey.in_battle());
-    let frame = meter.sample(ratio, time.elapsed_secs_f64());
-    let Some(frame) = frame.filter(|_| !menu.open && story.hud) else {
-        visible.set_if_neq(Visibility::Hidden);
-        return;
-    };
-    let feet = actor.previous.lerp(actor.feet, fixed.overstep_fraction());
-    let (camera, transform) = *camera;
-    let Ok(point) = camera.world_to_viewport(transform, (feet + Vec2::Y * (80. / TILE)).extend(0.))
-    else {
-        visible.set_if_neq(Visibility::Hidden);
-        return;
-    };
-    let (track, index) = if frame < 40 {
-        ("visibility", frame)
-    } else {
-        ("detected", frame - 39)
-    };
-    let [x, y, width, height] = art.0[track];
-    // Keep both tracks on one baseline. The tallest frame's lower edge
-    // clears the head even when the camera scales the world below 1:1.
-    let [_, top, _, height_max] = art.0["detected"];
-    let point = point / ui.0 - Vec2::Y * (top + height_max);
-    let next = rect(point.x + x, point.y + y, width, height);
-    node.set_if_neq(next);
-    if meter.frame != Some(frame) {
-        if meter.frame.is_none() {
-            image.image = server.load("hud/visibility");
+    for (view, mut meter, mut node, mut visible, mut image) in &mut widgets {
+        let (camera, transform, actors) = cameras.get(view.0).unwrap();
+        let Ok((actor, senses, predicted)) = players.get(actors.owner) else {
+            visible.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let ratio = senses.indicator().filter(|_| !journey.in_battle());
+        let frame = meter.sample(ratio, time.elapsed_secs_f64());
+        let Some(frame) = frame.filter(|_| !menu.open && story.hud) else {
+            visible.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let feet = LocalMotion::feet_at(actor, predicted, fixed.overstep_fraction());
+        let Ok(point) =
+            camera.world_to_viewport(transform, (feet + Vec2::Y * (80. / TILE)).extend(0.))
+        else {
+            visible.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let (track, index) = if frame < 40 {
+            ("visibility", frame)
+        } else {
+            ("detected", frame - 39)
+        };
+        let [x, y, width, height] = art.0[track];
+        // Keep both tracks on one baseline. The tallest frame's lower edge
+        // clears the head even when the camera scales the world below 1:1.
+        let [_, top, _, height_max] = art.0["detected"];
+        let point = point / ui.0 - Vec2::Y * (top + height_max);
+        let next = rect(point.x + x, point.y + y, width, height);
+        node.set_if_neq(next);
+        if meter.frame != Some(frame) {
+            if meter.frame.is_none() {
+                image.image = server.load("hud/visibility");
+            }
+            let [u, v, w, h] = art.0[&format!("{track}/{index}")];
+            image.rect = Some(Rect::new(u, v, u + w, v + h));
+            meter.frame = Some(frame);
         }
-        let [u, v, w, h] = art.0[&format!("{track}/{index}")];
-        image.rect = Some(Rect::new(u, v, u + w, v + h));
-        meter.frame = Some(frame);
+        visible.set_if_neq(Visibility::Inherited);
     }
-    visible.set_if_neq(Visibility::Inherited);
 }
 
 #[test]

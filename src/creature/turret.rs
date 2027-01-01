@@ -40,13 +40,12 @@ pub(crate) struct Turret {
     level: f32,
     perception: f32,
     armor_hp: f32,
-    pub(crate) retaliating: bool,
     state: u8,
     wait: u8,
     awareness: u8,
     reported: Option<Vec2>,
     last_shot: Option<Vec2>,
-    player_locked: bool,
+    player_locked: Option<PlayerId>,
     mine: Option<Entity>,
     unit_target: Option<Entity>,
     resident_attacker: Option<Offender>,
@@ -84,7 +83,7 @@ pub(super) fn attach(
     added: NewTurrets,
     vitals: Query<&Vitals, With<Player>>,
 ) {
-    let grace = arrival_grace(vitals.single().is_ok_and(|v| v.alicorn));
+    let grace = arrival_grace(vitals.iter().any(|v| v.alicorn));
     for (entity, prop, hp, emergence) in &added {
         let obj = &room.objects[prop.0];
         if !obj.is_turret() || !hp.alive() {
@@ -226,14 +225,13 @@ impl Turret {
         let mut mount = self.clone();
         mount.previous_angle = mount.angle;
         mount.traverse = default();
-        mount.retaliating = false;
         mount.chassis.held = false;
         if mount.mine.is_some() {
             // Losing a suspended mine cancels its short firing delay.
             mount.clear_target();
             mount.state = 1;
-        } else if mount.unit_target.take().is_some() || mount.player_locked {
-            mount.player_locked = false;
+        } else if mount.unit_target.take().is_some() || mount.player_locked.is_some() {
+            mount.player_locked = None;
             mount.check = 0;
         }
         mount
@@ -300,7 +298,7 @@ impl Turret {
         self.state > 1
     }
 
-    pub(crate) fn tracks_player(&self) -> bool {
+    pub(crate) fn tracked_player(&self) -> Option<PlayerId> {
         self.player_locked
     }
 
@@ -375,7 +373,6 @@ impl Turret {
             level,
             perception: Self::perception_at(obj, seed, level),
             armor_hp: spec.armor_hp * Self::armor_scale(level),
-            retaliating: false,
             home,
             sweep: mount.sweep,
             corner,
@@ -400,7 +397,7 @@ impl Turret {
             last_shot: None,
             return_fire: false,
             hostility: default(),
-            player_locked: false,
+            player_locked: None,
             mine: None,
             unit_target: None,
             resident_attacker: None,
@@ -428,8 +425,8 @@ impl Turret {
         self.resident_attacker = matches!(who, Offender::Resident(..)).then_some(who);
     }
 
-    pub(crate) fn provoke_player(&mut self) {
-        self.attacked_by(Offender::Player);
+    pub(crate) fn provoke_player(&mut self, owner: PlayerId) {
+        self.attacked_by(Offender::Player(owner));
     }
 
     /// UnitTurret.alarma enters tracking immediately. Hidden mounts retract
@@ -438,7 +435,7 @@ impl Turret {
         // Unit.budilo shares coordinates between robots, never a lock.
         // The sender can also hear its own call.
         if let Some(point) = point {
-            if self.player_locked || self.mine.is_some() || self.unit_target.is_some() {
+            if self.player_locked.is_some() || self.mine.is_some() || self.unit_target.is_some() {
                 return;
             }
             self.reported = Some(point);
@@ -522,6 +519,10 @@ impl Turret {
         }
     }
 
+    fn can_target_player(&self, id: PlayerId, stats: &Vitals, senses: &Senses) -> bool {
+        stats.health > 0. && !senses.pacifies(self.hostility.player(id))
+    }
+
     fn sees_player(
         &self,
         body: u8,
@@ -547,14 +548,14 @@ impl Turret {
             }
             senses.detect(room, actor, bonuses, observer) == Detection::Seen
         } else {
-            self.player_locked && room.line_open(observer.eye, point)
+            self.player_locked.is_some() && room.line_open(observer.eye, point)
         }
     }
 
     fn lost(&mut self, check: bool, retract: bool, body: u8, origin: Vec2) {
         // A broken sight line cancels the lock immediately. The reaction
         // timer and the later search state outlive a brief occlusion.
-        self.player_locked = false;
+        self.player_locked = None;
         if check {
             self.awareness = self.awareness.saturating_sub(1);
         }
@@ -701,13 +702,24 @@ impl Turret {
         self.traverse = default();
         self.return_fire = false;
         self.last_shot = None;
-        self.player_locked = false;
+        self.player_locked = None;
         self.reported = None;
         self.mine = None;
         self.unit_target = None;
         self.resident_attacker = None;
         self.awareness = 0;
         self.wait = 0;
+    }
+
+    fn stand_down(&mut self) {
+        self.clear_target();
+        self.state = self.state.min(1);
+    }
+
+    pub(crate) fn player_vanished(&mut self, id: PlayerId) {
+        if self.player_locked == Some(id) {
+            self.stand_down();
+        }
     }
 
     fn sleep(&mut self) {
@@ -955,7 +967,7 @@ impl Turret {
     ) {
         if let Some((point, _)) = aim {
             self.awareness = MEMORY + 10;
-            if self.state == 2 && self.player_locked {
+            if self.state == 2 && self.player_locked.is_some() {
                 commands.write_message(Alarm::robot_from(center, 750., point, group));
             }
             self.state = 3;
@@ -1028,18 +1040,15 @@ pub(super) fn update(
     mut commands: Commands,
     (room, data, time): (Res<Room>, Res<CreatureData>, Res<Time<Fixed>>),
     (story, mut journey): (Res<crate::story::StoryState>, ResMut<crate::play::Journey>),
-    player: Single<(&Player, &Vitals, &mut Senses)>,
+    mut players: Query<(Entity, &PlayerId, &Player, &Vitals, &mut Senses)>,
+    population: Res<opponents::Population>,
     targets: Targets,
     companion: crate::play::summon::Companion,
     mut actors: Turrets,
     mut sounds: MessageWriter<SpatialCue>,
 ) {
-    let (actor, vitals, mut senses) = player.into_inner();
-    let follower = companion.target(&room, vitals);
     let at = journey.at;
     for (entity, prop, position, health, mut turret, emergence, scripted) in &mut actors {
-        senses.population.observer = Some(entity);
-        senses.population.boss = false;
         if scripted {
             commands.entity(entity).remove::<ScriptedShot>();
         }
@@ -1047,15 +1056,22 @@ pub(super) fn update(
         let spec = &data.turrets[&obj.id];
         let group = Group::assigned(obj);
         let hostile = group.is_some_and(|side| side.rival(Group::Player));
-        let neutral = hostile && senses.pacifies(turret.hostility.player());
-        let targets_player = hostile && !neutral;
         let sleeping = !obj.enabled || obj.turret_sleeping();
-        if !targets_player || !health.alive() || sleeping {
-            senses.suspicion.remove(&Some(entity));
+        let mut targets_player = false;
+        for (target, &id, _, vitals, mut senses) in &mut players {
+            if vitals.health <= 0. {
+                turret.player_vanished(id);
+            }
+            let enemy = hostile && turret.can_target_player(id, vitals, &senses);
+            targets_player |= enemy;
+            if !enemy || !health.alive() || sleeping {
+                senses.suspicion.remove(&Some(entity));
+            }
+            if enemy && spec.damage > 0. && senses.take_counter(entity) {
+                commands.write_message(raider::Attack::touch(target, position.0, spec));
+            }
         }
-        if std::mem::take(&mut turret.retaliating) && targets_player && senses.take_contact() {
-            commands.write_message(raider::Attack::touch(position.0, spec));
-        }
+        let neutral = hostile && !targets_player;
         if !health.alive() {
             if emergence.is_some() {
                 commands.entity(entity).remove::<Emergence>();
@@ -1149,10 +1165,7 @@ pub(super) fn update(
         // Safe areas suppress targeting and firing, not the powered
         // mount's idle sweep. Security shutdown still takes priority.
         if hostile && story.defeat > 0. {
-            turret.clear_target();
-            if turret.state > 1 {
-                turret.state = 1;
-            }
+            turret.stand_down();
             continue;
         }
         if room.base {
@@ -1170,47 +1183,67 @@ pub(super) fn update(
         let check = turret.check.is_multiple_of(10);
         let check_lift = !stunned && turret.check.is_multiple_of(15);
         let observer = turret.observer(spec.body, hidden, origin, position.0);
-        let retaliate = if hostile && spec.body != 5 {
+        let retaliate = if hostile && spec.body != 5 && (check || turret.unit_target.is_some()) {
             let scan = |id| check || turret.unit_target == Some(id);
             turret
                 .resident_attacker
-                .and_then(|who| senses.population.visible_actor(who))
+                .and_then(|who| population.visible_actor(who))
                 .filter(|&(id, mark)| {
                     scan(id) && turret.targets_resident(&room, spec.body, observer, group, mark)
                 })
                 .map(|(id, mark)| (mark.center, id))
                 .or_else(|| {
-                    let (id, point, _) = follower?;
-                    (scan(id)
-                        && turret.hostility.hostile_to(Offender::Companion(id))
-                        && turret.sees_unit(&room, spec.body, observer, point))
-                    .then_some((point, id))
+                    players
+                        .iter()
+                        .filter_map(|(_, &owner, _, stats, _)| {
+                            let (id, point, _) = companion.target(&room, (owner, stats))?;
+                            (scan(id)
+                                && turret.hostility.hostile_to(Offender::Companion(id))
+                                && turret.sees_unit(&room, spec.body, observer, point))
+                            .then_some((point, id))
+                        })
+                        .min_by_key(|(point, id)| {
+                            (
+                                bevy::math::FloatOrd(observer.eye.distance_squared(*point)),
+                                *id,
+                            )
+                        })
                 })
         } else {
             None
         };
         // UnitTurret.control only gives priority to a suspended mine. Seeing
         // one is independent of how visible its owner is, even when cloaked.
-        let mine = senses.carried.and_then(|lift| {
-            let entity = lift.enemy_mine(4)?;
-            (spec.body != 5
-                && targets_player
-                && retaliate.is_none()
-                && vitals.health > 0.
-                && (turret.mine == Some(entity) || turret.state <= 1 && check_lift)
-                && lift.visible(
-                    position.0,
-                    obj.size[1],
-                    observer.facing,
-                    observer.vision,
-                    |a, b| room.line_open(a, b),
+        let mine = players
+            .iter()
+            .filter_map(|(_, &id, _, vitals, senses)| {
+                let lift = senses.carried?;
+                let entity = lift.enemy_mine(4)?;
+                (spec.body != 5
+                    && targets_player
+                    && turret.can_target_player(id, vitals, senses)
+                    && retaliate.is_none()
+                    && (turret.mine == Some(entity) || turret.state <= 1 && check_lift)
+                    && lift.visible(
+                        position.0,
+                        obj.size[1],
+                        observer.facing,
+                        observer.vision,
+                        |a, b| room.line_open(a, b),
+                    )
+                    && turret.sector(spec.body, (lift.center - origin).to_angle())
+                    && room.line_open(origin, lift.center))
+                .then_some((lift.center, entity))
+            })
+            .min_by_key(|(center, id)| {
+                (
+                    turret.mine != Some(*id),
+                    center.distance_squared(origin).to_bits(),
                 )
-                && turret.sector(spec.body, (lift.center - origin).to_angle())
-                && room.line_open(origin, lift.center))
-            .then_some((lift.center, entity))
-        });
+            });
         // A short circuit blocks firing immediately, but only drops an
         // existing lock (and its contact attack) on the next sight check.
+        let mut acquired = None;
         let target = if stunned && check || !targets_player && turret.notice_delay != 0 {
             None
         } else if let Some((point, id)) = retaliate {
@@ -1224,20 +1257,35 @@ pub(super) fn update(
         } else if let Some((center, entity)) = mine {
             Some((center, Some(entity)))
         } else {
-            let center = player_target(&room, actor);
             // UnitTurret.findCel gives the workshop's scripted device its
             // target directly. The projectile still collides with the map.
-            let lock = vitals.health > 0.
-                && (spec.body == 5
-                    || turret.sees_player(
-                        spec.body,
-                        observer,
-                        &room,
-                        actor,
-                        &vitals.bonuses,
-                        &mut senses,
-                    ));
-            lock.then_some((center, None))
+            acquired = players
+                .iter_mut()
+                .filter_map(|(target, &id, actor, vitals, mut senses)| {
+                    if !turret.can_target_player(id, vitals, &senses) {
+                        return None;
+                    }
+                    senses.observer = Some(entity);
+                    let lock = spec.body == 5
+                        || (check || turret.player_locked == Some(id))
+                            && turret.sees_player(
+                                spec.body,
+                                observer,
+                                &room,
+                                actor,
+                                &vitals.bonuses,
+                                &mut senses,
+                            );
+                    lock.then(|| (target, id, player_target(&room, actor)))
+                })
+                .min_by_key(|(_, id, at)| {
+                    (
+                        turret.player_locked != Some(*id),
+                        at.distance_squared(origin).to_bits(),
+                        *id,
+                    )
+                });
+            acquired.map(|(_, _, at)| (at, None))
         };
         turret.unit_target = target
             .and_then(|(_, entity)| entity)
@@ -1266,21 +1314,21 @@ pub(super) fn update(
             continue;
         };
         turret.mine = mine.map(|(_, entity)| entity);
-        turret.player_locked = target_id.is_none();
-        if turret.player_locked {
+        turret.player_locked = acquired.map(|(_, id, _)| id);
+        if let Some((target, _, _)) = acquired {
             if !stunned {
                 journey.spotted(spec.combat_track.as_ref());
             }
             if spec.damage > 0. {
-                let size = vec2(room.player.width, actor.height(&room));
-                let center = actor.feet + Vec2::Y * size.y * 0.5;
+                let (_, _, actor, _, mut senses) = players.get_mut(target).unwrap();
+                let (center, size) = actor.bounds(&room);
                 if (position.0 - center)
                     .abs()
                     .cmple((size + Vec2::from(obj.size)) * 0.5)
                     .all()
                     && senses.take_contact()
                 {
-                    commands.write_message(raider::Attack::touch(position.0, spec));
+                    commands.write_message(raider::Attack::touch(target, position.0, spec));
                 }
             }
         }
@@ -1383,7 +1431,7 @@ fn blocked_shot_wakes_a_powered_mount_without_a_lock_or_blind_return_fire() {
     assert!(!gun.in_combat());
     gun.hit_alarm = true;
     gun.notice_damage(10., true, true);
-    assert!(gun.in_combat() && !gun.tracks_player() && !gun.return_fire);
+    assert!(gun.in_combat() && gun.tracked_player().is_none() && !gun.return_fire);
     gun.notice_damage(9., true, true);
     assert!(gun.return_fire);
 }
@@ -1391,13 +1439,13 @@ fn blocked_shot_wakes_a_powered_mount_without_a_lock_or_blind_return_fire() {
 #[test]
 fn turret_short_circuit_refreshes_without_stopping_the_weapon_clock() {
     let mut turret = Turret {
-        player_locked: true,
+        player_locked: Some(PlayerId::HOST),
         cooldown: 5.,
         recoil: 2.,
         ..default()
     };
     turret.short_circuit();
-    assert!(turret.step_timers() && turret.player_locked);
+    assert!(turret.step_timers() && turret.player_locked.is_some());
     turret.short_circuit();
     for remaining in (0..75).rev() {
         assert!(turret.advance_barrel(1.).is_none());
@@ -1436,7 +1484,7 @@ fn floor_mount_spots_a_lower_target_on_patrol_and_rechecks_after_cover() {
     }
     assert_eq!(senses.observed(), SPOTTED);
     npc.state = 3;
-    npc.player_locked = true;
+    npc.player_locked = Some(PlayerId::HOST);
     npc.awareness = MEMORY + 10;
     npc.check = 1;
     room.tiles[2 * 8 + 3].solid = true;
@@ -1486,14 +1534,14 @@ fn taking_control_clears_old_locks_without_snapping_the_mount() {
         state: 3,
         wait: 5,
         awareness: 8,
-        player_locked: true,
+        player_locked: Some(PlayerId::HOST),
         mine: Some(Entity::PLACEHOLDER),
         angle: 0.65,
         cooldown: 4.,
         ..default()
     };
     turret.reprogram();
-    assert!(!turret.player_locked && turret.mine.is_none());
+    assert!(turret.player_locked.is_none() && turret.mine.is_none());
     assert_eq!((turret.state, turret.awareness, turret.wait), (1, 0, 0));
     assert_eq!((turret.angle, turret.cooldown), (0.65, 4.));
 }
@@ -1589,7 +1637,7 @@ fn turret_combat_turns_twice_as_fast_but_cannot_snap_or_overshoot() {
     npc.lost(true, false, 2, eye);
     npc.rotate(1.);
     assert!((npc.angle - 0.2).abs() < 1e-6);
-    assert!(!npc.player_locked && npc.reported == Some(point));
+    assert!(npc.player_locked.is_none() && npc.reported == Some(point));
     npc.approach(2, 0.25, 0.2);
     npc.rotate(1.);
     assert_eq!(npc.angle, 0.25);
@@ -1604,7 +1652,7 @@ fn turret_combat_turns_twice_as_fast_but_cannot_snap_or_overshoot() {
         npc.rotate(1.);
     }
     assert!((npc.angle - FRAC_PI_2).abs() < 1e-6);
-    assert!(!npc.player_locked && npc.reported.is_none());
+    assert!(npc.player_locked.is_none() && npc.reported.is_none());
     npc.lost(false, false, 2, eye);
     npc.rotate(1.);
     assert_ne!(npc.angle, FRAC_PI_2);
@@ -1950,13 +1998,13 @@ fn ceiling_mount_sees_a_walker_cross_below_in_the_tutorial() {
 #[test]
 fn turret_remembers_fire_direction_without_an_occluded_lock() {
     let mut gun = Turret {
-        player_locked: true,
+        player_locked: Some(PlayerId::HOST),
         awareness: MEMORY + 2,
         last_shot: Some(Vec2::X * 10.),
         ..default()
     };
     gun.lost(true, false, 1, Vec2::ZERO);
-    assert!(!gun.player_locked && gun.last_shot.is_some());
+    assert!(gun.player_locked.is_none() && gun.last_shot.is_some());
     gun.lost(true, false, 1, Vec2::ZERO);
     assert!(gun.last_shot.is_none());
 }

@@ -200,6 +200,7 @@ fn fish_tracks_a_wading_target_and_reflects_its_course_before_the_next_scan() {
             stats,
             &body,
             &mut Perception {
+                population: &mut default(),
                 player,
                 bonuses: &Bonuses::default(),
                 senses: &mut senses,

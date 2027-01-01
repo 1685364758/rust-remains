@@ -20,7 +20,6 @@ fn merchant_world() -> (World, Entity) {
     world.insert_resource(room);
     world.init_resource::<Time<Real>>();
     world.init_resource::<GameOptions>();
-    world.init_resource::<Focus>();
     world.init_resource::<Messages<Cue>>();
     world.init_resource::<Messages<Experience>>();
     world.init_resource::<Messages<ItemTaken>>();
@@ -104,6 +103,7 @@ fn cryo_commission_counts_outcomes_only_after_acceptance_and_keeps_spent_items()
     for (tool, id) in targets {
         world.get_mut::<Inventory>(player).unwrap().add_stack(id, 1);
         world.write_message(ItemTaken {
+            owner: crate::play::PlayerId::HOST,
             id,
             count: 1,
             feet: None,
@@ -454,10 +454,6 @@ fn trial_contract(region: &str, name: &str) -> (World, Entity, Schedule, Schedul
     world.init_resource::<StoryState>();
     world.init_resource::<Messages<StoryCommand>>();
     world.init_resource::<Messages<events::AreaContact>>();
-    world.init_resource::<Pointer>();
-    world.init_resource::<ranged::Aim>();
-    world.init_resource::<swing::Swing>();
-    world.init_resource::<sats::Sats>();
     world.init_resource::<Messages<Trigger>>();
     world.init_resource::<Messages<SpatialCue>>();
     world.init_resource::<Messages<CombatNumber>>();
@@ -591,6 +587,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
         .unwrap()
         .add_stack(pass, 1);
     world.write_message(ItemTaken {
+        owner: crate::play::PlayerId::HOST,
         id: pass,
         count: 1,
         feet: None,
@@ -650,7 +647,7 @@ fn vendor_lucerne_death_grants_the_named_variant_once_on_report() {
     defeat(&mut world, &mut scripts, lucerne);
     #[cfg(feature = "client")]
     {
-        let notices = &world.resource::<Focus>().notices;
+        let notices = &crate::local::<Focus>(&world).notices;
         assert!(
             notices
                 .iter()
@@ -674,7 +671,7 @@ fn vendor_lucerne_death_grants_the_named_variant_once_on_report() {
     assert_eq!(world.resource::<Journey>().objectives.reputation, 3);
     #[cfg(feature = "client")]
     for (item, message) in [(caps, "info/reward"), (prize, "info/reward2")] {
-        let notices = &world.resource::<Focus>().notices;
+        let notices = &crate::local::<Focus>(&world).notices;
         assert!(
             notices
                 .iter()

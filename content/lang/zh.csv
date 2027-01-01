@@ -555,6 +555,7 @@ info,noMedic,暂时不需要@1
 info,noMoney,还差@1个瓶盖
 info,noOd,行动点不足
 info,noOutLoc,战斗中无法离开此房间
+info,partyExit,请和队友在同一出口会合
 info,noPerk,没有效果……
 info,noPetCall,这里无法召唤伙伴
 info,noPetFollow,伙伴不会跟你去那里
@@ -564,7 +565,7 @@ info,noRepair2,此武器无法维修
 info,noReturnBase,到过营地后才能使用回城符文。
 info,noReturnHere,这里无法使用回城符文。
 info,noRotate,无法旋转
-info,noSats,S.A.T.S.不支持此武器。
+info,noSats,S.A.T.S.不支持此武器
 info,noSaveGame,保存游戏失败
 info,noSell,商人没有足够的瓶盖
 info,noSkill,没什么有趣的内容……
@@ -735,7 +736,7 @@ info_eff,dash/1,移动速度和跳跃高度提高[30%]，行动点+[30]。
 info_eff,dash/2,移动速度和跳跃高度提高[40%]，行动点+[40]。
 info_eff,dead,你险些丧命，幸好神秘科学部的生命急救系统救了你。
 info_eff,defense,每升一级，对所有外来伤害的抗性提高[3%]。
-info_eff,desintegr,当目标的剩余生命值不超过武器伤害的10倍时，你的激光和等离子武器有[5%]的概率将目标裂解，一击彻底消灭它（武器的酷炫程度提升≈[20%]）。
+info_eff,desintegr,当目标的剩余生命值不超过武器伤害的10倍时，你的激光和等离子武器有[5%]的概率将目标裂解，一击彻底消灭它（武器的酷炫程度提升约[20%]）。
 info_eff,dexter,现在敌人可别想轻易打中你！这项技能每升一级，你的闪避加成提高[15%]。
 info_eff,diel,你的体质特殊，受到的电击和雷击伤害降低20%。
 info_eff,disorient,你暂时把左右弄反了。
@@ -1540,7 +1541,7 @@ info_pip,quake,爆炸和重击会使画面震动
 info_pip,rad,辐射会降低生命值的恢复上限。使用消辐宁可以清除体内的辐射。
 info_pip,reload,影响所有使用弹药或电池的武器的装填时间。
 info_pip,reput,完成支线任务能提升声望。简单委托增加1点声望，重要、困难或危险的委托能带来更多声望
-info_pip,resbleeding,抑制伤口出血的能力。
+info_pip,resbleeding,减少伤口造成的失血量。
 info_pip,respoison,减少体内毒素造成的生命值损失。
 info_pip,returnTitle,未保存的进度会丢失。
 info_pip,runspeed,显示奔跑比平时移动快多少。
@@ -3179,7 +3180,7 @@ pip,valuables,F 贵重物品
 pip,vault1,装备
 pip,vault2,弹药
 pip,vault3,杂物
-pip,vaultupr,[左键] 整组存入@[右键] 整组取出@[Ctrl] 10　[Ctrl+Shift] 100
+pip,vaultupr,[鼠标左键] — 整组存入@[鼠标右键] — 整组取出@[Ctrl] 10　[Ctrl+Shift] 100
 pip,vcaps,商人的瓶盖
 pip,vend1,购买
 pip,vend2,出售

@@ -195,15 +195,15 @@ impl Falling {
         )
     }
 
-    pub(crate) fn begin_throw(&mut self, faction: i32) {
+    pub(crate) fn begin_throw(&mut self, lifter: Lifter) {
         self.launched = true;
-        self.lift_faction = Some(faction);
+        self.lifter = Some(lifter);
         self.launch_overlaps.clear();
     }
 
-    pub(super) fn finish_impact(&mut self) -> Option<i32> {
+    pub(super) fn finish_impact(&mut self) -> Option<PlayerId> {
         self.launched = false;
-        self.lift_faction.take()
+        self.lifter.take().and_then(Lifter::player)
     }
 
     pub(super) fn resumes_collisions(&self, layers: &CollisionLayers) -> bool {
@@ -303,14 +303,13 @@ fn eccentric_kick_uses_body_inertia_and_rotated_mass_center() {
 pub(super) fn move_objects(
     mut commands: Commands,
     (time, room): (Res<Time<Fixed>>, Res<Room>),
-    (focus, aim): (Res<Focus>, LiftAim),
+    players: Query<(&Player, &PlayerId, &Focus, LiftAim)>,
     mut spatial: MessageWriter<SpatialCue>,
     mut objects: Query<MovingBox>,
-    actor: Single<&Player>,
-    mut motion: MessageReader<MotionEvent>,
+    mut kicks: MessageReader<strike::Kick>,
 ) {
-    for event in motion.read() {
-        let MotionEvent::Strike(strike) = event else {
+    for &strike::Kick(owner, strike) in kicks.read() {
+        let Ok((actor, ..)) = players.get(owner) else {
             continue;
         };
         let direction = Vec2::X * strike.horizontal();
@@ -324,7 +323,7 @@ pub(super) fn move_objects(
             }
             let assembly = obj.severed().then(|| obj.complete_collider());
             let collider = assembly.as_ref().unwrap_or(body.collider);
-            let point = strike::hoof_levels(&room, actor.feet, *strike).find_map(|y| {
+            let point = strike::hoof_levels(&room, actor.feet, strike).find_map(|y| {
                 let origin = vec2(actor.feet.x, y);
                 let start = origin + direction * strike.near();
                 let (t, _) = collider.cast_ray(
@@ -362,7 +361,7 @@ pub(super) fn move_objects(
         time.delta_secs(),
         &mut spatial,
         &mut objects,
-        Some((&actor, &focus, &aim)),
+        Some(&players),
     );
 }
 
@@ -389,10 +388,14 @@ fn advance_objects(
     dt: f32,
     spatial: &mut MessageWriter<SpatialCue>,
     objects: &mut Query<MovingBox>,
-    player: Option<(&Player, &Focus, &LiftAim)>,
+    players: Option<&Query<(&Player, &PlayerId, &Focus, LiftAim)>>,
 ) {
     let reference_step = dt * REFERENCE_HZ;
-    let riding = player.and_then(|(actor, _, _)| actor.riding.map(|(id, _)| id));
+    let loads = players
+        .into_iter()
+        .flatten()
+        .filter(|(actor, _, focus, _)| actor.riding.is_some() || focus.carried.is_some())
+        .collect::<smallvec::SmallVec<[_; 2]>>();
     for mut body in objects.iter_mut() {
         let obj = &room.objects[body.object.0];
         let p = body.position.0;
@@ -406,7 +409,7 @@ fn advance_objects(
         let wet = immersed.fraction > 0.;
         let fall = &mut body.fall;
         let bottom = p.y - h * 0.5;
-        if player.is_some() && wet != fall.wet && speed.abs() > 8. * SPEED_UNIT {
+        if players.is_some() && wet != fall.wet && speed.abs() > 8. * SPEED_UNIT {
             let amount = (speed.abs() / SPEED_UNIT * obj.mass * 2. - 5.).floor();
             // A negative kol produces no particles. Zero falls back to one.
             if amount >= 0. {
@@ -433,14 +436,19 @@ fn advance_objects(
         fall.wet = wet;
         let gravity;
         let mut drag = 1.;
-        let grip = player.filter(|(_, focus, _)| focus.carried == Some(body.entity));
-        let held = grip.is_some();
         // Residents resolve after Avian, the player before it. Each load
         // lives for one solver step and is discarded on lift or release.
         let mut riders = std::mem::take(&mut fall.riders);
-        if riding == Some(body.entity) {
-            riders.board_player();
+        let mut grip = None;
+        for (actor, id, focus, aim) in &loads {
+            if actor.riding.is_some_and(|(id, _)| id == body.entity) {
+                riders.board_player();
+            }
+            if focus.carried == Some(body.entity) {
+                grip = Some((**id, *focus, aim.point()));
+            }
         }
+        let held = grip.is_some();
         let (mass, share) = if !held && body.suspended.is_none() && riders.mass > 0. {
             let mut loaded_speed = speed;
             let load = riders.apply(obj.mass, &mut loaded_speed);
@@ -458,8 +466,8 @@ fn advance_objects(
         let water_drag = water_retention(mass / (size.x * size.y));
         let retention = AIR_RETENTION + (water_drag - AIR_RETENTION) * immersed.fraction;
         let mut angular_acceleration = 0.;
-        if let Some((_, focus, aim)) = grip {
-            fall.lift_faction = Some(100);
+        if let Some((id, focus, aim)) = grip {
+            fall.lifter = Some(Lifter::Player(id));
             gravity = 0.;
             let bounds = obj.body_bounds(*body.rotation);
             let limit = vec2(room.columns as f32, room.rows as f32);
@@ -470,13 +478,13 @@ fn advance_objects(
             focus.guide.carry_within(
                 &mut body.velocity.0,
                 p,
-                aim.point().unwrap_or(p),
+                aim.unwrap_or(p),
                 centers,
                 reference_step,
                 retention,
             );
         } else if let Some(lift) = body.suspended {
-            fall.lift_faction = Some(lift.faction);
+            fall.lifter = Some(Lifter::Resident(lift.faction));
             gravity = 0.;
             drag = retention;
         } else if wet {
@@ -605,7 +613,7 @@ fn resolve_contact(
     let (hit, landing) = fall.response(contact, dt);
     if body.suspended.is_none()
         && *body.layers != Layer::carried()
-        && (fall.launched || fall.lift_faction.is_some())
+        && (fall.launched || fall.lifter.is_some())
         // A buoyant prop can come to rest without ever striking a surface.
         // Real sleep is the fallback, never just a slow frame at the apex.
         && (body.sleeping || fall.grounded || std::iter::once(body.entity)
@@ -698,26 +706,22 @@ pub(super) fn contacts(
     mut structures: StructureHits,
     (mut creatures, mut targets): (strike::ImpactBodies, targets::Targets),
     data: Res<CreatureData>,
-    mut players: Query<(&mut Player, &mut Vitals, &mut Inventory, &mut Senses)>,
+    mut players: Query<(hazards::HitPlayer, &mut Senses)>,
     mut out: hazards::Feedback,
 ) {
     impact::collect(&collisions, &mut objects, &pickups, &barrels);
+    let mut players = players.iter_mut().collect::<smallvec::SmallVec<[_; 2]>>();
     let mut shake = 0_f32;
-    let mut player = players
-        .single_mut()
-        .ok()
-        .filter(|(_, stats, _, _)| !out.story.control_locked() && stats.health > 0.);
     for mut body in &mut objects {
         let obj = &room.objects[body.object.0];
-        if body.fall.through_ledges > 0.
-            && obj.severed()
-            && body.suspended.is_none()
-            && out.focus.carried != Some(body.entity)
-        {
+        let held = players
+            .iter()
+            .any(|(p, _)| p.focus.carried == Some(body.entity));
+        if body.fall.through_ledges > 0. && obj.severed() && body.suspended.is_none() && !held {
             targets.thrown_mount(&mut body, obj, &data, &collisions, &mut out.commands);
         }
         // Attribute a simultaneous landing and creature strike to the same throw.
-        let mut owner = body.fall.lift_faction;
+        let mut owner = body.fall.lifter;
         let (landing, strength) = resolve_contact(
             &mut body,
             obj,
@@ -734,8 +738,8 @@ pub(super) fn contacts(
             let bottom = body.position.0 + Vec2::Y * obj.body_bounds(*body.rotation).min.y;
             alarms.write(crate::creature::Alarm::at(bottom, speed * speed * obj.mass));
         }
-        if body.suspended.is_some() || out.focus.carried == Some(body.entity) {
-            fall.touching_player = false;
+        if body.suspended.is_some() || held {
+            fall.touching_players.clear();
             continue;
         }
         // Box.attDrop samples the speed once for the creature pass.
@@ -759,21 +763,48 @@ pub(super) fn contacts(
         });
         // Preserve the motor's pass-through behavior. A new approach can
         // shove the player once, independently of the damage cooldown.
-        let touching = std::mem::take(&mut fall.touching_player);
-        if fall.lift_faction != Some(100)
-            && (touching || speed2 > 0.)
-            && let Some((actor, stats, bag, senses)) = &mut player
-            && stats.health > 0.
-            && !actor.riding.is_some_and(|(id, _)| id == body.entity)
+        let previous = std::mem::take(&mut fall.touching_players);
+        if fall.lifter.map(Lifter::faction) != Some(hazards::proximity::PLAYER)
+            && (!previous.is_empty() || speed2 > 0.)
+            && !out.story.control_locked()
         {
-            let size = vec2(room.player.width, actor.height(&room));
-            let at = actor.feet + Vec2::Y * size.y * 0.5;
-            if let Some(normal) =
-                obj.body_contact(|| body.collider, center, *body.rotation, at, size)
-            {
-                if touching {
-                    fall.touching_player = true;
-                } else if let Some(raw) = crate::creature::box_impact(
+            let mut incoming = smallvec::SmallVec::<[_; 2]>::new();
+            for (player, senses) in &mut players {
+                let id = *player.id;
+                let actor = &player.actor;
+                if player.stats.health <= 0.
+                    || actor.riding.is_some_and(|(id, _)| id == body.entity)
+                {
+                    continue;
+                }
+                let (at, size) = actor.bounds(&room);
+                let Some(normal) =
+                    obj.body_contact(|| body.collider, center, *body.rotation, at, size)
+                else {
+                    continue;
+                };
+                if previous.contains(&id) {
+                    fall.touching_players.push(id);
+                } else {
+                    incoming.push((player, senses, normal));
+                }
+            }
+            if incoming.len() > 1 {
+                let assembly = obj.severed().then(|| obj.complete_collider());
+                let shape = assembly.as_ref().unwrap_or(body.collider);
+                incoming.sort_unstable_by_key(|(player, ..)| {
+                    fall.impact.player_order(
+                        (shape, center, *body.rotation),
+                        *player.id,
+                        &player.actor,
+                        player.actor.size(&room),
+                    )
+                });
+            }
+            for (player, senses, normal) in incoming {
+                let id = *player.id;
+                let actor = &mut player.actor;
+                if let Some(raw) = crate::creature::box_impact(
                     obj.mass,
                     &mut body.velocity.0,
                     Player::MASS,
@@ -781,16 +812,10 @@ pub(super) fn contacts(
                     &mut actor.velocity,
                     normal,
                 ) {
-                    fall.touching_player = true;
+                    fall.touching_players.push(id);
                     if raw > 0. && senses.take_contact() {
-                        out.hurt(
-                            &time,
-                            &room,
-                            (actor, stats, bag),
-                            health::DirectHit::new(raw, 2),
-                            None,
-                        );
-                        electrical::touch(&mut out.commands, &room, body.object.0, center);
+                        out.hurt(&time, &room, player, health::DirectHit::new(raw, 2), None);
+                        electrical::touch(&mut out.commands, &room, body.object.0, center, id);
                     }
                 }
             }
@@ -835,11 +860,11 @@ pub(super) fn contacts(
             }
             let species = &data.entries[&target.id];
             if unit.remains.is_none()
-                && owner.is_some_and(|f| f == species.stats.faction_for(target))
+                && owner.is_some_and(|f| f.faction() == species.stats.faction_for(target))
             {
                 continue;
             }
-            let player_throw = owner.take() == Some(100);
+            let player_throw = owner.take().and_then(Lifter::player);
             body.fall.finish_impact();
             unit.at(at, &room, species, (&out.data, &out.catalog))
                 .hit_box(
@@ -912,7 +937,7 @@ fn launched_crate_passes_clutter_until_real_impact_then_separates_safely() {
             AngularDamping(0.),
             Falling {
                 launched: true,
-                lift_faction: Some(100),
+                lifter: Some(Lifter::Player(PlayerId::HOST)),
                 ..default()
             },
             LinearVelocity(Vec2::X * 0.1),

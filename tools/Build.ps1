@@ -159,11 +159,12 @@ try {
         Copy-Item -LiteralPath (Join-Path $play $name) -Destination (Join-Path $data $name)
     }
     # Exercise the executable next to the files that will actually ship.
-    # Replace the installed files only after all three startup checks pass.
+    # Replace the installed files only after all startup checks pass.
     $probes = [ordered]@{
         tutorial = @('--check-startup', '--zh')
         camp = @('--check-startup', '--en', '--skip-tutorial')
         debug = @('--check-startup', '--ru', '--debug-save')
+        coop = @('--check-startup', '--zh', '--coop-factory')
     }
     foreach ($start in $probes.Keys) {
         $probe = $probes[$start]

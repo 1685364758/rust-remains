@@ -3,15 +3,11 @@
 //! fixed-step plugins as the client. Only the keyboard and pointer drive play.
 use avian2d::prelude::{Collider, ColliderDisabled, Position};
 use bevy::{
-    input::{
-        ButtonState::{self, Pressed, Released},
-        InputPlugin,
-    },
+    input::ButtonState::{self, Pressed, Released},
     prelude::*,
-    time::TimeUpdateStrategy,
 };
 use rust_remains::{
-    SIMULATION_HZ, SimulationPlugin,
+    SIMULATION_HZ,
     catalog::{Catalog, Kind},
     inventory::Inventory,
     motor::Player,
@@ -19,7 +15,6 @@ use rust_remains::{
     room::{Room, SwitchLink, TILE},
     terrain::Support,
 };
-use std::time::Duration;
 
 struct Session {
     app: App,
@@ -49,32 +44,13 @@ impl Session {
         let (journey, mut room) =
             rust_remains::play::Journey::enter(region, Some([at[0], at[1], 0])).unwrap();
         prepare(&mut room);
-        let catalog = Catalog::decode(&game.read("inventory").unwrap()).unwrap();
         let spawn = room.spawn_point().unwrap();
-        let mut app = App::new();
-        let pip: rust_remains::pip_data::PipData = game.decode("pip").unwrap();
-        let pulses: rust_remains::pulse::PulseData = game.decode("pulse").unwrap();
+        let mut app = super::simulation(&game);
         app.insert_resource(room)
-            .insert_resource(pip)
-            .insert_resource(pulses)
-            .insert_resource(
-                game.decode::<rust_remains::creature::CreatureData>("creatures")
-                    .unwrap(),
-            )
             .insert_resource(journey)
             .insert_resource(loadout)
             .insert_resource(LootRolls(fastrand::Rng::with_seed(1)))
-            .insert_resource(catalog)
-            .insert_resource(TimeUpdateStrategy::ManualDuration(
-                Duration::from_secs(1) / SIMULATION_HZ,
-            ))
-            .add_plugins((
-                MinimalPlugins,
-                InputPlugin,
-                TransformPlugin,
-                SimulationPlugin,
-                PlayPlugin,
-            ));
+            .add_plugins(PlayPlugin);
         app.finish();
         app.cleanup();
         app.update();
@@ -92,11 +68,14 @@ impl Session {
     fn room(&self) -> &Room {
         self.app.world().resource()
     }
-    fn player(&self) -> &Player {
+    fn get<T: Component>(&self) -> &T {
         self.app.world().get(self.actor).unwrap()
     }
+    fn player(&self) -> &Player {
+        self.get()
+    }
     fn selected(&self) -> Option<Entity> {
-        self.app.world().resource::<Focus>().selected
+        self.get::<Focus>().selected
     }
 
     fn prop(&mut self, name: &str) -> (usize, Entity) {
@@ -120,7 +99,11 @@ impl Session {
     }
 
     fn point(&mut self, target: Vec2) {
-        self.app.world_mut().resource_mut::<Pointer>().0 = Some(target);
+        self.app
+            .world_mut()
+            .get_mut::<Pointer>(self.actor)
+            .unwrap()
+            .0 = Some(target);
     }
 
     fn key(&mut self, key_code: KeyCode, state: ButtonState) {
@@ -171,11 +154,7 @@ impl Session {
             .resource::<Catalog>()
             .find(Kind::Item, name, 0)
             .unwrap();
-        self.app
-            .world()
-            .get::<Inventory>(self.actor)
-            .unwrap()
-            .quantity(id)
+        self.get::<Inventory>().quantity(id)
     }
 
     fn box_position(&self, entity: Entity) -> Vec2 {
@@ -200,16 +179,16 @@ impl Session {
         self.until("stop by water", |p| p.velocity.x == 0.);
 
         let board = self.prop_entity(index);
-        let mana = self.app.world().get::<Vitals>(self.actor).unwrap().mana;
+        let mana = self.get::<Vitals>().mana;
         self.point(self.box_position(board));
         self.key(KeyCode::KeyE, Pressed);
         self.key(KeyCode::KeyQ, Pressed);
         self.ticks(1);
-        assert!(self.app.world().resource::<Focus>().carried.is_none());
+        assert!(self.get::<Focus>().carried.is_none());
         self.key(KeyCode::KeyE, Released);
         self.ticks(2);
         self.key(KeyCode::KeyQ, Released);
-        assert_eq!(self.app.world().resource::<Focus>().carried, Some(board));
+        assert_eq!(self.get::<Focus>().carried, Some(board));
         let target = vec2(west + width / 2., (row + 1) as f32);
         self.point(target);
         // Allow for water drag, but stop as soon as the crate reaches the bank.
@@ -222,10 +201,10 @@ impl Session {
             "crate at {:?}, west bank {west}",
             self.box_position(board)
         );
-        assert!(self.app.world().get::<Vitals>(self.actor).unwrap().mana < mana);
+        assert!(self.get::<Vitals>().mana < mana);
         // Before learning Telethrow, E puts the crate down without launching it.
         self.tap(KeyCode::KeyE);
-        assert!(self.app.world().resource::<Focus>().carried.is_none());
+        assert!(self.get::<Focus>().carried.is_none());
         assert!(
             self.app
                 .world()
@@ -253,13 +232,7 @@ fn switching_defers_held_keys_and_strike_takes_priority_over_shortcuts() {
     game.key(KeyF, Pressed);
     game.key(Digit1, Pressed);
     game.tap(Digit2);
-    assert!(
-        game.app
-            .world()
-            .get::<Inventory>(game.actor)
-            .unwrap()
-            .is_switching()
-    );
+    assert!(game.get::<Inventory>().is_switching());
     assert!(game.player().strike.is_none());
     assert_eq!(shortcuts(&game), 0);
 
@@ -317,22 +290,17 @@ fn telemaster_extends_reach_but_respects_room_and_mana_limits() {
         });
     game.tap(KeyCode::KeyQ);
     assert_eq!(game.selected(), Some(case));
-    assert!(game.app.world().resource::<Focus>().carried.is_none());
+    assert!(game.get::<Focus>().carried.is_none());
     game.app.world_mut().resource_mut::<Room>().port_off = false;
-    game.app
-        .world_mut()
-        .get_mut::<Vitals>(game.actor)
-        .unwrap()
-        .mana = 199.;
-    game.tap(KeyCode::KeyQ);
-    assert!(game.app.world().resource::<Focus>().carried.is_none());
-    game.app
-        .world_mut()
-        .get_mut::<Vitals>(game.actor)
-        .unwrap()
-        .mana = 200.;
-    game.tap(KeyCode::KeyQ);
-    assert_eq!(game.app.world().resource::<Focus>().carried, Some(case));
+    for (mana, carried) in [(199., None), (200., Some(case))] {
+        game.app
+            .world_mut()
+            .get_mut::<Vitals>(game.actor)
+            .unwrap()
+            .mana = mana;
+        game.tap(KeyCode::KeyQ);
+        assert_eq!(game.get::<Focus>().carried, carried, "mana {mana}");
+    }
 }
 
 #[test]
@@ -543,14 +511,14 @@ fn opening_jump_ladders_and_crawl_connect_the_two_rooms() {
     // A closed wooden door transmits some light, but not enough for a
     // ranged target. Opening it reveals the corridor without another step.
     let corridor = Vec2::from(game.room().objects[door].center) + Vec2::X * 3.;
-    let vision = game.app.world().resource::<Vision>();
+    let vision = game.get::<Vision>();
     assert!(vision.can_point(corridor));
     assert!(!vision.sees_unit(corridor));
     game.point(game.room().objects[door].center.into());
     game.key(KeyE, Pressed);
     game.ticks(16);
     assert!(game.room().objects[door].opened);
-    assert!(game.app.world().resource::<Vision>().sees_unit(corridor));
+    assert!(game.get::<Vision>().sees_unit(corridor));
     game.key(KeyE, Released);
     game.key(KeyD, Pressed);
     game.until("checkpoint room", |p| p.feet.x < 2.);
@@ -562,7 +530,7 @@ fn opening_jump_ladders_and_crawl_connect_the_two_rooms() {
     assert!(game.room().objects[door].opened);
     // The cabinet at the other end is beyond sight from the return entrance.
     let seen = Vec2::from(game.room().objects[cabinet].center);
-    assert!(game.app.world().resource::<Vision>().sees_unit(seen));
+    assert!(game.get::<Vision>().sees_unit(seen));
 }
 
 #[test]

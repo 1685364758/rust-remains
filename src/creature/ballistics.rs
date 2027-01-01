@@ -2,14 +2,56 @@
 //! Select a contact before spending a shield, rolling a block or dealing damage.
 use super::*;
 use crate::{
-    play::{TeleGuard, devices, hazards, summon::Defenses, toss},
+    play::{TeleGuard, devices, hazards, health::ResolvedHit, summon::Defenses, toss},
     pulse::{PulseFx, dissipates_in_water},
     room::ImpactSwitch,
 };
 use avian2d::prelude::Rotation;
 
+pub(super) type VictimBody<'a> = (
+    &'a PlayerId,
+    &'a mut Player,
+    &'a mut Vitals,
+    &'a mut Inventory,
+    &'a mut crate::play::Focus,
+);
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct Victims<'w, 's>(pub Query<'w, 's, VictimBody<'static>>);
+
+impl Victims<'_, '_> {
+    pub fn living(&self) -> impl Iterator<Item = (PlayerId, &Player, &crate::play::Focus)> {
+        self.0.iter().filter_map(|(&id, actor, stats, _, focus)| {
+            (stats.health > 0.).then_some((id, actor, focus))
+        })
+    }
+
+    // Difficulty and campaign rules follow the host.
+    pub fn host(&self) -> &Vitals {
+        self.0
+            .iter()
+            .find(|(id, ..)| **id == PlayerId::HOST)
+            .unwrap()
+            .2
+    }
+
+    pub fn get(&mut self, id: PlayerId) -> VictimBody<'_> {
+        let (id, actor, stats, bag, focus) =
+            self.0.iter_mut().find(|(key, ..)| **key == id).unwrap();
+        (
+            id,
+            actor.into_inner(),
+            stats.into_inner(),
+            bag.into_inner(),
+            focus.into_inner(),
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Passed {
+    Player(PlayerId),
+    Held(Entity),
     Prop(usize, u32),
     Body(toss::Body),
 }
@@ -18,7 +60,7 @@ impl Passed {
     // Room slots can name unrelated objects on the far side. A charge
     // falling through the same opening still belongs to the same throw.
     pub(crate) fn survives_crossing(&self) -> bool {
-        matches!(self, Self::Body(_))
+        matches!(self, Self::Body(_) | Self::Player(_))
     }
 }
 
@@ -26,16 +68,14 @@ impl Passed {
 pub(super) struct Travel {
     // Only the intended target may override neutrality. Keep the lock when
     // its room changes simulation mode, but drop it on a physical crossing.
-    rival: Option<Offender>,
+    pub rival: Option<Offender>,
     // Live creature volleys have a guidance entity. Resolve it on their
     // first sweep, before the room can retire its entities.
     pending: Option<Entity>,
-    tested_box: Option<Entity>,
-    pub passed_player: bool,
     // Bullet.udar records a dodge too. Retry the unused part of that
     // segment without letting the same target roll again next tick.
     // A revisit keeps the slot and generation. A replacement in a nest only keeps its slot.
-    passed: Vec<Passed>,
+    pub passed: Vec<Passed>,
     splashed: bool,
     leaving_wall: bool,
 }
@@ -105,7 +145,7 @@ pub(super) enum Contact {
     Wall(u8),
     Switch(usize),
     Body(Entity, u8),
-    Player,
+    Player(PlayerId),
     Surface(u8),
 }
 
@@ -114,6 +154,12 @@ pub(super) struct Hit {
     pub at: Vec2,
     pub contact: Contact,
     pub fraction: f32,
+}
+
+// Overlapping actors must resolve the same way after a change of archetype.
+// The ID is a player slot or a room object index, independent of query order.
+fn contact_order<K: Ord, T>(a: &(f32, K, T), b: &(f32, K, T)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
 }
 
 impl Hit {
@@ -266,7 +312,6 @@ impl Shot {
         self.effects.resident_attacker = None;
         state.passed.retain(Passed::survives_crossing);
         *state = Travel {
-            passed_player: state.passed_player,
             passed: std::mem::take(&mut state.passed),
             ..default()
         };
@@ -580,6 +625,51 @@ pub(super) fn push(protection: &Protection, player: &mut Player, dir: Vec2, knoc
     }
 }
 
+// Each weapon rolls its hit and applies its own status effects. Keep the
+// armor cost from this impact, even if it destroys the worn outfit.
+pub(super) fn hit_player(
+    (&id, actor, stats, bag, focus): VictimBody,
+    protection: &Protection,
+    hit: DirectHit,
+    (at, direction, knock): (Vec2, Vec2, f32),
+    (time, _room, _commands): (f64, &Room, &mut Commands),
+) -> (ResolvedHit, CombatNumber) {
+    let result = protection.resolve_hit(actor, stats, hit, bag, focus);
+    push(protection, actor, direction, knock);
+    let number = CombatNumber {
+        center: at,
+        kind: hit.number(id),
+        amount: result.wound.amount(),
+        time,
+    };
+    #[cfg(feature = "client")]
+    HitFx::projectile(
+        _commands,
+        HitFx::body(actor, stats, _room),
+        at,
+        direction,
+        hit,
+        number.amount,
+    );
+    (result, number)
+}
+
+impl ResolvedHit {
+    pub(super) fn projectile_material(&self) -> u8 {
+        if self.wound.amount() > 0. { 10 } else { 1 }
+    }
+
+    pub(super) fn remaining_power(self, power: f32, pierce: f32, victim: &Vitals) -> f32 {
+        crate::play::ranged::remaining(
+            power,
+            pierce,
+            self.armor,
+            self.wound.amount(),
+            victim.max_health,
+        )
+    }
+}
+
 // The same crouching box is used for collision, trajectory guidance
 // and damage. Invisible actors can still be hit, phased ones cannot.
 fn bounds(
@@ -673,10 +763,7 @@ impl Obstacles<'_, '_> {
             let t = shot.entry(position.0, Vec2::from(obj.size) * 0.5)?;
             Some((t, prop.0, Contact::Switch(prop.0)))
         });
-        if let Some((t, _, contact)) = units
-            .chain(switches)
-            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-        {
+        if let Some((t, _, contact)) = units.chain(switches).min_by(contact_order) {
             hit.consider(shot, t, contact);
         }
         for (entity, bounds, body) in toss::living(&self.bodies) {
@@ -694,12 +781,11 @@ impl Obstacles<'_, '_> {
         room: &Room,
         shot: &mut Shot,
         state: &mut Travel,
-        player: Rect,
-        (carried, vitals): (Option<Entity>, &mut Vitals),
+        players: &mut Victims,
         commands: &mut Commands,
     ) -> Hit {
         loop {
-            let hit = self.first_contact(room, shot, state, player, (carried, vitals), commands);
+            let hit = self.first_contact(room, shot, state, players, commands);
             let Contact::Body(entity, _) = hit.contact else {
                 return hit;
             };
@@ -718,7 +804,7 @@ impl Obstacles<'_, '_> {
                 continue;
             }
             let mut round = shot.resident_round();
-            if let Some(pen) = self.rules.penetration(shot, vitals) {
+            if let Some(pen) = self.rules.penetration(shot, players.host()) {
                 let (passed, left) =
                     if let Ok((_, _, prop, hp, brain, _, mount, ..)) = self.units.get_mut(entity) {
                         let left = pen.through(
@@ -762,8 +848,7 @@ impl Obstacles<'_, '_> {
         room: &Room,
         shot: &Shot,
         state: &mut Travel,
-        player: Rect,
-        (carried, vitals): (Option<Entity>, &mut Vitals),
+        players: &mut Victims,
         commands: &mut Commands,
     ) -> Hit {
         let mut hit = Hit {
@@ -774,11 +859,20 @@ impl Obstacles<'_, '_> {
         let hostile = shot
             .group
             .map_or(shot.faction != 100, |group| group.rival(Group::Player));
-        if !state.passed_player
-            && hostile
-            && let Some(t) = shot.entry(player.center(), player.half_size())
+        if hostile
+            && let Some((t, _, contact)) = players
+                .living()
+                .filter_map(|(id, actor, _)| {
+                    if state.passed.contains(&Passed::Player(id)) {
+                        return None;
+                    }
+                    let half = actor.size(room) * 0.5;
+                    let t = shot.entry(actor.feet + Vec2::Y * half.y, half)?;
+                    Some((t, id, Contact::Player(id)))
+                })
+                .min_by(contact_order)
         {
-            hit.consider(shot, t, Contact::Player);
+            hit.consider(shot, t, contact);
         }
         if let Some(id) = state.pending.take() {
             state.rival = self
@@ -791,35 +885,51 @@ impl Obstacles<'_, '_> {
         let mut splash = None;
         shot.terrain(room, &mut hit, &mut splash, state);
         let shield = hostile
-            .then(|| self.defenses.contact(room, vitals, shot.from, shot.to))
-            .flatten()
-            .filter(|&(t, _)| hit.reaches(t));
+            .then(|| {
+                players
+                    .0
+                    .iter()
+                    .filter_map(|(&id, _, stats, ..)| {
+                        let (t, entity) =
+                            self.defenses
+                                .contact(room, (id, stats), shot.from, shot.to)?;
+                        hit.reaches(t).then_some((t, id, entity))
+                    })
+                    .min_by(contact_order)
+            })
+            .flatten();
         // A failed block never hides the next contact and is not rerolled
         // on the following fixed step while the pellet is still inside.
         let mut blocked = false;
-        if let Some((t, entity)) = self.guard.contact(
-            room,
-            carried.filter(|&e| Some(e) != state.tested_box),
-            shot.from,
-            shot.to,
-        ) && hit.reaches(t)
-            && shield.is_none_or(|(limit, _)| t < limit)
+        while let Some((t, owner, entity)) = players
+            .living()
+            .filter_map(|(id, _, focus)| {
+                let held = focus
+                    .carried
+                    .filter(|&e| !state.passed.contains(&Passed::Held(e)))?;
+                let (t, entity) = self.guard.contact(room, Some(held), shot.from, shot.to)?;
+                Some((t, id, entity))
+            })
+            .min_by(contact_order)
+            && hit.reaches(t)
+            && shield.is_none_or(|(limit, ..)| t < limit)
         {
-            state.tested_box = Some(entity);
-            if let Some(mat) = self
-                .guard
-                .block(room, entity, shot.direction(), shot.knock, vitals)
+            state.passed.push(Passed::Held(entity));
+            if let Some((mat, impulse)) =
+                self.guard.block(room, entity, shot.direction(), shot.knock)
             {
+                players.get(owner).2.guard_recoil(impulse);
                 hit.consider(shot, t, Contact::Surface(mat));
                 blocked = true;
+                break;
             }
         }
-        if !blocked && let Some((t, entity)) = shield {
+        if !blocked && let Some((t, owner, entity)) = shield {
             hit.consider(shot, t, Contact::Surface(1));
             if !room.unit_immunity(&self.rules.data, shot.kind) {
                 self.defenses.absorb(
                     room,
-                    vitals,
+                    (owner, players.get(owner).2),
                     (entity, hit.at),
                     DirectHit::projectile(damage_roll(shot.damage), shot.kind, shot.effects),
                     shot.direction() * shot.knock,
@@ -916,8 +1026,7 @@ fn incoming_fire_reaches_the_facing_edge_only_after_clearing_both_rooms() {
         shot.to = edge + direction * 0.75;
         shot.effects.resident_attacker = Some(Offender::Resident(3, 12));
         let mut state = Travel {
-            passed: vec![Passed::Prop(1, 0)],
-            passed_player: true,
+            passed: vec![Passed::Prop(1, 0), Passed::Player(PlayerId::HOST)],
             rival: Some(Offender::Resident(1, 0)),
             ..default()
         };
@@ -927,7 +1036,10 @@ fn incoming_fire_reaches_the_facing_edge_only_after_clearing_both_rooms() {
             panic!("missed passage from {key:?}");
         };
         assert!((t - 0.25).abs() < 1e-5);
-        assert!(state.passed.is_empty() && state.passed_player);
+        assert!(matches!(
+            &state.passed[..],
+            [Passed::Player(PlayerId::HOST)]
+        ));
         assert!(state.rival.is_none());
         assert!(shot.effects.resident_attacker.is_none());
         assert!(shot.from.distance(opposite) < 2. / TILE);
@@ -1108,21 +1220,31 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
     let far = spawn("scorp1", 6.);
     let near = spawn("scorp1", 4.);
     world.entity_mut(near).insert(LowProfile(0.25));
-    let mut state = SystemState::<(Obstacles, Commands)>::new(&mut world);
-    let (mut obstacles, mut commands) = state.get_mut(&mut world).unwrap();
+    let mut downed = Vitals::new(default());
+    downed.health = 0.;
+    world.spawn((
+        PlayerId(1),
+        Player::new(vec2(1.75, 1.)),
+        downed,
+        Inventory::default(),
+    ));
+    world.spawn((
+        PlayerId(2),
+        Player::new(vec2(6.8, 1.)),
+        Vitals::new(default()),
+        Inventory::default(),
+    ));
+    world.spawn((
+        Player::new(vec2(6.8, 1.)),
+        Vitals::new(default()),
+        Inventory::default(),
+    ));
+    let mut state = SystemState::<(Obstacles, Commands, Victims)>::new(&mut world);
+    let (mut obstacles, mut commands, mut players) = state.get_mut(&mut world).unwrap();
     let mut shot = test_shot(vec2(1., 1.6), vec2(7., 1.6), 1, Some(Group::Rodents), 0);
-    let mut vitals = Vitals::new(default());
-    let player = Rect::from_center_size(vec2(6.8, 2.), Vec2::ONE);
     let mut trace = |room: &Room, shot: &Shot, state: &mut Travel| {
         obstacles
-            .first_contact(
-                room,
-                shot,
-                state,
-                player,
-                (None, &mut vitals),
-                &mut commands,
-            )
+            .first_contact(room, shot, state, &mut players, &mut commands)
             .contact
     };
     assert!(matches!(trace(&room, &shot, &mut default()), Contact::Body(e, _) if e == near));
@@ -1142,13 +1264,25 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
     shot.to.y = 2.;
     assert!(matches!(trace(&room, &shot, &mut default()), Contact::Body(e, _) if e == far));
     room.objects[1].kind = Kind::Npc;
-    assert_eq!(trace(&room, &shot, &mut default()), Contact::Player);
+    assert_eq!(
+        trace(&room, &shot, &mut default()),
+        Contact::Player(PlayerId::HOST)
+    );
+    let mut through = Travel::default();
+    through.passed.push(Passed::Player(PlayerId::HOST));
+    assert_eq!(
+        trace(&room, &shot, &mut through),
+        Contact::Player(PlayerId(2))
+    );
     // A neutral bystander does not intercept a shot at the provoking slime.
     room.objects[0].id = "slime".into();
     room.objects[2].id = "slime".into();
     shot.from.y = 1.6;
     shot.to.y = 1.6;
-    assert_eq!(trace(&room, &shot, &mut default()), Contact::Player);
+    assert_eq!(
+        trace(&room, &shot, &mut default()),
+        Contact::Player(PlayerId::HOST)
+    );
     let mut reply = Travel::default().with_live_target(Some(near));
     assert!(matches!(trace(&room, &shot, &mut reply), Contact::Body(e, _) if e == near));
     // On leaving the room, the same shot keeps exactly this target,
@@ -1162,7 +1296,7 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
     journey.region.rooms.insert(key, room.clone());
     journey.accept_round(key);
     let end = shot.to;
-    let rules = (&obstacles, &vitals);
+    let rules = (&obstacles, players.host());
     assert!(matches!(
         shot.approach(&mut key, &mut journey, Some(&room), &mut reply, 0., rules),
         Approach::Stopped
@@ -1226,7 +1360,12 @@ fn an_intact_body_can_intercept_but_cannot_guide_an_enemy_round() {
     let corpse = world
         .spawn((Prop(0), Position(vec2(4., 1.5)), Health(0.), brain, body))
         .id();
-    let mut state = SystemState::<(Obstacles, Commands)>::new(world);
+    world.spawn((
+        Player::new(vec2(6., 1.)),
+        Vitals::new(default()),
+        Inventory::default(),
+    ));
+    let mut state = SystemState::<(Obstacles, Commands, Victims)>::new(world);
     let mut shot = test_shot(vec2(1., 2.), vec2(7., 2.), 1, Some(Group::Rodents), 3);
     let trace = |obstacles: &Obstacles, shot: &Shot| {
         let mut hit = Hit {
@@ -1238,7 +1377,7 @@ fn an_intact_body_can_intercept_but_cannot_guide_an_enemy_round() {
         hit.contact
     };
     {
-        let (mut obstacles, mut commands) = state.get_mut(world).unwrap();
+        let (mut obstacles, mut commands, mut players) = state.get_mut(world).unwrap();
         assert!(obstacles.aim(&room, Group::Scorpions, corpse).is_none());
         assert!(matches!(trace(&obstacles, &shot), Contact::Body(e, _) if e == corpse));
         // The piercing turret's beam crosses the corpse and both opponents
@@ -1248,16 +1387,8 @@ fn an_intact_body_can_intercept_but_cannot_guide_an_enemy_round() {
         shot.damage = beam.damage;
         shot.pierce = beam.pierce;
         let mut travel = Travel::default();
-        let mut vitals = Vitals::new(default());
-        let hit = obstacles.trace(
-            &room,
-            &mut shot,
-            &mut travel,
-            Rect::from_center_size(vec2(6., 2.), Vec2::ONE),
-            (None, &mut vitals),
-            &mut commands,
-        );
-        assert_eq!(hit.contact, Contact::Player);
+        let hit = obstacles.trace(&room, &mut shot, &mut travel, &mut players, &mut commands);
+        assert_eq!(hit.contact, Contact::Player(PlayerId::HOST));
         assert!(matches!(
             travel.passed.as_slice(),
             [Passed::Prop(0, 0), Passed::Prop(3, 0), Passed::Prop(4, 0)]
@@ -1274,7 +1405,7 @@ fn an_intact_body_can_intercept_but_cannot_guide_an_enemy_round() {
             .hit(10., 6, 10., false),
         Some(Death::Liquid)
     );
-    let (obstacles, _) = state.get_mut(world).unwrap();
+    let (obstacles, _, _) = state.get_mut(world).unwrap();
     assert_eq!(trace(&obstacles, &shot), Contact::Switch(1));
     shot.kind = 2;
     assert!(matches!(trace(&obstacles, &shot), Contact::Body(e, _) if e == live));

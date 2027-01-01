@@ -2,7 +2,7 @@
 use super::*;
 use crate::{client::UiFont, room::REFERENCE_HZ};
 
-#[derive(Default, Resource)]
+#[derive(Component, Default)]
 pub(crate) struct Selector {
     rows: Vec<Id>,
     index: usize,
@@ -209,13 +209,13 @@ pub(super) struct Panel;
 
 pub(super) fn draw(
     mut commands: Commands,
-    mut selector: ResMut<Selector>,
     panels: Query<Entity, With<Panel>>,
     c: Content,
-    bag: Single<&Inventory>,
+    actor: crate::LocalActor<(&Inventory, &mut Selector)>,
     font: Res<UiFont>,
     server: Res<crate::vector::Artwork>,
 ) {
+    let (bag, mut selector) = actor.into_inner();
     if !selector.dirty {
         return;
     }
@@ -233,7 +233,7 @@ pub(super) fn draw(
         let i = (selector.index as isize + offset).rem_euclid(selector.rows.len() as isize);
         (offset, selector.rows[i as usize])
     });
-    let quantities = c.item_counts(&bag, rows.clone().map(|(_, id)| id));
+    let quantities = c.item_counts(bag, rows.clone().map(|(_, id)| id));
     commands
         .spawn((
             Panel,

@@ -665,6 +665,7 @@ impl Trade {
                 let key = (item.kind, item.id.clone(), c.catalog.get(id).variant);
                 let lot = self.stock.goods.get_mut(&key).expect("quoted lot");
                 crate::play::ItemTaken {
+                    owner: crate::play::PlayerId::HOST,
                     id,
                     count: n,
                     feet: None,
@@ -734,10 +735,8 @@ mod tests {
             .insert_resource(data)
             .init_resource::<Language>()
             .init_resource::<Bindings>()
-            .init_resource::<crate::hud::info::History>()
             .init_resource::<Time<Virtual>>()
             .init_resource::<Menu>()
-            .init_resource::<Selector>()
             .add_message::<StoryCommand>()
             .add_message::<crate::story::StoryRequest>()
             .add_message::<crate::play::VendorQuest>()
@@ -749,7 +748,8 @@ mod tests {
             .add_message::<OpenReturnRune>()
             .add_systems(Update, scripted_page);
         let world = app.world_mut();
-        world.spawn((Inventory::default(), stats));
+        world.spawn(crate::hud::info::History::default());
+        world.spawn((Inventory::default(), stats, Selector::default()));
         let vendors = [0, 1].map(|index| {
             let shop = world.resource::<Room>().objects[index].shop().unwrap();
             OpenTrade(world.spawn(crate::play::Prop(index)).id(), shop)
@@ -785,8 +785,11 @@ mod tests {
         let world = app.world_mut();
         world.write_message(vendor);
         world.run_schedule(Update);
-        let mut state =
-            SystemState::<(Content, ResMut<Menu>, Single<(&mut Inventory, &Vitals)>)>::new(world);
+        let mut state = SystemState::<(
+            Content,
+            ResMut<Menu>,
+            crate::LocalActor<(&mut Inventory, &Vitals)>,
+        )>::new(world);
         let (c, mut menu, actor) = state.get_mut(world).unwrap();
         let (mut bag, stats) = actor.into_inner();
         let valuable = c
@@ -819,8 +822,11 @@ mod tests {
         world.write_message(vendor);
         world.run_schedule(Update);
         let mut trade = world.remove_resource::<Menu>().unwrap().trade;
-        let mut state =
-            SystemState::<(Content, Commands, Single<(&mut Inventory, &Vitals)>)>::new(world);
+        let mut state = SystemState::<(
+            Content,
+            Commands,
+            crate::LocalActor<(&mut Inventory, &Vitals)>,
+        )>::new(world);
         let (c, mut commands, actor) = state.get_mut(world).unwrap();
         let (mut bag, stats) = actor.into_inner();
         let [money, potion, ammo, plan, sword] = ["money", "pot1", "p32", "s_hsword", "hsword"]

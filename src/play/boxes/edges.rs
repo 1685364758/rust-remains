@@ -115,7 +115,7 @@ pub(in crate::play) fn room_edges(
     mut journey: ResMut<Journey>,
     mut receipts: loot::Receipts,
     (data, catalog, mut rolls): (Res<PipData>, Res<Catalog>, ResMut<LootRolls>),
-    mut player: Single<(&Player, &Vitals, &mut Inventory)>,
+    mut players: loot::Recipients,
     mut bodies: Query<EdgeBody, Without<Sleeping>>,
 ) {
     for (entity, prop, rotation, mut pos, mut velocity, layers, fall, health) in &mut bodies {
@@ -132,22 +132,23 @@ pub(in crate::play) fn room_edges(
                 room.objects[prop.0].hp = health.0;
             }
             let scale = (journey.room_difficulty(&room, &data), journey.loot_limit());
-            let (actor, stats, bag) = &mut *player;
+            let (mut collector, recipient) = loot::recover_at(
+                &mut players,
+                Some((&room, at)),
+                |id| fall.lifter.and_then(Lifter::player) == Some(id),
+                (&mut rolls, &data, &catalog),
+            );
             receipts.lose_object(
                 &mut room,
                 prop.0,
                 scale,
                 &mut journey.book_drops,
-                &mut loot::Collector {
-                    rolls: &mut rolls,
-                    data: &data,
-                    catalog: &catalog,
-                    stats,
-                    feet: actor.feet,
-                },
-                bag,
+                &mut collector,
+                recipient,
             );
-            receipts.focus.forget(entity);
+            for mut p in &mut players {
+                p.focus.forget(entity);
+            }
             commands.entity(entity).despawn();
         } else {
             pos.set_if_neq(Position(at));

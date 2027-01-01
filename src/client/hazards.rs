@@ -91,7 +91,8 @@ pub(super) fn animate(
         Option<&crate::play::Falling>,
     )>,
     room: Res<Room>,
-    (journey, focus): (Res<Journey>, Res<Focus>),
+    journey: Res<Journey>,
+    players: Query<&Focus>,
     art: Res<HazardArt>,
     time: Res<Time<Virtual>>,
     fixed: Res<Time<Fixed>>,
@@ -105,13 +106,14 @@ pub(super) fn animate(
     )>,
 ) {
     let step = time.delta_secs() * REFERENCE_HZ;
+    let grips = crate::play::Focus::held_entities(players);
     for (entity, view, mut hazard, mut sprite, mut pose, mut visible) in &mut views {
         let Ok((prop, position, previous, depth, falling)) = props.get(view.source) else {
             commands.entity(entity).despawn();
             continue;
         };
         let obj = &room.objects[prop.0];
-        let carried = focus.carried == Some(view.source);
+        let carried = grips.contains(&view.source);
         let (layer, rank) = prop.draw_order(&room, depth);
         let mirror = obj.device.is_some() && obj.actor.as_ref().is_some_and(|a| a.facing < 0);
         let facing = if mirror { -1. } else { 1. };

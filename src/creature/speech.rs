@@ -114,13 +114,13 @@ fn speak(
     time: Res<Time<Fixed>>,
     room: Res<Room>,
     data: Res<CreatureData>,
-    focus: Res<Focus>,
-    senses: Single<&Senses>,
+    players: Query<&Focus>,
+    population: Res<opponents::Population>,
     mut lines: MessageWriter<SpeakerLine>,
 ) {
-    // Senses.tick has already consumed this tick's reference frame.
+    // Population.tick has already consumed this tick's reference frame.
     // Between decisions only damage can interrupt an active line.
-    let decision = senses.phase < time.delta_secs() * REFERENCE_HZ;
+    let decision = population.phase < time.delta_secs() * REFERENCE_HZ;
     for (entity, prop, brain, hp, mut speaker, corpse) in &mut voices {
         if !decision && hp.0 == speaker.health {
             continue;
@@ -143,7 +143,7 @@ fn speak(
         } else if !decision {
             None
         } else {
-            let current = speaker.observe(brain, focus.carried == Some(entity));
+            let current = speaker.observe(brain, players.iter().any(|p| p.carried == Some(entity)));
             speaker
                 .transition(current, hp.0 >= obj.full_health())
                 .or_else(|| {

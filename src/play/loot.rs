@@ -8,7 +8,6 @@ mod pools;
 pub(super) use pools::detected_metal;
 mod shape;
 use crate::catalog::Role;
-use crate::options::GameOptions;
 use crate::pip_data::PipData;
 use crate::room::{LootOrigin, LootSpec, Quantity, loot_art_name};
 pub(super) use physics::{body, finish, finish_free, pit_receipts, prepare, prepare_free};
@@ -51,7 +50,7 @@ pub struct Drop {
     pub(crate) angular_velocity: f32,
     fall_sound: String,
     wait: f32,
-    manual: bool,
+    requests: Vec<PlayerId>,
     // Ejected and reloaded items need clearance against the new terrain.
     ejected: bool,
     policy: PickupPolicy,
@@ -76,6 +75,7 @@ impl Drop {
             origin: std::mem::take(&mut self.origin),
             shape: self.shape.take(),
             fall_sound: std::mem::take(&mut self.fall_sound),
+            requests: Vec::new(),
             ..*self
         }
     }
@@ -326,7 +326,7 @@ impl Drop {
             angular_velocity: 0.,
             fall_sound: spec.fall_sound,
             wait: 0.,
-            manual: false,
+            requests: Vec::new(),
             ejected: false,
             policy,
             attraction: 0.,
@@ -428,11 +428,17 @@ impl Drop {
     }
 
     pub(super) fn available_for_lift(&self) -> bool {
-        self.selectable() && self.attraction == 0.
+        self.selectable() && self.attraction == 0. && self.requests.is_empty()
     }
 
-    pub(super) fn take(&mut self) {
-        self.manual = true;
+    pub(super) fn requested(&self, player: PlayerId) -> bool {
+        self.requests.contains(&player)
+    }
+
+    pub(super) fn take(&mut self, player: PlayerId) {
+        if !self.requested(player) {
+            self.requests.push(player);
+        }
         self.wait = 0.;
     }
 
@@ -447,18 +453,19 @@ impl Drop {
         torso: Vec2,
         time: f32,
         rat: bool,
+        manual: bool,
         forced: bool,
     ) -> Option<PickupAction> {
-        if !self.manual && self.policy != PickupPolicy::Automatic {
+        if !manual && self.policy != PickupPolicy::Automatic {
             return None;
         }
         if forced {
             return Some(PickupAction::Take);
         }
-        if rat || self.wait > 0. || (!self.manual && time < 1. / REFERENCE_HZ) {
+        if rat || self.wait > 0. || (!manual && time < 1. / REFERENCE_HZ) {
             return None;
         }
-        let radius = if self.manual { 250. } else { 50. } / TILE;
+        let radius = if manual { 250. } else { 50. } / TILE;
         if !self.near(torso, radius) {
             return None;
         }
@@ -467,7 +474,7 @@ impl Drop {
         if distance < 20. / TILE {
             return Some(PickupAction::Take);
         }
-        ((self.manual || time >= 20. / REFERENCE_HZ)
+        ((manual || time >= 20. / REFERENCE_HZ)
             && distance < radius
             && self.attraction < 45. / REFERENCE_HZ)
             .then_some(PickupAction::Attract(delta))
@@ -475,7 +482,7 @@ impl Drop {
 
     fn cancel_pickup(&mut self) {
         self.attraction = 0.;
-        self.manual = false;
+        self.requests.clear();
     }
 
     pub(super) fn needs_offscreen_step(&self) -> bool {
@@ -524,13 +531,12 @@ impl Drop {
     }
 }
 
-/// Opening a container, breaking one and collecting its items share
-/// the same loot stream, action callbacks, notifications and spatial audio.
+/// The room owns the loot stream and script callbacks. Each actor receives
+/// the result of their own interaction.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct LootContext<'w> {
     pub(super) data: Res<'w, crate::pip_data::PipData>,
     pub(super) rolls: ResMut<'w, LootRolls>,
-    pub(super) focus: ResMut<'w, Focus>,
     pub(super) spatial: MessageWriter<'w, SpatialCue>,
     pub(super) triggers: MessageWriter<'w, Trigger>,
 }
@@ -587,6 +593,8 @@ impl LootRolls {
             broken: false,
             limits,
             generated: 0,
+            #[cfg(feature = "client")]
+            remark: None,
         }
     }
 
@@ -731,14 +739,14 @@ pub(super) fn empty(
     center: Vec2,
     commands: &mut Commands,
     opener: Opener,
-    tick: &mut LootContext,
+    (tick, focus): (&mut LootContext, &mut Focus),
     journey: &mut Journey,
 ) {
     if !room.objects[index].has_loot() {
         return;
     }
     if room.objects[index].kind == Kind::Terminal {
-        tick.focus.can_use = false;
+        focus.can_use = false;
     }
     let mut search = tick.rolls.search(
         (index, center),
@@ -752,7 +760,11 @@ pub(super) fn empty(
         Destination::Current(commands),
     );
     if search.empty(room, opener, true) {
-        tick.focus.notify("info/itsEmpty");
+        focus.notify("info/itsEmpty");
+    }
+    #[cfg(feature = "client")]
+    if let Some(line) = search.remark {
+        focus.remark.get_or_insert(line);
     }
 }
 
@@ -890,7 +902,6 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
     room.objects[0].interactive = false;
     let feet = vec2(4.5, 1.);
     let mut world = World::new();
-    world.init_resource::<Focus>();
     world.init_resource::<Messages<Trigger>>();
     world.init_resource::<Messages<ItemTaken>>();
     world
@@ -898,6 +909,7 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
             let mut bag = Inventory::default();
             let stats = Vitals::new(pip.physiology);
             let mut collector = Collector {
+                owner: PlayerId::HOST,
                 rolls: &mut rolls,
                 data: pip,
                 catalog,
@@ -911,7 +923,7 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
                     (3., 3.),
                     &mut limits,
                     &mut collector,
-                    &mut bag,
+                    (&mut bag, &mut Focus::default()),
                 );
             }
             assert_eq!(
@@ -966,6 +978,7 @@ fn receive_weapon(
 ) -> Focus {
     let mut focus = Focus::default();
     ItemTaken {
+        owner: PlayerId::HOST,
         id,
         count: 1,
         feet: None,
@@ -1282,16 +1295,87 @@ impl ItemTaken {
 /// receives the notification. A remote room index never enters local events.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Receipts<'w> {
-    pub(super) focus: ResMut<'w, Focus>,
     time: Option<Res<'w, Time<Real>>>,
-    options: Option<Res<'w, GameOptions>>,
     pub(super) triggers: ResMut<'w, Messages<Trigger>>,
     taken: MessageWriter<'w, ItemTaken>,
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(super) struct Recipient {
+    pub id: &'static PlayerId,
+    pub actor: &'static Player,
+    pub bag: &'static mut Inventory,
+    pub stats: &'static Vitals,
+    pub focus: &'static mut Focus,
+    controls: &'static Controls,
+}
+
+pub(super) type Recipients<'w, 's> = Query<'w, 's, Recipient>;
+
+impl RecipientItem<'_, '_> {
+    fn accepts(
+        &self,
+        drop: &Drop,
+        id: crate::catalog::Id,
+        data: &PipData,
+        catalog: &Catalog,
+        updated: Option<&[f32; 5]>,
+    ) -> bool {
+        let entry = data.entry(catalog.get(id));
+        let known = self.bag.owned_variant(id).is_some();
+        !(known && self.stats.progress.rules.limited_weight && self.bag.hidden(id))
+            && self.stats.can_collect(entry, drop.count, known, updated)
+            && autotake::accepts(
+                &self.controls.pickups,
+                entry,
+                known,
+                &self.bag,
+                catalog,
+                data,
+            )
+    }
+}
+
+/// A pit pays out once. In a scheduled room no player is physically nearby.
+pub(super) fn recover_at<'a>(
+    players: &'a mut Recipients,
+    location: Option<(&Room, Vec2)>,
+    requested: impl Fn(PlayerId) -> bool,
+    (rolls, data, catalog): (&'a mut LootRolls, &'a PipData, &'a Catalog),
+) -> (Collector<'a>, (&'a mut Inventory, &'a mut Focus)) {
+    let player = players
+        .iter_mut()
+        .min_by_key(|p| {
+            let distance = location.map_or(0., |(room, point)| {
+                let torso = p.actor.center(room);
+                torso.distance_squared(point)
+            });
+            (
+                p.stats.health <= 0.,
+                !requested(*p.id),
+                bevy::math::FloatOrd(distance),
+                *p.id,
+            )
+        })
+        .expect("a running room has a player");
+    (
+        Collector {
+            owner: *player.id,
+            rolls,
+            data,
+            catalog,
+            stats: player.stats,
+            feet: player.actor.feet,
+        },
+        (player.bag.into_inner(), player.focus.into_inner()),
+    )
 }
 
 /// One recipient and one random stream for a batch of drops. Borrow the
 /// inventory mutably only for a delivery, never for an attraction check.
 pub(super) struct Collector<'a> {
+    pub owner: PlayerId,
     pub rolls: &'a mut LootRolls,
     pub data: &'a PipData,
     pub catalog: &'a Catalog,
@@ -1299,13 +1383,15 @@ pub(super) struct Collector<'a> {
     pub feet: Vec2,
 }
 
-impl Collector<'_> {
-    pub(super) fn identify(&self, drop: &Drop) -> crate::catalog::Id {
-        self.catalog
-            .find(drop.kind, &drop.id, drop.variant)
+impl Drop {
+    pub(super) fn item(&self, catalog: &Catalog) -> crate::catalog::Id {
+        catalog
+            .find(self.kind, &self.id, self.variant)
             .expect("validated room loot")
     }
+}
 
+impl Collector<'_> {
     pub(super) fn credit(
         &mut self,
         drop: &Drop,
@@ -1313,7 +1399,7 @@ impl Collector<'_> {
         bag: &mut Inventory,
         now: std::time::Duration,
         focus: &mut Focus,
-        check_hidden: bool,
+        reveal_hidden: bool,
     ) -> Result<ItemTaken, crate::inventory::Refused> {
         // An accessory starts intact, but breaking its container still matters.
         let condition = if self.catalog.get(id).role == Role::Accessory {
@@ -1322,6 +1408,7 @@ impl Collector<'_> {
             drop.condition * drop.condition_mult
         };
         let pickup = ItemTaken {
+            owner: self.owner,
             id,
             count: drop.count,
             feet: Some(self.feet),
@@ -1333,7 +1420,7 @@ impl Collector<'_> {
             focus,
             Acquisition::Drop {
                 condition,
-                reveal_hidden: check_hidden && drop.manual,
+                reveal_hidden,
                 rolls: self.rolls,
             },
         )?;
@@ -1349,7 +1436,7 @@ impl Receipts<'_> {
         scale: (f32, f32),
         limits: &mut BTreeMap<String, u32>,
         collector: &mut Collector,
-        bag: &mut Inventory,
+        (bag, focus): (&mut Inventory, &mut Focus),
     ) {
         let source = &room.objects[index];
         if source.is_loot_container() {
@@ -1381,7 +1468,7 @@ impl Receipts<'_> {
             source.opened = true;
             source.clear_security();
             for drop in contents {
-                self.recover_drop(&drop, collector, bag);
+                self.recover_drop(&drop, collector, (bag, focus));
             }
         }
         room.objects[index].fall_in_pit();
@@ -1393,42 +1480,25 @@ impl Receipts<'_> {
         &mut self,
         drop: &Drop,
         collector: &mut Collector,
-        bag: &mut Inventory,
+        recipient: (&mut Inventory, &mut Focus),
     ) {
-        let id = collector.identify(drop);
-        self.receive(drop, collector, bag, id, false);
-    }
-
-    fn accepts(
-        &self,
-        drop: &Drop,
-        id: crate::catalog::Id,
-        collector: &Collector,
-        bag: &Inventory,
-        updated: Option<&[f32; 5]>,
-    ) -> bool {
-        let (data, catalog, stats) = (collector.data, collector.catalog, collector.stats);
-        let entry = data.entry(catalog.get(id));
-        let known = bag.owned_variant(id).is_some();
-        let options = self.options.as_deref().copied().unwrap_or_default();
-        !(known && stats.progress.rules.limited_weight && bag.hidden(id))
-            && stats.can_collect(entry, drop.count, known, updated)
-            && autotake::accepts(&options, entry, known, bag, catalog, data)
+        let id = drop.item(collector.catalog);
+        self.receive(drop, collector, recipient, id, false);
     }
 
     fn receive(
         &mut self,
         drop: &Drop,
         collector: &mut Collector,
-        bag: &mut Inventory,
+        (bag, focus): (&mut Inventory, &mut Focus),
         id: crate::catalog::Id,
-        check_hidden: bool,
+        reveal_hidden: bool,
     ) -> bool {
         let now = self
             .time
             .as_deref()
             .map_or(std::time::Duration::ZERO, |time| time.elapsed());
-        let pickup = match collector.credit(drop, id, bag, now, &mut self.focus, check_hidden) {
+        let pickup = match collector.credit(drop, id, bag, now, focus, reveal_hidden) {
             Ok(pickup) => pickup,
             Err(reason) => {
                 eprintln!("Could not pick up {}: {reason:?}", drop.art_name());
@@ -1438,7 +1508,8 @@ impl Receipts<'_> {
         // Ownership can predate the pickup (e.g. equipment grants). The
         // land's take script records its own first successful acquisition.
         if drop.kind != GoodKind::Armor {
-            self.triggers.write(Trigger::Take(drop.id.clone()));
+            self.triggers
+                .write(Trigger::Take(drop.id.clone(), collector.owner));
         }
         if let LootOrigin::Limited(limit) = &drop.origin {
             self.triggers.write(Trigger::LimitPicked(limit.clone()));
@@ -1454,87 +1525,224 @@ pub(super) fn collect(
     mut drops: Query<(Entity, &mut Drop)>,
     catalog: Res<Catalog>,
     time: Res<Time<Fixed>>,
-    mut player: Single<(&Player, &mut Inventory, &Vitals)>,
+    mut players: Recipients,
 ) {
-    let (actor, bag, stats) = &mut *player;
     let dt = time.delta_secs();
-    let torso = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-    if actor.grounded_jump_pressed
-        && !room.base
-        && let Some((id, count)) = stats.lose_supplies(5., bag)
-    {
-        let item = data.entry(catalog.get(id));
-        let spec = LootSpec::item(&data, &item.id, count);
-        commands.spawn(Drop::discarded(spec, torso, &mut rolls.0));
-        let line = receipts.focus.notify("info/itemLose");
-        line.item = Some(id);
-        line.value = Some(count);
+    for mut p in &mut players {
+        if p.actor.grounded_jump_pressed
+            && !room.base
+            && let Some((id, count)) = p.stats.lose_supplies(5., &mut p.bag)
+        {
+            let spec = LootSpec::item(&data, &data.entry(catalog.get(id)).id, count);
+            commands.spawn(Drop::discarded(spec, p.actor.center(&room), &mut rolls.0));
+            let line = p.focus.notify("info/itemLose");
+            line.item = Some(id);
+            line.value = Some(count);
+        }
     }
-    let sweep = journey.sweeping_prizes(&room);
-    // Evacuation starts before travel is queued. Don't consume a one-time
-    // pickup script just before the new land replaces the story clock.
-    let defer_scripts = journey.travel.is_some() || stats.emergency();
+    if drops.is_empty() {
+        return;
+    }
+    let sweep = journey.sweeping_prizes(&room, &players);
     let settling = journey.travel.is_some() && room.cleared_trial();
-    let mut collector = Collector {
-        rolls: &mut rolls,
-        data: &data,
-        catalog: &catalog,
-        stats,
-        feet: actor.feet,
-    };
-    let mut pickup_mass = None;
+    // Sample reach once per participant; keep each updated load alongside
+    // the live bag so later drops in this step include any supplied ammo.
+    let mut party = players
+        .iter_mut()
+        .map(|p| {
+            let center = p.actor.center(&room);
+            (p, center, None)
+        })
+        .collect::<smallvec::SmallVec<[_; 2]>>();
     for (entity, mut drop) in &mut drops {
+        // Displays and manually discarded items have no automatic pickup clock.
+        if drop.policy != PickupPolicy::Automatic && drop.requests.is_empty() {
+            continue;
+        }
         drop.advance_pickup_wait(dt);
-        let action = drop.pickup_action(
-            torso,
-            receipts.focus.pickup_time,
-            room.standing_size.is_some(),
-            sweep && !drop.prize,
-        );
-        let Some(action) = action.filter(|_| {
-            !(settling && drop.prize
-                || defer_scripts && journey.region.on_take.contains_key(&drop.id))
-        }) else {
-            if drop.manual || drop.attraction > 0. {
+        // Resolve before moving or consuming the item. ECS iteration order must
+        // never decide between two eligible players, even during attraction.
+        let holder = party.iter().find_map(|(p, ..)| {
+            (p.stats.health > 0. && p.focus.carried == Some(entity)).then_some(*p.id)
+        });
+        let winner = party
+            .iter_mut()
+            .filter_map(|(p, torso, mass)| {
+                let owner = *p.id;
+                if p.stats.health <= 0. || holder.is_some_and(|id| id != owner) {
+                    return None;
+                }
+                let manual = drop.requested(owner);
+                let action = drop.pickup_action(
+                    *torso,
+                    p.focus.pickup_time,
+                    p.actor.rat_form(),
+                    manual,
+                    sweep && !drop.prize,
+                )?;
+                // Defer one-time scripts until the destination story clock exists.
+                if settling && drop.prize
+                    || (journey.travel.is_some() || p.stats.emergency())
+                        && journey.region.on_take.contains_key(&drop.id)
+                {
+                    return None;
+                }
+                let id = drop.item(&catalog);
+                if !manual && !p.accepts(&drop, id, &data, &catalog, mass.as_ref()) {
+                    return None;
+                }
+                let attract = matches!(action, PickupAction::Attract(_));
+                let distance = bevy::math::FloatOrd(torso.distance_squared(drop.center()));
+                Some(((!manual, attract, distance, owner), p, mass, id, action))
+            })
+            .min_by_key(|(priority, ..)| *priority);
+        let Some(((auto, .., owner), p, mass, id, action)) = winner else {
+            if !drop.requests.is_empty() || drop.attraction > 0. {
                 drop.cancel_pickup();
             }
             continue;
         };
-
-        // Loot.step checks auto2 before attraction. Even a completed trial's
-        // sweep skips only distance and timing, not the carrying limit.
-        let id = collector.identify(&drop);
-        if !drop.manual && !receipts.accepts(&drop, id, &collector, bag, pickup_mass.as_ref()) {
-            drop.cancel_pickup();
-            continue;
-        }
         if let PickupAction::Attract(delta) = action {
-            if receipts.focus.carried == Some(entity) {
-                receipts.focus.forget(entity);
+            for (p, ..) in &mut party {
+                if p.focus.carried == Some(entity) {
+                    p.focus.forget(entity);
+                }
             }
             drop.grounded = false;
             drop.attraction += dt;
             drop.velocity = delta * ((1. - 0.8_f32.powf(dt * REFERENCE_HZ)) / dt);
             continue;
         }
+        let mut collector = Collector {
+            owner,
+            rolls: &mut rolls,
+            data: &data,
+            catalog: &catalog,
+            stats: p.stats,
+            feet: p.actor.feet,
+        };
         if !receipts.receive(
             &drop,
             &mut collector,
-            bag,
+            (&mut p.bag, &mut p.focus),
             id,
-            stats.progress.rules.limited_weight,
+            !auto && p.stats.progress.rules.limited_weight,
         ) {
             drop.policy = PickupPolicy::Manual;
             drop.cancel_pickup();
             continue;
         }
-        receipts.focus.forget(entity);
-        if stats.progress.rules.limited_weight {
-            // Later pickups in this tick must include any supplied ammunition.
-            pickup_mass = Some(bag.mass(&catalog, &data));
+        if p.stats.progress.rules.limited_weight {
+            *mass = Some(p.bag.mass(&catalog, &data));
+        }
+        for (p, ..) in &mut party {
+            p.focus.forget(entity);
         }
         commands.entity(entity).despawn();
     }
+}
+
+#[cfg(test)]
+fn pickup_world(journey: Journey, room: Room) -> World {
+    let (catalog, data) = crate::content::test_game().test_inventory();
+    let mut world = World::new();
+    world.insert_resource(journey);
+    world.insert_resource(room);
+    world.insert_resource(catalog);
+    world.insert_resource(data);
+    world.init_resource::<LootRolls>();
+    let mut time = Time::<Fixed>::from_hz(f64::from(crate::SIMULATION_HZ));
+    time.advance_by(time.timestep());
+    world.insert_resource(time);
+    world.init_resource::<Messages<Trigger>>();
+    world.init_resource::<Messages<ItemTaken>>();
+    world
+}
+
+#[test]
+#[ignore = "requires compiled inventory"]
+fn a_pickup_has_one_recipient_by_request_then_reach_then_distance_then_id() {
+    use bevy::ecs::system::RunSystemOnce;
+    let room = Room::test_grid(8, 5);
+    let y = room.player.height * 0.5 - 0.125;
+    let mut world = pickup_world(Journey::default(), room);
+    let potion = world
+        .resource::<Catalog>()
+        .find(GoodKind::Item, "potHP", 0)
+        .unwrap();
+    let physiology = world.resource::<PipData>().physiology;
+    let [guest, host] = [(PlayerId(1), 0.25), (PlayerId::HOST, 0.)].map(|(id, x)| {
+        world
+            .spawn((
+                id,
+                Player::new(vec2(x, 0.)),
+                Vitals::new(physiology),
+                Inventory::default(),
+                Focus {
+                    pickup_time: 1.,
+                    ..default()
+                },
+            ))
+            .id()
+    });
+    world.entity_mut(guest).insert(crate::RemotePlayer);
+    for (x, request, downed, recipient) in [
+        (0., true, false, PlayerId(1)),
+        (0.25, false, false, PlayerId(1)),
+        (0.125, false, false, PlayerId::HOST),
+        (0., true, true, PlayerId::HOST),
+    ] {
+        let mut drop = Drop::placed(
+            LootSpec::test_item("potHP", [0.25, 0.25]),
+            vec2(x, y),
+            PickupPolicy::Automatic,
+        );
+        if request {
+            drop.take(PlayerId(1));
+        }
+        let item = world.spawn(drop).id();
+        if downed {
+            // Damage can land after interaction, before this step's pickup.
+            world.get_mut::<Vitals>(guest).unwrap().health = 0.;
+            world.get_mut::<Focus>(guest).unwrap().carried = Some(item);
+        }
+        world.run_system_once(collect).unwrap();
+        assert!(world.get::<Drop>(item).is_none());
+        let mut taken = world.resource_mut::<Messages<ItemTaken>>();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken.drain().next().unwrap().owner, recipient);
+    }
+    assert_eq!(world.get::<Inventory>(host).unwrap().quantity(potion), 2);
+    assert_eq!(world.get::<Inventory>(guest).unwrap().quantity(potion), 2);
+
+    world.get_mut::<Vitals>(guest).unwrap().health = 1.;
+    // The closer player's filter only opts that player out.
+    use crate::options::PickupRule::{MedAll, StuffAll};
+    for rule in [MedAll, StuffAll] {
+        world
+            .get_mut::<Controls>(host)
+            .unwrap()
+            .pickups
+            .toggle(rule);
+    }
+    world.spawn(Drop::placed(
+        LootSpec::test_item("potHP", [0.25, 0.25]),
+        vec2(0., y),
+        PickupPolicy::Automatic,
+    ));
+    world.run_system_once(collect).unwrap();
+    assert_eq!(world.get::<Inventory>(guest).unwrap().quantity(potion), 3);
+    world.get_mut::<Controls>(host).unwrap().pickups = default();
+
+    // The guest is nearer the center, but only the host can take the long item now.
+    world.get_mut::<Player>(guest).unwrap().feet = vec2(1.25, 1.);
+    world.spawn(Drop::placed(
+        LootSpec::test_item("potHP", [2., 0.25]),
+        vec2(1.25, y),
+        PickupPolicy::Automatic,
+    ));
+    world.run_system_once(collect).unwrap();
+    assert_eq!(world.get::<Inventory>(host).unwrap().quantity(potion), 3);
 }
 
 #[test]
@@ -1542,8 +1750,6 @@ pub(super) fn collect(
 fn overweight_loot_stays_put_until_explicitly_requested() {
     use bevy::ecs::system::RunSystemOnce;
 
-    let game = crate::content::test_game();
-    let (catalog, data) = game.test_inventory();
     let camp = crate::content::test_land("rbl");
     let at = camp
         .trial_origins
@@ -1553,11 +1759,8 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
         .unwrap();
     let (journey, mut room) = Journey::enter(camp, Some(at)).unwrap();
     room.trial.as_mut().unwrap().closed = true;
-    let mut stats = Vitals::new(data.physiology);
-    stats.progress.rules.limited_weight = true;
-    let bag = Inventory::new_game(&catalog, false);
     let player = Player::new(vec2(3., 2.));
-    let torso = player.feet + Vec2::Y * player.height(&room) * 0.5;
+    let torso = player.center(&room);
     let mut drop = Drop::placed(
         LootSpec::test_item("potHP", [0.5, 0.5]),
         torso + vec2(1., -0.25),
@@ -1566,49 +1769,68 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
     drop.count = 10000;
     drop.origin = LootOrigin::Limited("potHP".into());
     drop.grounded = true;
-    let mut world = World::new();
-    world.spawn((player, stats, bag));
+    let mut world = pickup_world(journey, room);
+    let mut stats = Vitals::new(world.resource::<PipData>().physiology);
+    stats.progress.rules.limited_weight = true;
+    let bag = Inventory::new_game(world.resource::<Catalog>(), false);
+    let host = world
+        .spawn((
+            player,
+            stats,
+            bag,
+            Focus {
+                pickup_time: 1.,
+                ..default()
+            },
+        ))
+        .id();
     let item = world.spawn(drop).id();
-    world.insert_resource(journey);
-    world.insert_resource(room);
-    world.insert_resource(catalog);
-    world.insert_resource(data);
-    world.insert_resource(Focus {
-        pickup_time: 1.,
-        ..default()
-    });
-    world.init_resource::<LootRolls>();
-    world.init_resource::<Time<Real>>();
-    world.init_resource::<Time<Fixed>>();
-    world
-        .resource_mut::<Time<Fixed>>()
-        .advance_by(std::time::Duration::from_secs_f32(
-            1. / crate::SIMULATION_HZ as f32,
-        ));
-    world.init_resource::<Messages<Trigger>>();
-    world.init_resource::<Messages<SpatialCue>>();
-    world.init_resource::<Messages<ItemTaken>>();
     world.run_system_once(collect).unwrap();
     let mut drop = world.get_mut::<Drop>(item).unwrap();
     assert!(drop.grounded && drop.velocity == Vec2::ZERO && drop.available_for_lift());
-    drop.take();
+    drop.take(PlayerId::HOST);
     world.run_system_once(collect).unwrap();
     let drop = world.get::<Drop>(item).unwrap();
     assert!(!drop.grounded && drop.velocity.x < 0. && !drop.available_for_lift());
 
     // Leave the completed trial without explicitly requesting this stack.
     world.get_mut::<Drop>(item).unwrap().cancel_pickup();
-    world.resource_scope(|world, mut journey: Mut<Journey>| {
+    let door = world.resource_scope(|world, mut journey: Mut<Journey>| {
         let room = world.resource::<Room>();
         let back = room
             .objects
             .iter()
-            .find(|o| o.kind == Kind::Backtrack && o.uid == "begin")
+            .position(|o| o.kind == Kind::Backtrack && o.uid == "begin")
             .unwrap();
-        let id = &room.trial.as_ref().unwrap().id;
-        assert!(journey.gate(&room.region, back, Some(id)) && journey.sweeping_prizes(room));
+        assert!(journey.use_door(room, back, PlayerId::HOST, Vec2::ONE));
+        let door = &room.objects[back];
+        Vec2::from(door.center) - Vec2::Y * door.size[1] * 0.5
     });
     world.run_system_once(collect).unwrap();
     assert!(world.get::<Drop>(item).unwrap().available_for_lift());
     assert!(world.resource::<Messages<Trigger>>().is_empty());
+
+    // Even an eligible stack stays on the floor until the team can leave.
+    world.get_mut::<Player>(host).unwrap().feet = door;
+    let stats = Vitals::new(world.resource::<PipData>().physiology);
+    let guest = world
+        .spawn((
+            PlayerId(1),
+            Player::new(door + Vec2::X * 6.),
+            stats,
+            Inventory::default(),
+        ))
+        .id();
+    let spare = world
+        .spawn(Drop::placed(
+            LootSpec::test_item("potHP", [0.5, 0.5]),
+            door + Vec2::X * 12.,
+            PickupPolicy::Automatic,
+        ))
+        .id();
+    world.run_system_once(collect).unwrap();
+    assert!(world.get::<Drop>(spare).is_some());
+    world.get_mut::<Player>(guest).unwrap().feet = door;
+    world.run_system_once(collect).unwrap();
+    assert!(world.get::<Drop>(spare).is_none());
 }

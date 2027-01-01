@@ -434,7 +434,7 @@ impl ResidentsAtRest {
                     broadcast(
                         room,
                         &effects.species,
-                        frame.stats.ear_mult(),
+                        frame.ear_mult,
                         &mut self.creatures,
                         &mut self.turrets,
                         (crate::creature::Alarm::at(origin, noise), None),
@@ -536,7 +536,7 @@ impl ResidentsAtRest {
             broadcast(
                 room,
                 data,
-                frame.stats.ear_mult(),
+                frame.ear_mult,
                 &mut self.creatures,
                 &mut self.turrets,
                 signal,
@@ -757,7 +757,8 @@ pub(in crate::play) fn active(journey: Res<Journey>) -> bool {
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-pub(in crate::play) struct Effects<'w> {
+pub(in crate::play) struct Effects<'w, 's> {
+    pub(super) players: loot::Recipients<'w, 's>,
     pub(super) data: Res<'w, PipData>,
     pub(super) catalog: Res<'w, Catalog>,
     art: Option<Res<'w, crate::pulse::PulseData>>,
@@ -769,12 +770,23 @@ pub(in crate::play) struct Effects<'w> {
     pub(super) receipts: loot::Receipts<'w>,
 }
 
+pub(super) fn participant<'a>(
+    players: &'a loot::Recipients,
+    owner: PlayerId,
+) -> (&'a Player, &'a Vitals, &'a Inventory) {
+    let p = players
+        .iter()
+        .min_by_key(|p| (*p.id != owner, *p.id))
+        .expect("a running room has a player");
+    (p.actor, p.stats, p.bag)
+}
+
 pub(in crate::play) fn step(
     mut commands: Commands,
     time: Res<Time<Fixed>>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
-    mut player: Single<(&Vitals, &mut Inventory, &Player)>,
+    senses: Query<(&PlayerId, &Vitals, &crate::creature::Senses)>,
     live: Query<(&Brain, &Health)>,
     mut effects: Effects,
     mut sounds: Local<Vec<SpatialCue>>,
@@ -782,16 +794,25 @@ pub(in crate::play) fn step(
     mut field: Local<health::ExposureField>,
 ) {
     let journey = &mut *journey;
-    let (stats, bag, actor) = &mut *player;
+    // Match the listener of the shared sound mix, preferring living players.
+    let listener = effects
+        .players
+        .iter()
+        .min_by_key(|p| (p.stats.health <= 0., *p.id))
+        .expect("a running room has a player");
+    let feet = listener.actor.feet;
+    let ear_mult = listener.stats.ear_mult();
+    let hardcore = listener.stats.difficulty == 4;
     let dt = time.delta_secs();
     let batch = journey.schedule.begin(journey.at);
     let mut simulate = |land: &mut Journey, active: Option<&mut Room>, batch: &scheduler::Batch| {
         let frame = dynamics::Step {
             dt,
             active,
-            stats,
-            bag,
-            feet: actor.feet,
+            ear_mult,
+            hardcore,
+            pacified: &|brain| traps::pacified(&senses, brain),
+            feet,
             effects: &mut effects,
             sounds: &mut sounds,
             mines: &mut mines,
@@ -925,7 +946,7 @@ fn simulate_rooms(
         if (scan || pulse && occupied || motors) && !room.protects_player() && !room.has_live_boss()
         {
             if scan {
-                entry.wake_new_residents(room, &frame.effects.species, frame.stats.difficulty == 4);
+                entry.wake_new_residents(room, &frame.effects.species, frame.hardcore);
             }
             if active && (pulse || motors) {
                 entry.combat(key, room, &mut frame, earshot, pulse);
@@ -1041,9 +1062,8 @@ impl Window {
                 key,
                 bell.origin,
                 &effects.species,
-                frame.stats.difficulty == 4,
-                health::Protection::equipped(frame.bag, &effects.catalog, &effects.data)
-                    .wears_socks(),
+                frame.hardcore,
+                frame.pacified,
             );
         }
     }
@@ -1505,16 +1525,13 @@ fn with_targets(
 ) {
     let ScheduledRoom { key, earshot } = source;
     let effects = &mut *frame.effects;
-    let stats = frame.stats;
-    let bag = &**frame.bag;
     let room = journey.region.rooms.get_mut(&key).unwrap();
     let after = &mut residents.after;
     let motion = &mut residents.motion;
     let mut floor = Vec::new();
     let mut defeated = Vec::new();
     let mut bodies = Targets {
-        socks: crate::play::health::Protection::equipped(bag, &effects.catalog, &effects.data)
-            .wears_socks(),
+        pacified: frame.pacified,
         earshot,
         protected: room.has_live_boss(),
         drops: journey
@@ -1532,7 +1549,8 @@ fn with_targets(
         material_sounds: &mut journey.material_sounds,
         effects,
         sounds: frame.sounds,
-        stats,
+        ear_mult: frame.ear_mult,
+        hardcore: frame.hardcore,
         defeated: &mut defeated,
         chain: &mut after.next,
         tails: &mut after.tails,
@@ -1543,7 +1561,8 @@ fn with_targets(
         let limit = journey.loot_limit();
         let difficulty = journey.difficulty_at(&journey.region.rooms[&key], key, &effects.data);
         let room = journey.region.rooms.get_mut(&key).unwrap();
-        for (index, center) in defeated {
+        for (index, center, owner) in defeated {
+            let (_, stats, bag) = participant(&effects.players, owner);
             if let Some(request) = loot::offscreen_loot(
                 room,
                 index,
@@ -1576,7 +1595,7 @@ fn with_targets(
 
 struct Targets<'a> {
     drops: &'a mut [Drop],
-    socks: bool,
+    pacified: &'a dyn Fn(Option<&Brain>) -> bool,
     protected: bool,
     earshot: Option<Earshot>,
     room: &'a mut Room,
@@ -1586,13 +1605,14 @@ struct Targets<'a> {
     bosses: Option<&'a mut BTreeMap<usize, SleepingCreature>>,
 }
 
-struct Outcome<'a, 'w> {
+struct Outcome<'a, 'w, 's> {
     triggers: &'a mut BTreeSet<String>,
     material_sounds: &'a mut strike::MaterialSounds,
     sounds: &'a mut Vec<SpatialCue>,
-    effects: &'a mut Effects<'w>,
-    stats: &'a Vitals,
-    defeated: &'a mut Vec<(usize, Vec2)>,
+    effects: &'a mut Effects<'w, 's>,
+    ear_mult: f32,
+    hardcore: bool,
+    defeated: &'a mut Vec<(usize, Vec2, PlayerId)>,
     chain: &'a mut Vec<Blast>,
     tails: &'a mut Vec<Tail>,
     floor: &'a mut Vec<Drop>,
@@ -1913,7 +1933,7 @@ enum Contact<'a> {
     Box {
         raw: f32,
         impulse: Vec2,
-        player: bool,
+        player: Option<PlayerId>,
     },
     Shot(&'a mut ranged::IncomingShot),
 }
@@ -2333,7 +2353,7 @@ fn offscreen_slime_provokes_a_neutral_animal_on_the_first_acid_loss() {
         schedule.run(&mut world);
         let journey = world.resource::<Journey>();
         let animal = &journey.rooms[&key].creatures[&0];
-        assert!(!journey.in_battle() && !animal.brain.hostility.player());
+        assert!(!journey.in_battle() && !animal.brain.hostility.player(PlayerId::HOST));
         let injured = animal.health.0 < 100.;
         assert_eq!(animal.brain.hostility.hostile_to(source), injured);
         if injured {
@@ -2388,13 +2408,13 @@ fn a_remote_hit_provokes_witnesses_but_only_survivors_relay_the_attacker() {
     let journey = world.resource::<Journey>();
     let residents = &journey.rooms[&key].creatures;
     assert!(!residents.contains_key(&0));
-    assert!(residents[&1].brain.hostility.player());
-    assert!(!residents[&2].brain.hostility.player());
+    assert!(residents[&1].brain.hostility.player(PlayerId::HOST));
+    assert!(!residents[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!residents[&1].brain.tracks_player() && !journey.in_battle());
     let survivors = &journey.rooms[&nearby].creatures;
     assert!(journey.triggers.contains("first_sighting"));
-    assert!(survivors[&0].brain.hostility.player());
-    assert!(survivors[&2].brain.hostility.player());
+    assert!(survivors[&0].brain.hostility.player(PlayerId::HOST));
+    assert!(survivors[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!survivors[&2].brain.tracks_player());
 }
 
@@ -2407,7 +2427,6 @@ pub(super) fn gunfire_world(journey: Journey) -> (App, Entity, f32) {
     app.add_plugins(PlayPlugin)
         .add_schedule(Schedule::new(FixedPostUpdate))
         .add_plugins(CreaturePlugin)
-        .init_resource::<Controls>()
         .init_resource::<Time<Fixed>>()
         .add_systems(FixedPostUpdate, step.after(CreatureStep));
     let world = app.world_mut();
@@ -3234,7 +3253,7 @@ fn previous_room_resolves_fire_on_cached_bodies_and_respects_blast_target_scope(
     living.brain.ailments.weapon_effect(
         crate::pip_data::Affliction::Burning,
         10.,
-        true,
+        None,
         world.resource::<PipData>(),
     );
     old.creatures.insert(1, living);

@@ -1,9 +1,10 @@
 //! Window-local cursors from Grafon.createCursors. Winit drives movement
 //! directly, including between frames. The game never moves or grabs the mouse.
 use crate::{
+    client::GuestView,
     motor::Player,
     pip::Menu,
-    play::{Focus, Health, Journey, Prop, Vitals},
+    play::{Focus, Health, Journey, PlayerId, Prop, Vitals},
     room::Room,
     story::StoryState,
     vector::Artwork,
@@ -61,12 +62,20 @@ struct Context<'w, 's> {
     menu: Res<'w, Menu>,
     story: Res<'w, StoryState>,
     clock: Res<'w, Time<Virtual>>,
-    focus: Res<'w, Focus>,
     journey: Res<'w, Journey>,
     room: Res<'w, Room>,
     species: Res<'w, crate::creature::CreatureData>,
-    actor: Query<'w, 's, &'static Vitals, With<Player>>,
-    senses: Query<'w, 's, &'static crate::creature::Senses>,
+    players: Query<
+        'w,
+        's,
+        (
+            &'static PlayerId,
+            &'static Vitals,
+            &'static Focus,
+            Option<&'static crate::creature::Senses>,
+        ),
+        With<Player>,
+    >,
     charges: Query<'w, 's, (&'static crate::play::toss::Toss, Option<&'static Health>)>,
     objects: Query<
         'w,
@@ -81,12 +90,16 @@ struct Context<'w, 's> {
 }
 
 impl Context<'_, '_> {
-    fn shape(&self) -> Shape {
+    fn shape(&self, id: PlayerId) -> Shape {
+        let Some((_, stats, focus, senses)) = self.players.iter().find(|(owner, ..)| **owner == id)
+        else {
+            return Shape::Arrow;
+        };
         if self.menu.open
             || self.clock.is_paused()
             || self.story.input_blocked()
             || self.story.pose().is_some()
-            || !self.actor.single().is_ok_and(|v| v.health > 0.)
+            || stats.health <= 0.
         {
             return Shape::Arrow;
         }
@@ -94,7 +107,6 @@ impl Context<'_, '_> {
         if self.journey.in_battle() {
             return Shape::Combat;
         }
-        let focus = &self.focus;
         if focus.carried.is_some()
             || focus.working.is_some()
             || focus.selected.is_some() && focus.can_use
@@ -105,9 +117,11 @@ impl Context<'_, '_> {
             return Shape::Target;
         };
         let warning = if let Ok((prop, hp, brain, turret)) = self.objects.get(entity) {
-            let provoked = brain.is_some_and(|b| b.hostility.player())
-                || turret.is_some_and(|t| t.hostility.player());
-            let pacified = self.senses.single().is_ok_and(|s| s.pacifies(provoked));
+            let pacified = senses.is_some_and(|senses| {
+                let provoked = brain.is_some_and(|b| b.hostility.player(id))
+                    || turret.is_some_and(|t| t.hostility.player(id));
+                senses.pacifies(provoked)
+            });
             self.species
                 .target_warning(&self.room.objects[prop.0], hp, pacified)
         } else {
@@ -123,21 +137,15 @@ impl Context<'_, '_> {
     }
 }
 
+#[derive(Component)]
 struct Installed {
-    window: Entity,
     shape: Shape,
     percent: u32,
     previous: Option<CursorIcon>,
     icon: CursorIcon,
 }
 
-#[derive(Default)]
-struct State {
-    images: BTreeMap<u32, Handle<Image>>,
-    installed: Option<Installed>,
-}
-
-type MainWindow<'w, 's> = Single<
+type Windows<'w, 's> = Query<
     'w,
     's,
     (
@@ -145,87 +153,113 @@ type MainWindow<'w, 's> = Single<
         &'static Window,
         &'static CursorOptions,
         Option<&'static CursorIcon>,
+        Option<&'static GuestView>,
+        Option<&'static Installed>,
     ),
-    With<PrimaryWindow>,
+    Or<(With<PrimaryWindow>, With<GuestView>)>,
 >;
 
 fn update(
     mut commands: Commands,
-    window: MainWindow,
+    windows: Windows,
     context: Context,
     prefs: Res<crate::options::GameOptions>,
     server: Res<Artwork>,
     images: Res<Assets<Image>>,
-    mut state: Local<State>,
+    mut sheets: Local<BTreeMap<u32, Handle<Image>>>,
 ) {
-    let (entity, window, options, current) = *window;
-    if prefs.system_cursor
-        || !window.visible
-        || !window.focused
-        || !options.visible
-        || window.cursor_position().is_none()
-    {
-        if let Some(active) = state.installed.take()
-            && active.window == entity
-            && current == Some(&active.icon)
+    for (entity, window, options, current, guest, installed) in &windows {
+        if prefs.system_cursor
+            || !window.visible
+            || !window.focused
+            || !options.visible
+            || window.cursor_position().is_none()
         {
-            if let Some(icon) = active.previous {
-                commands.entity(entity).insert(icon);
-            } else {
-                commands.entity(entity).remove::<CursorIcon>();
+            if let Some(active) = installed {
+                let mut target = commands.entity(entity);
+                target.remove::<Installed>();
+                if current == Some(&active.icon) {
+                    if let Some(icon) = &active.previous {
+                        target.insert(icon.clone());
+                    } else {
+                        target.remove::<CursorIcon>();
+                    }
+                }
             }
+            continue;
         }
-        return;
+        // The native backend accepts physical pixels. Keep cursor size independent
+        // of camera zoom and refresh the sheet only on a monitor scale change.
+        let percent = (window.scale_factor() * 4.).round().clamp(4., 20.) as u32 * 25;
+        let shape = context.shape(GuestView::seat(guest));
+        if let Some(active) = installed
+            && (current != Some(&active.icon)
+                || (active.shape == shape && active.percent == percent))
+        {
+            // Leave a later override alone until the next window entry.
+            continue;
+        }
+        let handle = sheets
+            .entry(percent)
+            .or_insert_with(|| server.pixels(&format!("cursors/{percent}")));
+        let Some(image) = images.get(&*handle) else {
+            continue;
+        };
+        let (rect, hotspot) = shape.region(image.size());
+        let icon = CursorIcon::Custom(CustomCursor::Image(CustomCursorImage {
+            handle: handle.clone(),
+            rect: Some(rect),
+            hotspot,
+            ..default()
+        }));
+        if current == Some(&icon) {
+            continue;
+        }
+        let previous = installed.map_or_else(|| current.cloned(), |active| active.previous.clone());
+        commands.entity(entity).insert((
+            Installed {
+                shape,
+                percent,
+                previous,
+                icon: icon.clone(),
+            },
+            icon,
+        ));
     }
-    // The native backend accepts physical pixels. Keep cursor size independent
-    // of camera zoom and refresh the sheet only on a monitor scale change.
-    let percent = (window.scale_factor() * 4.).round().clamp(4., 20.) as u32 * 25;
-    let shape = context.shape();
-    if let Some(active) = &state.installed
-        && active.window == entity
-        && (current != Some(&active.icon) || (active.shape == shape && active.percent == percent))
-    {
-        // Leave a later override alone until the next window entry.
-        return;
-    }
-    let handle = state
-        .images
-        .entry(percent)
-        .or_insert_with(|| server.pixels(&format!("cursors/{percent}")));
-    let Some(image) = images.get(&*handle) else {
-        return;
-    };
-    let (rect, hotspot) = shape.region(image.size());
-    let icon = CursorIcon::Custom(CustomCursor::Image(CustomCursorImage {
-        handle: handle.clone(),
-        rect: Some(rect),
-        hotspot,
-        ..default()
-    }));
-    if current == Some(&icon) {
-        return;
-    }
-    if let Some(active) = &mut state.installed
-        && active.window == entity
-    {
-        active.shape = shape;
-        active.percent = percent;
-        active.icon = icon.clone();
-    } else {
-        state.installed = Some(Installed {
-            window: entity,
-            shape,
-            percent,
-            previous: current.cloned(),
-            icon: icon.clone(),
-        });
-    }
-    commands.entity(entity).insert(icon);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursors_follow_each_players_grip_and_life_state() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Menu>();
+        world.init_resource::<Time<Virtual>>();
+        world.init_resource::<StoryState>();
+        world.init_resource::<Journey>();
+        world.init_resource::<crate::creature::CreatureData>();
+        world.insert_resource(Room::test_grid(8, 5));
+        let host = world
+            .spawn((Player::new(Vec2::ZERO), Vitals::new(default())))
+            .id();
+        let guest = world
+            .spawn((PlayerId(1), Player::new(Vec2::X), Vitals::new(default())))
+            .id();
+        world.get_mut::<Focus>(guest).unwrap().carried = Some(Entity::PLACEHOLDER);
+        let cursors = |context: Context| [PlayerId::HOST, PlayerId(1)].map(|id| context.shape(id));
+        assert_eq!(
+            world.run_system_once(cursors).unwrap(),
+            [Shape::Target, Shape::Action]
+        );
+        world.get_mut::<Vitals>(host).unwrap().health = 0.;
+        assert_eq!(
+            world.run_system_once(cursors).unwrap(),
+            [Shape::Arrow, Shape::Action]
+        );
+    }
 
     #[test]
     fn original_hotspots_and_scaled_centers_match_the_pixel_under_the_pointer() {

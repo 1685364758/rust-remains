@@ -268,9 +268,12 @@ fn direct(
     mut commands: Commands,
     #[cfg(feature = "client")] fixed: Res<Time<Fixed>>,
     (state, content, mut journey): (Res<StoryState>, Res<Content>, ResMut<Journey>),
-    (mut room, mut vision): (ResMut<Room>, ResMut<crate::play::vision::Vision>),
+    (mut room, mut vision): (
+        ResMut<Room>,
+        crate::LocalActor<&mut crate::play::vision::Vision>,
+    ),
     mut actors: Directed,
-    mut player: Single<&mut crate::motor::Player>,
+    mut player: crate::LocalActor<&mut crate::motor::Player>,
 ) {
     for event in events.read() {
         if let StoryCommand::Turn(direction) = event {
@@ -430,7 +433,6 @@ fn surface_actor_progress_restores_support_until_the_camp_visit() {
     world.init_resource::<Journey>();
     world.init_resource::<StoryState>();
     world.init_resource::<Time<Fixed>>();
-    world.init_resource::<crate::play::vision::Vision>();
     world.init_resource::<Messages<StoryCommand>>();
     assert_eq!(actor_present("calam", world.resource::<Journey>()), None);
     world.write_message(StoryCommand::Actor(target, action));
@@ -479,7 +481,6 @@ fn storm_show_reveals_the_hidden_observer_without_restoring_interaction() {
     world.insert_resource(room);
     world.init_resource::<StoryState>();
     world.init_resource::<Time<Fixed>>();
-    world.init_resource::<crate::play::vision::Vision>();
     world.init_resource::<Messages<StoryCommand>>();
     world.write_message(StoryCommand::Actor(target, ActorAction::Show));
     world.run_system_once(direct).unwrap();
@@ -677,7 +678,6 @@ mod view {
         pulse::{Gunner, PulseOrigin},
         vector::{Artwork, actor::Frames},
     };
-    use bevy::window::PrimaryWindow;
 
     #[derive(Component)]
     pub(super) struct Picture {
@@ -883,8 +883,7 @@ mod view {
 
     #[derive(bevy::ecs::system::SystemParam)]
     pub(super) struct Screen<'w, 's> {
-        window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
-        camera: Single<'w, 's, &'static Projection, With<Camera2d>>,
+        views: crate::client::WorldViews<'w, 's>,
         story: Res<'w, Content>,
         catalog: Res<'w, Catalog>,
         options: Res<'w, GameOptions>,
@@ -905,7 +904,7 @@ mod view {
         title: Option<Res<crate::client::title::Title>>,
         (room, journey, fixed): (Res<Room>, Res<Journey>, Res<Time<Fixed>>),
         screen: Screen,
-        player: Single<(&Vitals, &Inventory)>,
+        player: crate::LocalActor<(&Vitals, &Inventory)>,
         actors: Query<(
             &Prop,
             &Position,
@@ -920,13 +919,7 @@ mod view {
             frames.clear();
             return;
         }
-        let density = match screen.camera.into_inner() {
-            Projection::Orthographic(p) if p.scale > 0. => (2. * screen.window.scale_factor()
-                / (p.scale * TILE))
-                .ceil()
-                .clamp(1., 8.) as u32,
-            _ => 1,
-        };
+        let density = screen.views.density(2);
         let t = fixed.overstep_fraction();
         // Match the interpolated body position, including frames between physics steps.
         let display_time =

@@ -59,7 +59,7 @@ impl Lessons {
 pub(super) fn collect(
     mut lessons: ResMut<Lessons>,
     mut items: MessageReader<ItemTaken>,
-    new_player: Query<(), Added<Player>>,
+    new_player: Query<(), (Added<Player>, Without<crate::RemotePlayer>)>,
     mut journey: ResMut<Journey>,
     (catalog, data): (Res<Catalog>, Res<PipData>),
     options: Res<GameOptions>,
@@ -73,7 +73,10 @@ pub(super) fn collect(
         }
         *lessons = default();
     }
-    for item in items.read() {
+    for item in items
+        .read()
+        .filter(|item| item.owner == crate::play::PlayerId::HOST)
+    {
         let entry = data.entry(catalog.get(item.id));
         // Invent.take always shows artifact discoveries. PipPageWork has
         // no exception for crafts. Never mark a disabled lesson as seen.
@@ -288,6 +291,7 @@ fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
         .insert_resource(data)
         .add_systems(Update, collect);
     let pickup = |id| ItemTaken {
+        owner: crate::play::PlayerId::HOST,
         id,
         count: 1,
         feet: Some(Vec2::ZERO),

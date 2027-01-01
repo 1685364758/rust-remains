@@ -43,23 +43,27 @@ type HiddenProps = Or<(With<Clock>, With<devices::Clock>)>;
 pub(super) fn reveal(
     mut room: ResMut<Room>,
     props: Query<(&Prop, &Position), HiddenProps>,
-    player: Single<(&Player, &Vitals)>,
+    players: Query<(&Player, &Vitals)>,
 ) {
-    let (actor, stats) = *player;
-    let mut perception = None;
-    for (prop, pos) in &props {
-        let obj = &room.objects[prop.0];
-        if obj.revealed || obj.broken || !obj.enabled || obj.kind == Kind::Spikes {
+    for (actor, stats) in &players {
+        if stats.health <= 0. {
             continue;
         }
-        let skill = *perception.get_or_insert_with(|| stats.bonuses.value("visiTrap", 1.));
-        if discover(
-            &room,
-            actor,
-            pos.0 + Vec2::Y * obj.size[1] * 0.1,
-            sats::trap_visibility(obj) * skill,
-        ) {
-            room.objects[prop.0].revealed = true;
+        let mut perception = None;
+        for (prop, pos) in &props {
+            let obj = &room.objects[prop.0];
+            if obj.revealed || obj.broken || !obj.enabled || obj.kind == Kind::Spikes {
+                continue;
+            }
+            let skill = *perception.get_or_insert_with(|| stats.bonuses.value("visiTrap", 1.));
+            if discover(
+                &room,
+                actor,
+                pos.0 + Vec2::Y * obj.size[1] * 0.1,
+                sats::trap_visibility(obj) * skill,
+            ) {
+                room.objects[prop.0].revealed = true;
+            }
         }
     }
 }
@@ -198,7 +202,6 @@ pub(super) struct Feedback<'w, 's> {
     numbers: MessageWriter<'w, CombatNumber>,
     pub(super) catalog: Res<'w, Catalog>,
     pub(super) data: Res<'w, crate::pip_data::PipData>,
-    pub(super) focus: ResMut<'w, Focus>,
     pub(super) story: Res<'w, StoryState>,
 }
 
@@ -221,7 +224,9 @@ impl Clock {
     ) -> bool {
         let feet = Vec2::from(obj.center) - Vec2::Y * obj.size[1] * 0.5;
         self.mine
-            .check_with(frames, spec, feet, obj.mine_faction(), false, None, near)
+            .check_with(frames, spec, feet, obj.mine_faction(), false, |scan| {
+                near(scan).then_some(proximity::Trip::Other)
+            })
             .is_some()
     }
 
@@ -334,17 +339,20 @@ type MineBody<'a> = (Entity, &'a Prop, &'a Position, &'a mut Clock, &'a Health);
 pub(super) fn animate(
     time: Res<Time<Fixed>>,
     mut room: ResMut<Room>,
-    (player, residents): (Single<(&mut Player, &mut Vitals)>, devices::Residents),
+    mut players: Query<(&PlayerId, &mut Player, &mut Vitals, &mut Focus)>,
+    residents: devices::Residents,
     (story, data): (Res<StoryState>, Res<crate::pip_data::PipData>),
     mut mines: Query<MineBody>,
-    mut focus: ResMut<Focus>,
     (mut commands, mut cues, mut effects): (
         Commands,
         MessageWriter<SpatialCue>,
         MessageWriter<burst::Burst>,
     ),
 ) {
-    let (mut actor, mut stats) = player.into_inner();
+    if mines.is_empty() {
+        return;
+    }
+    let mut players = players.iter_mut().collect::<smallvec::SmallVec<[_; 2]>>();
     let frames = time.delta_secs() * REFERENCE_HZ;
     for (entity, prop, pos, mut clock, health) in &mut mines {
         let obj = &room.objects[prop.0];
@@ -361,7 +369,6 @@ pub(super) fn animate(
         }
         let spec = &data.toss[&obj.id];
         if !obj.opened && health.alive() {
-            let player = (!story.control_locked()).then_some((&*actor, &*stats));
             let feet = pos.0 - Vec2::Y * obj.size[1] * 0.5;
             let Some(trip) = clock.mine.check(
                 frames,
@@ -369,17 +376,22 @@ pub(super) fn animate(
                 spec,
                 feet,
                 obj.mine_faction(),
-                focus.carried == Some(entity),
-                player,
+                players.iter().any(|(.., f)| f.carried == Some(entity)),
+                players
+                    .iter()
+                    .filter(|_| !story.control_locked())
+                    .map(|(id, actor, stats, _)| (**id, &**actor, &**stats)),
             ) else {
                 continue;
             };
             // Only a proximity trip binds the player to the mine's pin.
-            if trip == proximity::Trip::Player && obj.id == "zebmine" {
-                stats.bind_chain(&data, &mut actor, feet);
+            for (id, actor, stats, focus) in &mut players {
+                if trip == proximity::Trip::Player(**id) && obj.id == "zebmine" {
+                    stats.bind_chain(&data, actor, feet);
+                }
+                focus.end_interaction(entity);
             }
             room.objects[prop.0].arm_countdown();
-            focus.end_interaction(entity);
             // Mine.activate changes state. The fuse starts on the next tick.
             continue;
         }
@@ -393,7 +405,9 @@ pub(super) fn animate(
             continue;
         };
         blast.emit(spec.pulses, &mut commands, &mut effects);
-        focus.forget(entity);
+        for (.., focus) in &mut players {
+            focus.forget(entity);
+        }
         commands
             .entity(entity)
             .remove::<(Falling, RigidBody, Collider, Health)>();
@@ -634,24 +648,30 @@ type HazardBody<'a> = (
     Has<EnemyLift>,
 );
 
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(super) struct HitPlayer {
+    pub id: &'static PlayerId,
+    pub actor: &'static mut Player,
+    pub stats: &'static mut Vitals,
+    pub bag: &'static mut Inventory,
+    pub focus: &'static mut Focus,
+}
+
 pub(super) fn step(
     time: Res<Time<Fixed>>,
     mut room: ResMut<Room>,
     journey: Res<Journey>,
     mut hazards: Query<HazardBody>,
     (mut residents, data): (strike::ImpactBodies<Without<Clock>>, Res<CreatureData>),
-    mut players: Query<(&mut Player, &mut Vitals, &mut Inventory, &mut Senses)>,
+    mut players: Query<(HitPlayer, &mut Senses)>,
     mut out: Feedback,
 ) {
     if hazards.is_empty() {
         return;
     }
-    let Ok((mut actor, mut stats, mut bag, mut senses)) = players.single_mut() else {
-        return;
-    };
     let frames = time.delta_secs() * REFERENCE_HZ;
-    let size = vec2(room.player.width, actor.height(&room));
-    let middle = actor.feet + Vec2::Y * size.y * 0.5;
+    let mut players = players.iter_mut().collect::<smallvec::SmallVec<[_; 2]>>();
     let mut spike_level = None;
     for (entity, prop, pos, mut clock, health, velocity, lifted) in &mut hazards {
         let index = prop.0;
@@ -677,37 +697,39 @@ pub(super) fn step(
             }
             // Self-levitation (levit) still makes contact. Only true flight
             // (isFly) bypasses spikes.
-            if actor.flying()
-                || stats.health <= 0.
-                || out.story.control_locked()
-                || stats.trap_tier() == 0
-            {
+            if out.story.control_locked() {
                 continue;
             }
-            let Some(amount) = spike_damage(
-                obj,
-                actor.feet,
-                size.y,
-                actor.velocity.y,
-                actor.riding.is_some() && actor.feet.y > actor.previous.y,
-                1.,
-                *spike_level.get_or_insert_with(|| journey.room_difficulty(&room, &out.data)),
-            ) else {
-                continue;
-            };
-            if !senses.take_contact() {
-                continue;
+            for (player, senses) in &mut players {
+                let actor = &player.actor;
+                let stats = &player.stats;
+                if actor.flying() || stats.health <= 0. || stats.trap_tier() == 0 {
+                    continue;
+                }
+                let Some(amount) = spike_damage(
+                    obj,
+                    actor.feet,
+                    actor.height(&room),
+                    actor.velocity.y,
+                    actor.riding.is_some() && actor.feet.y > actor.previous.y,
+                    1.,
+                    *spike_level.get_or_insert_with(|| journey.room_difficulty(&room, &out.data)),
+                ) else {
+                    continue;
+                };
+                if senses.take_contact() {
+                    out.hurt(
+                        &time,
+                        &room,
+                        player,
+                        health::DirectHit::new(amount, hazard.damage_type),
+                        None,
+                    );
+                }
             }
-            out.hurt(
-                &time,
-                &room,
-                (&mut actor, &mut stats, &mut bag),
-                health::DirectHit::new(amount, hazard.damage_type),
-                None,
-            );
             continue;
         }
-        if obj.opened || lifted || out.focus.carried == Some(entity) {
+        if obj.opened || lifted || players.iter().any(|(p, _)| p.focus.carried == Some(entity)) {
             continue;
         }
         let (Some(mut health), Some(mut velocity)) = (health, velocity) else {
@@ -728,31 +750,40 @@ pub(super) fn step(
                     .then_some((unit.prop.0, unit.entity, species))
             })
             .min_by_key(|(index, ..)| *index);
-        if resident.is_none()
-            && (out.story.control_locked()
-                || stats.health <= 0.
-                || !jaws.overlaps((middle, size))
-                || !jaws.catches(proximity::PLAYER, stats.trap_tier())
-                || !senses.take_contact())
-        {
-            continue;
-        }
         if let Some((_, entity, species)) = resident {
             let mut unit = residents.get_mut(entity).unwrap();
             unit.at(unit.position.0, &room, species, (&out.data, &out.catalog))
                 .caught(&mut out.commands, time.elapsed_secs_f64(), &mut jaws);
         } else {
-            let knocked = actor.exertion.knocked;
-            let raw = jaws.snap(&mut actor.velocity, Player::MASS, knocked);
+            if out.story.control_locked() {
+                continue;
+            }
+            let Some((player, senses)) = players
+                .iter_mut()
+                .filter(|(p, senses)| {
+                    p.stats.health > 0.
+                        && senses.accepts_box()
+                        && jaws.overlaps(p.actor.bounds(&room))
+                        && jaws.catches(proximity::PLAYER, p.stats.trap_tier())
+                })
+                .min_by_key(|(p, _)| proximity::priority(*p.id, &p.actor, pos.0))
+            else {
+                continue;
+            };
+            senses.take_contact();
+            let middle = player.actor.center(&room);
+            let knocked = player.actor.exertion.knocked;
+            let raw = jaws.snap(&mut player.actor.velocity, Player::MASS, knocked);
             out.hurt(
                 &time,
                 &room,
-                (&mut actor, &mut stats, &mut bag),
+                player,
                 health::DirectHit::new(raw, jaws.kind),
                 Some((middle + pos.0) * 0.5),
             );
             let cue = Cue(format!("fang_hit{}", fastrand::u8(1..=3)), 1.);
-            out.commands.write_message(SpatialCue(cue, actor.feet));
+            out.commands
+                .write_message(SpatialCue(cue, player.actor.feet));
         }
         let obj = &mut room.objects[index];
         velocity.0 = jaws.close(obj, &mut health);
@@ -760,7 +791,9 @@ pub(super) fn step(
         update_jaws(entity, obj, feet, &mut out.commands);
         // Save the result immediately. Only the metal burst waits for frame 4.
         if obj.broken {
-            out.focus.forget(entity);
+            for (player, _) in &mut players {
+                player.focus.forget(entity);
+            }
             clock.closing = Some(3.);
             out.commands
                 .entity(entity)
@@ -778,20 +811,25 @@ impl Feedback<'_, '_> {
         &mut self,
         time: &Time<Fixed>,
         room: &Room,
-        (actor, stats, bag): (&mut Player, &mut Vitals, &mut Inventory),
+        target: &mut HitPlayerItem<'_, '_>,
         hit: health::DirectHit,
         _contact: Option<Vec2>,
     ) -> health::Wound {
         if room.protects_player() {
             return health::Wound::Blocked;
         }
-        let middle = actor.feet + Vec2::Y * actor.height(room) * 0.5;
-        let absorbed =
-            health::Protection::equipped(bag, &self.catalog, &self.data).during(&self.story);
-        let wound = absorbed.hit(actor, stats, hit, bag, &mut self.focus);
+        let HitPlayerItem {
+            id,
+            actor,
+            stats,
+            bag,
+            focus,
+        } = target;
+        let middle = actor.center(room);
+        let wound = self.protection(bag).hit(actor, stats, hit, bag, focus);
         let amount = wound.amount();
         self.numbers.write(CombatNumber {
-            kind: hit.number(),
+            kind: hit.number(**id),
             center: middle,
             amount,
             time: time.elapsed_secs_f64(),
@@ -800,7 +838,7 @@ impl Feedback<'_, '_> {
         {
             self.commands
                 .write_message(crate::creature::HitFx::Contact {
-                    center: middle,
+                    body: crate::creature::HitFx::body(actor, stats, room),
                     contact: _contact,
                     scale: crate::creature::HitFx::contact_scale(hit.raw),
                     wound: crate::creature::WoundFx::direct(hit, amount),
@@ -830,9 +868,7 @@ fn snare_bites_the_first_placed_resident_and_delays_only_the_fragments() {
         .query_filtered::<Entity, With<Player>>()
         .single(&world)
         .unwrap();
-    world
-        .entity_mut(player)
-        .insert((Player::new(at), Senses::default()));
+    world.entity_mut(player).insert(Player::new(at));
     let snare = world
         .spawn((
             Prop(2),

@@ -87,7 +87,7 @@ impl Segment {
         }
         shot.path.cross(edge, entry, elapsed, fx);
         // Only the original crossing can identify the player's firing room.
-        let entrance = (matches!(shot.path.gunner, crate::pulse::Gunner::Player)
+        let entrance = (matches!(shot.path.gunner, crate::pulse::Gunner::Player(_))
             && shot.effects.credits_player())
         .then(|| Pursuit::through(journey.at, entry));
         self.transfer(shot, edge, entry, elapsed, Some(to));

@@ -231,6 +231,13 @@ pub(super) fn ring(
     }
 }
 
+pub(super) fn pacified(
+    senses: &Query<(&PlayerId, &Vitals, &crate::creature::Senses)>,
+    brain: Option<&crate::creature::Brain>,
+) -> bool {
+    crate::creature::Senses::party_pacifies(senses.iter(), brain.map(|b| &b.hostility))
+}
+
 pub(super) fn resolve(
     mut triggers: ResMut<Messages<TrapTriggered>>,
     (mut room, mut journey): (ResMut<Room>, ResMut<Journey>),
@@ -240,8 +247,7 @@ pub(super) fn resolve(
     mut walls: MessageWriter<crate::breakable::WallHit>,
     species: Res<crate::creature::CreatureData>,
     mut rolls: ResMut<LootRolls>,
-    player: Option<Single<&Vitals>>,
-    senses: Query<&crate::creature::Senses>,
+    senses: Query<(&PlayerId, &Vitals, &crate::creature::Senses)>,
 ) {
     let mut fired = std::collections::BTreeSet::new();
     for event in triggers.drain() {
@@ -270,8 +276,8 @@ pub(super) fn resolve(
             at,
             bell.origin,
             &species,
-            player.as_ref().is_some_and(|p| p.difficulty == 4),
-            senses.single().is_ok_and(|s| s.pacifies(false)),
+            senses.iter().any(|(_, stats, _)| stats.difficulty == 4),
+            |brain| pacified(&senses, brain),
         );
         if panel {
             room.objects[index].interactive = false;

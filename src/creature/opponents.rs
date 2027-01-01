@@ -22,7 +22,7 @@ impl Observer {
         }
         for (who, facing) in [(preferred, None), (current, self.facing)] {
             let Some(who) = who else { continue };
-            if who == Offender::Player {
+            if matches!(who, Offender::Player(_)) {
                 if player_distance.is_some() {
                     return None;
                 }
@@ -50,6 +50,7 @@ impl Observer {
 #[derive(Clone, Copy)]
 pub(super) enum MeleeTarget {
     Body(Rect),
+    Player(Rect),
     Detached {
         index: usize,
         center: Vec2,
@@ -60,7 +61,7 @@ pub(super) enum MeleeTarget {
 impl MeleeTarget {
     pub(super) fn bounds(self, room: &Room) -> Rect {
         match self {
-            Self::Body(rect) => rect,
+            Self::Body(rect) | Self::Player(rect) => rect,
             Self::Detached {
                 index,
                 center,
@@ -74,7 +75,7 @@ impl MeleeTarget {
 
     pub(super) fn contact(self, room: &Room, from: Vec2, to: Vec2) -> Option<Vec2> {
         match self {
-            Self::Body(rect) => rect.contains(to).then_some(to),
+            Self::Body(rect) | Self::Player(rect) => rect.contains(to).then_some(to),
             Self::Detached {
                 index,
                 center,
@@ -84,15 +85,18 @@ impl MeleeTarget {
     }
 }
 
-#[derive(Default)]
+#[derive(Resource, Default)]
 pub(super) struct Population {
+    pub(super) phase: f32,
+    pub(super) grenades: Vec<Vec2>,
+    pub(super) players: Vec<(Entity, MeleeTarget)>,
     members: EntityIndexMap<ResidentMark>,
     groups: Vec<Group>,
     fallen: Vec<(Entity, MeleeTarget)>,
     residents: Vec<Option<(Entity, u32, Group)>>,
     pub(super) surfaces: Vec<SlimeSurface>,
     pub(super) rotors: Vec<(usize, Vec2, f32)>,
-    pub(super) observer: Option<Entity>,
+    observer: Option<Entity>,
     pub(super) boss: bool,
     preferred: Option<Offender>,
     current: Option<Offender>,
@@ -221,6 +225,15 @@ pub(super) type Mounts<'w, 's> = Query<
 >;
 
 impl Population {
+    pub(super) fn tick(&mut self, dt: f32) -> bool {
+        self.phase += dt * REFERENCE_HZ;
+        if self.phase < 1. {
+            return false;
+        }
+        self.phase -= 1.;
+        true
+    }
+
     pub fn collect(&mut self, room: &Room, data: &CreatureData, units: &Units, mounts: &Mounts) {
         self.members.clear();
         self.groups.clear();
@@ -317,7 +330,7 @@ impl Population {
 
     fn identify(&self, who: Offender) -> Option<(Entity, Group)> {
         match who {
-            Offender::Player => None,
+            Offender::Player(_) => None,
             Offender::Companion(id) => Some((id, self.get(id)?.group)),
             Offender::Resident(slot, generation) => {
                 let &(entity, current, group) = self.residents.get(slot)?.as_ref()?;
@@ -357,20 +370,29 @@ impl Population {
         group: Group,
         locked: Option<Entity>,
     ) -> impl Iterator<Item = (Entity, MeleeTarget)> + '_ {
-        self.members
+        self.players
             .iter()
-            .filter_map(move |(&id, mark)| {
-                let selected = Some(id) == locked;
-                ((mark.group != Group::Companions || selected)
-                    && group.can_attack(mark.group, selected))
-                .then(|| {
-                    (
-                        id,
-                        MeleeTarget::Body(Rect::from_center_half_size(mark.center, mark.half)),
-                    )
-                })
-            })
-            .chain(self.fallen.iter().copied())
+            .copied()
+            .filter(move |_| group.rival(Group::Player))
+            .chain(
+                self.members
+                    .iter()
+                    .filter_map(move |(&id, mark)| {
+                        let selected = Some(id) == locked;
+                        ((mark.group != Group::Companions || selected)
+                            && group.can_attack(mark.group, selected))
+                        .then(|| {
+                            (
+                                id,
+                                MeleeTarget::Body(Rect::from_center_half_size(
+                                    mark.center,
+                                    mark.half,
+                                )),
+                            )
+                        })
+                    })
+                    .chain(self.fallen.iter().copied()),
+            )
     }
 
     pub fn observe(&mut self, entity: Entity, group: Group, brain: &mut Brain) {
@@ -396,8 +418,10 @@ impl Population {
             })
         };
         brain.hostility.actors.retain(|&who| {
-            self.identify(who)
-                .is_some_and(|(_, side)| !group.allied(side))
+            matches!(who, Offender::Player(_))
+                || self
+                    .identify(who)
+                    .is_some_and(|(_, side)| !group.allied(side))
         });
         if brain
             .retaliation
@@ -405,15 +429,105 @@ impl Population {
         {
             brain.retaliation = None;
         }
-        self.current = current.or_else(|| brain.tracks_player().then_some(Offender::Player));
+        self.current = current.or_else(|| brain.tracked_player().map(Offender::Player));
         self.preferred = brain.retaliation_step();
+    }
+
+    pub(super) fn pacified(&self, brain: &Brain, id: PlayerId, senses: &Senses) -> bool {
+        !self.boss && senses.pacifies(brain.hostility.player(id))
+    }
+
+    // A creature can turn to check its attacker even when facing away.
+    fn player_observer(&self, mut observer: Observer, id: PlayerId) -> Observer {
+        if self.preferred == Some(Offender::Player(id)) {
+            observer.facing = None;
+        }
+        observer
+    }
+
+    // A visible attacker wins over a visible lock, followed by other
+    // sights, noises and old tracks. No lock is granted by ranking alone.
+    pub(super) fn choose(
+        &self,
+        brain: &mut Brain,
+        room: &Room,
+        observer: Observer,
+        players: &[AvatarItem],
+        companion_owner: impl Fn(Entity) -> Option<PlayerId>,
+    ) -> usize {
+        let rank = |p: &AvatarItem| {
+            let id = *p.id;
+            let scan = p.senses.preview_scan(
+                room,
+                &p.player,
+                &p.vitals.bonuses,
+                self.player_observer(observer, id),
+                self.observer,
+            );
+            let priority = match scan.signal {
+                Detection::Seen if self.preferred == Some(Offender::Player(id)) => 0,
+                Detection::Seen if brain.tracked_player() == Some(id) => 1,
+                Detection::Seen => 2,
+                Detection::Heard => 3,
+                Detection::None if brain.quarry == id && brain.remembers_player() => 4,
+                Detection::None => 5,
+            };
+            let suspicion = std::cmp::Reverse(scan.strength.to_bits());
+            let distance = observer
+                .eye
+                .distance_squared(player_target(room, &p.player));
+            (
+                p.vitals.health <= 0.,
+                self.pacified(brain, id, &p.senses),
+                priority,
+                suspicion,
+                distance.to_bits(),
+                id,
+            )
+        };
+        let index = if players.len() == 1 {
+            0
+        } else if let Some(power) = &brain.power
+            && let Some(held) = players
+                .iter()
+                .position(|p| p.vitals.health > 0. && power.pulling(p.entity))
+        {
+            // A ghoul pulls the same body throughout an active cast.
+            held
+        } else if let Some(Offender::Companion(id)) = self.preferred.or(self.current)
+            && let Some(owner) = companion_owner(id)
+            && let Some(index) = players
+                .iter()
+                .position(|p| *p.id == owner && p.vitals.health > 0.)
+        {
+            index
+        } else {
+            players
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| rank(p))
+                .unwrap()
+                .0
+        };
+        let chosen = *players[index].id;
+        if brain.quarry != chosen || players[index].vitals.health <= 0. {
+            if brain.remembers_player() {
+                brain.lose_departed_player();
+            }
+            brain.quarry = chosen;
+        }
+        index
     }
 
     // A neutral player need not suspend the normal controller when this
     // room contains a rival. Only the species' own scan can grant a lock.
     pub(super) fn has_rival(&self, group: Group, brain: &Brain) -> bool {
         brain.rival.is_some()
-            || !brain.hostility.actors.is_empty()
+            || brain
+                .hostility
+                .actors
+                .iter()
+                .any(|who| !matches!(who, Offender::Player(_)))
             || self.groups.iter().any(|&other| group.rival(other))
     }
 
@@ -438,10 +552,12 @@ impl Population {
                 && (target.group != Group::Companions || personal)
                 && group.can_attack(target.group, personal)
         };
+        let available =
+            |who: &Offender| !matches!(who, Offender::Player(id) if *id != brain.quarry);
         observer.select(
             room,
-            self.preferred,
-            self.current,
+            self.preferred.filter(available),
+            self.current.filter(available),
             player_distance,
             |who| self.visible_actor(who).filter(eligible),
             self.members
@@ -511,14 +627,80 @@ impl Brain {
             self.target = if self.rival.is_some() {
                 center
             } else {
-                unit_target(
-                    center,
-                    body.room.player.width,
-                    f32::from(view.player.facing),
-                )
+                player_target(body.room, view.player)
             };
         }
         (sight.contact, sight.alert)
+    }
+}
+
+#[test]
+fn a_second_players_attack_breaks_only_their_own_truce() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    for (id, x) in [(PlayerId::HOST, 2.25), (PlayerId(1), 3.5)] {
+        world.spawn((
+            id,
+            Player::new(vec2(x, 1.)),
+            Vitals::new(default()),
+            Inventory::default(),
+        ));
+    }
+    world
+        .run_system_once(|mut query: Query<Avatar>| {
+            let mut players = query.iter_mut().collect::<Vec<_>>();
+            players.sort_unstable_by_key(|p| *p.id);
+            let mut brain = Brain::default();
+            let mut population = Population::default();
+            let room = super::tests::arena();
+            let observer = Observer::test_at(vec2(2.5, 1.5), Some(-1.));
+            let choose =
+                |brain: &mut Brain, population: &mut Population, players: &[AvatarItem]| {
+                    population.observe(Entity::PLACEHOLDER, Group::Rodents, brain);
+                    population.choose(brain, &room, observer, players, |_| None)
+                };
+            players[0].senses.signature.field = 0.2;
+            assert_eq!(choose(&mut brain, &mut population, &players), 1);
+            players[0].senses.signature.field = 1.;
+            assert_eq!(choose(&mut brain, &mut population, &players), 0);
+            // A visible attacker can displace the closer lock. Ranking
+            // candidates alone grants neither a sighting nor suspicion.
+            brain.tracking = true;
+            brain.provoke_player(PlayerId(1));
+            assert_eq!(choose(&mut brain, &mut population, &players), 1);
+            assert!(!brain.tracks_player());
+            assert!(players.iter().all(|p| p.senses.suspicion.is_empty()));
+            for player in &mut players {
+                *player.senses = Senses::with_socks();
+            }
+            assert_eq!(choose(&mut brain, &mut population, &players), 1);
+            players[1].senses.observer = population.observer;
+            let mut journey = crate::play::Journey::default();
+            let sight = players[1]
+                .perception(&mut journey, &mut population)
+                .acquire(&mut brain, &room, observer, Group::Rodents, None);
+            assert_eq!(sight.contact, Detection::Seen);
+            assert_eq!(players[1].senses.observed(), SPOTTED);
+            assert_eq!(brain.tracked_player(), Some(PlayerId(1)));
+            assert!(!brain.hostility.player(PlayerId::HOST));
+            assert!(players[0].senses.suspicion.is_empty());
+            players[1].vitals.health = 0.;
+            assert_eq!(choose(&mut brain, &mut population, &players), 0);
+            assert!(!brain.tracks_player());
+        })
+        .unwrap();
+}
+
+#[cfg(test)]
+fn test_mark(index: usize, group: Group, center: Vec2) -> ResidentMark {
+    ResidentMark {
+        generation: 0,
+        index,
+        group,
+        center,
+        half: Vec2::splat(0.5),
+        vx: 0.,
     }
 }
 
@@ -530,19 +712,7 @@ fn target_priority_then_distance_then_room_slot_is_stable() {
         hearing: 0.,
         ..Observer::test_at(eye, Some(1.))
     };
-    let candidate = |index, x| {
-        (
-            index,
-            ResidentMark {
-                generation: 0,
-                index,
-                group: Group::Roaches,
-                center: vec2(x, eye.y),
-                half: Vec2::splat(0.5),
-                vx: 0.,
-            },
-        )
-    };
+    let candidate = |index, x| (index, test_mark(index, Group::Roaches, vec2(x, eye.y)));
     let pair = [candidate(2, 6.), candidate(1, 6.)];
     let select = |pair| {
         observer
@@ -557,7 +727,7 @@ fn target_priority_then_distance_then_room_slot_is_stable() {
         observer.select(
             &room,
             who,
-            Some(Offender::Player),
+            Some(Offender::Player(PlayerId::HOST)),
             Some(1.),
             |_| Some(attacker),
             pair,
@@ -593,26 +763,18 @@ fn crossfire_prefers_a_visible_attacker_then_keeps_the_confirmed_target() {
         hearing: 0.,
         ..Observer::test_at(eye, None)
     };
-    senses.population.add_resident(
-        rival,
-        ResidentMark {
-            generation: 0,
-            index: 1,
-            group: Group::Roaches,
-            center: point,
-            half: Vec2::splat(0.5),
-            vx: 0.,
-        },
-    );
-    let player_center = player.feet + Vec2::Y * player.height(&room) * 0.5;
+    let mut population = Population::default();
+    population.add_resident(rival, test_mark(1, Group::Roaches, point));
+    let player_center = player.center(&room);
     let mut view = Perception {
         player: &player,
         bonuses: &default(),
         senses: &mut senses,
+        population: &mut population,
         journey: &mut default(),
     };
     let mut scan = |room: &Room, brain: &mut Brain| {
-        view.senses.population.observe(me, Group::Rodents, brain);
+        view.population.observe(me, Group::Rodents, brain);
         view.acquire(brain, room, observer, Group::Rodents, None)
             .center
     };
@@ -620,12 +782,12 @@ fn crossfire_prefers_a_visible_attacker_then_keeps_the_confirmed_target() {
     brain.register_hit(Some(Offender::Resident(1, 0)), eye, Vec2::NEG_X);
     assert!(brain.tracks_player());
     assert_eq!(scan(&room, &mut brain), Some(point));
-    brain.register_hit(Some(Offender::Player), eye, Vec2::X);
+    brain.register_hit(Some(Offender::Player(PlayerId::HOST)), eye, Vec2::X);
     assert_eq!(scan(&room, &mut brain), Some(point));
     for _ in 0..MEMORY {
         assert_eq!(scan(&room, &mut brain), Some(point));
     }
-    brain.register_hit(Some(Offender::Player), eye, Vec2::X);
+    brain.register_hit(Some(Offender::Player(PlayerId::HOST)), eye, Vec2::X);
     assert_eq!(scan(&room, &mut brain), Some(player_center));
     for row in room.tiles.chunks_exact_mut(room.columns as usize) {
         row[4].solid = true;
@@ -644,15 +806,8 @@ fn neutral_retaliation_survives_entity_recreation_but_not_a_different_room() {
     let old = world.spawn_empty().id();
     let mut brain = Brain::default();
     let mut population = Population::default();
-    let mark = ResidentMark {
-        generation: 0,
-        index: 3,
-        center: Vec2::X,
-        half: Vec2::splat(0.5),
-        group: Group::Slimes,
-        vx: 0.,
-    };
-    let who = Offender::Resident(3, 0);
+    let mark = test_mark(3, Group::Slimes, Vec2::X);
+    let who = mark.resident();
     brain.register_hit(Some(who), Vec2::ZERO, Vec2::X);
     brain.rival = Some(old);
     brain.forget_lift();
@@ -681,10 +836,12 @@ fn neutral_retaliation_survives_entity_recreation_but_not_a_different_room() {
     staying.inactive.local_target = Some(who);
     population.observe(Entity::PLACEHOLDER, Group::Rodents, &mut staying);
     assert!(staying.rival.is_none() && staying.hostility.actors.is_empty());
-    brain.hostility.remember(Offender::Player, true);
+    brain
+        .hostility
+        .remember(Offender::Player(PlayerId::HOST), true);
     brain.displaced([0; 3], [1, 0, 0]);
     assert!(!brain.hostility.hostile_to(who));
-    assert!(brain.hostility.player());
+    assert!(brain.hostility.player(PlayerId::HOST));
     assert!(brain.retaliation.is_none() && brain.hostility.reports.is_empty());
 }
 
@@ -718,7 +875,7 @@ fn companion_only_draws_return_fire_after_an_attack() {
             .0,
         pet
     );
-    assert!(!brain.hostility.player());
+    assert!(!brain.hostility.player(PlayerId::HOST));
 }
 
 #[test]
@@ -731,12 +888,24 @@ fn incoming_damage_redirects_an_investigation_without_granting_sight() {
     let center = vec2(4., 1.);
     brain.register_hit(None, center, Vec2::NEG_X);
     assert!(brain.target.x > center.x && !brain.tracking && brain.rival.is_none());
-    assert!(!brain.hostility.player());
+    assert!(!brain.hostility.player(PlayerId::HOST));
     let search = brain.target;
     brain.mode = Mode::Strike;
-    brain.register_hit(Some(Offender::Player), center, Vec2::X);
+    brain.register_hit(Some(Offender::Player(PlayerId::HOST)), center, Vec2::X);
     assert_eq!(brain.target, search);
-    assert!(brain.hostility.player());
+    assert!(brain.hostility.player(PlayerId::HOST));
+}
+
+#[test]
+fn a_vanished_attacker_no_longer_blocks_a_counterattack() {
+    let mut brain = Brain::default();
+    let guest = PlayerId(1);
+    let host = PlayerId::HOST;
+    brain.register_hit(Some(Offender::Player(guest)), Vec2::ZERO, Vec2::NEG_X);
+    brain.player_vanished(guest);
+    brain.register_hit(Some(Offender::Player(host)), Vec2::ZERO, Vec2::X);
+    assert!(brain.target.x < 0.);
+    assert!(brain.hostility.player(guest));
 }
 
 #[test]
@@ -754,26 +923,17 @@ fn witnessing_a_duel_does_not_start_player_combat() {
         player: &player,
         bonuses: &default(),
         senses: &mut Senses::with_socks(),
+        population: &mut default(),
         journey: &mut journey,
     };
     let mut brain = Brain::default();
     let mut world = World::new();
     let observer_id = world.spawn_empty().id();
     let rival = world.spawn_empty().id();
-    view.senses.population.add_resident(
-        rival,
-        ResidentMark {
-            generation: 0,
-            index: 0,
-            group: Group::Scorpions,
-            center: point,
-            half: Vec2::splat(0.5),
-            vx: 0.,
-        },
-    );
+    view.population
+        .add_resident(rival, test_mark(0, Group::Scorpions, point));
     let observer = Observer::test_at(point, None);
-    view.senses
-        .population
+    view.population
         .observe(observer_id, Group::Rodents, &mut brain);
     let sighting = view.acquire(&mut brain, &room, observer, Group::Rodents, Some(&track));
     assert_eq!(sighting.center, Some(point));
@@ -781,9 +941,8 @@ fn witnessing_a_duel_does_not_start_player_combat() {
     assert!(brain.tracking && brain.rival == Some(rival));
     assert!(!view.journey.in_battle());
     assert!(view.journey.score.track(false).is_none());
-    brain.provoke_player();
-    view.senses
-        .population
+    brain.provoke_player(PlayerId::HOST);
+    view.population
         .observe(observer_id, Group::Rodents, &mut brain);
     view.acquire(&mut brain, &room, observer, Group::Rodents, Some(&track));
     assert!(brain.tracks_player());
@@ -802,22 +961,20 @@ impl Perception<'_> {
         group: Group,
         track: Option<&CombatTrack>,
     ) -> Sighting {
-        let senses = &mut *self.senses;
-        let player = self.player;
         let (contact, alert) = if group.rival(Group::Player)
-            && (senses.population.boss || !senses.pacifies(brain.hostility.player()))
+            && !self.population.pacified(brain, brain.quarry, self.senses)
         {
-            let mut player_check = observer;
-            if senses.population.preferred == Some(Offender::Player) {
-                player_check.facing = None;
-            }
-            senses.find_target(room, player, self.bonuses, player_check)
+            self.senses.find_target(
+                room,
+                self.player,
+                self.bonuses,
+                self.population.player_observer(observer, brain.quarry),
+            )
         } else {
             (Detection::None, false)
         };
-        let center = (contact == Detection::Seen)
-            .then(|| player.feet + Vec2::Y * (player.height(room) * 0.5));
-        let other = senses.population.nearest(
+        let center = (contact == Detection::Seen).then(|| self.player.center(room));
+        let other = self.population.nearest(
             room,
             group,
             observer,
@@ -877,8 +1034,8 @@ impl Brain {
         self.decision = 2;
     }
 
-    pub(crate) fn provoke_player(&mut self) {
-        self.register_hit(Some(Offender::Player), Vec2::ZERO, Vec2::ZERO);
+    pub(crate) fn provoke_player(&mut self, owner: PlayerId) {
+        self.register_hit(Some(Offender::Player(owner)), Vec2::ZERO, Vec2::ZERO);
     }
 
     pub(super) fn retaliation_step(&mut self) -> Option<Offender> {
@@ -992,19 +1149,10 @@ fn rat_ignores_a_nearer_roach_and_targets_a_visible_scorpion() {
     let observer = Body::dry(&room, vec2(3.25, 1.), Vec2::ONE).observer(rat, 1., default(), 0);
     let mut world = World::new();
     let mut senses = Senses::default();
+    let mut population = Population::default();
     let mut add = |slot, group, x| {
         let entity = world.spawn_empty().id();
-        senses.population.add_resident(
-            entity,
-            ResidentMark {
-                generation: 0,
-                index: slot,
-                group,
-                center: vec2(x, 1.5),
-                half: Vec2::splat(0.5),
-                vx: 0.,
-            },
-        );
+        population.add_resident(entity, test_mark(slot, group, vec2(x, 1.5)));
         entity
     };
     add(0, data.entries["molerat"].stats.group(), 4.);
@@ -1014,14 +1162,14 @@ fn rat_ignores_a_nearer_roach_and_targets_a_visible_scorpion() {
     add(3, Group::Slimes, 3.5);
     let attacker = add(4, Group::Slimes, 4.);
     let mut rat_brain = Brain::default();
-    let scan = |senses: &mut Senses, room: &Room, brain: &mut Brain, x| {
-        senses
-            .population
-            .observe(Entity::PLACEHOLDER, rat.group(), brain);
+    assert!(population.has_rival(rat.group(), &Brain::default()));
+    let mut scan = |senses: &mut Senses, room: &Room, brain: &mut Brain, x| {
+        population.observe(Entity::PLACEHOLDER, rat.group(), brain);
         Perception {
             player: &Player::new(vec2(x, 1.)),
             bonuses: &default(),
             senses,
+            population: &mut population,
             journey: &mut default(),
         }
         .acquire(brain, room, observer, rat.group(), None)
@@ -1036,7 +1184,6 @@ fn rat_ignores_a_nearer_roach_and_targets_a_visible_scorpion() {
     // Wearing the garment must not create a lock or increment suspicion.
     senses.signature.socks = true;
     senses.noise = 1000.;
-    assert!(senses.population.has_rival(rat.group(), &Brain::default()));
     assert_eq!(
         scan(&mut senses, &room, &mut Brain::default(), 3.75),
         Some(vec2(6., 1.5))

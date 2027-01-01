@@ -3,7 +3,7 @@
 use super::*;
 use crate::input::rebind;
 
-impl Content<'_> {
+impl Content<'_, '_> {
     pub(super) fn control_label(&self, action: Action, id: &str) -> &str {
         if action == Action::Hover {
             self.text("eff/selflevit")

@@ -166,14 +166,14 @@ type DrawPart<'a> = (
     &'a mut Sprite,
     &'a mut Transform,
     &'a mut Visibility,
-    Has<PictureFilter>,
+    Option<&'a mut PictureFilter>,
 );
 
 fn draw(
     mut commands: Commands,
     mut frames: Frames,
     clock: Res<Time<Fixed>>,
-    focus: Res<crate::play::Focus>,
+    players: Query<(Entity, &crate::play::Focus)>,
     (art, data, room, journey): (
         Res<crate::vector::Artwork>,
         Res<CreatureData>,
@@ -209,12 +209,19 @@ fn draw(
             || !obj.enabled
             || (part.layer != 0 && turret.fold != 0)
             || (part.layer == 2 && turret.state == 0 && matches!(spec.body, 0 | 2 | 5));
-        let carried = !hidden && focus.carried == Some(part.source);
-        if carried && !filtered {
-            commands.entity(entity).insert(PictureFilter::Grab);
-        } else if filtered && !carried {
+        let owner = players.iter().find_map(|(player, focus)| {
+            (!hidden && focus.carried == Some(part.source)).then_some(player)
+        });
+        if let Some(owner) = owner {
+            if let Some(mut filter) = filtered {
+                filter.set_if_neq(PictureFilter::Grab(owner));
+            } else {
+                commands.entity(entity).insert(PictureFilter::Grab(owner));
+            }
+        } else if filtered.is_some() {
             commands.entity(entity).remove::<PictureFilter>();
         }
+        let carried = owner.is_some();
         if hidden {
             visible.set_if_neq(Visibility::Hidden);
             continue;

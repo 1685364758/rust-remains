@@ -75,8 +75,8 @@ impl Volley {
                 .objects
                 .get(i)
                 .map_or((None, None), |obj| (Group::of(obj), Some(obj.offender(i)))),
-            crate::pulse::Gunner::Player => (Some(Group::Player), None),
-            crate::pulse::Gunner::Companion => (Some(Group::Companions), None),
+            crate::pulse::Gunner::Player(_) => (Some(Group::Player), None),
+            crate::pulse::Gunner::Companion(_) => (Some(Group::Companions), None),
             crate::pulse::Gunner::Fixed => (None, None),
         };
         let variant = usize::from(self.variant);
@@ -128,8 +128,7 @@ impl Volley {
         for index in 0..spec.count {
             let offset = drift + fan(index, spec.count) * spec.deviation;
             let dir = Vec2::from_angle(angle + offset.to_radians());
-            let mut path = Trajectory::launch(symbol, spec, muzzle, dir, 1., index);
-            path.gunner = self.gunner;
+            let path = Trajectory::launch(self.gunner, symbol, spec, muzzle, dir, 1., index);
             commands.spawn(Projectile {
                 room: at,
                 evacuated: scene == ShotScene::Evacuated,
@@ -168,37 +167,25 @@ pub(in crate::creature) struct WorldContacts<'w, 's> {
     fx: MessageWriter<'w, PulseFx>,
 }
 
-struct Victim<'a> {
-    center: Vec2,
-    half: Vec2,
-    time: f64,
-    player: &'a mut Player,
-    bag: &'a mut Inventory,
-    vitals: &'a mut Vitals,
-}
-
 pub(in crate::creature) fn advance_projectiles(
     mut rounds: Query<(Entity, &mut Projectile)>,
     (room, mut journey, time): (Res<Room>, ResMut<Journey>, Res<Time<Fixed>>),
-    mut actor: Single<(&mut Player, &mut Vitals, &mut Inventory)>,
+    mut players: ballistics::Victims,
     mut world: WorldContacts,
 ) {
     if rounds.is_empty() {
         return;
     }
     let dt = time.delta_secs() * REFERENCE_HZ;
-    let (player, vitals, bag) = &mut *actor;
-    let half = vec2(room.player.width, player.height(&room)) * 0.5;
-    let mut victim = Victim {
-        center: player.feet + Vec2::Y * half.y,
-        half,
-        time: time.elapsed_secs_f64(),
-        bag,
-        player,
-        vitals,
-    };
     for (entity, mut round) in &mut rounds {
-        if !round.travel(dt, &room, &mut journey, &mut victim, &mut world) {
+        if !round.travel(
+            dt,
+            &room,
+            &mut journey,
+            &mut players,
+            time.elapsed_secs_f64(),
+            &mut world,
+        ) {
             world.out.commands.entity(entity).despawn();
         }
     }
@@ -215,7 +202,8 @@ impl Projectile {
         mut dt: f32,
         room: &Room,
         journey: &mut Journey,
-        victim: &mut Victim,
+        players: &mut ballistics::Victims,
+        now: f64,
         world: &mut WorldContacts,
     ) -> bool {
         let (journey, active) = if self.evacuated {
@@ -262,7 +250,7 @@ impl Projectile {
                 active,
                 &mut self.travel,
                 self.destroy,
-                (&world.obstacles, victim.vitals),
+                (&world.obstacles, players.host()),
             );
             self.damage = shot.damage;
             self.source = shot.effects.resident_attacker;
@@ -277,14 +265,12 @@ impl Projectile {
                 }
             }
         }
-        let target = Rect::from_center_half_size(victim.center, victim.half);
         let stopped = loop {
             let hit = world.obstacles.trace(
                 room,
                 &mut shot,
                 &mut self.travel,
-                target,
-                (world.out.focus.carried, victim.vitals),
+                players,
                 &mut world.out.commands,
             );
             self.damage = shot.damage;
@@ -293,16 +279,16 @@ impl Projectile {
                 Contact::Clear => break false,
                 Contact::Wall(mat) => self.impact(mat, Some(self.destroy), world),
                 Contact::Surface(mat) => self.impact(mat, None, world),
-                Contact::Player => {
+                Contact::Player(id) => {
                     let distance = self.path.distance_at(dt * hit.fraction);
-                    if !room.protects_player() && victim.vitals.health > 0. {
-                        self.strike(victim, world, distance);
+                    if !room.protects_player() {
+                        self.strike(players.get(id), world, distance, now, room);
                     }
                     if self.damage > 0. {
                         // Bullet.udar tests each unit once, including a dodge.
                         // A surviving shot can still reach a shield or wall
                         // in the unused part of this same fixed step.
-                        self.travel.passed_player = true;
+                        self.travel.passed.push(ballistics::Passed::Player(id));
                         shot.damage = self.damage;
                         continue;
                     }
@@ -329,7 +315,7 @@ impl Projectile {
                             active,
                             &mut self.travel,
                             self.destroy,
-                            (&world.obstacles, victim.vitals)
+                            (&world.obstacles, players.host())
                         ),
                         ballistics::Approach::Stopped
                     ) {
@@ -369,23 +355,29 @@ impl Projectile {
         });
     }
 
-    fn strike(&mut self, victim: &mut Victim, world: &mut WorldContacts, distance: f32) {
-        let gear =
-            Protection::equipped(victim.bag, &world.catalog, &world.data).during(&world.story);
+    fn strike(
+        &mut self,
+        (&id, player, vitals, bag, focus): ballistics::VictimBody,
+        world: &mut WorldContacts,
+        distance: f32,
+        now: f64,
+        room: &Room,
+    ) {
+        let gear = Protection::equipped(bag, &world.catalog, &world.data).during(&world.story);
         let out = &mut world.out;
         if ballistics::misses(
-            victim.player,
+            player,
             self.precision,
             self.anti_precision,
             distance,
-            ballistics::dexterity(victim.vitals, &gear),
+            ballistics::dexterity(vitals, &gear),
         ) {
             if !self.path.streaming() {
                 out.numbers.write(CombatNumber {
-                    center: victim.center,
-                    kind: NumberKind::Miss,
+                    center: player.center(room),
+                    kind: NumberKind::Miss(id),
                     amount: 0.,
-                    time: victim.time,
+                    time: now,
                 });
             }
             return;
@@ -395,26 +387,16 @@ impl Projectile {
             critical: self.critical.roll(),
             ..DirectHit::new(ballistics::damage_roll(self.damage), self.kind)
         };
-        let crate::play::health::ResolvedHit { wound, armor } = gear.resolve_hit(
-            victim.player,
-            victim.vitals,
-            hit,
-            victim.bag,
-            &mut out.focus,
-        );
-        let amount = wound.amount();
         let at = self.path.pos;
-        let gear = gear.after_hit(victim.bag);
-        ballistics::push(&gear, victim.player, self.path.dir, self.knock);
-        #[cfg(feature = "client")]
-        HitFx::projectile(&mut out.commands, at, self.path.dir, hit, amount);
-        out.numbers.write(CombatNumber {
-            center: at,
-            kind: hit.number(),
-            amount,
-            time: victim.time,
-        });
-        let mat = if amount > 0. { 10 } else { 1 };
+        let (result, number) = ballistics::hit_player(
+            (&id, player, vitals, bag, focus),
+            &gear,
+            hit,
+            (at, self.path.dir, self.knock),
+            (now, room, &mut out.commands),
+        );
+        out.numbers.write(number);
+        let mat = result.projectile_material();
         crate::play::projectile_contact(
             &mut out.commands,
             at,
@@ -424,23 +406,15 @@ impl Projectile {
             self.damage,
             None,
         );
-        if wound.allows_effects(victim.vitals)
+        if result.wound.allows_effects(vitals)
             && let Some(effect) = self.effect
             && effect.triggered()
             && let Some(message) =
-                victim
-                    .vitals
-                    .ranged_effect(&world.data, &gear, effect.kind, effect.power)
+                vitals.ranged_effect(&world.data, &gear.after_hit(bag), effect.kind, effect.power)
         {
-            out.focus.notify(message);
+            focus.notify(message);
         }
-        self.damage = crate::play::ranged::remaining(
-            self.damage,
-            self.pierce,
-            armor,
-            amount,
-            victim.vitals.max_health,
-        );
+        self.damage = result.remaining_power(self.damage, self.pierce, vitals);
         if self.damage <= 0. {
             self.contact_fx(mat, hit.raw, world);
         }
@@ -462,17 +436,26 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
     world.init_resource::<Messages<SpatialCue>>();
     world.init_resource::<Messages<CombatNumber>>();
     world.init_resource::<Messages<PulseFx>>();
-    world.init_resource::<Focus>();
-    let room = crate::creature::tests::arena();
+    let mut room = crate::creature::tests::arena();
+    room.player.width = 1.;
+    room.player.height = 1.;
     let mut journey = Journey::default();
-    let mut contacts = SystemState::<WorldContacts>::new(&mut world);
+    let mut contacts = SystemState::<(WorldContacts, ballistics::Victims)>::new(&mut world);
     let shoot = |world: &World| {
         let spec = &world.resource::<PipData>().ranged["rail"][0];
         Projectile {
             room: [0; 3],
             evacuated: false,
             source: None,
-            path: Trajectory::launch("", spec, vec2(1., 2.), Vec2::X, 1., 0),
+            path: Trajectory::launch(
+                crate::pulse::Gunner::Fixed,
+                "",
+                spec,
+                vec2(1., 2.),
+                Vec2::X,
+                1.,
+                0,
+            ),
             faction: 2,
             group: Some(Group::Raiders),
             travel: default(),
@@ -489,43 +472,40 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
             effect: None,
         }
     };
-    let mut stats = Vitals::new(default());
-    let mut bag = Inventory::default();
-    let mut player = Player::new(vec2(3., 1.));
-    let mut victim = Victim {
-        center: vec2(3., 2.),
-        player: &mut player,
-        bag: &mut bag,
-        vitals: &mut stats,
-        half: Vec2::splat(0.5),
-        time: 0.,
+    let victim = world
+        .spawn((
+            Player::new(vec2(3., 1.5)),
+            Inventory::default(),
+            Vitals::new(default()),
+        ))
+        .id();
+    let mut advance = |round: &mut Projectile, world: &mut World, length: f32| {
+        let (mut contacts, mut players) = contacts.get_mut(world).unwrap();
+        round.travel(
+            length / round.path.span,
+            &room,
+            &mut journey,
+            &mut players,
+            0.,
+            &mut contacts,
+        )
     };
-    let mut advance =
-        |round: &mut Projectile, world: &mut World, victim: &mut Victim, length: f32| {
-            round.travel(
-                length / round.path.span,
-                &room,
-                &mut journey,
-                victim,
-                &mut contacts.get_mut(world).unwrap(),
-            )
-        };
     let mut round = shoot(&world);
-    assert!(advance(&mut round, &mut world, &mut victim, 1.));
+    assert!(advance(&mut round, &mut world, 1.));
     assert!(world.resource::<Messages<CombatNumber>>().is_empty());
-    victim.center.y = 3.;
-    assert!(advance(&mut round, &mut world, &mut victim, 2.));
+    world.get_mut::<Player>(victim).unwrap().feet.y = 2.5;
+    assert!(advance(&mut round, &mut world, 2.));
     assert!(world.resource::<Messages<CombatNumber>>().is_empty());
-    victim.center.y = 2.;
-    world.spawn(Shield::wall(vec2(4.5, 2.), 100.));
+    world.get_mut::<Player>(victim).unwrap().feet.y = 1.5;
+    world.spawn(Shield::wall(PlayerId::HOST, vec2(4.5, 2.), 100.));
     let mut round = shoot(&world);
     round.critical.chance = 0.;
     // The rail round crosses the player before the rear shield. Trace
     // part of the way to make sure staying inside is not a second hit.
-    assert!(advance(&mut round, &mut world, &mut victim, 2.));
-    assert!(victim.vitals.health < 100.);
+    assert!(advance(&mut round, &mut world, 2.));
+    assert!(world.get::<Vitals>(victim).unwrap().health < 100.);
     assert!((round.damage - 66. * 0.4).abs() < 1e-4);
-    assert!(!advance(&mut round, &mut world, &mut victim, 3.));
+    assert!(!advance(&mut round, &mut world, 3.));
     assert_eq!(
         world
             .resource_mut::<Messages<CombatNumber>>()
@@ -536,7 +516,7 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
     assert_eq!(round.path.pos, vec2(4., 2.));
     let mut round = shoot(&world);
     round.pierce = 0.;
-    assert!(!advance(&mut round, &mut world, &mut victim, 5.));
+    assert!(!advance(&mut round, &mut world, 5.));
     assert_eq!(round.path.pos, vec2(2.5, 2.));
     assert_eq!(
         world
@@ -545,9 +525,34 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
             .count(),
         1
     );
-    world.spawn(Shield::wall(vec2(2., 2.), 100.));
+    // The continuation of a piercing shot may hit a different player on
+    // the same segment, but neither crossing can register twice.
+    world.entity_mut(victim).insert(Vitals::new(default()));
+    let guest = world
+        .spawn((
+            PlayerId(1),
+            Player::new(vec2(2., 1.5)),
+            Inventory::default(),
+            Vitals::new(default()),
+        ))
+        .id();
     let mut round = shoot(&world);
-    assert!(!advance(&mut round, &mut world, &mut victim, 5.));
+    round.critical.chance = 0.;
+    advance(&mut round, &mut world, 5.);
+    for target in [guest, victim] {
+        assert!(world.get::<Vitals>(target).unwrap().health < 100.);
+    }
+    assert_eq!(
+        world
+            .resource_mut::<Messages<CombatNumber>>()
+            .drain()
+            .count(),
+        2
+    );
+    world.despawn(guest);
+    world.spawn(Shield::wall(PlayerId::HOST, vec2(2., 2.), 100.));
+    let mut round = shoot(&world);
+    assert!(!advance(&mut round, &mut world, 5.));
     assert!(world.resource::<Messages<CombatNumber>>().is_empty());
     assert_eq!(round.path.pos, vec2(1.5, 2.));
 }

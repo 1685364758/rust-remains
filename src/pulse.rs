@@ -81,10 +81,10 @@ impl Stream {
 /// A shot keeps the original mount through its final four-frame afterglow.
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Gunner {
-    #[default]
-    Player,
-    Companion,
+    Player(crate::play::PlayerId),
+    Companion(Entity),
     Resident(usize),
+    #[default]
     Fixed,
 }
 
@@ -351,7 +351,7 @@ mod view {
     use super::*;
     use crate::catalog::{Catalog, Id};
     use crate::client::{
-        Screen, ScreenBlend,
+        Screen, ScreenBlend, ViewOf,
         particles::{self, Animation, Cloud, Particle},
     };
     use crate::motor::MotionEvent;
@@ -689,7 +689,7 @@ mod view {
                 _ => {}
             }
         }
-        let alicorn = player.single().is_ok_and(|bag| bag.alicorn());
+        let alicorn = player.iter().any(crate::inventory::Inventory::alicorn);
         let mut started = Vec::new();
         for event in events.read() {
             match *event {
@@ -886,53 +886,52 @@ mod view {
         }
     }
 
-    #[derive(Component)]
-    struct WeaponClip(Id);
+    #[derive(Component, PartialEq)]
+    struct WeaponClip(Entity, Id);
 
     // A weapon owns one timeline, even when several fixed steps fired
     // before this draw. A spell stays at the horn while its clip plays.
     fn weapons(
         mut commands: Commands,
         time: Res<Time<Fixed>>,
-        aim: Res<Aim>,
+        aims: Query<(Entity, &crate::play::PlayerId, &Aim)>,
         (catalog, pip, data): (Res<Catalog>, Res<PipData>, Res<PulseData>),
         atlas: Res<Atlas>,
         held: Query<&PulseOrigin>,
         mut live: Query<(Entity, &WeaponClip, &mut Effect)>,
+        mut poses: Local<Vec<(WeaponClip, Effect)>>,
     ) {
-        let mut poses = aim.poses().each_ref().map(|hand| {
-            let id = hand.id?;
-            let (spec, symbol) = pip.ranged_emitter(catalog.get(id))?;
-            let frame = hand.flash_frame(spec)?;
-            let clip = data.visuals.get(symbol)?.flash?;
-            let mut effect = if spec.cast.is_empty() {
-                let base = held
-                    .iter()
-                    .find(|base| base.follows(Gunner::Player, symbol))?;
-                let mut fx = Effect::new(clip, base.origin, base.angle);
-                fx.playback = Playback::Muzzle { left: base.left };
-                fx
-            } else {
-                let at = hand.previous.lerp(hand.origin, time.overstep_fraction());
-                Effect::new(clip, at, 0.)
-            };
-            effect.age = frame.min(clip.count - 1) as f32;
-            Some((id, effect))
-        });
+        for (actor, &owner, aim) in &aims {
+            poses.extend(aim.poses().iter().filter_map(|hand| {
+                let id = hand.id?;
+                let (spec, symbol) = pip.ranged_emitter(catalog.get(id))?;
+                let frame = hand.flash_frame(spec)?;
+                let clip = data.visuals.get(symbol)?.flash?;
+                let mut effect = if spec.cast.is_empty() {
+                    let base = held
+                        .iter()
+                        .find(|base| base.follows(Gunner::Player(owner), symbol))?;
+                    let mut fx = Effect::new(clip, base.origin, base.angle);
+                    fx.playback = Playback::Muzzle { left: base.left };
+                    fx
+                } else {
+                    let at = hand.previous.lerp(hand.origin, time.overstep_fraction());
+                    Effect::new(clip, at, 0.)
+                };
+                effect.age = frame.min(clip.count - 1) as f32;
+                Some((WeaponClip(actor, id), effect))
+            }));
+        }
         for (entity, weapon, mut current) in &mut live {
-            if let Some((_, effect)) = poses
-                .iter_mut()
-                .find(|pose| pose.as_ref().is_some_and(|(id, _)| *id == weapon.0))
-                .and_then(Option::take)
-            {
-                *current = effect;
+            if let Some(index) = poses.iter().position(|(key, _)| key == weapon) {
+                *current = poses.swap_remove(index).1;
             } else {
                 commands.entity(entity).despawn();
             }
         }
-        for (id, effect) in poses.into_iter().flatten() {
+        for (key, effect) in poses.drain(..) {
             let entity = atlas.spawn(&mut commands, effect);
-            commands.entity(entity).insert(WeaponClip(id));
+            commands.entity(entity).insert((ViewOf(key.0), key));
         }
     }
 

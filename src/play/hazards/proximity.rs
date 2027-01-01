@@ -2,11 +2,17 @@
 //! the sensor here, before the mine can consume a Light Step sample.
 use super::*;
 use crate::pip_data::TossSpec;
+use bevy::math::FloatOrd;
 
 pub(in crate::play) const PLAYER: i32 = 100;
 const WAKE: f32 = 100.;
 // Ten four-frame checks in Mine.control, now counted only while exposed.
 const LIGHT_STEP: f32 = 40.;
+
+// A shared trigger fires once. A tie must not depend on ECS iteration order.
+pub(in crate::play) fn priority(id: PlayerId, actor: &Player, at: Vec2) -> (FloatOrd, PlayerId) {
+    (FloatOrd(actor.feet.distance_squared(at)), id)
+}
 
 // Mine rolls damage once. Only Location.createUnit also calls setLevel;
 // WThrow creates an unlevelled charge with its own skill and sapper bonuses.
@@ -16,7 +22,7 @@ pub(in crate::play) fn mine_damage(base: f32, level: f32, roll: f32) -> f32 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::play) enum Trip {
-    Player,
+    Player(PlayerId),
     Other,
 }
 
@@ -54,7 +60,7 @@ impl Sensor {
         }
     }
 
-    pub(in crate::play) fn check(
+    pub(in crate::play) fn check<'a>(
         &mut self,
         frames: f32,
         (room, residents): (&Room, &devices::Residents),
@@ -62,11 +68,21 @@ impl Sensor {
         feet: Vec2,
         faction: i32,
         lifted: bool,
-        player: Option<(&Player, &Vitals)>,
+        players: impl Iterator<Item = (PlayerId, &'a Player, &'a Vitals)>,
     ) -> Option<Trip> {
-        let player = player.map(|(actor, stats)| (room, actor, stats));
-        self.check_with(frames, spec, feet, faction, lifted, player, |scan| {
-            residents.near_placement(room, scan)
+        self.check_with(frames, spec, feet, faction, lifted, |scan| {
+            // Location.addPlayer follows the room's residents.
+            if residents.near_placement(room, scan) {
+                return Some(Trip::Other);
+            }
+            players
+                .filter(|(_, actor, stats)| {
+                    stats.health > 0.
+                        && scan.contains(room, actor.feet)
+                        && scan.trips(PLAYER, stats.trap_tier(), stats.bonuses.vulnerability(8))
+                })
+                .min_by_key(|(id, actor, _)| priority(*id, actor, feet))
+                .map(|(id, ..)| Trip::Player(id))
         })
     }
 
@@ -77,8 +93,7 @@ impl Sensor {
         feet: Vec2,
         faction: i32,
         lifted: bool,
-        player: Option<(&Room, &Player, &Vitals)>,
-        near: impl FnOnce(&mut Scan) -> bool,
+        near: impl FnOnce(&mut Scan) -> Option<Trip>,
     ) -> Option<Trip> {
         let armed = frames - self.wake;
         self.wake = (-armed).max(0.);
@@ -93,16 +108,8 @@ impl Sensor {
             exposure: &mut self.exposure,
             frames: armed,
         };
-        // Location.addPlayer follows the room's residents.
-        if near(&mut scan) {
-            return Some(Trip::Other);
-        }
-        if let Some((room, actor, stats)) = player
-            && stats.health > 0.
-            && scan.contains(room, actor.feet)
-            && scan.trips(PLAYER, stats.trap_tier(), stats.bonuses.vulnerability(8))
-        {
-            return Some(Trip::Player);
+        if let Some(trip) = near(&mut scan) {
+            return Some(trip);
         }
         (self.lift_roll.sample(armed, 10.) && lifted && fastrand::f32() < 0.1)
             .then_some(Trip::Other)
@@ -201,8 +208,9 @@ fn mine_wakes_mid_step_and_counts_only_exposed_time() {
     let spec = &crate::content::PIP.toss["mine"];
     for (mut sensor, delay) in [(Sensor::default(), 50.), (Sensor::placed(), 100.)] {
         let mut scan = |frames, exposed| {
-            sensor.check_with(frames, spec, Vec2::ZERO, 2, false, None, |s| {
-                exposed && (s.trips(PLAYER, 1, 1.) || s.trips(PLAYER, 1, 1.))
+            sensor.check_with(frames, spec, Vec2::ZERO, 2, false, |s| {
+                (exposed && (s.trips(PLAYER, 1, 1.) || s.trips(PLAYER, 1, 1.)))
+                    .then_some(Trip::Other)
             })
         };
         assert!(scan(delay - 0.1, true).is_none());
@@ -254,10 +262,14 @@ fn mines_prefer_a_live_training_target_to_the_player() {
             position,
             2,
             false,
-            Some((&player, &vitals)),
+            [
+                (PlayerId(2), &player, &vitals),
+                (PlayerId(1), &player, &vitals),
+            ]
+            .into_iter(),
         )
     };
-    assert!(matches!(trip(&mut world), Some(Trip::Player)));
+    assert!(matches!(trip(&mut world), Some(Trip::Player(PlayerId(1)))));
     world.entity_mut(id).insert(Health(1.));
     assert!(matches!(trip(&mut world), Some(Trip::Other)));
 }

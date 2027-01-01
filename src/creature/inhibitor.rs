@@ -10,29 +10,39 @@ pub(super) fn actor_tick(time: &Time<Fixed>) -> bool {
 }
 
 pub(super) struct Field {
-    origin: Vec2,
-    radius_squared: f32,
+    zones: smallvec::SmallVec<[(Vec2, f32); 2]>,
     tick: bool,
 }
 
 impl Field {
-    pub(super) fn new(room: &Room, player: &Player, stats: &Vitals, tick: bool) -> Self {
-        let radius = stats.inhibitor_range();
-        Self {
-            // Obj.getRasst2 uses the player's upper body and the target centre.
-            origin: player.feet + Vec2::Y * (player.height(room) * 0.75),
-            radius_squared: radius * radius,
-            tick,
-        }
+    pub(super) fn new<'a>(
+        room: &Room,
+        players: impl Iterator<Item = (&'a Player, &'a Vitals)>,
+        tick: bool,
+    ) -> Self {
+        let zones = players
+            .filter_map(|(player, stats)| {
+                let radius = stats.inhibitor_range();
+                (stats.health > 0. && radius > 0.).then(|| {
+                    (
+                        player.feet + Vec2::Y * (player.height(room) * 0.75),
+                        radius * radius,
+                    )
+                })
+            })
+            .collect();
+        Self { zones, tick }
     }
 
     /// Returns whether Unit.actions would emit a particle for a visible body.
     pub(super) fn slow(&self, faction: i32, center: Vec2, left: &mut u8, speed: &mut Vec2) -> bool {
         // Effect.secEffect can fire on a single fixed step between actor ticks.
         // A faction change prevents refresh without clearing the old timer.
-        if self.radius_squared > 0.
-            && faction != 100
-            && center.distance_squared(self.origin) < self.radius_squared
+        if faction != 100
+            && self
+                .zones
+                .iter()
+                .any(|&(origin, r2)| center.distance_squared(origin) < r2)
         {
             *left = 40;
         }
@@ -60,7 +70,7 @@ pub(super) fn loose_units(
     #[cfg(feature = "client")] mut particles: MessageWriter<view::StatusParticle>,
     time: Res<Time<Fixed>>,
     room: Res<Room>,
-    player: Single<(&Player, &Vitals)>,
+    players: Query<(&Player, &Vitals)>,
     mut units: Query<(
         Entity,
         &Prop,
@@ -70,13 +80,12 @@ pub(super) fn loose_units(
         &mut LinearVelocity,
     )>,
 ) {
-    let (player, stats) = *player;
-    let field = Field::new(&room, player, stats, actor_tick(&time));
-    if !field.tick && field.radius_squared == 0. {
+    let field = Field::new(&room, players.iter(), actor_tick(&time));
+    if !field.tick && field.zones.is_empty() {
         return;
     }
     for (_entity, prop, pos, hp, mut fall, mut velocity) in &mut units {
-        if field.radius_squared == 0. && fall.slow_frames == 0 {
+        if field.zones.is_empty() && fall.slow_frames == 0 {
             continue;
         }
         let obj = &room.objects[prop.0];
@@ -103,8 +112,7 @@ pub(super) fn loose_units(
 #[test]
 fn a_short_pulse_survives_reprogramming_without_refreshing() {
     let mut field = Field {
-        origin: Vec2::ZERO,
-        radius_squared: 1.,
+        zones: smallvec::smallvec![(Vec2::X * 3., 1.), (Vec2::ZERO, 1.)],
         tick: false,
     };
     let mut speed = vec2(4., -8.);

@@ -1,5 +1,6 @@
 kind,id,text
 info,takeStack,Found: @1 (@2)
+info,partyExit,Gather at the same exit.
 pip,currency,caps
 info_armor,socks,"Enemies other than bosses won't attack you unless provoked."
 pip,drugDuration,Chem duration

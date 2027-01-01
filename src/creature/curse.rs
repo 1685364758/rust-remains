@@ -30,8 +30,7 @@ pub(crate) fn cast_curse(
     phase: u8,
     pattern: u8,
 ) {
-    let target =
-        player.feet + Vec2::Y * player.height(room) * 0.5 + player.velocity * (15. / REFERENCE_HZ);
+    let target = player.center(room) + player.velocity * (15. / REFERENCE_HZ);
     let odd = (player.feet.x * TILE).floor() as i32 & 1 != 0;
     let delays: &[u8] = match pattern {
         2 => &[0, 4, 8, 12, 16],
@@ -81,13 +80,9 @@ pub(super) fn advance(
     time: Res<Time<Fixed>>,
     room: Res<Room>,
     pip: Res<PipData>,
-    mut focus: ResMut<crate::play::Focus>,
-    mut players: Query<(&mut Player, &mut Vitals)>,
+    mut players: Query<(&mut Player, &mut Vitals, &mut crate::play::Focus)>,
     mut symbols: Query<(Entity, &mut Glyph)>,
 ) {
-    let Ok((mut player, mut vitals)) = players.single_mut() else {
-        return;
-    };
     for (entity, mut symbol) in &mut symbols {
         let (_show, resolve) = symbol.reached(time.delta_secs() * REFERENCE_HZ);
         #[cfg(feature = "client")]
@@ -101,24 +96,26 @@ pub(super) fn advance(
             continue;
         }
         commands.entity(entity).despawn();
-        if room.protects_player()
-            || vitals.health <= 0.
-            || !symbol.covers(player.feet, player.height(&room))
-        {
+        if room.protects_player() {
             continue;
         }
-        let name = symbol.spell;
-        // Effect.setEff runs these immediate changes on a refresh too.
-        match name {
-            "fetter" => {
-                let anchor = player.feet;
-                player.bind_fetter(anchor);
+        for (mut player, mut vitals, mut focus) in &mut players {
+            if vitals.health <= 0. || !symbol.covers(player.feet, player.height(&room)) {
+                continue;
             }
-            "stupor" => player.stamina = 0.,
-            _ => {}
-        }
-        if vitals.add_effect(&pip, name, pip.timed_effects[name].seconds) {
-            focus.notify(format!("eff_start/{name}"));
+            let name = symbol.spell;
+            // Effect.setEff runs these immediate changes on a refresh too.
+            match name {
+                "fetter" => {
+                    let anchor = player.feet;
+                    player.bind_fetter(anchor);
+                }
+                "stupor" => player.stamina = 0.,
+                _ => {}
+            }
+            if vitals.add_effect(&pip, name, pip.timed_effects[name].seconds) {
+                focus.notify(format!("eff_start/{name}"));
+            }
         }
     }
 }

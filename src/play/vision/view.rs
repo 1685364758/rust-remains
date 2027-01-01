@@ -1,7 +1,11 @@
 //! Grafon.visLight occupies a world layer between the water and indicators.
 //! A single sample per grid vertex keeps the upload independent of resolution.
 use super::Vision;
-use crate::room::Room;
+use crate::{
+    client::{GuestView, PlayerView, ViewOf, view_layer},
+    play::Vitals,
+    room::Room,
+};
 use bevy::{
     asset::{AssetPath, RenderAssetUsages, embedded_asset, embedded_path},
     image::ImageSampler,
@@ -21,8 +25,7 @@ impl Plugin for ExplorationView {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "visibility.wgsl");
         app.add_plugins(Material2dPlugin::<Shade>::default())
-            .add_systems(Startup, setup)
-            .add_systems(Update, upload);
+            .add_systems(Update, (setup, upload).chain());
     }
 }
 
@@ -76,86 +79,139 @@ impl Material2d for Shade {
 #[derive(Component)]
 struct Mask {
     texture: Handle<Image>,
-    generation: u64,
+    uploaded: Option<(Entity, u64)>,
 }
 
 fn setup(
     mut commands: Commands,
+    cameras: Query<(Entity, Has<GuestView>), Added<Camera2d>>,
     room: Res<Room>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<Shade>>,
 ) {
-    // Grafon scales each texel to a tile and offsets the upper left by
-    // (-1/2, -3/2). Its extra rows and columns stay black on every visit.
-    let size = vec2(room.columns as f32, room.rows as f32);
-    let width = room.columns as u32 + 1;
-    let height = room.rows as u32 + 3;
-    let mut image = Image::new_fill(
-        Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        &[0],
-        TextureFormat::R8Unorm,
-        RenderAssetUsages::default(),
-    );
-    image.sampler = ImageSampler::linear();
-    let texture = images.add(image);
-    commands.spawn((
-        Mesh2d(meshes.add(Rectangle::new(width as f32, height as f32))),
-        MeshMaterial2d(materials.add(Shade {
-            map: texture.clone(),
-            red: 0.,
-        })),
-        Transform::from_translation((size * 0.5).extend(crate::client::SIGHT_Z)),
-        Mask {
-            texture,
-            generation: 0,
-        },
-    ));
+    for (camera, guest) in &cameras {
+        // Grafon scales each texel to a tile and offsets the upper left by
+        // (-1/2, -3/2). Its extra rows and columns stay black on every visit.
+        let size = vec2(room.columns as f32, room.rows as f32);
+        let width = room.columns as u32 + 1;
+        let height = room.rows as u32 + 3;
+        let mut image = Image::new_fill(
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0],
+            TextureFormat::R8Unorm,
+            RenderAssetUsages::default(),
+        );
+        image.sampler = ImageSampler::linear();
+        let texture = images.add(image);
+        commands.spawn((
+            ViewOf(camera),
+            view_layer(guest),
+            Mesh2d(meshes.add(Rectangle::new(width as f32, height as f32))),
+            MeshMaterial2d(materials.add(Shade {
+                map: texture.clone(),
+                red: 0.,
+            })),
+            Transform::from_translation((size * 0.5).extend(crate::client::SIGHT_Z)),
+            Mask {
+                texture,
+                uploaded: None,
+            },
+        ));
+    }
 }
 
 fn upload(
-    vision: Res<Vision>,
+    players: Query<(&Vision, &Vitals)>,
     full: Option<Res<crate::play::debug::FullVision>>,
     room: Res<Room>,
     mut images: ResMut<Assets<Image>>,
-    stats: Single<&crate::play::Vitals>,
     mut materials: ResMut<Assets<Shade>>,
-    mask: Single<(&mut Mask, &mut Visibility, &MeshMaterial2d<Shade>)>,
+    targets: Query<&PlayerView>,
+    mut masks: Query<(&ViewOf, &mut Mask, &mut Visibility, &MeshMaterial2d<Shade>)>,
 ) {
-    let (mut mask, mut visibility, material) = mask.into_inner();
-    let red = if stats.bonuses.value("infravis", 0.) > 0. {
-        100. / 255.
-    } else {
-        0.
-    };
-    if materials
-        .get(&material.0)
-        .is_some_and(|shade| shade.red != red)
-    {
-        materials.get_mut(&material.0).unwrap().red = red;
-    }
-    if room.sight.clear || full.is_some_and(|f| f.0) {
-        visibility.set_if_neq(Visibility::Hidden);
-        return;
-    }
-    visibility.set_if_neq(Visibility::Inherited);
-    if mask.generation == vision.generation {
-        return;
-    }
-    mask.generation = vision.generation;
-    let mut image = images.get_mut(&mask.texture).expect("live exploration map");
-    let stride = image.width() as usize;
-    let pixels = image.data.as_mut().expect("CPU visibility samples");
-    let columns = vision.size.x as usize;
-    for (j, row) in vision.field.chunks_exact(columns).enumerate().skip(1) {
-        let offset = (j + 1) * stride;
-        for (i, sample) in row.iter().enumerate().skip(1) {
-            pixels[offset + i] = 255 - ((1. - sample.level) * 255.).floor() as u8;
+    for (camera, mut mask, mut visibility, material) in &mut masks {
+        let owner = targets.get(camera.0).unwrap().owner;
+        let Ok((vision, stats)) = players.get(owner) else {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let red = if stats.bonuses.value("infravis", 0.) > 0. {
+            100. / 255.
+        } else {
+            0.
+        };
+        if materials
+            .get(&material.0)
+            .is_some_and(|shade| shade.red != red)
+        {
+            materials.get_mut(&material.0).unwrap().red = red;
         }
+        if room.sight.clear || full.as_ref().is_some_and(|f| f.0) {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        visibility.set_if_neq(Visibility::Inherited);
+        let revision = (owner, vision.generation);
+        if mask.uploaded == Some(revision) {
+            continue;
+        }
+        mask.uploaded = Some(revision);
+        let mut image = images.get_mut(&mask.texture).expect("live exploration map");
+        let stride = image.width() as usize;
+        let pixels = image.data.as_mut().expect("CPU visibility samples");
+        let columns = vision.size.x as usize;
+        for (j, row) in vision.field.chunks_exact(columns).enumerate().skip(1) {
+            let offset = (j + 1) * stride;
+            for (i, sample) in row.iter().enumerate().skip(1) {
+                pixels[offset + i] = 255 - ((1. - sample.level) * 255.).floor() as u8;
+            }
+        }
+    }
+}
+
+#[test]
+fn opposite_players_upload_independent_exploration_masks() {
+    use crate::play::PlayerId;
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    // VisibilityPlugin normally supplies this requirement to Mesh2d.
+    world.register_required_components::<Mesh2d, Visibility>();
+    world.init_resource::<Assets<Mesh>>();
+    world.init_resource::<Assets<Shade>>();
+    world.init_resource::<Assets<Image>>();
+    let room = Room::test_grid(48, 25);
+    let [host, _] = [(PlayerId::HOST, 4.), (PlayerId(1), 44.)].map(|(id, x)| {
+        let mut vision = Vision::default();
+        vision.enter(&room, [0; 3], &crate::motor::Player::new(vec2(x, 4.)));
+        let owner = world.spawn((id, vision, Vitals::new(default()))).id();
+        let mut camera = world.spawn((Camera2d, PlayerView { owner }));
+        if id != PlayerId::HOST {
+            camera.insert(GuestView(id));
+        }
+        camera.id()
+    });
+    world.insert_resource(room);
+    world.run_system_once(setup).unwrap();
+    world.run_system_once(upload).unwrap();
+    let mut masks = world.query::<(&ViewOf, &Mask)>();
+    assert_eq!(masks.iter(&world).count(), 2);
+    for (camera, mask) in masks.iter(&world) {
+        let image = world
+            .resource::<Assets<Image>>()
+            .get(&mask.texture)
+            .unwrap();
+        let rows = image
+            .data
+            .as_ref()
+            .unwrap()
+            .chunks_exact(image.width() as usize);
+        let lit = |x: usize| rows.clone().any(|row| row[x] == 255);
+        assert_eq!((lit(4), lit(44)), (camera.0 == host, camera.0 != host));
     }
 }

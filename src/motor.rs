@@ -27,6 +27,7 @@ pub(crate) fn fall_velocity(speed: f32, field: f32, gravity: f32, terminal: f32,
 }
 
 pub(crate) const CROUCH_RATIO: f32 = 0.5;
+const RAT_SIZE: Vec2 = vec2(30. / TILE, 17. / TILE);
 // Pers.defaultParams sets jumpdy in pixels per source frame.
 pub(crate) const BASE_JUMP: f32 = 12.;
 const WALK_STEP: f32 = 20. / TILE;
@@ -113,6 +114,7 @@ pub struct Strike {
     pub elapsed: f32,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Shelf {
     pub id: Entity,
     pub top: Vec2,
@@ -137,7 +139,9 @@ enum ShelfPass {
     Ignore,
 }
 
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Clone)]
+#[require(Controls)]
+#[cfg_attr(feature = "physics", require(crate::play::PlayerId))]
 pub struct Player {
     pub feet: Vec2,
     pub previous: Vec2,
@@ -153,17 +157,21 @@ pub struct Player {
     metal_touch: Option<Vec2>,
     slope: i8,
     pub ladder: i8,
+    rat: bool,
     pub crouched: bool,
     pub swimming: bool,
     pub(crate) immersed: bool,
     wade_timer: f32,
     pub strike: Option<Strike>,
     pub pose: Pose,
+    // Replaying movement on a client must not roll the next hit or jam.
+    idle_rng: fastrand::Rng,
     pub riding: Option<(Entity, Vec2)>,
     // One drop command moves to the next surface on the same body.
     step_down: Option<Entity>,
     /// Downward tiles/s before the motor clipped this tick's landing.
     pub(crate) landing_speed: f32,
+    pub(crate) thrown_impact: Option<(Vec2, f32)>,
     pub(crate) force_stomp: bool,
     punch_pending: bool,
     jump_time: f32,
@@ -369,7 +377,7 @@ struct Gaze {
 }
 
 impl Gaze {
-    fn update(&mut self, aim: f32, cover: bool, dt: f32) {
+    fn update(&mut self, aim: f32, cover: bool, dt: f32, rng: &mut fastrand::Rng) {
         self.elapsed += dt * REFERENCE_HZ;
         let aim = aim.clamp(-85., 85.);
         while self.elapsed >= 1. {
@@ -386,8 +394,8 @@ impl Gaze {
                 divisor = 6.;
                 self.still += 1.;
                 if self.still >= 100. {
-                    self.still = 100. - fastrand::u8(10..110) as f32;
-                    self.target = fastrand::f32() * 70. - 25.;
+                    self.still = 100. - rng.u8(10..110) as f32;
+                    self.target = rng.f32() * 70. - 25.;
                 }
             }
             let delta = self.target - self.angle;
@@ -408,7 +416,9 @@ impl Player {
             .filter(|p| p.is_finite())
             // Flash uses -(celY - Y). World Y increases upwards here.
             .map_or(self.pose.gaze.aim, |p| (p.y - self.feet.y) * TILE / 10.);
-        self.pose.gaze.update(aim, self.in_cover(), dt);
+        self.pose
+            .gaze
+            .update(aim, self.in_cover(), dt, &mut self.idle_rng);
     }
 }
 
@@ -572,7 +582,15 @@ impl Pose {
         None
     }
 
-    fn sample(&mut self, mut clip: Clip, dy: f32, dt: f32, hovering: bool, compelled: bool) {
+    fn sample(
+        &mut self,
+        mut clip: Clip,
+        dy: f32,
+        dt: f32,
+        hovering: bool,
+        compelled: bool,
+        rng: &mut fastrand::Rng,
+    ) {
         // UnitPlayer.animate uses the extended pose while crawling only
         // after the center has passed the supporting edge.
         if self.balance.is_some_and(|edge| {
@@ -589,9 +607,8 @@ impl Pose {
                 self.idle_phase += dt * REFERENCE_HZ;
                 if self.idle_phase >= 1. {
                     self.idle_phase -= 1.;
-                    if fastrand::f32() < 0.01 {
-                        clip =
-                            [Clip::FreeOne, Clip::FreeTwo, Clip::FreeThree][fastrand::usize(0..3)];
+                    if rng.f32() < 0.01 {
+                        clip = [Clip::FreeOne, Clip::FreeTwo, Clip::FreeThree][rng.usize(0..3)];
                     }
                 }
             }
@@ -615,17 +632,17 @@ impl Pose {
         let frame = self.blink_counter.ceil() as i32;
         if self.eye == 3 {
             self.iris_shift = [0; 2];
-        } else if frame % 10 == 3 && frame != previous.ceil() as i32 && fastrand::f32() < 0.2 {
+        } else if frame % 10 == 3 && frame != previous.ceil() as i32 && rng.f32() < 0.2 {
             let [x, y] = self.iris_shift;
             // Preserve the authored registration of each eye shape. The
             // default iris at x=-13 moves between -20 and -11.
             self.iris_shift = [
-                (x + (fastrand::f32() * 8. - 4.).round() as i8).clamp(-7, 2),
-                (y + (fastrand::f32() * 4. - 2.).round() as i8).clamp(-2, 2),
+                (x + (rng.f32() * 8. - 4.).round() as i8).clamp(-7, 2),
+                (y + (rng.f32() * 4. - 2.).round() as i8).clamp(-2, 2),
             ];
         }
         if self.blink_counter <= -1. {
-            self.blink_counter += 1. + fastrand::u32(50..250) as f32;
+            self.blink_counter += 1. + rng.u32(50..250) as f32;
         }
         let old = self.clip;
         let before = (self.elapsed * REFERENCE_HZ) as u32;
@@ -665,10 +682,6 @@ impl Pose {
 pub enum MotionEvent {
     Strike(Strike),
     AirJump(Vec2),
-    ThrownImpact {
-        at: Vec2,
-        scale: f32,
-    },
     Land {
         x: f32,
         speed: f32,
@@ -726,6 +739,10 @@ impl Player {
     /// Unit.getXmlParam normalizes Littlepip's 50 kg by 50, as for scenery.
     pub const MASS: f32 = 1.;
     pub(crate) const LAND_SPEED: f32 = 5. * SOURCE_SPEED;
+
+    pub(crate) fn audible_landing(&self) -> Option<f32> {
+        (!self.rat && self.landing_speed > Self::LAND_SPEED).then_some(self.landing_speed)
+    }
 
     /// Horizontal blur in source pixels. The dodge window ends before
     /// the visual tail has finished fading.
@@ -885,11 +902,13 @@ impl Player {
             metal_touch: None,
             slope: 0,
             ladder: 0,
+            rat: false,
             crouched: false,
             swimming: false,
             immersed: false,
             wade_timer: 0.,
             strike: None,
+            idle_rng: fastrand::Rng::new(),
             pose: Pose {
                 gaze: Gaze::default(),
                 clip: Clip::Idle,
@@ -908,6 +927,7 @@ impl Player {
             riding: None,
             step_down: None,
             landing_speed: 0.,
+            thrown_impact: None,
             force_stomp: false,
             punch_pending: false,
             jump_time: 0.,
@@ -933,12 +953,47 @@ impl Player {
         }
     }
 
+    pub fn rat_form(&self) -> bool {
+        self.rat
+    }
+
+    pub fn standing_size(&self, room: &Room) -> Vec2 {
+        if self.rat {
+            RAT_SIZE
+        } else {
+            vec2(room.player.width, room.player.height)
+        }
+    }
+
+    pub fn size(&self, room: &Room) -> Vec2 {
+        let mut size = self.standing_size(room);
+        if self.crouched {
+            size.y *= CROUCH_RATIO;
+        }
+        size
+    }
+
+    /// Center and full size in the current stance.
+    pub(crate) fn bounds(&self, room: &Room) -> (Vec2, Vec2) {
+        let size = self.size(room);
+        (self.feet + Vec2::Y * size.y * 0.5, size)
+    }
+
+    pub(crate) fn center(&self, room: &Room) -> Vec2 {
+        self.bounds(room).0
+    }
+
+    pub(crate) fn rect(&self, room: &Room) -> Rect {
+        let (center, size) = self.bounds(room);
+        Rect::from_center_size(center, size)
+    }
+
     pub fn height(&self, room: &Room) -> f32 {
-        room.player.height * if self.crouched { CROUCH_RATIO } else { 1.0 }
+        self.size(room).y
     }
 
     fn try_stand(&mut self, room: &Room) {
-        if self.crouched && room.clear(self.feet, room.player.height) {
+        if self.crouched && room.clear_for(self.feet, self.standing_size(room)) {
             self.crouched = false;
         }
     }
@@ -994,7 +1049,7 @@ impl Player {
             while self.wade_timer < 0. {
                 emit(MotionEvent::Splash {
                     position: self.feet + Vec2::Y * height * 0.25,
-                    width: room.player.width,
+                    width: self.size(room).x,
                     speed: 0.,
                     count: 1,
                 });
@@ -1082,7 +1137,8 @@ impl Player {
     }
 
     #[cfg(feature = "physics")]
-    pub(crate) fn reshape(&mut self, feet: Vec2) {
+    pub(crate) fn reshape(&mut self, feet: Vec2, rat: bool) {
+        self.rat = rat;
         self.teleport(feet);
         self.up_frames = 0.;
         self.crouched = false;
@@ -1090,6 +1146,14 @@ impl Player {
         self.aerial = Aerial::Ready;
         self.kinetic_frames = 0.;
         self.dash_cooldown = 0.;
+    }
+
+    #[cfg(feature = "physics")]
+    pub(crate) fn respawn(&mut self, feet: Vec2) {
+        *self = Player {
+            rat: self.rat,
+            ..Player::new(feet)
+        };
     }
 
     #[cfg(feature = "physics")]
@@ -1112,7 +1176,7 @@ impl Player {
     // Both instant moves and kinetic dashes release levitation without
     // spending an unused air jump or cancelling winged flight.
     #[cfg(any(feature = "physics", test))]
-    fn release_anchors(&mut self) {
+    pub(crate) fn release_anchors(&mut self) {
         self.cover = None;
         self.support = None;
         self.riding = None;
@@ -1145,10 +1209,11 @@ impl Player {
             self.aerial = Aerial::Spent;
         }
         let vertical = passage_dy.unwrap_or_default();
-        if vertical == 0 {
-            self.velocity.x = self.outward.x;
-        } else {
-            self.velocity.y = self.outward.y;
+        // The rim clipped the leader's speed. A teammate still on approach
+        // has no clipped component and carries their own movement across.
+        let axis = usize::from(vertical != 0);
+        if passage_dy.is_none() || self.outward[axis] != 0. {
+            self.velocity[axis] = self.outward[axis];
         }
         // Horizontal passages leave one pixel of clearance above the sill.
         // Resolve the new support before control() can treat a crawl as a fall.
@@ -1159,12 +1224,7 @@ impl Player {
         self.pose.balance = None;
         let mut contact = VerticalContact::free(feet.y);
         if crossing {
-            let hit = room.vertical_contact(
-                feet,
-                vec2(room.player.width, self.height(room)),
-                -1. / TILE,
-                Platforms::All,
-            );
+            let hit = room.vertical_contact(feet, self.size(room), -1. / TILE, Platforms::All);
             if hit.support.is_some() {
                 contact = hit;
             }
@@ -1422,11 +1482,12 @@ impl Player {
     }
 
     fn attach_ladder(&mut self, room: &Room, probe: Vec2, up: bool, side: bool) -> bool {
-        let Some(grip) = room.ladder(probe, up, side, self.facing) else {
+        let size = self.standing_size(room);
+        let Some(grip) = room.ladder_for(probe, up, side, self.facing, size.x) else {
             return false;
         };
         let start = vec2(grip.x, probe.y);
-        if !room.clear(start, room.player.height) {
+        if !room.clear_for(start, size) {
             return false;
         }
         self.feet = start;
@@ -1459,12 +1520,8 @@ impl Player {
         let speed = direction * climb_speed;
         self.velocity.y = speed;
         self.probe_vertical_edge(room, dt);
-        let hit = room.vertical_for(
-            start,
-            vec2(room.player.width, room.player.height),
-            speed * dt,
-            true,
-        );
+        let size = self.standing_size(room);
+        let hit = room.vertical_for(start, size, speed * dt, true);
         self.pose.balance = None;
         self.pose.ground_time = 0.;
         self.place_feet(&hit);
@@ -1493,7 +1550,7 @@ impl Player {
             && hit.y + 1. / TILE >= cap
             && ledge.shelf
             && room.tile(column, cap as i32).ladder == 0
-            && room.clear(vec2(start.x, cap), room.player.height)
+            && room.clear_for(vec2(start.x, cap), size)
         {
             let top = vec2(column as f32 + 0.5, cap);
             self.place_feet(&VerticalContact::shelf(top, 1., ledge.mat));
@@ -1540,6 +1597,7 @@ impl Player {
         self.outward = Vec2::ZERO;
         self.metal_touch = None;
         self.landing_speed = 0.;
+        self.thrown_impact = None;
         // The previous step's final sweep includes the tick of contact. Clear
         // before a moving support can detach or the next jump can start.
         if !self.airborne() {
@@ -1585,7 +1643,7 @@ impl Player {
         }) else {
             return false;
         };
-        let height = self.height(room);
+        let size = self.size(room);
         let delta = shelf.top - last;
         // Fast loose bodies release the rider before ground actions.
         if shelf.previous_top.is_none() && delta.abs().max_element() > 10. * SOURCE_SPEED * dt {
@@ -1593,9 +1651,9 @@ impl Player {
         }
         // A wall can stop the rider without stopping the support. Even a
         // subpixel drift into the bank must not cancel a jump from a crate.
-        let x = room.horizontal_for(self.feet, vec2(room.player.width, height), delta.x);
+        let x = room.horizontal_for(self.feet, size, delta.x);
         let next = vec2(x, shelf.top.y);
-        if !shelf.spans(x, room.player.width) || !room.clear(next, height) {
+        if !shelf.spans(x, size.x) || !room.clear_for(next, size) {
             return false;
         }
         self.feet = next;
@@ -1743,12 +1801,12 @@ impl Player {
 
     // Resolve each axis before clearing that velocity. Only the first
     // sufficiently hard contact spends a throw, even in a corner.
-    fn wall_impact(&mut self, normal: f32, at: Vec2, emit: &mut impl FnMut(MotionEvent)) {
+    fn wall_impact(&mut self, normal: f32, at: Vec2) {
         if self.exertion.thrown
             && let Some(scale) = wall_impact_scale(self.velocity, normal)
         {
             self.exertion.thrown = false;
-            emit(MotionEvent::ThrownImpact { at, scale });
+            self.thrown_impact = Some((at, scale));
         }
     }
 
@@ -1830,7 +1888,7 @@ impl Player {
             .filter(|_| {
                 was_grounded
                     && !self.crouched
-                    && room.standing_size.is_none()
+                    && !self.rat
                     && self.dash_cooldown == 0.
                     && self.exertion.burden == 0
                     && self.stamina > 200.
@@ -1875,10 +1933,8 @@ impl Player {
         // A crystal prevents the upward probe, but leaves an existing
         // grip and descent intact. Down probes precede a double-tap drop.
         let climb_up = up && !self.crystal && self.recoil < 30. && !self.crouched;
-        let can_maneuver = room.standing_size.is_none()
-            && !self.exertion.panic
-            && gait.mobile
-            && self.fetter.is_none();
+        let can_maneuver =
+            !self.rat && !self.exertion.panic && gait.mobile && self.fetter.is_none();
         if can_maneuver
             && !surfaces.strong_quake
             && !self.flying()
@@ -1979,7 +2035,7 @@ impl Player {
                     };
                     let field = Self::gravity_field(
                         self.feet + Vec2::Y * self.height(room) * 0.25,
-                        room.player.width,
+                        self.size(room).x,
                         |p| room.gravity_at(p),
                     );
                     self.apply_gravity(field, gravity, room.player.terminal_speed, dt);
@@ -2061,7 +2117,7 @@ impl Player {
             };
         let can_step =
             !was_climbing && !hovering && !flying && (!self.crouched || pass == ShelfPass::All);
-        let x = self.sweep_sideways(room, surfaces, dt, steer, can_step, &mut emit);
+        let x = self.sweep_sideways(room, surfaces, dt, steer, can_step);
         let hit = self.sweep_feet(room, surfaces, x, self.velocity.y * dt, steer, pass);
         let leave_pose = jump && self.dash_cooldown < 0.5 || fall_through;
         self.land(room, hit, dt, leave_pose, &mut emit);
@@ -2101,7 +2157,6 @@ impl Player {
         dt: f32,
         steer: Steering,
         can_step: bool,
-        emit: &mut impl FnMut(MotionEvent),
     ) -> f32 {
         let Steering {
             axis,
@@ -2112,7 +2167,8 @@ impl Player {
         } = steer;
         let was_grounded = self.support.is_some();
         let dx = self.velocity.x * dt;
-        let half = room.player.width * 0.5;
+        let standing = self.standing_size(room);
+        let half = standing.x * 0.5;
         let next = self.feet.x + dx;
         if (dx < 0. && next < half) || (dx > 0. && next + half >= room.columns as f32) {
             self.outward.x = self.velocity.x;
@@ -2154,23 +2210,18 @@ impl Player {
                 None,
             )
         } else {
-            room.step_for(
-                self.feet,
-                vec2(room.player.width, collision_height),
-                dx,
-                rise,
-            )
+            room.step_for(self.feet, vec2(standing.x, collision_height), dx, rise)
         };
         // Up + movement can tuck into a low opening after the ladder check.
         if horizontal.x != next && up && approaching && !down {
-            let height = if room.standing_size.is_some() {
-                room.player.height
+            let height = if self.rat {
+                standing.y
             } else {
-                room.player.height * CROUCH_RATIO
+                standing.y * CROUCH_RATIO
             };
-            if let Some(at) = room.climb_step(self.feet, dx, height) {
+            if let Some(at) = room.climb_step(self.feet, dx, standing, height) {
                 horizontal = at;
-                self.crouched = !room.clear(at, room.player.height);
+                self.crouched = !room.clear_for(at, standing);
             }
         }
         let height = self.height(room);
@@ -2179,7 +2230,7 @@ impl Player {
         if x != next {
             if self.outward.x == 0. {
                 let at = vec2(x + half * dx.signum(), self.feet.y + height * 0.5);
-                self.wall_impact(self.velocity.x, at, emit);
+                self.wall_impact(self.velocity.x, at);
             }
             self.velocity.x = 0.;
             if matches!(wall, Some((_, 1))) {
@@ -2198,8 +2249,7 @@ impl Player {
         steer: Steering,
         pass: ShelfPass,
     ) -> VerticalContact {
-        let height = self.height(room);
-        let size = vec2(room.player.width, height);
+        let size = self.size(room);
         // A throw passes through beams but may land on a slope or box.
         // A horizontal collision can already have spent the throw.
         let platforms = match pass {
@@ -2211,7 +2261,7 @@ impl Player {
         if follow
             && platforms == Platforms::All
             && (x - self.feet.x) * f32::from(steer.axis) > 0.
-            && let Some(top) = room.beam_step(self.feet, x, height, WALK_STEP)
+            && let Some(top) = room.beam_step(self.feet, x, size, WALK_STEP)
         {
             self.feet.y = top;
         }
@@ -2229,7 +2279,7 @@ impl Player {
             // A real exit transfers at the seam. Over a void, keep falling
             // at the current speed until the body's midpoint crosses it.
             if surfaces.cliff_below {
-                let limit = -height * 0.5;
+                let limit = -size.y * 0.5;
                 hit.y = (self.feet.y + dy).max(limit);
                 if hit.y > limit {
                     self.outward.y = 0.;
@@ -2250,11 +2300,11 @@ impl Player {
                     .previous_top
                     .filter(|_| riding.is_none_or(|(id, _)| id != shelf.id))
                     .unwrap_or(shelf.top.y);
-                if shelf.spans(self.feet.x, room.player.width)
+                if shelf.spans(self.feet.x, size.x)
                     && self.feet.y >= from
                     && hit.y < shelf.top.y
                     && (self.feet.y >= shelf.top.y
-                        || room.clear(vec2(self.feet.x, shelf.top.y), height))
+                        || room.clear_for(vec2(self.feet.x, shelf.top.y), size))
                 {
                     hit = VerticalContact::shelf(shelf.top, shelf.width, shelf.mat);
                     self.riding = Some((shelf.id, shelf.top));
@@ -2288,7 +2338,7 @@ impl Player {
         self.pose.balance = if grounded && hit.slope == 0 {
             Pose::balance_frame(
                 self.feet.x,
-                room.player.width,
+                self.size(room).x,
                 hit.span,
                 self.facing,
                 self.crouched,
@@ -2312,17 +2362,17 @@ impl Player {
                 && hit.slope == 0
             {
                 let at = vec2(self.feet.x, if dy > 0. { hit.y + height } else { hit.y });
-                self.wall_impact(self.velocity.y, at, emit);
+                self.wall_impact(self.velocity.y, at);
             }
             if self.metal_touch.is_none() && hit.mat == 1 && (dy > 0. || !grounded) {
                 self.metal_touch = Some(vec2(0., if dy > 0. { 70. } else { -20. }));
             }
             if grounded && !was_grounded {
                 self.landing_speed = (-self.velocity.y).max(0.);
-                if self.landing_speed > Self::LAND_SPEED {
+                if let Some(speed) = self.audible_landing() {
                     emit(MotionEvent::Land {
                         x: self.feet.x,
-                        speed: self.landing_speed,
+                        speed,
                         mat: hit.mat,
                     });
                 }
@@ -2437,6 +2487,7 @@ impl Player {
             dt,
             hovering,
             self.exertion.panic || self.exertion.forced_attack,
+            &mut self.idle_rng,
         );
         let mut step = |clip, phase| {
             emit(MotionEvent::Step {
@@ -3206,15 +3257,13 @@ mod tests {
             for _ in 0..4 {
                 actor.advance(&room, &Controls::default(), dt, |event| {
                     if flying {
-                        assert!(!matches!(
-                            event,
-                            MotionEvent::Land { .. } | MotionEvent::ThrownImpact { .. }
-                        ));
+                        assert!(!matches!(event, MotionEvent::Land { .. }));
                     }
                 });
             }
             assert_eq!((actor.feet.y, actor.velocity.y), (1., 0.));
             if flying {
+                assert!(actor.thrown_impact.is_none());
                 assert!(actor.flying() && actor.support.is_none());
                 assert_eq!(actor.metal_touch, Some(vec2(0., -20.)));
                 actor.advance(&room, &Controls::holding(&[Action::Up]), dt, |_| {});
@@ -3245,15 +3294,10 @@ mod tests {
             let mut actor = Player::new(vec2(3., start));
             actor.exertion.thrown = thrown;
             actor.velocity.y = -16. * SOURCE_SPEED;
-            let mut impact = None;
-            actor.step(&room, &Controls::default(), dt, &surfaces, false, |event| {
-                if let MotionEvent::ThrownImpact { at, scale } = event {
-                    assert!(impact.replace((at, scale)).is_none());
-                }
-            });
+            actor.step(&room, &Controls::default(), dt, &surfaces, false, |_| {});
             assert_eq!(actor.velocity.y, 0.);
-            assert_eq!(impact.is_some(), hits);
-            if let Some((at, scale)) = impact {
+            assert_eq!(actor.thrown_impact.is_some(), hits);
+            if let Some((at, scale)) = actor.thrown_impact {
                 assert_eq!(at, vec2(3., 1.));
                 let speed = 16. * SOURCE_SPEED + GRAVITY * dt;
                 assert!((scale - speed / (12. * SOURCE_SPEED)).abs() < 1e-5);
@@ -3271,14 +3315,8 @@ mod tests {
         let mut p = Player::new(vec2(4. - room.player.width * 0.5 - 0.05, 1.05));
         p.exertion.thrown = true;
         p.velocity = vec2(16., -16.) * SOURCE_SPEED;
-        let mut impacts = Vec::new();
-        p.advance(&room, &Controls::default(), 1. / 128., |event| {
-            if let MotionEvent::ThrownImpact { at, .. } = event {
-                impacts.push(at);
-            }
-        });
-        assert_eq!(impacts.len(), 1);
-        assert_eq!(impacts[0].x, 4.);
+        p.advance(&room, &Controls::default(), 1. / 128., |_| {});
+        assert_eq!(p.thrown_impact.unwrap().0.x, 4.);
         assert_eq!(p.feet.y, 1.);
         assert_eq!(p.support, Some(Support::Shelf));
         assert_eq!(p.support_mat, 2);
@@ -3638,7 +3676,7 @@ mod tests {
                 false,
                 |_| {},
             );
-            assert!(room.clear(player.feet, room.player.height));
+            assert!(room.clear_for(player.feet, player.standing_size(&room)));
             if y <= 4.25 {
                 assert_eq!(player.feet.y, y);
                 assert!(player.riding.is_some());
@@ -3728,6 +3766,7 @@ mod tests {
             1. / crate::SIMULATION_HZ as f32,
             true,
             false,
+            &mut fastrand::Rng::with_seed(1),
         );
         let (from, _, t) = pose.display_frames(Vec2::ZERO, 1, 75, 0.);
         assert_eq!((from, t), (50, 0.));
@@ -3799,6 +3838,6 @@ fn head_tracks_aim_and_settles_in_cover() {
     assert_eq!(p.pose.pitch(), 37);
     p.look_at(Some(Vec2::Y * 0.25), 1. / REFERENCE_HZ);
     assert_eq!(p.pose.pitch(), 31);
-    p.pose.gaze.update(0., true, 0.5);
+    p.pose.gaze.update(0., true, 0.5, &mut p.idle_rng);
     assert_eq!(p.pose.pitch(), 25);
 }

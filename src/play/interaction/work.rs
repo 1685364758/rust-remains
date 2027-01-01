@@ -276,12 +276,17 @@ impl Recovery {
             .map(move |spec| Drop::spill(spec, foot, rng))
     }
 
-    pub(super) fn spill(self, foot: Vec2, commands: &mut Commands, tick: &mut loot::LootContext) {
+    pub(super) fn spill(
+        self,
+        foot: Vec2,
+        commands: &mut Commands,
+        (tick, focus): (&mut loot::LootContext, &mut Focus),
+    ) {
         for item in self.drops(foot, &mut tick.rolls.0) {
             commands.spawn(item);
         }
-        tick.focus.selected = None;
-        tick.focus.can_use = false;
+        focus.selected = None;
+        focus.can_use = false;
         sound_at(&mut tick.spatial, foot, "mine_dem", 1.);
     }
 }

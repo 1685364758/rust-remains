@@ -19,14 +19,14 @@ impl Brain {
         &self,
         body: &Body,
         player: &Player,
-        senses: &Senses,
+        population: &opponents::Population,
     ) -> bool {
         if !self.awake || self.emission > 0 || !self.tracking || self.shock > 0 {
             return false;
         }
         let target = match self.rival {
-            Some(entity) => senses.population.get(entity).map(|mark| mark.center),
-            None => Some(player.feet + Vec2::Y * player.height(body.room) * 0.5),
+            Some(entity) => population.get(entity).map(|mark| mark.center),
+            None => Some(player.center(body.room)),
         };
         target.is_some_and(|center| body.feet.distance_squared(center) < (100. / TILE).powi(2))
     }
@@ -103,11 +103,10 @@ fn spider_detonates_near_its_attacker_without_spotting_a_neutral_player() {
     let mut journey = crate::play::Journey::default();
     let mut brain = Brain::default();
     let far = vec2(6., 1.5);
-    senses.population.add_companion((pet, far, Vec2::ONE));
+    let mut population = opponents::Population::default();
+    population.add_companion((pet, far, Vec2::ONE));
     brain.register_hit(Some(Offender::Companion(pet)), body.feet, Vec2::NEG_X);
-    senses
-        .population
-        .observe(Entity::PLACEHOLDER, stats.group(), &mut brain);
+    population.observe(Entity::PLACEHOLDER, stats.group(), &mut brain);
     brain.spider_step(
         stats,
         &body,
@@ -115,6 +114,7 @@ fn spider_detonates_near_its_attacker_without_spotting_a_neutral_player() {
             player: &player,
             bonuses: &Bonuses::default(),
             senses: &mut senses,
+            population: &mut population,
             journey: &mut journey,
         },
     );
@@ -123,9 +123,9 @@ fn spider_detonates_near_its_attacker_without_spotting_a_neutral_player() {
     assert!(!journey.in_battle());
     brain.emission = 1;
     brain.spider_decide(body.feet.x);
-    assert!(brain.awake && !brain.spider_triggered(&body, &player, &senses));
-    senses.population.add_companion((pet, body.feet, Vec2::ONE));
-    assert!(brain.spider_triggered(&body, &player, &senses));
+    assert!(brain.awake && !brain.spider_triggered(&body, &player, &population));
+    population.add_companion((pet, body.feet, Vec2::ONE));
+    assert!(brain.spider_triggered(&body, &player, &population));
 }
 
 #[test]

@@ -190,7 +190,10 @@ impl Brain {
             source: self.shooter_id,
             aim: self.target,
             rival: self.rival,
-            local_target: self.inactive.local_target,
+            local_target: self
+                .inactive
+                .local_target
+                .or_else(|| self.tracked_player().map(Offender::Player)),
             allegiance: self.allegiance,
             level: self.level,
             precision: self.ailments.modifiers.precision,
@@ -685,6 +688,7 @@ fn canterlot_variants_keep_their_distinct_flight_and_cloud_behaviors() {
             &data.entries["bloat6"],
             body,
             &mut Perception {
+                population: &mut default(),
                 player: &player,
                 bonuses: &Bonuses::default(),
                 senses: &mut Senses::default(),
@@ -1112,7 +1116,7 @@ impl Brain {
             {
                 flight.phase = Free;
             } else {
-                let target = player.feet + Vec2::Y * (player.height(body.room) * 0.5);
+                let target = player.center(body.room);
                 self.velocity = (target - center) * REFERENCE_HZ;
             }
         }

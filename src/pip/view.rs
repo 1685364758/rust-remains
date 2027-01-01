@@ -1494,7 +1494,7 @@ pub(super) fn draw(
     screens: Query<Entity, With<Screen>>,
     c: Content,
     (server, font, mut outlines): (Res<crate::vector::Artwork>, Res<UiFont>, stand::Outlines),
-    actor: Single<(Ref<Inventory>, &Vitals)>,
+    actor: crate::LocalActor<(Ref<Inventory>, &Vitals)>,
     mut portraits: crate::client::title::PortraitView,
 ) {
     let (bag, stats) = actor.into_inner();
@@ -1716,7 +1716,7 @@ pub(super) fn inspect(
     server: Res<crate::vector::Artwork>,
     font: Res<UiFont>,
     mut portraits: crate::client::title::PortraitView,
-    actor: Single<(&Inventory, &Vitals)>,
+    actor: crate::LocalActor<(&Inventory, &Vitals)>,
 ) {
     if !m.open {
         portraits.clear();

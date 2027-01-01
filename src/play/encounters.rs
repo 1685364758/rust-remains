@@ -222,11 +222,14 @@ pub(super) fn excavate(
     mut breaks: ResMut<Messages<crate::breakable::Excavated>>,
     mut commands: Commands,
     mut journey: ResMut<Journey>,
-    player: Single<&Player>,
+    players: Query<&Player>,
     mut room: ResMut<Room>,
     mut rolls: ResMut<LootRolls>,
 ) {
-    let tiles = breaks.drain().map(|event| event.0).sum::<u32>();
+    let tiles = breaks.drain();
+    // Keep the solo alarm target. With a party, investigate the breach
+    // instead of revealing a player who may be nowhere near it.
+    let solo = players.single().ok();
     let Some(chance) = room
         .objects
         .iter()
@@ -235,14 +238,14 @@ pub(super) fn excavate(
     else {
         return;
     };
-    for _ in 0..tiles {
+    for tile in tiles {
         if rolls.0.f32() < chance
             && !spawn_reinforcement(
                 &mut room,
                 &mut journey,
                 &mut commands,
                 &mut rolls.0,
-                ReserveCall::Report(player.feet),
+                ReserveCall::Report(solo.map_or(tile.0, |player| player.feet)),
             )
         {
             break;

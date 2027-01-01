@@ -25,7 +25,8 @@ fn settings_share_one_file_and_command_line_language_is_temporary() {
     world.resource_mut::<GameOptions>().frame_rate = FrameRate::Fps240;
     world
         .resource_mut::<GameOptions>()
-        .toggle_auto_take(PickupRule::AmmoTek);
+        .pickups
+        .toggle(PickupRule::AmmoTek);
     world.resource_mut::<Mix>().set(Channel::Music, 37);
     rebind::assign_slot(
         &mut world.resource_mut::<Bindings>(),
@@ -53,7 +54,7 @@ fn settings_share_one_file_and_command_line_language_is_temporary() {
     let game = fresh.world().resource::<GameOptions>();
     assert_eq!(game.zoom, Zoom::Native);
     assert_eq!(game.frame_rate, FrameRate::Fps240);
-    assert!(!game.auto_take(PickupRule::AmmoTek));
+    assert!(!game.pickups.enabled(PickupRule::AmmoTek));
     assert_eq!(fresh.world().resource::<Menu>().new_game_appearance.hair, 3);
     assert_eq!(fresh.world().resource::<Mix>().percent(Channel::Music), 37);
     assert_eq!(fresh.world().resource::<Bindings>().0, during.bindings.0);

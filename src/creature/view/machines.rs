@@ -65,8 +65,8 @@ pub(super) fn draw(
     mut commands: Commands,
     (room, journey, fixed): (Res<Room>, Res<crate::play::Journey>, Res<Time<Fixed>>),
     (art, data): (Res<Artwork>, Res<CreatureData>),
-    focus: Res<crate::play::Focus>,
-    senses: Query<&Senses, With<Player>>,
+    players: Query<&crate::play::Focus>,
+    population: Res<opponents::Population>,
     actors: Query<(
         &Prop,
         &Position,
@@ -84,8 +84,9 @@ pub(super) fn draw(
         &mut Visibility,
     )>,
 ) {
-    let phase = control_phase(&senses, &fixed);
+    let phase = control_phase(&population, &fixed);
     let t = fixed.overstep_fraction();
+    let grips = crate::play::Focus::held_entities(players);
     for (entity, mut part, mut sprite, mut pose, mut visible) in &mut parts {
         let Ok((prop, position, brain, hp, prev, deck_gun, depth)) = actors.get(part.source) else {
             commands.entity(entity).despawn();
@@ -99,7 +100,7 @@ pub(super) fn draw(
         let species = &data.entries[&obj.id];
         // UnitMerc adds the arm after the separate weapon. A shield is
         // another child of this actor, above its ordinary attachments.
-        let carried = focus.carried == Some(part.source);
+        let carried = grips.contains(&part.source);
         let z = creature_layer(
             species.stats.rig,
             carried,
@@ -305,8 +306,7 @@ pub(super) fn finish(
     (art, mut frames): (Res<Artwork>, Frames<16>),
     (mut events, mut waves): (MessageReader<Burst>, MessageReader<ghoul::Wave>),
     mut flashes: MessageReader<Flash>,
-    camera: Single<&Projection, With<Camera2d>>,
-    window: Single<&Window, With<bevy::window::PrimaryWindow>>,
+    screens: crate::client::WorldViews,
     actors: Query<&Prop, With<Brain>>,
     mut parts: Query<(Entity, &Sequence, &mut Sprite, &mut Transform)>,
 ) {
@@ -344,12 +344,7 @@ pub(super) fn finish(
     }
     // These full-screen clips share the pose cache. Match device pixels
     // without supersampling an entire blast at the small actor's density.
-    let density = match camera.into_inner() {
-        Projection::Orthographic(p) if p.scale > 0. => (window.scale_factor() / (p.scale * TILE))
-            .ceil()
-            .clamp(1., 4.) as u32,
-        _ => 1,
-    };
+    let density = screens.density(1);
     for (entity, state, mut sprite, mut pose) in &mut parts {
         let age = ((now - state.start) * f64::from(REFERENCE_HZ)) as f32;
         let i = age as usize;

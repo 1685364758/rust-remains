@@ -29,7 +29,7 @@ impl Journey {
         origin: Vec2,
         data: &CreatureData,
         hardcore: bool,
-        socks: bool,
+        pacified: impl Fn(Option<&Brain>) -> bool,
     ) {
         let source = if target == self.at {
             active
@@ -75,9 +75,7 @@ impl Journey {
                 }
                 let known = resting.and_then(|r| r.creatures.get(&index));
                 if known.is_some_and(|unit| !unit.health.alive())
-                    || socks
-                        && !obj.is_boss()
-                        && !known.is_some_and(|unit| unit.brain.hostility.player())
+                    || !obj.is_boss() && pacified(known.map(|unit| &unit.brain))
                 {
                     continue;
                 }
@@ -226,7 +224,7 @@ fn a_siren_moves_a_real_neighbour_through_a_door_without_granting_sight() {
             vec2(6., 1.5),
             world.resource::<CreatureData>(),
             false,
-            false,
+            |_| false,
         );
     });
     assert!(
