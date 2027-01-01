@@ -80,6 +80,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
       DEBIAN_FRONTEND: noninteractive
