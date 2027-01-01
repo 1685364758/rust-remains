@@ -6,8 +6,9 @@ use super::{
     material::{Job, Mask},
 };
 use crate::content::bitmap;
+use hashlink::LinkedHashMap;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -18,33 +19,24 @@ type Pixels = Arc<Vec<u8>>;
 type Pending = Arc<OnceLock<io::Result<Pixels>>>;
 
 struct Store<K> {
-    pages: HashMap<K, (u64, Pixels)>,
+    pages: LinkedHashMap<K, Pixels>,
     pending: HashMap<K, Pending>,
-    recency: BTreeMap<u64, K>,
     size: usize,
-    clock: u64,
 }
 
 impl<K> Default for Store<K> {
     fn default() -> Self {
         Self {
-            pages: HashMap::new(),
+            pages: LinkedHashMap::new(),
             pending: HashMap::new(),
-            recency: BTreeMap::new(),
             size: 0,
-            clock: 0,
         }
     }
 }
 
 impl<K: Eq + std::hash::Hash> Store<K> {
     fn get(&mut self, key: &K) -> Option<Pixels> {
-        let (last, data) = self.pages.get_mut(key)?;
-        self.clock += 1;
-        let key = self.recency.remove(last).unwrap();
-        *last = self.clock;
-        self.recency.insert(self.clock, key);
-        Some(data.clone())
+        self.pages.to_back(key).map(|data| data.clone())
     }
 }
 
@@ -124,8 +116,6 @@ fn cached<K: Clone + Eq + std::hash::Hash>(
     if let Some(data) = store.get(&key) {
         return Ok(data);
     }
-    store.clock += 1;
-    let now = store.clock;
     // Competing rooms share this attempt only. The loader runs outside
     // the store lock and a failed read stays retryable.
     let pending = store.pending.entry(key.clone()).or_default().clone();
@@ -137,12 +127,11 @@ fn cached<K: Clone + Eq + std::hash::Hash>(
         let bytes = Arc::new(loaded?);
         if bytes.capacity() <= limit {
             while store.size + bytes.capacity() > limit {
-                let (_, oldest) = store.recency.pop_first().unwrap();
-                store.size -= store.pages.remove(&oldest).unwrap().1.capacity();
+                let (_, oldest) = store.pages.pop_front().unwrap();
+                store.size -= oldest.capacity();
             }
             store.size += bytes.capacity();
-            store.recency.insert(now, key.clone());
-            store.pages.insert(key, (now, bytes.clone()));
+            store.pages.insert(key, bytes.clone());
         }
         Ok(bytes)
     });

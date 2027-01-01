@@ -7,6 +7,7 @@ use super::{
 };
 use crate::room::{Appearance, Clip, TILE};
 use bevy::prelude::*;
+use hashlink::LinkedHashMap;
 use serde::{
     Deserialize,
     de::value::{Error, StrDeserializer},
@@ -192,7 +193,6 @@ pub(crate) struct Frame {
     pub size: Vec2,
     pub offset: Vec2,
     bytes: usize,
-    used: u64,
 }
 
 #[test]
@@ -232,8 +232,7 @@ fn portrait_filters_and_magic_follow_the_host_dialog() {
 
 #[derive(Default)]
 struct Cache {
-    frames: BTreeMap<(PoseSample, u32, ActorStyle), Frame>,
-    clock: u64,
+    frames: LinkedHashMap<(PoseSample, u32, ActorStyle), Frame>,
     bytes: usize,
 }
 
@@ -322,9 +321,8 @@ impl<const MIB: usize> Frames<'_, '_, MIB> {
             cache,
         } = self;
         let cache: &mut Cache = cache;
-        cache.clock += 1;
         let key = (sample, density, style);
-        if !cache.frames.contains_key(&key) {
+        if cache.frames.to_back(&key).is_none() {
             let scale = density as f64;
             let pose = art.library.pose(sample);
             let bounds = pose
@@ -343,8 +341,8 @@ impl<const MIB: usize> Frames<'_, '_, MIB> {
             let h = bounds.height() as u32 + pad * 2;
             let bytes = w as usize * h as usize * 4;
             while cache.bytes + bytes > MIB * 1024 * 1024 && !cache.frames.is_empty() {
-                let oldest = *cache.frames.iter().min_by_key(|(_, f)| f.used).unwrap().0;
-                cache.bytes -= cache.frames.remove(&oldest).unwrap().bytes;
+                let (_, oldest) = cache.frames.pop_front().unwrap();
+                cache.bytes -= oldest.bytes;
             }
             // Queue only the miss. Warm frames share read access to Assets
             // with the rest of presentation, even during animation.
@@ -375,13 +373,11 @@ impl<const MIB: usize> Frames<'_, '_, MIB> {
                     size,
                     offset,
                     bytes,
-                    used: cache.clock,
                 },
             );
             cache.bytes += bytes;
         }
-        let frame = cache.frames.get_mut(&key).unwrap();
-        frame.used = cache.clock;
-        frame
+        // A hit and a new insertion both leave the requested pose last.
+        cache.frames.back().unwrap().1
     }
 }

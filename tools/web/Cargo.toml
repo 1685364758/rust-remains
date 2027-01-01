@@ -7,6 +7,6 @@ publish = false
 [dependencies]
 rust-remains = { path = "../..", default-features = false, features = ["physics"] }
 skera = "0.10"
-skrifa = "0.50"
-swash = "0.2.10"
+skrifa.workspace = true
+swash = "0.2.11"
 write-fonts = "0.56"

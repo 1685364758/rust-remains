@@ -3,7 +3,7 @@
 use super::{ActorStyle, Affine, BodyView, Fill, Library, Mix, Op, Rect, Scene};
 use std::f64::consts::TAU;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PoseSample {
     from: u32,
     to: u32,
