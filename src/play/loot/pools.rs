@@ -26,6 +26,8 @@ pub(super) struct Search<'a, 'w, 's> {
     pub prize: bool,
     pub limits: &'a mut BTreeMap<String, u32>,
     pub generated: usize,
+    #[cfg(feature = "client")]
+    pub remark: Option<&'static str>,
 }
 
 /// Retain source ordering. getRandom draws only after filtering and
@@ -360,7 +362,7 @@ impl Search<'_, '_, '_> {
 
     #[cfg(feature = "client")]
     fn remark(&mut self, full_above: usize) {
-        if let Destination::Current(commands) = &mut self.destination
+        if matches!(self.destination, Destination::Current(_))
             && !(2..=full_above).contains(&self.generated)
             && fastrand::bool()
         {
@@ -369,7 +371,7 @@ impl Search<'_, '_, '_> {
             } else {
                 "empty"
             };
-            commands.write_message(crate::hud::Remark(key));
+            self.remark = Some(key);
         }
     }
 

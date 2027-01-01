@@ -141,17 +141,10 @@ fn catalog_rejects_duplicate_keys_orphans_and_trailing_bytes() {
     assert!(Catalog::decode(&bytes).is_err());
 }
 
-fn compiled_catalog() -> Catalog {
-    let game =
-        rust_remains::content::Pack::game(concat!(env!("CARGO_MANIFEST_DIR"), "/.build/play"))
-            .unwrap();
-    Catalog::decode(&game.read("inventory").unwrap()).unwrap()
-}
-
 #[test]
 #[ignore = "requires the compiled inventory in gameplay.rrpack"]
 fn tutorial_and_skip_presets_keep_outfit_slots_and_favorites_independent() {
-    let catalog = compiled_catalog();
+    let catalog = super::compiled_catalog();
     let armor = |name| catalog.find(Kind::Armor, name, 0).unwrap();
     let weapon = |name| catalog.find(Kind::Weapon, name, 0).unwrap();
     let item = |name| catalog.find(Kind::Item, name, 0).unwrap();
@@ -192,7 +185,7 @@ fn tutorial_and_skip_presets_keep_outfit_slots_and_favorites_independent() {
 #[test]
 #[ignore = "requires the compiled inventory in gameplay.rrpack"]
 fn only_linked_items_grant_their_weapon_or_spell() {
-    let catalog = compiled_catalog();
+    let catalog = super::compiled_catalog();
     let weapon = |name| catalog.find(Kind::Weapon, name, 0).unwrap();
     let item = |name| catalog.find(Kind::Item, name, 0).unwrap();
     let mut inv = Inventory::default();

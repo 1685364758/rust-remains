@@ -170,7 +170,7 @@ impl CreatureItem<'_, '_> {
         }
         self.health.0 = 0.;
         let feet = self.pos.0 - Vec2::Y * obj.size[1] * 0.5;
-        impact::defeat(commands, self.prop.0, obj, Some(feet));
+        impact::defeat(commands, self.prop.0, obj, brain.reward_owner, Some(feet));
         commands.write_message(SpatialCue(Cue("bale_e".into(), 1.), feet));
         #[cfg(feature = "client")]
         if mechanical {
@@ -250,7 +250,7 @@ fn carrier_destruction_commits_the_gate_and_reward_on_frame_150() {
     let mut triggers = world
         .resource::<Messages<Trigger>>()
         .iter_current_update_messages();
-    assert!(matches!(triggers.next(), Some(Trigger::Destroy(7))));
+    assert!(matches!(triggers.next(), Some(Trigger::Destroy(7, _))));
     assert!(triggers.next().is_none());
     assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
 }

@@ -9,14 +9,14 @@ pub(super) use turn::{Grip, TeleKey, Turn};
 
 /// UnitPlayer.run steers all suspended bodies toward celX/Y. Selection,
 /// interaction, and a teleport preview still read the actual pointer.
-#[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct LiftAim<'w> {
-    orders: Res<'w, sats::Sats>,
-    input: Res<'w, Controls>,
-    pointer: Res<'w, Pointer>,
+#[derive(QueryData)]
+pub(crate) struct LiftAim {
+    orders: &'static sats::Sats,
+    pub(super) input: &'static Controls,
+    pointer: &'static Pointer,
 }
 
-impl LiftAim<'_> {
+impl LiftAimItem<'_, '_> {
     pub(crate) fn point(&self) -> Option<Vec2> {
         self.orders
             .aiming_at()
@@ -233,12 +233,16 @@ fn guidance_skill_changes_acceleration_and_speed_without_tick_rate_drift() {
 }
 
 #[derive(Message)]
-pub(super) struct Release(pub Entity);
+pub(super) struct Release {
+    pub actor: Entity,
+    pub target: Entity,
+}
 
 /// World-space launch after paying mana. The simulation applies the impulse
 /// once. The release trail follows the sum of that impulse and prior motion.
 #[derive(Message, Debug, Clone, Copy)]
 pub struct TeleThrow {
+    pub owner: PlayerId,
     pub entity: Entity,
     pub center: Vec2,
     pub impulse: Vec2,
@@ -299,8 +303,15 @@ impl LaunchTargets<'_, '_> {
     // Instead of giving nearby units blanket invulnerability, suppress only
     // pairs starting with the throwing point inside the target. A glancing
     // overlap is a valid hit, even on the first step.
-    fn begin(&mut self, room: &Room, source: Entity, center: Vec2, fall: &mut Falling) {
-        fall.begin_throw(100);
+    fn begin(
+        &mut self,
+        room: &Room,
+        source: Entity,
+        center: Vec2,
+        fall: &mut Falling,
+        owner: PlayerId,
+    ) {
+        fall.begin_throw(Lifter::Player(owner));
         let mut separating = Vec::new();
         for target in &self.contacts {
             let obj = &room.objects[target.prop.0];
@@ -359,9 +370,9 @@ fn launch_overlaps_use_the_center_and_respect_rotated_colliders() {
     world
         .run_system_once(move |mut targets: LaunchTargets| {
             let mut fall = Falling::default();
-            targets.begin(&room, source, Vec2::X * 0.75, &mut fall);
+            targets.begin(&room, source, Vec2::X * 0.75, &mut fall, PlayerId::HOST);
             assert_eq!(fall.launch_overlaps, [1]);
-            targets.begin(&room, source, Vec2::ZERO, &mut fall);
+            targets.begin(&room, source, Vec2::ZERO, &mut fall, PlayerId::HOST);
             assert_eq!(fall.launch_overlaps, [0]);
         })
         .unwrap();
@@ -403,8 +414,8 @@ fn crouched_throw_uses_the_visible_center_without_moving_the_feet() {
     world
         .entity_mut(target)
         .insert(crate::creature::LowProfile(height * 0.5));
-    let (mut player, mut stats) = world
-        .query::<(&mut Player, &mut Vitals)>()
+    let (actor, mut player, mut stats) = world
+        .query::<(Entity, &mut Player, &mut Vitals)>()
         .single_mut(&mut world)
         .unwrap();
     player.feet = center - vec2(2., 1.);
@@ -415,7 +426,7 @@ fn crouched_throw_uses_the_visible_center_without_moving_the_feet() {
     });
     world.init_resource::<Messages<Release>>();
     world.init_resource::<Messages<TeleThrow>>();
-    world.write_message(Release(target));
+    world.write_message(Release { actor, target });
     world.run_system_once(release).unwrap();
     let shot = world
         .resource::<Messages<TeleThrow>>()
@@ -432,10 +443,16 @@ pub(super) fn release(
     mut sounds: MessageWriter<SpatialCue>,
     room: Res<Room>,
     mut bodies: Bodies,
-    mut player: Single<(&Player, &mut Vitals)>,
+    mut players: Query<(&PlayerId, &Player, &mut Vitals)>,
 ) {
-    let (actor, stats) = &mut *player;
-    for &Release(entity) in releases.read() {
+    for &Release {
+        actor,
+        target: entity,
+    } in releases.read()
+    {
+        let Ok((&owner, actor, mut stats)) = players.get_mut(actor) else {
+            continue;
+        };
         let (center, feet, mass) = if let Ok(body) = bodies.props.get(entity) {
             let obj = &room.objects[body.prop.0];
             let Some(pose) = body.pose(obj) else {
@@ -453,13 +470,15 @@ pub(super) fn release(
         } else {
             continue;
         };
-        let Some(aim) = throw_aim(actor, stats, &room, center, mass) else {
+        let Some(aim) = throw_aim(actor, &stats, &room, center, mass) else {
             continue;
         };
         let impulse = aim.impulse();
         let velocity = if let Ok((prop, mut speed, mut body)) = bodies.boxes.get_mut(entity) {
             let object = &room.objects[prop.0];
-            bodies.targets.begin(&room, entity, center, &mut body);
+            bodies
+                .targets
+                .begin(&room, entity, center, &mut body, owner);
             if object.movable_unit().is_some() || object.severed() {
                 body.through_ledges = 45. / REFERENCE_HZ;
             }
@@ -489,6 +508,7 @@ pub(super) fn release(
         }
         sound_at(&mut sounds, feet, "dash", 1.);
         launches.write(TeleThrow {
+            owner,
             entity,
             center,
             impulse,

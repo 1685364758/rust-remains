@@ -59,6 +59,7 @@ pub(crate) struct Trajectory {
 
 impl Trajectory {
     pub fn launch(
+        gunner: crate::pulse::Gunner,
         symbol: &str,
         spec: &RangedSpec,
         pos: Vec2,
@@ -68,7 +69,7 @@ impl Trajectory {
     ) -> Self {
         let launch = crate::pulse::launch_speed(spec.speed, spec.gravity, spec.wave);
         Self {
-            gunner: crate::pulse::Gunner::Player,
+            gunner,
             symbol: symbol.to_owned(),
             pos,
             origin: pos,
@@ -265,7 +266,15 @@ fn flight_interpolates_up_to_the_seam_then_leaves_only_one_afterglow() {
         gravity: 1.,
         ..default()
     };
-    let mut shot = Trajectory::launch("arc", &spec, Vec2::ZERO, Vec2::X, 1., 0);
+    let mut shot = Trajectory::launch(
+        crate::pulse::Gunner::Fixed,
+        "arc",
+        &spec,
+        Vec2::ZERO,
+        Vec2::X,
+        1.,
+        0,
+    );
     let dt = REFERENCE_HZ / crate::SIMULATION_HZ as f32;
     for i in 0..6 {
         let start = shot.pos;

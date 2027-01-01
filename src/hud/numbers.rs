@@ -3,12 +3,12 @@
 use crate::{
     options::{DamageDisplay, GameOptions},
     pip_data::PipData,
-    play::{CombatNumber, NumberKind, RoomVisit},
+    play::{CombatNumber, NumberKind, PlayerId, RoomVisit},
     room::{Language, REFERENCE_HZ, TILE},
 };
 use bevy::prelude::*;
 
-use crate::client::UiFont;
+use crate::client::{PlayerView, UiFont};
 
 const LIFETIME: f64 = 60.;
 const GROUP_FRAMES: f64 = 10.;
@@ -18,7 +18,7 @@ struct Number {
     entity: Entity,
     kind: NumberKind,
     origin: Vec2,
-    rect: [f32; 4],
+    offset: Vec2,
     total: f32,
     born: f64,
     last: f64,
@@ -27,7 +27,7 @@ struct Number {
 
 #[derive(PartialEq, Eq)]
 enum Victim {
-    Player,
+    Player(PlayerId),
     Creature(Entity),
 }
 
@@ -35,7 +35,9 @@ impl NumberKind {
     fn style(self) -> &'static str {
         match self {
             Self::Creature { sneak: false, .. } => "numb1",
-            Self::Creature { sneak: true, .. } | Self::Player | Self::PlayerCritical => "numb2",
+            Self::Creature { sneak: true, .. } | Self::Player(_) | Self::PlayerCritical(_) => {
+                "numb2"
+            }
             Self::Periodic => "numb3",
             Self::PinkCloud => "numb11",
             Self::Potion | Self::Regeneration => "numb4",
@@ -43,7 +45,7 @@ impl NumberKind {
             Self::MagicHealth => "numb6",
             Self::Radiation => "numb7",
             Self::Experience => "numb8",
-            Self::Miss | Self::CreatureMiss(_) => "numb10",
+            Self::Miss(_) | Self::CreatureMiss(_) => "numb10",
         }
     }
 
@@ -61,13 +63,16 @@ impl NumberKind {
     fn visible(self, mode: DamageDisplay) -> bool {
         mode != DamageDisplay::Hidden
             || !(self.direct_damage()
-                || matches!(self, Self::Miss | Self::CreatureMiss(_) | Self::Status(..)))
+                || matches!(
+                    self,
+                    Self::Miss(_) | Self::CreatureMiss(_) | Self::Status(..)
+                ))
     }
 
     fn direct_damage(self) -> bool {
         matches!(
             self,
-            Self::Creature { .. } | Self::Player | Self::PlayerCritical
+            Self::Creature { .. } | Self::Player(_) | Self::PlayerCritical(_)
         )
     }
 
@@ -76,7 +81,7 @@ impl NumberKind {
             Self::Creature { target, .. } | Self::CreatureMiss(target) => {
                 Some(Victim::Creature(target))
             }
-            Self::Player | Self::PlayerCritical => Some(Victim::Player),
+            Self::Player(id) | Self::PlayerCritical(id) => Some(Victim::Player(id)),
             _ => None,
         }
     }
@@ -89,18 +94,18 @@ impl NumberKind {
     fn critical(self) -> bool {
         matches!(
             self,
-            Self::Creature { critical: true, .. } | Self::PlayerCritical
+            Self::Creature { critical: true, .. } | Self::PlayerCritical(_)
         )
     }
 }
 
 impl Number {
-    fn new(entity: Entity, hit: &CombatNumber, offset: Vec2, rect: [f32; 4]) -> Self {
+    fn new(entity: Entity, hit: &CombatNumber, jitter: Vec2, offset: Vec2) -> Self {
         Self {
             entity,
             kind: hit.kind,
-            origin: hit.center + offset / TILE,
-            rect,
+            origin: hit.center + jitter / TILE,
+            offset,
             total: hit.amount,
             born: hit.time,
             last: hit.time,
@@ -108,17 +113,12 @@ impl Number {
         }
     }
 
-    fn bounds(&self, view: &View, now: f64) -> Option<Rect> {
+    fn point(&self, now: f64) -> Vec2 {
         // An emitter rises one pixel on the first frame with 0.98 drag.
         // A merged hit renews the lifetime without restarting the rise.
         let age = ((now - self.born) * f64::from(REFERENCE_HZ)) as f32;
         let rise = (1. - 0.98_f32.powf(age)) / 0.02;
-        let point = self.origin + Vec2::Y * (rise / TILE);
-        let (camera, tr) = *view.camera;
-        let pos = camera.world_to_viewport(tr, point.extend(0.)).ok()? / view.ui.0;
-        let [x, y, w, h] = self.rect;
-        let min = pos + vec2(x, y);
-        Some(Rect::from_corners(min, min + vec2(w, h)))
+        self.origin + Vec2::Y * (rise / TILE)
     }
 
     // Damage and a later miss share the target's timer. A miss never
@@ -134,8 +134,10 @@ impl Number {
                 a == b && age < GROUP_FRAMES
             }
             (Status(a, _), Status(b, _)) => a == b && age < 45.,
-            (Player | PlayerCritical | Miss, Miss) => age < GROUP_FRAMES,
-            (Player | PlayerCritical, Player | PlayerCritical) => age <= GROUP_FRAMES,
+            (Player(a) | PlayerCritical(a) | Miss(a), Miss(b)) => a == b && age < GROUP_FRAMES,
+            (Player(a) | PlayerCritical(a), Player(b) | PlayerCritical(b)) => {
+                a == b && age <= GROUP_FRAMES
+            }
             _ => false,
         }
     }
@@ -151,14 +153,14 @@ impl Number {
         }
         match &mut self.kind {
             NumberKind::Creature { critical, .. } => *critical = true,
-            NumberKind::Player => self.kind = NumberKind::PlayerCritical,
+            NumberKind::Player(id) => self.kind = NumberKind::PlayerCritical(*id),
             _ => return false,
         }
         true
     }
 }
 
-#[derive(Default)]
+#[derive(Component, Default)]
 pub(super) struct Labels {
     active: Vec<Number>,
     blocked: Vec<(Entity, f64)>,
@@ -213,8 +215,7 @@ impl Labels {
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct View<'w, 's> {
-    camera: Single<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera2d>>,
+pub(super) struct View<'w> {
     visit: Res<'w, RoomVisit>,
     preferences: Res<'w, GameOptions>,
     clock: Res<'w, Time<Fixed>>,
@@ -229,106 +230,129 @@ pub(super) struct View<'w, 's> {
 pub(super) fn draw(
     mut commands: Commands,
     mut hits: MessageReader<CombatNumber>,
-    mut labels: Local<Labels>,
+    mut cameras: Query<(Entity, &Camera, &GlobalTransform, &PlayerView, &mut Labels)>,
+    players: Query<&crate::play::vision::Vision>,
     view: View,
 ) {
-    if view.visit.is_changed() {
-        for number in labels.active.drain(..) {
-            commands.entity(number.entity).despawn();
+    let hits = hits.read().collect::<smallvec::SmallVec<[_; 8]>>();
+    for (entity, camera, tr, actors, mut labels) in &mut cameras {
+        let sight = players.get(actors.owner).ok();
+        let labels = &mut *labels;
+        if view.visit.is_changed() {
+            for number in labels.active.drain(..) {
+                commands.entity(number.entity).despawn();
+            }
+            labels.blocked.clear();
         }
-        labels.blocked.clear();
-    }
-    let hz = f64::from(REFERENCE_HZ);
-    let labels = &mut *labels;
-    let mode = view.preferences.damage;
-    for hit in hits.read() {
-        if labels.suppressed(hit, mode) {
-            continue;
-        }
-        if (mode == DamageDisplay::Grouped || matches!(hit.kind, NumberKind::Status(..)))
-            && let Some(number) = labels.active.iter_mut().rev().find(|n| n.groups(hit))
-        {
-            if !hit.kind.direct_damage() {
+        let hz = f64::from(REFERENCE_HZ);
+        let mode = view.preferences.damage;
+        for &hit in &hits {
+            // Unit.udarBullet. A miss must not reveal a target to a player
+            // who cannot see it, even when their teammate has line of sight.
+            if matches!(hit.kind, NumberKind::CreatureMiss(_))
+                && !sight.is_some_and(|sight| sight.sees_unit(hit.center))
+            {
                 continue;
             }
-            let enlarge = number.accumulate(hit);
-            let mut label = commands.entity(number.entity);
-            label.insert(Text::new(number.total.round().to_string()));
-            if enlarge {
-                let style = &view.data.fields[number.kind.style()];
-                number.rect = style.rect.map(|v| v * CRITICAL_SCALE);
-                label.insert(view.font.text(style.size * CRITICAL_SCALE));
+            if labels.suppressed(hit, mode) {
+                continue;
             }
-            continue;
-        }
-        let style = &view.data.fields[hit.kind.style()];
-        let [r, g, b] = style.rgb;
-        // Pers.expa scales the whole visualNumb clip about its origin.
-        let amount = hit.amount.round();
-        let (text, scale, alpha) = match hit.kind {
-            NumberKind::Miss | NumberKind::CreatureMiss(_) => {
-                (view.language.0["gui/miss"].0.clone(), 1., 0.5)
-            }
-            NumberKind::Status(_, key) => {
-                let Some((text, _)) = view.language.0.get(key) else {
+            if (mode == DamageDisplay::Grouped || matches!(hit.kind, NumberKind::Status(..)))
+                && let Some(number) = labels.active.iter_mut().rev().find(|n| n.groups(hit))
+            {
+                if !hit.kind.direct_damage() {
                     continue;
-                };
-                (text.clone(), 1., 1.)
+                }
+                let enlarge = number.accumulate(hit);
+                let mut label = commands.entity(number.entity);
+                label.insert(Text::new(number.total.round().to_string()));
+                if enlarge {
+                    let style = &view.data.fields[number.kind.style()];
+                    let [x, y, w, h] = style.rect.map(|v| v * CRITICAL_SCALE);
+                    number.offset = vec2(x, y);
+                    label.insert((
+                        super::rect(0., 0., w, h),
+                        view.font.text(style.size * CRITICAL_SCALE),
+                    ));
+                }
+                continue;
             }
-            NumberKind::MagicHealth | NumberKind::Regeneration => (format!("+{amount}"), 1., 1.),
-            NumberKind::Experience => (format!("+{amount}xp"), 1.5, 0.5),
-            kind if kind.critical() => (amount.to_string(), CRITICAL_SCALE, 1.),
-            _ => (amount.to_string(), 1., 1.),
-        };
-        let entity = commands
-            .spawn((
-                Text::new(text),
-                TextLayout::justify(Justify::Center),
-                view.font.text(style.size * scale),
-                TextColor(Color::srgb_u8(r, g, b).with_alpha(alpha)),
-                GlobalZIndex(-1),
-            ))
+            let style = &view.data.fields[hit.kind.style()];
+            let [r, g, b] = style.rgb;
+            // Pers.expa scales the whole visualNumb clip about its origin.
+            let amount = hit.amount.round();
+            let (text, scale, alpha) = match hit.kind {
+                NumberKind::Miss(_) | NumberKind::CreatureMiss(_) => {
+                    (view.language.0["gui/miss"].0.clone(), 1., 0.5)
+                }
+                NumberKind::Status(_, key) => {
+                    let Some((text, _)) = view.language.0.get(key) else {
+                        continue;
+                    };
+                    (text.clone(), 1., 1.)
+                }
+                NumberKind::MagicHealth | NumberKind::Regeneration => {
+                    (format!("+{amount}"), 1., 1.)
+                }
+                NumberKind::Experience => (format!("+{amount}xp"), 1.5, 0.5),
+                kind if kind.critical() => (amount.to_string(), CRITICAL_SCALE, 1.),
+                _ => (amount.to_string(), 1., 1.),
+            };
+            let [x, y, w, h] = style.rect.map(|v| v * scale);
+            let entity = super::spawn_readout(
+                &mut commands,
+                entity,
+                (
+                    super::rect(0., 0., w, h),
+                    Text::new(text),
+                    TextLayout::justify(Justify::Center),
+                    view.font.text(style.size * scale),
+                    TextColor(Color::srgb_u8(r, g, b).with_alpha(alpha)),
+                    GlobalZIndex(-1),
+                ),
+            )
             .id();
-        let jitter = || fastrand::f32() - 0.5;
-        let offset = match hit.kind {
-            // Unit.damage offsets independent labels before emitting them.
-            NumberKind::Periodic | NumberKind::PinkCloud => vec2(jitter() * 40., 15.),
-            kind if kind.direct_damage() || matches!(kind, NumberKind::CreatureMiss(_)) => {
-                Vec2::X * jitter() * 40.
+            let jitter = || fastrand::f32() - 0.5;
+            let offset = match hit.kind {
+                // Unit.damage offsets independent labels before emitting them.
+                NumberKind::Periodic | NumberKind::PinkCloud => vec2(jitter() * 40., 15.),
+                kind if kind.direct_damage() || matches!(kind, NumberKind::CreatureMiss(_)) => {
+                    Vec2::X * jitter() * 40.
+                }
+                _ => vec2(jitter(), jitter()) * 20.,
+            };
+            let offset = offset + Vec2::Y * labels.hit_rise(hit, mode);
+            let number = Number::new(entity, hit, offset, vec2(x, y));
+            if let Some(key) = hit.kind.icon() {
+                let [x, y, w, h] = view.data.layout[key].map(|v| v * scale);
+                commands.entity(entity).with_child((
+                    super::rect(x - number.offset.x, y - number.offset.y, w, h),
+                    ImageNode::new(view.art.load(format!("pip/{key}"))),
+                ));
             }
-            _ => vec2(jitter(), jitter()) * 20.,
-        };
-        let offset = offset + Vec2::Y * labels.hit_rise(hit, mode);
-        let number = Number::new(entity, hit, offset, style.rect.map(|v| v * scale));
-        if let Some(key) = hit.kind.icon() {
-            let [x, y, w, h] = view.data.layout[key].map(|v| v * scale);
-            let [x, y, w, h] = [x - number.rect[0], y - number.rect[1], w, h];
-            commands.entity(entity).with_child((
-                super::rect(x, y, w, h),
-                ImageNode::new(view.art.load(format!("pip/{key}"))),
-            ));
+            labels.active.push(number);
         }
-        labels.active.push(number);
+        let now = view.clock.elapsed_secs_f64();
+        labels
+            .blocked
+            .retain(|&(_, when)| (now - when) * hz < GROUP_FRAMES);
+        labels.active.retain(|number| {
+            if (now - number.last) * hz >= LIFETIME {
+                commands.entity(number.entity).despawn();
+                return false;
+            }
+            super::place_caption(
+                commands.entity(number.entity),
+                camera,
+                tr,
+                number.point(now),
+                number.offset,
+                view.ui.0,
+                view.menu.open,
+            );
+            true
+        });
     }
-    let now = view.clock.elapsed_secs_f64();
-    labels
-        .blocked
-        .retain(|&(_, when)| (now - when) * hz < GROUP_FRAMES);
-    labels.active.retain(|number| {
-        if (now - number.last) * hz >= LIFETIME {
-            commands.entity(number.entity).despawn();
-            return false;
-        }
-        let Some(bounds) = number.bounds(&view, now) else {
-            return true;
-        };
-        let mut node = super::rect(bounds.min.x, bounds.min.y, bounds.width(), bounds.height());
-        if view.menu.open {
-            node.display = Display::None;
-        }
-        commands.entity(number.entity).insert(node);
-        true
-    });
 }
 
 #[test]
@@ -350,7 +374,7 @@ fn blocked_damage_extends_the_group_without_repainting_a_sneak_hit() {
         Entity::PLACEHOLDER,
         &first,
         Vec2::ZERO,
-        [0.; 4],
+        Vec2::ZERO,
     ));
     // A positive but sub-threshold hit is not a fully blocked hit.
     let next = hit(17., 4., false, true);
@@ -384,18 +408,21 @@ fn blocked_damage_extends_the_group_without_repainting_a_sneak_hit() {
 #[test]
 fn a_player_critical_enlarges_the_same_damage_group_only_once() {
     use NumberKind::{Miss, Player, PlayerCritical};
+    let id = PlayerId::HOST;
     let hit = |kind, frame: f64| CombatNumber {
         kind,
         center: Vec2::ZERO,
         amount: 5.,
         time: frame / f64::from(REFERENCE_HZ),
     };
-    let first = hit(Player, 0.);
-    let mut number = Number::new(Entity::PLACEHOLDER, &first, Vec2::ZERO, [0.; 4]);
+    let first = hit(Player(id), 0.);
+    let mut number = Number::new(Entity::PLACEHOLDER, &first, Vec2::ZERO, Vec2::ZERO);
+    assert!(!number.groups(&hit(PlayerCritical(PlayerId(1)), 0.)));
+    assert!(!number.groups(&hit(Miss(PlayerId(1)), 0.)));
     for (kind, frame, enlarge) in [
-        (PlayerCritical, 8., true),
-        (Player, 16., false),
-        (PlayerCritical, 24., false),
+        (PlayerCritical(id), 8., true),
+        (Player(id), 16., false),
+        (PlayerCritical(id), 24., false),
     ] {
         let next = hit(kind, frame);
         assert!(number.groups(&next));
@@ -404,25 +431,30 @@ fn a_player_critical_enlarges_the_same_damage_group_only_once() {
         assert_eq!(number.kind.style(), "numb2");
     }
     assert_eq!(number.total, 20.);
-    assert!(number.groups(&hit(Miss, 32.)));
-    assert!(!number.groups(&hit(Player, 35.)));
+    assert!(number.groups(&hit(Miss(id), 32.)));
+    assert!(!number.groups(&hit(Player(id), 35.)));
 }
 
 #[test]
 fn individual_damage_only_offsets_simultaneous_hits_on_one_target() {
     let mut labels = Labels::default();
     let mut hit = CombatNumber {
-        kind: NumberKind::Player,
+        kind: NumberKind::Player(PlayerId::HOST),
         center: Vec2::ZERO,
         amount: 4.,
         time: 0.,
     };
     let mode = DamageDisplay::Individual;
     assert_eq!(labels.hit_rise(&hit, mode), 15.);
-    labels
-        .active
-        .push(Number::new(Entity::PLACEHOLDER, &hit, Vec2::ZERO, [0.; 4]));
-    hit.kind = NumberKind::PlayerCritical;
+    labels.active.push(Number::new(
+        Entity::PLACEHOLDER,
+        &hit,
+        Vec2::ZERO,
+        Vec2::ZERO,
+    ));
+    hit.kind = NumberKind::PlayerCritical(PlayerId(1));
+    assert_eq!(labels.hit_rise(&hit, mode), 15.);
+    hit.kind = NumberKind::PlayerCritical(PlayerId::HOST);
     assert_eq!(labels.hit_rise(&hit, mode), 30.);
     hit.time += 1. / 128.;
     assert_eq!(labels.hit_rise(&hit, mode), 15.);
@@ -447,7 +479,7 @@ fn grouped_damage_stays_at_contact_except_after_a_same_step_miss_on_its_victim()
         Entity::PLACEHOLDER,
         &hit,
         Vec2::Y * 15.,
-        [-80., -20., 160., 24.],
+        vec2(-80., -20.),
     ));
     assert_eq!(labels.hit_rise(&hit, DamageDisplay::Individual), 30.);
     let damage = |target| NumberKind::Creature {

@@ -1,9 +1,6 @@
 //! Grafon.drawSats and Grafon.specEffect share one optional scene pass.
 //! Plan the world and projected effects under the sharp interface.
-use crate::{
-    play::sats::{BlastPreview, Sats},
-    story::StoryState,
-};
+use crate::{play::sats::BlastPreview, story::StoryState};
 use bevy::{
     asset::{embedded_asset, load_embedded_asset},
     core_pipeline::{Core2d, Core2dSystems, FullscreenShader, tonemapping::tonemapping},
@@ -53,16 +50,20 @@ enum SceneFilter {
 }
 
 fn toggle(
-    sats: Res<Sats>,
     story: Res<StoryState>,
-    blast: Res<BlastPreview>,
-    cameras: Query<(Entity, &Camera, &Projection, Option<&SceneFilter>), With<Camera2d>>,
+    cameras: Query<(
+        Entity,
+        &Camera,
+        &Projection,
+        &BlastPreview,
+        Option<&SceneFilter>,
+    )>,
     mut commands: Commands,
 ) {
-    for (entity, camera, projection, current) in &cameras {
+    for (entity, camera, projection, blast, current) in &cameras {
         let filter = if let Some(matrix) = story.scene_color {
             Some(SceneFilter::Color(matrix))
-        } else if sats.planning() {
+        } else if let Some(ring) = blast.0 {
             let blur = match projection {
                 Projection::Orthographic(ortho) => {
                     let dpi = camera.target_scaling_factor().unwrap_or(1.);
@@ -70,10 +71,7 @@ fn toggle(
                 }
                 _ => 1.,
             };
-            Some(SceneFilter::Planning {
-                blur,
-                ring: blast.0,
-            })
+            Some(SceneFilter::Planning { blur, ring })
         } else {
             None
         };

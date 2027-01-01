@@ -83,13 +83,13 @@ pub(super) fn advance(
                 )
             }
         };
-        let size = vec2(line.w as f32, line.h as f32);
-        let offset = vec2(size.x * 0.5 - line.ax, line.ay - size.y * 0.5);
-        let factor = scale * (line.scale / TILE);
-        sprite.rect = Some(line.cell(frame as u32 % line.count));
-        sprite.custom_size = Some(size * factor);
-        pose.rotation = Quat::from_rotation_z(angle);
-        pose.translation = origin.extend(4.5) + pose.rotation * (offset * factor).extend(0.);
+        let frame = FramePlacement::new(
+            line.cell(frame as u32 % line.count),
+            vec2(line.ax, line.ay),
+            scale * (line.scale / TILE),
+        );
+        frame.update(&mut sprite);
+        pose.set_if_neq(mounted(origin.extend(4.5), frame.offset, angle));
         filter.set_if_neq(PictureFilter::Arc { alpha, screen });
         bolt.age += time.delta_secs() * REFERENCE_HZ;
     }

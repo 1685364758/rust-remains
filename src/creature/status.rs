@@ -224,17 +224,17 @@ impl Brain {
 struct TimedWound {
     remaining: u16,
     power: f32,
-    rival: bool,
+    owner: Option<PlayerId>,
 }
 
 impl TimedWound {
-    fn refresh(&mut self, frames: u16, power: f32, rival: bool) -> bool {
+    fn refresh(&mut self, frames: u16, power: f32, owner: Option<PlayerId>) -> bool {
         self.remaining = frames;
         if power < self.power {
             return false;
         }
         self.power = power;
-        self.rival = rival;
+        self.owner = owner;
         true
     }
 
@@ -248,7 +248,7 @@ impl TimedWound {
         if self.remaining == 0 {
             self.power = 0.;
         }
-        due.then_some((Periodic::Affliction { rival: self.rival }, damage))
+        due.then_some((Periodic::Affliction(self.owner), damage))
     }
 }
 
@@ -268,11 +268,11 @@ pub(crate) struct Ailments {
     pub(super) wounds: Wounds,
     blindness: u16,
     // Effects share their original clocks, but can come from different combatants.
-    rival_burn: bool,
+    burn_owner: Option<PlayerId>,
     // A blocked splash can still hurt on its first chemical burn pulse.
     pub(super) pending_acid: Option<Offender>,
-    rival_poison: bool,
-    rival_bleed: bool,
+    poison_owner: Option<PlayerId>,
+    bleed_owner: Option<PlayerId>,
 }
 
 impl Ailments {
@@ -355,9 +355,9 @@ impl Ailments {
         self.refresh_modifiers(before, data);
     }
 
-    pub(crate) fn bleed(&mut self, amount: f32, rival: bool) {
+    pub(crate) fn bleed(&mut self, amount: f32, owner: Option<PlayerId>) {
         self.wounds.bleeding += amount;
-        self.rival_bleed = rival;
+        self.bleed_owner = owner;
     }
 
     pub(crate) fn blocked_splash(&mut self, source: Offender, power: f32) {
@@ -371,7 +371,7 @@ impl Ailments {
         &mut self,
         effect: Affliction,
         power: f32,
-        rival: bool,
+        owner: Option<PlayerId>,
         data: &PipData,
     ) -> &'static str {
         let id = match effect {
@@ -380,13 +380,13 @@ impl Ailments {
             Affliction::Blindness => "blindness",
             Affliction::Chemburn => "chemburn",
             Affliction::PinkCloud => "pinkcloud",
-            Affliction::Cut | Affliction::Poison => return self.afflict(effect, 0, power, rival),
+            Affliction::Cut | Affliction::Poison => return self.afflict(effect, 0, power, owner),
         };
         self.apply_affliction(
             effect,
             (data.timed_effects[id].seconds * REFERENCE_HZ) as u16,
             power,
-            rival,
+            owner,
             data,
         )
     }
@@ -396,11 +396,11 @@ impl Ailments {
         effect: Affliction,
         frames: u16,
         power: f32,
-        rival: bool,
+        owner: Option<PlayerId>,
         data: &PipData,
     ) -> &'static str {
         let before = self.active_modifiers();
-        let name = self.afflict(effect, frames, power, rival);
+        let name = self.afflict(effect, frames, power, owner);
         self.refresh_modifiers(before, data);
         name
     }
@@ -428,27 +428,27 @@ impl Ailments {
         effect: Affliction,
         frames: u16,
         power: f32,
-        rival: bool,
+        owner: Option<PlayerId>,
     ) -> &'static str {
         match effect {
             Affliction::Chemburn => {
-                if self.chemburn.refresh(frames, power, rival) {
+                if self.chemburn.refresh(frames, power, owner) {
                     self.pending_acid = None;
                 }
                 "eff/chemburn"
             }
             Affliction::PinkCloud => {
-                self.pink_cloud.refresh(frames, power, rival);
+                self.pink_cloud.refresh(frames, power, owner);
                 "eff/pinkcloud"
             }
             Affliction::Cut => {
-                self.bleed(power, rival);
+                self.bleed(power, owner);
                 "info/cut"
             }
             Affliction::Poison => {
                 self.wounds.poison += power;
                 if power > 0. {
-                    self.rival_poison = rival;
+                    self.poison_owner = owner;
                 }
                 "pip/poison"
             }
@@ -458,7 +458,7 @@ impl Ailments {
                 self.burning = frames;
                 if power >= self.burn_damage {
                     self.burn_damage = power;
-                    self.rival_burn = rival;
+                    self.burn_owner = owner;
                 }
                 "eff/burning"
             }
@@ -549,21 +549,15 @@ impl Ailments {
         }
         let burn = self.effects(wet, data);
         if let Some(damage) = burn {
-            emit(
-                Periodic::Affliction {
-                    rival: self.rival_burn,
-                },
-                damage,
-                3,
-            );
+            emit(Periodic::Affliction(self.burn_owner), damage, 3);
         }
         if let Some((bleed, poison)) = self.wounds.tick() {
-            for (kind, damage, rival) in [
-                (13, bleed, self.rival_bleed),
-                (12, poison, self.rival_poison),
+            for (kind, damage, owner) in [
+                (13, bleed, self.bleed_owner),
+                (12, poison, self.poison_owner),
             ] {
                 if damage > 0. {
-                    emit(Periodic::Affliction { rival }, damage, kind);
+                    emit(Periodic::Affliction(owner), damage, kind);
                 }
             }
         }
@@ -645,9 +639,12 @@ mod tests {
         world.init_resource::<Messages<MotionEvent>>();
         brain.water_contact(&mut world.commands(), &body, body.size.y, 1., true, true);
         assert!(!brain.airborne());
-        brain
-            .ailments
-            .afflict(Affliction::Burning, 7 * REFERENCE_HZ as u16, 6., false);
+        brain.ailments.afflict(
+            Affliction::Burning,
+            7 * REFERENCE_HZ as u16,
+            6.,
+            Some(PlayerId::HOST),
+        );
         assert_eq!(
             brain.ailments.effects(body.wet, &PipData::default()),
             Some(6.)
@@ -668,10 +665,10 @@ mod tests {
         brain.ailments.concuss(data);
         brain
             .ailments
-            .weapon_effect(Affliction::Freezing, 0., false, data);
+            .weapon_effect(Affliction::Freezing, 0., Some(PlayerId::HOST), data);
         brain
             .ailments
-            .weapon_effect(Affliction::Blindness, 0., false, data);
+            .weapon_effect(Affliction::Blindness, 0., Some(PlayerId::HOST), data);
         assert_eq!(brain.ailments.contusion, 1800);
         assert_eq!(brain.ailments.modifiers.drag, 0.75 * 0.75);
         assert_eq!(brain.ailments.modifiers.precision, 0.8 * 0.4);
@@ -702,14 +699,16 @@ mod tests {
         let second = REFERENCE_HZ as u16;
         brain
             .ailments
-            .afflict(Affliction::Burning, second * 7, 6., false);
-        brain.ailments.bleed(2., false);
+            .afflict(Affliction::Burning, second * 7, 6., Some(PlayerId::HOST));
+        brain.ailments.bleed(2., Some(PlayerId::HOST));
         assert_eq!(brain.ailments.effects(false, &data), Some(6.));
         assert_eq!(brain.ailments.wounds.tick(), Some((2_f32.sqrt(), 0.)));
         for frame in 1..second {
             if frame == second / 2 {
-                brain.ailments.bleed(2., false);
-                brain.ailments.afflict(Affliction::Poison, 0, 4., false);
+                brain.ailments.bleed(2., Some(PlayerId::HOST));
+                brain
+                    .ailments
+                    .afflict(Affliction::Poison, 0, 4., Some(PlayerId::HOST));
             }
             assert_eq!(brain.ailments.effects(true, &data), None);
             assert_eq!(brain.ailments.wounds.tick(), None);
@@ -729,27 +728,27 @@ mod tests {
         let mut status = Ailments::default();
         let data = PipData::default();
         let second = REFERENCE_HZ as u16;
-        status.afflict(Affliction::PinkCloud, second, 20., true);
-        status.afflict(Affliction::Chemburn, second, 4., false);
+        status.afflict(Affliction::PinkCloud, second, 20., None);
+        status.afflict(Affliction::Chemburn, second, 4., Some(PlayerId(1)));
         let mut pulses = Vec::new();
         for frame in 0..=3 * second {
             if frame == 1 {
-                status.afflict(Affliction::PinkCloud, 2 * second, 10., false);
+                status.afflict(Affliction::PinkCloud, 2 * second, 10., Some(PlayerId::HOST));
             }
             status.tick_damage(false, &data, |origin, damage, kind| {
-                let Periodic::Affliction { rival } = origin else {
+                let Periodic::Affliction(owner) = origin else {
                     panic!("unexpected wound source");
                 };
-                pulses.push((frame, kind, damage, rival));
+                pulses.push((frame, kind, damage, owner));
             });
         }
         assert_eq!(
             pulses,
             [
-                (0, 10, 4., false),
-                (0, 19, 20., true),
-                (1, 19, 20., true),
-                (second + 1, 19, 20., true),
+                (0, 10, 4., Some(PlayerId(1))),
+                (0, 19, 20., None),
+                (1, 19, 20., None),
+                (second + 1, 19, 20., None),
             ]
         );
         assert!(!status.needs_tick());
@@ -762,7 +761,7 @@ mod tests {
         let second = REFERENCE_HZ as u16;
         brain
             .ailments
-            .afflict(Affliction::Burning, second * 7, 6., false);
+            .afflict(Affliction::Burning, second * 7, 6., Some(PlayerId::HOST));
         let tick = brain.ailments.effects(false, &data);
         assert_eq!(tick, Some(6.));
         assert_eq!(brain.shock, 0);
@@ -776,10 +775,10 @@ mod tests {
         assert_eq!(brain.shock, 0);
         brain
             .ailments
-            .afflict(Affliction::Burning, second * 7, 6., false);
+            .afflict(Affliction::Burning, second * 7, 6., Some(PlayerId::HOST));
         brain
             .ailments
-            .afflict(Affliction::Burning, second * 7, 2., false);
+            .afflict(Affliction::Burning, second * 7, 2., Some(PlayerId::HOST));
         for frame in 0..second * 7 {
             assert_eq!(
                 brain.ailments.effects(false, &data),
@@ -789,7 +788,7 @@ mod tests {
         assert_eq!(brain.ailments.effects(false, &data), None);
         brain
             .ailments
-            .afflict(Affliction::Burning, second * 7, 2., false);
+            .afflict(Affliction::Burning, second * 7, 2., Some(PlayerId::HOST));
         assert_eq!(brain.ailments.effects(true, &data), None);
         assert_eq!(brain.ailments.burning, 0);
     }
@@ -830,7 +829,7 @@ mod tests {
         );
         brain
             .ailments
-            .apply_affliction(Affliction::Freezing, 2, 0.75, false, pip);
+            .apply_affliction(Affliction::Freezing, 2, 0.75, Some(PlayerId::HOST), pip);
         assert!((brain.damage_taken(stats, 10., 3) - 0.5).abs() < 0.001);
         assert!(
             !brain

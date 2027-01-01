@@ -251,8 +251,9 @@ impl QuestStage {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Rewards<'w, 's> {
     data: Res<'w, PipData>,
-    player: Single<'w, 's, (&'static mut Inventory, &'static mut Vitals, &'static Player)>,
-    focus: ResMut<'w, Focus>,
+    player:
+        crate::LocalActor<'w, 's, (&'static mut Inventory, &'static mut Vitals, &'static Player)>,
+    focus: crate::LocalActor<'w, 's, &'static mut Focus>,
     sound: MessageWriter<'w, Cue>,
     xp: MessageWriter<'w, Experience>,
     clock: Res<'w, Time<Real>>,
@@ -268,6 +269,7 @@ impl Rewards<'_, '_> {
             .find(kind, name, variant)
             .expect("validated quest item");
         let pickup = ItemTaken {
+            owner: crate::play::PlayerId::HOST,
             id,
             count,
             feet: Some(self.player.2.feet),

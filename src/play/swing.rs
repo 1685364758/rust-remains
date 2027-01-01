@@ -13,7 +13,7 @@ use crate::{
 };
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub(crate) struct Swing {
     pub id: Option<Id>,
     pub origin: Vec2,
@@ -587,318 +587,342 @@ pub(crate) fn follow_melee(
 }
 
 pub(super) fn advance(
-    (mut swing, aim): (ResMut<Swing>, Res<ranged::Aim>),
+    mut players: Query<(
+        &PlayerId,
+        &Player,
+        &mut Inventory,
+        &Vitals,
+        &mut Swing,
+        &ranged::Aim,
+        &mut Controls,
+        &mut sats::Sats,
+        &Pointer,
+        &mut Focus,
+    )>,
     mut tick: AttackInput,
-    lookup: (Res<Catalog>, ResMut<Controls>, ResMut<sats::Sats>),
-    player: Single<(&Player, &mut Inventory, &Vitals)>,
+    catalog: Res<Catalog>,
     room: Res<Room>,
     mut targets: Targets<'_, '_>,
     (mut hits, mut preparations): (MessageWriter<Blow>, MessageWriter<MotorCue>),
 ) {
-    let (catalog, mut controls, mut sats) = lookup;
-    let (actor, mut bag, vitals) = player.into_inner();
     let data = &*tick.data;
-    let equipped = bag.held().and_then(|id| {
-        let def = catalog.get(id);
-        let spec = weapon(data, def)?;
-        let entry = data.entry(def);
-        Some((id, spec, entry, entry.weapon_mass_for(def.variant)))
-    });
-    let Some((id, spec, entry, mass)) = equipped else {
-        if swing.id.is_some() {
-            *swing = default();
-        }
-        return;
-    };
-    let facing = f32::from(actor.facing);
-    let feet = actor.feet;
-    let height = actor.height(&room);
-    let torso = feet + Vec2::Y * height * 0.5;
-    if swing.id != Some(id) {
-        *swing = Swing {
-            id: Some(id),
-            origin: torso,
-            previous: torso,
-            side: facing,
-            ..default()
-        };
-    }
-    let press = controls.press_edge(Action::Attack);
-    let cursor = tick.weapon_cursor(
-        &controls,
-        press,
-        sats.aiming_at().filter(|_| sats.for_weapon(id)),
-        torso + Vec2::X * facing * room.player.width,
-    );
-    let dt = sats.weapon_frames(id, tick.time.delta_secs() * REFERENCE_HZ);
-    let melee = MeleeAim::new(&room, actor, vitals, spec);
-    // Thrusts commit to the original point. A continuous tool tracks
-    // the live cursor, keeping the midpoint of its active section under it.
-    let cursor = if spec.motion == SwingMotion::Thrust {
-        swing.cycle.as_ref().map_or(cursor, |c| c.cursor)
-    } else {
-        cursor
-    };
-    let direction = (cursor - melee.sight)
-        .try_normalize()
-        .unwrap_or(Vec2::X * facing);
-    let target = melee.grip(cursor, swing.side);
-    swing.side = if spec.motion == SwingMotion::Arc {
-        melee.arc_side(cursor)
-    } else if target.x > feet.x {
-        1.
-    } else {
-        -1.
-    };
-    swing.previous = swing.origin;
-    swing.origin = follow_melee(
-        swing.origin,
-        melee.origin,
-        target,
-        actor.feet - actor.previous,
-        melee.radius,
-        follow_speed(vitals, &room, mass),
-        dt,
-    );
-    let drift = (swing.origin - swing.previous) * (TILE / dt);
-    let tilt = ((drift.x * swing.side - drift.y) * 0.5).to_radians();
-    let side = swing.side;
-    let origin = swing.origin;
-    // Clip both contact and art. Feeding a clipped position back into the
-    // spring changes the next tick's drift, tilt and readiness.
-    let contact_origin = room.melee_grip(melee.sight, origin);
-    swing.angle = if spec.motion == SwingMotion::Arc {
-        angle(side, 0.)
-    } else {
-        direction.to_angle()
-    } - tilt;
-    swing.trail = 0.;
-    swing.empowered = false;
-    swing.display = display_grip(
-        &room,
-        spec,
-        contact_origin,
-        Vec2::ZERO,
-        Vec2::from_angle(swing.angle),
-    );
-    swing.age = if swing.action.take().is_some() {
-        swing.age + dt
-    } else {
-        0.
-    };
-    let was_spinning = std::mem::take(&mut swing.spinning);
-    let dead = vitals.health <= 0.;
-    if bag.is_switching() || dead {
-        swing.combo = default();
-        swing.repeat_lock = false;
-    }
-    if dead {
-        swing.cycle = None;
-        return;
-    }
-    let held = aim.primary_pull()
-        && (controls.automatic()
-            || controls.held(Action::Attack)
-                && (swing.cycle.is_none() || !controls.released(Action::Attack)));
-    swing.combo.tick(dt);
-    let manual = swing.pull(
-        controls.attacking(),
-        spec.repeat || bag.alicorn(),
-        press.is_some(),
-    ) && aim.primary_pull();
-    // UnitPlayer.actions calls attack(true) outside the manual hand lock.
-    // WClub.ready still requires the actual grip to approach the mark.
-    let queued = sats.for_weapon(id)
-        && sats.ready()
-        && ranged::primary_open(actor, &bag)
-        && swing.origin.distance_squared(target) < (10. / TILE).powi(2);
-    if let Some(cycle) = &swing.cycle {
-        if spec.combo && manual {
-            let left = cycle.duration.trunc() - cycle.elapsed.floor();
-            swing.combo.interrupt(left);
-        }
-    } else if queued || manual {
-        if bag.check_condition(id).is_err() {
-            controls.consume(&[Action::Attack]);
-            return;
-        }
-        let bonus = WeaponStats::new(vitals, entry, None);
-        if bonus.confidence == 0. {
-            if controls.pressed(Action::Attack) {
-                tick.focus.notify("info/weaponSkillLevel");
-            }
-            controls.consume(&[Action::Attack]);
-            return;
-        }
-        let duration =
-            spec.interval(vitals, bonus.confidence) * if room.wet(origin) { 2. } else { 1. };
-        // WClub.shoot snapshots damage before crash() wears the weapon.
-        // All contacts in a stroke use the same condition and cell.
-        let wear = (1. - 2. * bag.durability(id).unwrap_or(1.)).max(0.);
-        let mut damage = bonus.damage(spec.damage) * (1. - wear * 0.6);
-        let cell = if entry.capacity > 0 {
-            match bag.spend_charge(&catalog, data, id, duration.trunc(), room.practice()) {
-                Ok(cell) => {
-                    damage *= cell.ammo_damage;
-                    Some(cell)
-                }
-                Err(AttackError::Busy) => return,
-                Err(_) => {
-                    controls.consume(&[Action::Attack]);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let mut effects = bonus.effects;
-        effects.weapon = Some(super::strike::PlayerWeapon::Melee);
-        effects.source_gear = Some(id);
-        effects.decal = spec.decal;
-        effects
-            .critical
-            .apply_player_weapon(spec.kind, spec.crit, spec.crit_damage);
-        effects.penetration += spec.penetration;
-        effects.apply_round(cell, WeaponStats::bypass_chance(vitals, spec.crit));
-        effects.inflict(spec.status, spec.chance, spec.power);
-        let finisher = spec.combo && swing.combo.start(duration);
-        swing.repeat_lock = true;
-        swing.cycle = Some(Cycle {
-            order: if queued { sats.start_swing() } else { None },
-            trace: Trace {
-                previous: initial(spec.motion, side, direction, contact_origin),
-                designated: if queued { sats.aimed_entity() } else { None },
-                aim: cursor.floor().as_ivec2(),
-                ..default()
-            },
-            cursor,
-            duration,
-            charge: (spec.charge && !queued && held).then(Charge::default),
-            power: if finisher { 2. } else { 1. },
-            effects,
-            damage,
-            // WClub.shoot snapshots knockx by side. The upward impulse
-            // stays the same when the blade turns or the wielder moves.
-            impulse: vec2(side, 0.2) * (spec.knock * bonus.knock * SPEED_UNIT),
-            elapsed: 0.,
-            last_sample: -1,
-            sounded: false,
+    for (
+        &owner,
+        actor,
+        mut bag,
+        vitals,
+        mut swing,
+        aim,
+        mut controls,
+        mut sats,
+        pointer,
+        mut focus,
+    ) in &mut players
+    {
+        let equipped = bag.held().and_then(|id| {
+            let def = catalog.get(id);
+            let spec = weapon(data, def)?;
+            let entry = data.entry(def);
+            Some((id, spec, entry, entry.weapon_mass_for(def.variant)))
         });
-    }
-    let Some(mut cycle) = swing.cycle.take() else {
-        return;
-    };
-    // Reference frames gate the attack. Within that window sweep each
-    // simulation step, including full extension when the step crosses it.
-    let t = cycle.duration.trunc() - cycle.elapsed;
-    if t <= 0. {
-        return;
-    }
-    let frame = cycle.elapsed.floor() as i32;
-    let remaining = cycle.duration.trunc() - frame as f32;
-    let contact = active(spec.motion, remaining, cycle.duration);
-    let (offset, dir) = pose(
-        spec.motion,
-        side,
-        direction,
-        progress(t, cycle.duration, dt),
-    );
-    swing.angle = dir.to_angle() - if contact { 0. } else { tilt };
-    swing.display = display_grip(&room, spec, contact_origin, offset, dir);
-    if spec.motion == SwingMotion::Continuous {
-        // WClub releases the motor with the trigger, even when the
-        // blade has a final contact left in its committed stroke.
-        swing.spinning = !spec.prepare.is_empty() && (manual || cycle.order.is_some());
-        if swing.spinning && (!was_spinning || frame != cycle.last_sample) {
-            preparations.write(MotorCue {
-                sample: spec.prepare.clone(),
-                x: origin.x,
-                start_charge: (!was_spinning).then_some(0.),
-            });
-        }
-        let vibration = (cycle.elapsed * std::f32::consts::PI).sin();
-        swing.display += direction.perp() * vibration * (spec.knock / TILE);
-    }
-    swing.action = Some(false);
-    if let Some(charge) = &mut cycle.charge {
-        match charge.advance(dt, cycle.duration, held) {
-            None => cycle.charge = None,
-            Some(fraction) if charge.0 > 2. && remaining < cycle.duration * 5. / 6. => {
-                // The winding motion is visual only. Moving the pointer while
-                // charging must not sweep the intervening space.
-                cycle.power = 1. + fraction;
-                swing.display = contact_origin - Vec2::Y * fraction * 30. / TILE;
-                swing.angle = angle(side, 1. / 6.) - tilt;
-                cycle.trace.previous = (contact_origin, Vec2::from_angle(angle(side, 1. / 6.)));
-                swing.cycle = Some(cycle);
-                return;
+        let Some((id, spec, entry, mass)) = equipped else {
+            if swing.id.is_some() {
+                *swing = default();
             }
-            Some(_) => {}
-        }
-    }
-    if contact {
-        swing.action = Some(true);
-        if spec.motion == SwingMotion::Arc {
-            swing.empowered = cycle.power > 1.5;
-            swing.trail = if swing.empowered {
-                1.
-            } else {
-                (10. / cycle.duration).min(1.)
+            continue;
+        };
+        let facing = f32::from(actor.facing);
+        let feet = actor.feet;
+        let height = actor.height(&room);
+        let torso = feet + Vec2::Y * height * 0.5;
+        if swing.id != Some(id) {
+            *swing = Swing {
+                id: Some(id),
+                origin: torso,
+                previous: torso,
+                side: facing,
+                ..default()
             };
         }
-        if !cycle.sounded {
-            sound_at(
-                &mut tick.spatial,
-                origin,
-                &spec.sound,
-                0.5 + fastrand::f32() * 0.5,
-            );
-            cycle.sounded = true;
-        }
-        let sweep = match spec.motion {
-            SwingMotion::Continuous => frame != cycle.last_sample,
-            SwingMotion::Arc | SwingMotion::Thrust => t >= cycle.duration * 0.5,
+        let press = controls.press_edge(Action::Attack);
+        let cursor = pointer.weapon_cursor(
+            &controls,
+            press,
+            sats.aiming_at().filter(|_| sats.for_weapon(id)),
+            torso + Vec2::X * facing * actor.size(&room).x,
+        );
+        let dt = sats.weapon_frames(id, tick.time.delta_secs() * REFERENCE_HZ);
+        let melee = MeleeAim::new(&room, actor, vitals, spec);
+        // Thrusts commit to the original point. A continuous tool tracks
+        // the live cursor, keeping the midpoint of its active section under it.
+        let cursor = if spec.motion == SwingMotion::Thrust {
+            swing.cycle.as_ref().map_or(cursor, |c| c.cursor)
+        } else {
+            cursor
         };
-        if sweep {
-            cycle.trace.sweep(
-                &room,
-                &mut targets,
-                spec,
-                (contact_origin, offset, dir),
-                tick.focus.selected,
-                |point, target, points, direction| {
-                    sound_at(&mut tick.spatial, point, &spec.hit_sound, 1.);
-                    let Some(target) = target else { return };
-                    // Creature contacts may destroy a mine or spider. Only the
-                    // damage pass knows the cost of that hit.
-                    let mut effects = cycle.effects;
-                    effects.sweep = Some((direction, spec.flare));
-                    if matches!(target, Impact::Creature { .. }) {
-                        if spec.bleed_chance > 0. && fastrand::f32() < spec.bleed_chance {
-                            effects.bleed = spec.bleed;
-                        }
-                    } else {
-                        bag.wear(&catalog, data, id, points, room.practice());
-                    }
-                    hits.write(Blow {
-                        kind: spec.kind,
-                        audible: AUDIBLE_DECALS.contains(&spec.decal),
-                        target,
-                        force: spec.destroy,
-                        damage: cycle.damage * cycle.power,
-                        impulse: cycle.impulse * cycle.power,
-                        effects,
-                    });
-                },
-            );
+        let direction = (cursor - melee.sight)
+            .try_normalize()
+            .unwrap_or(Vec2::X * facing);
+        let target = melee.grip(cursor, swing.side);
+        swing.side = if spec.motion == SwingMotion::Arc {
+            melee.arc_side(cursor)
+        } else if target.x > feet.x {
+            1.
+        } else {
+            -1.
+        };
+        swing.previous = swing.origin;
+        swing.origin = follow_melee(
+            swing.origin,
+            melee.origin,
+            target,
+            actor.feet - actor.previous,
+            melee.radius,
+            follow_speed(vitals, &room, mass),
+            dt,
+        );
+        let drift = (swing.origin - swing.previous) * (TILE / dt);
+        let tilt = ((drift.x * swing.side - drift.y) * 0.5).to_radians();
+        let side = swing.side;
+        let origin = swing.origin;
+        // Clip both contact and art. Feeding a clipped position back into the
+        // spring changes the next tick's drift, tilt and readiness.
+        let contact_origin = room.melee_grip(melee.sight, origin);
+        swing.angle = if spec.motion == SwingMotion::Arc {
+            angle(side, 0.)
+        } else {
+            direction.to_angle()
+        } - tilt;
+        swing.trail = 0.;
+        swing.empowered = false;
+        swing.display = display_grip(
+            &room,
+            spec,
+            contact_origin,
+            Vec2::ZERO,
+            Vec2::from_angle(swing.angle),
+        );
+        swing.age = if swing.action.take().is_some() {
+            swing.age + dt
+        } else {
+            0.
+        };
+        let was_spinning = std::mem::take(&mut swing.spinning);
+        let dead = vitals.health <= 0.;
+        if bag.is_switching() || dead {
+            swing.combo = default();
+            swing.repeat_lock = false;
         }
-    }
-    cycle.last_sample = frame;
-    cycle.elapsed += dt;
-    if cycle.elapsed < cycle.duration.trunc() {
-        swing.cycle = Some(cycle);
-    } else if let Some(id) = cycle.order {
-        sats.used(id, true);
+        if dead {
+            swing.cycle = None;
+            continue;
+        }
+        let held = aim.primary_pull()
+            && (controls.automatic()
+                || controls.held(Action::Attack)
+                    && (swing.cycle.is_none() || !controls.released(Action::Attack)));
+        swing.combo.tick(dt);
+        let manual = swing.pull(
+            controls.attacking(),
+            spec.repeat || bag.alicorn(),
+            press.is_some(),
+        ) && aim.primary_pull();
+        // UnitPlayer.actions calls attack(true) outside the manual hand lock.
+        // WClub.ready still requires the actual grip to approach the mark.
+        let queued = sats.for_weapon(id)
+            && sats.ready()
+            && ranged::primary_open(actor, &bag)
+            && swing.origin.distance_squared(target) < (10. / TILE).powi(2);
+        if let Some(cycle) = &swing.cycle {
+            if spec.combo && manual {
+                let left = cycle.duration.trunc() - cycle.elapsed.floor();
+                swing.combo.interrupt(left);
+            }
+        } else if queued || manual {
+            if bag.check_condition(id).is_err() {
+                controls.consume(&[Action::Attack]);
+                continue;
+            }
+            let bonus = WeaponStats::new(vitals, entry, None);
+            if bonus.confidence == 0. {
+                if controls.pressed(Action::Attack) {
+                    focus.notify("info/weaponSkillLevel");
+                }
+                controls.consume(&[Action::Attack]);
+                continue;
+            }
+            let duration =
+                spec.interval(vitals, bonus.confidence) * if room.wet(origin) { 2. } else { 1. };
+            // WClub.shoot snapshots damage before crash() wears the weapon.
+            // All contacts in a stroke use the same condition and cell.
+            let wear = (1. - 2. * bag.durability(id).unwrap_or(1.)).max(0.);
+            let mut damage = bonus.damage(spec.damage) * (1. - wear * 0.6);
+            let cell = if entry.capacity > 0 {
+                match bag.spend_charge(&catalog, data, id, duration.trunc(), room.practice()) {
+                    Ok(cell) => {
+                        damage *= cell.ammo_damage;
+                        Some(cell)
+                    }
+                    Err(AttackError::Busy) => continue,
+                    Err(_) => {
+                        controls.consume(&[Action::Attack]);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let mut effects = bonus.effects;
+            effects.weapon = Some(super::strike::PlayerWeapon::Melee);
+            effects.source_gear = Some(id);
+            effects.decal = spec.decal;
+            effects
+                .critical
+                .apply_player_weapon(spec.kind, spec.crit, spec.crit_damage);
+            effects.penetration += spec.penetration;
+            effects.apply_round(cell, WeaponStats::bypass_chance(vitals, spec.crit));
+            effects.inflict(spec.status, spec.chance, spec.power);
+            let finisher = spec.combo && swing.combo.start(duration);
+            swing.repeat_lock = true;
+            swing.cycle = Some(Cycle {
+                order: if queued { sats.start_swing() } else { None },
+                trace: Trace {
+                    previous: initial(spec.motion, side, direction, contact_origin),
+                    designated: if queued { sats.aimed_entity() } else { None },
+                    aim: cursor.floor().as_ivec2(),
+                    ..default()
+                },
+                cursor,
+                duration,
+                charge: (spec.charge && !queued && held).then(Charge::default),
+                power: if finisher { 2. } else { 1. },
+                effects,
+                damage,
+                // WClub.shoot snapshots knockx by side. The upward impulse
+                // stays the same when the blade turns or the wielder moves.
+                impulse: vec2(side, 0.2) * (spec.knock * bonus.knock * SPEED_UNIT),
+                elapsed: 0.,
+                last_sample: -1,
+                sounded: false,
+            });
+        }
+        let Some(mut cycle) = swing.cycle.take() else {
+            continue;
+        };
+        // Reference frames gate the attack. Within that window sweep each
+        // simulation step, including full extension when the step crosses it.
+        let t = cycle.duration.trunc() - cycle.elapsed;
+        if t <= 0. {
+            continue;
+        }
+        let frame = cycle.elapsed.floor() as i32;
+        let remaining = cycle.duration.trunc() - frame as f32;
+        let contact = active(spec.motion, remaining, cycle.duration);
+        let (offset, dir) = pose(
+            spec.motion,
+            side,
+            direction,
+            progress(t, cycle.duration, dt),
+        );
+        swing.angle = dir.to_angle() - if contact { 0. } else { tilt };
+        swing.display = display_grip(&room, spec, contact_origin, offset, dir);
+        if spec.motion == SwingMotion::Continuous {
+            // WClub releases the motor with the trigger, even when the
+            // blade has a final contact left in its committed stroke.
+            swing.spinning = !spec.prepare.is_empty() && (manual || cycle.order.is_some());
+            if swing.spinning && (!was_spinning || frame != cycle.last_sample) {
+                preparations.write(MotorCue {
+                    owner,
+                    sample: spec.prepare.clone(),
+                    x: origin.x,
+                    start_charge: (!was_spinning).then_some(0.),
+                });
+            }
+            let vibration = (cycle.elapsed * std::f32::consts::PI).sin();
+            swing.display += direction.perp() * vibration * (spec.knock / TILE);
+        }
+        swing.action = Some(false);
+        if let Some(charge) = &mut cycle.charge {
+            match charge.advance(dt, cycle.duration, held) {
+                None => cycle.charge = None,
+                Some(fraction) if charge.0 > 2. && remaining < cycle.duration * 5. / 6. => {
+                    // The winding motion is visual only. Moving the pointer while
+                    // charging must not sweep the intervening space.
+                    cycle.power = 1. + fraction;
+                    swing.display = contact_origin - Vec2::Y * fraction * 30. / TILE;
+                    swing.angle = angle(side, 1. / 6.) - tilt;
+                    cycle.trace.previous = (contact_origin, Vec2::from_angle(angle(side, 1. / 6.)));
+                    swing.cycle = Some(cycle);
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        if contact {
+            swing.action = Some(true);
+            if spec.motion == SwingMotion::Arc {
+                swing.empowered = cycle.power > 1.5;
+                swing.trail = if swing.empowered {
+                    1.
+                } else {
+                    (10. / cycle.duration).min(1.)
+                };
+            }
+            if !cycle.sounded {
+                sound_at(
+                    &mut tick.spatial,
+                    origin,
+                    &spec.sound,
+                    0.5 + fastrand::f32() * 0.5,
+                );
+                cycle.sounded = true;
+            }
+            let sweep = match spec.motion {
+                SwingMotion::Continuous => frame != cycle.last_sample,
+                SwingMotion::Arc | SwingMotion::Thrust => t >= cycle.duration * 0.5,
+            };
+            if sweep {
+                cycle.trace.sweep(
+                    &room,
+                    &mut targets,
+                    spec,
+                    (contact_origin, offset, dir),
+                    focus.selected,
+                    |point, target, points, direction| {
+                        sound_at(&mut tick.spatial, point, &spec.hit_sound, 1.);
+                        let Some(target) = target else { return };
+                        // Creature contacts may destroy a mine or spider. Only the
+                        // damage pass knows the cost of that hit.
+                        let mut effects = cycle.effects;
+                        effects.owner = owner;
+                        effects.sweep = Some((direction, spec.flare));
+                        if matches!(target, Impact::Creature { .. }) {
+                            if spec.bleed_chance > 0. && fastrand::f32() < spec.bleed_chance {
+                                effects.bleed = spec.bleed;
+                            }
+                        } else {
+                            bag.wear(&catalog, data, id, points, room.practice());
+                        }
+                        hits.write(Blow {
+                            kind: spec.kind,
+                            audible: AUDIBLE_DECALS.contains(&spec.decal),
+                            target,
+                            force: spec.destroy,
+                            damage: cycle.damage * cycle.power,
+                            impulse: cycle.impulse * cycle.power,
+                            effects,
+                        });
+                    },
+                );
+            }
+        }
+        cycle.last_sample = frame;
+        cycle.elapsed += dt;
+        if cycle.elapsed < cycle.duration.trunc() {
+            swing.cycle = Some(cycle);
+        } else if let Some(id) = cycle.order {
+            sats.used(id, true);
+        }
     }
 }
 
@@ -1258,13 +1282,10 @@ mod tests {
         world
             .entity_mut(player)
             .insert((Player::new(center - vec2(1.75, 0.7)), bag));
-        world.insert_resource(Pointer(Some(center)));
-        world.insert_resource(Controls::holding(&[Action::Attack]));
+        *crate::local_mut::<Pointer>(&mut world) = Pointer(Some(center));
+        *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Attack]);
         world.init_resource::<CastOrigins>();
-        world.init_resource::<Swing>();
-        world.init_resource::<ranged::Aim>();
         world.init_resource::<Messages<MotorCue>>();
-        world.init_resource::<sats::Sats>();
         world
             .resource_mut::<Time<Fixed>>()
             .advance_by(std::time::Duration::from_secs_f32(1. / REFERENCE_HZ));
@@ -1283,18 +1304,18 @@ mod tests {
         }
         let actor = world.get::<Player>(player).unwrap();
         let room = world.resource::<Room>();
-        let torso = actor.feet + Vec2::Y * actor.height(room) * 0.5;
+        let torso = actor.center(room);
         assert!(torso.x < 4.);
-        world.insert_resource(Swing {
+        *crate::local_mut::<Swing>(&mut world) = Swing {
             id: Some(bat),
             origin: center + Vec2::X,
             side: 1.,
             ..default()
-        });
+        };
         let mut step = Schedule::default();
         step.add_systems((ranged::route, advance).chain());
         step.run(&mut world);
-        let swing = world.resource::<Swing>();
+        let swing = crate::local::<Swing>(&world);
         let grip = swing.origin;
         assert!(grip.x > 4.);
         assert!(swing.display.x < 4.);
@@ -1310,7 +1331,7 @@ mod tests {
             let mut step = Schedule::default();
             step.add_systems((advance_switches, ranged::route, advance).chain());
             step.run(&mut world);
-            assert_eq!(world.resource::<Swing>().attacking(), Some(bat));
+            assert_eq!(crate::local::<Swing>(&world).attacking(), Some(bat));
             if stow {
                 world.get_mut::<Inventory>(player).unwrap().stow();
             } else {
@@ -1330,7 +1351,7 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert!(matches!(hits.drain().next().unwrap().target,
                 Impact::Creature { entity, .. } if entity == dummy));
-            assert_eq!(world.resource::<Swing>().attacking(), None);
+            assert_eq!(crate::local::<Swing>(&world).attacking(), None);
         }
     }
 
@@ -1339,11 +1360,11 @@ mod tests {
     #[ignore = "requires compiled weapons and encounter tables"]
     fn sats_melee_tracks_outside_reach_and_swings_only_after_approaching() {
         let (mut world, _, dummy, bat, center) = bat_and_dummy();
-        world.insert_resource(Controls::default());
+        *crate::local_mut::<Controls>(&mut world) = Controls::default();
         let def = world.resource::<Catalog>().get(bat);
         let spec = *world.resource::<PipData>().sats_for(def).unwrap();
         assert!(spec.melee);
-        let mut plan = world.resource_mut::<sats::Sats>();
+        let mut plan = crate::local_mut::<sats::Sats>(&mut world);
         plan.begin(bat);
         assert!(plan.select(None, center, &spec, 1.));
         plan.clear();
@@ -1356,14 +1377,14 @@ mod tests {
         for _ in 0..12 {
             step.run(&mut world);
         }
-        assert_eq!(world.resource::<sats::Sats>().queued(), 1);
-        assert_eq!(world.resource::<Swing>().attacking(), None);
+        assert_eq!(crate::local::<sats::Sats>(&world).queued(), 1);
+        assert_eq!(crate::local::<Swing>(&world).attacking(), None);
         assert!(world.resource::<Messages<Blow>>().is_empty());
         world.get_mut::<Position>(dummy).unwrap().0 = center;
         for _ in 0..16 {
             step.run(&mut world);
         }
-        assert_eq!(world.resource::<sats::Sats>().queued(), 0);
+        assert_eq!(crate::local::<sats::Sats>(&world).queued(), 0);
         assert_eq!(world.resource::<Messages<Blow>>().len(), 1);
     }
 

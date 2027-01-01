@@ -1,6 +1,10 @@
 //! Original creature motion, particles and S.A.T.S. presentation.
 use super::*;
-use crate::{client::ScreenBlend, motion::ControlHistory, story::StoryState};
+use crate::{
+    client::{FramePlacement, ScreenBlend},
+    motion::ControlHistory,
+};
+use bevy::camera::visibility::RenderLayers;
 use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
 use std::sync::Arc;
@@ -8,6 +12,8 @@ use std::sync::Arc;
 mod captive;
 pub(super) mod dissolve;
 mod electric;
+mod emission;
+mod machines;
 mod storm;
 mod wounds;
 
@@ -22,7 +28,6 @@ pub(crate) struct Fleck {
     pub name: &'static str,
     pub position: Vec2,
 }
-mod machines;
 
 #[derive(Message)]
 pub(super) struct Flash(pub &'static str, pub Vec2);
@@ -132,7 +137,7 @@ fn radiation_mask() -> Image {
 pub(crate) enum PictureFilter {
     #[default]
     Material,
-    Grab,
+    Grab(Entity),
     Weapon([u8; 3]),
     Shadow(f32),
     Ghost(f32),
@@ -246,7 +251,45 @@ pub(crate) enum SummonBurst {
     Owl(Vec2),
 }
 
-use crate::client::particles::{Animation, Cloud, Particle, advance};
+// Emitter.cast applies overrides to each particle after sampling the part.
+struct Cast {
+    spread: Vec2,
+    start_variation: u32,
+    impulse: Vec2,
+    impulse_spread: Vec2,
+    cell: Option<u32>,
+    alpha: f32,
+    scale: f32,
+    mirror: bool,
+    defeat_frame: Option<u8>,
+    layers: Option<RenderLayers>,
+}
+
+impl Default for Cast {
+    fn default() -> Self {
+        Self {
+            spread: Vec2::ZERO,
+            start_variation: 0,
+            impulse: Vec2::ZERO,
+            impulse_spread: Vec2::ZERO,
+            cell: None,
+            alpha: 1.,
+            scale: 1.,
+            mirror: false,
+            defeat_frame: None,
+            layers: None,
+        }
+    }
+}
+
+impl Cast {
+    fn spread(spread: Vec2) -> Self {
+        Self {
+            spread,
+            ..default()
+        }
+    }
+}
 
 // These messages use coordinates local to one visit. Keep the cached art
 // and world-space projectiles, but never play their old emissions again.
@@ -296,15 +339,29 @@ pub(super) fn install(app: &mut App) {
             dissolve::step,
             electric::spawn.run_if(on_message::<ElectricArc>),
             electric::advance.run_if(any_with_component::<electric::Bolt>),
-            emit.after(crate::pulse::RenderPulse)
+            emission::emit
+                .after(crate::pulse::RenderPulse)
                 .run_if(not(resource_exists::<crate::client::title::Title>)),
             machines::finish,
             crate::client::particles::admit_clouds.after(crate::pulse::RenderPulse),
-            advance,
+            crate::client::particles::advance,
         )
             .chain()
             .run_if(resource_exists::<AssetServer>),
     );
+}
+
+fn mounted(pivot: Vec3, offset: Vec2, angle: f32) -> Transform {
+    let rotation = Quat::from_rotation_z(angle);
+    Transform::from_translation(pivot + rotation * offset.extend(0.)).with_rotation(rotation)
+}
+
+// A write to Sprite also queues a bounds update, even for an unchanged tint.
+fn flip_and_tint(sprite: &mut Mut<Sprite>, flip_x: bool, color: Color) {
+    if sprite.flip_x != flip_x || sprite.color != color {
+        sprite.flip_x = flip_x;
+        sprite.color = color;
+    }
 }
 
 fn show_droplets(
@@ -377,21 +434,22 @@ fn show_droplets(
         let angle = drop.velocity.to_angle();
         // Stretch around the authored pivot, including asymmetric atlas padding.
         let scale = vec2(stretch, 1.) * (spec.scale / TILE);
-        let offset = vec2(size.x * 0.5 - spec.ax, spec.ay - size.y * 0.5) * scale;
-        let shown = size * scale;
-        let mut pos = position + Vec2::from_angle(angle).rotate(offset);
+        let start = Vec2::X * (frame * spec.width) as f32;
+        let frame = FramePlacement::new(
+            Rect::from_corners(start, start + size),
+            vec2(spec.ax, spec.ay),
+            scale,
+        );
+        let mut pivot = position;
         // Bullet.step translates the fading ray with its launcher. The
         // original heading, length and the contact emitter remain fixed.
         if spec.stretch == ProjectileStretch::Beam
             && drop.linger.is_some_and(flight::Residue::follows_muzzle)
             && let Some(origin) = muzzle(drop)
         {
-            pos += origin - drop.visible_from;
+            pivot += origin - drop.visible_from;
         }
-        let transform = Transform::from_translation(pos.extend(3.5))
-            .with_rotation(Quat::from_rotation_z(angle));
-        let start = Vec2::X * (frame * spec.width) as f32;
-        let rect = Some(Rect::from_corners(start, start + size));
+        let transform = mounted(pivot.extend(3.5), frame.offset, angle);
         // Screen compositing uses the premultiplied tint to fade a live beam.
         let color = if spec.screen {
             Color::linear_rgba(alpha, alpha, alpha, alpha)
@@ -400,24 +458,20 @@ fn show_droplets(
         };
         if let Ok((mut current, mut sprite, mut visible)) = transforms.get_mut(entity) {
             visible.set_if_neq(Visibility::Inherited);
-            *current = transform;
-            sprite.rect = rect;
-            sprite.custom_size = Some(shown);
-            sprite.color = color;
+            current.set_if_neq(transform);
+            frame.update(&mut sprite);
+            sprite.map_unchanged(|s| &mut s.color).set_if_neq(color);
         } else {
-            let mut sprite = commands.entity(entity);
-            sprite.insert((
-                transform,
-                Sprite {
-                    image: art.load(format!("creatures/{}", spec.symbol)),
-                    rect,
-                    custom_size: Some(shown),
-                    color,
-                    ..default()
-                },
-            ));
+            let mut sprite = Sprite {
+                image: art.load(format!("creatures/{}", spec.symbol)),
+                color,
+                ..default()
+            };
+            frame.apply(&mut sprite);
+            let mut entity = commands.entity(entity);
+            entity.insert((transform, sprite));
             if spec.screen {
-                sprite.insert(SpriteMaterial(blend.0.clone()));
+                entity.insert(SpriteMaterial(blend.0.clone()));
             }
         }
     }
@@ -443,15 +497,11 @@ fn spawn(
     for (source, prop, arriving) in &creatures {
         let obj = &room.objects[prop.0];
         let id = &obj.id;
-        machines::attach(
-            &mut commands,
-            source,
-            &species.entries[id].stats,
-            arriving,
-            &blend,
-        );
+        let species = &species.entries[id];
+        let stats = &species.stats;
+        let mut track_aim = machines::attach(&mut commands, source, stats, arriving, &blend);
         if let Some(spec) = &obj.actor
-            && species.entries[id].stats.weapon_mount() == WeaponMount::Separate
+            && stats.weapon_mount() == WeaponMount::Separate
             && let Some(gear) = &spec.equipped
             && let Some((model, sprite)) =
                 crate::held::weapon_sprite(&server, &catalog, &data, gear)
@@ -475,7 +525,6 @@ fn spawn(
                         ..default()
                     });
                 }
-                let stats = &species.entries[id].stats;
                 if stats.floating_weapon
                     && stats.telecolor != 0
                     && matches!(part, WeaponPart::Mounted | WeaponPart::Club)
@@ -486,9 +535,7 @@ fn spawn(
                 held.id()
             };
             let mut action = None;
-            let melee = data
-                .melee_weapon(spec)
-                .filter(|_| species.entries[id].stats.floating_weapon);
+            let melee = data.melee_weapon(spec).filter(|_| stats.floating_weapon);
             let part = if let Some(club) = melee {
                 action = crate::held::ActionArt::melee(&server, &model.symbol, &sprite);
                 if action.is_none() && club.motion == crate::pip_data::SwingMotion::Arc {
@@ -514,15 +561,17 @@ fn spawn(
                 WeaponPart::Mounted
             };
             let weapon = attach(part, sprite, crate::held::Registration::new(model, melee));
-            if part == WeaponPart::Mounted {
-                commands.entity(source).insert(PreviousAim::default());
-            }
+            track_aim |= part == WeaponPart::Mounted;
             if let Some(action) = action {
                 commands.entity(weapon).insert(action);
             }
         }
+        // A griffon's separate gun and arm use one aim history.
+        if track_aim {
+            commands.entity(source).insert(PreviousAim::default());
+        }
         let mut picture = commands.spawn(Picture(source));
-        if let BodyArt::Motion(body) = bodies.get(&server, id, &species.entries[id]) {
+        if let BodyArt::Motion(body) = bodies.get(&server, id, species) {
             picture.insert((body.clone(), Sprite::default()));
         } else {
             picture.insert(Sprite::from_image(server.load(format!("creatures/{id}"))));
@@ -537,7 +586,7 @@ fn spawn(
         if arriving {
             picture.insert(Arriving(source));
         }
-        if matches!(species.entries[id].stats.rig, Rig::Bossnecr | Rig::Alicorn) {
+        if matches!(stats.rig, Rig::Bossnecr | Rig::Alicorn) {
             picture.insert(PictureFilter::default());
         }
         if let Some(actor) = &obj.actor
@@ -548,7 +597,7 @@ fn spawn(
             ));
         }
         let parent = picture.id();
-        if species.entries[id].stats.contact_radiation > 0. {
+        if stats.contact_radiation > 0. {
             let image = mask.get_or_insert_with(|| images.add(radiation_mask()));
             let light = commands
                 .spawn((
@@ -564,13 +613,7 @@ fn spawn(
                 .id();
             commands.entity(parent).insert(RadiationLight(light));
         }
-        storm::attach(
-            &mut commands,
-            &server,
-            &blend,
-            parent,
-            species.entries[id].stats.rig,
-        );
+        storm::attach(&mut commands, &server, &blend, parent, stats.rig);
     }
 }
 
@@ -599,10 +642,10 @@ fn barrel(brain: &Brain, deck: Option<&thunder::Gun>) -> Option<Vec2> {
 
 fn remember_aim(
     time: Res<Time<Fixed>>,
-    senses: Single<&Senses, With<Player>>,
+    population: Res<opponents::Population>,
     mut actors: Query<(&Brain, &Position, Option<&thunder::Gun>, &mut PreviousAim)>,
 ) {
-    let turning = senses.phase + time.delta_secs() * REFERENCE_HZ >= 1.;
+    let turning = population.phase + time.delta_secs() * REFERENCE_HZ >= 1.;
     for (brain, pos, gun, mut prev) in &mut actors {
         if turning {
             let target = brain.tracking.then_some(brain.target);
@@ -622,10 +665,8 @@ fn remember_aim(
     }
 }
 
-fn control_phase(senses: &Query<&Senses, With<Player>>, fixed: &Time<Fixed>) -> f32 {
-    senses.single().map_or(1., |s| {
-        crate::motion::control_phase(s.phase, fixed.overstep_fraction())
-    })
+fn control_phase(population: &opponents::Population, fixed: &Time<Fixed>) -> f32 {
+    crate::motion::control_phase(population.phase, fixed.overstep_fraction())
 }
 
 impl PreviousAim {
@@ -728,8 +769,8 @@ type CarriedSprites<'w, 's> = Query<
 
 fn carry(
     mut commands: Commands,
-    senses: Query<&Senses, With<Player>>,
-    focus: Res<crate::play::Focus>,
+    population: Res<opponents::Population>,
+    players: Query<&crate::play::Focus>,
     journey: Res<crate::play::Journey>,
     fixed: Res<Time<Fixed>>,
     (room, data): (Res<Room>, Res<CreatureData>),
@@ -747,7 +788,10 @@ fn carry(
 ) {
     // Interpolate the same control-frame poses for the weapon and trail.
     // Never feed presentation transforms back into the strike trace.
-    let phase = control_phase(&senses, &fixed);
+    let phase = control_phase(&population, &fixed);
+    let t = fixed.overstep_fraction();
+    let room_tint = journey.tint();
+    let grips = crate::play::Focus::held_entities(players);
     for (entity, held, muzzle, action, mut sprite, mut pose, mut visibility) in &mut items {
         let Ok((prop, pos, brain, hp, depth, previous)) = agents.get(held.source) else {
             commands.entity(entity).despawn();
@@ -776,7 +820,6 @@ fn carry(
             frames.apply(&mut sprite, empowered);
             visibility.set_if_neq(Visibility::Inherited);
         }
-        let t = fixed.overstep_fraction();
         let center = brain.display_center(pos.0, t);
         let obj = &room.objects[prop.0];
         let species = &data.entries[&obj.id];
@@ -834,22 +877,16 @@ fn carry(
             held.registration.idle
         };
         offset.x *= facing;
-        sprite.flip_x = facing < 0.;
-        let carried = focus.carried == Some(held.source);
-        sprite.color = if carried {
-            Color::WHITE
-        } else {
-            journey.tint()
-        }
-        .with_alpha(alpha);
-        pose.rotation = Quat::from_rotation_z(angle);
+        let carried = grips.contains(&held.source);
+        let tint = if carried { Color::WHITE } else { room_tint }.with_alpha(alpha);
+        flip_and_tint(&mut sprite, facing < 0., tint);
         let layer = creature_layer(
             stats.rig,
             carried,
             prop.draw_order(&room, depth).1,
             if trail { 2 } else { 1 },
         );
-        pose.translation = origin.extend(layer) + pose.rotation * offset.extend(0.);
+        pose.set_if_neq(mounted(origin.extend(layer), offset, angle));
     }
 }
 
@@ -875,13 +912,13 @@ fn creature_layer(rig: Rig, carried: bool, rank: usize, part: usize) -> f32 {
 fn draw(
     mut commands: Commands,
     mut frames: crate::vector::actor::Frames<128>,
-    (room, journey, focus): (
+    (room, journey, players): (
         Res<Room>,
         Res<crate::play::Journey>,
-        Res<crate::play::Focus>,
+        Query<&crate::play::Focus>,
     ),
     fixed: Res<Time<Fixed>>,
-    senses: Query<&Senses, With<Player>>,
+    population: Res<opponents::Population>,
     data: Res<CreatureData>,
     creatures: Query<(
         &Prop,
@@ -894,7 +931,10 @@ fn draw(
     mut views: Query<Drawable>,
     mut lights: Query<(&mut Sprite, &mut Transform), Without<Picture>>,
 ) {
-    let phase = control_phase(&senses, &fixed);
+    let phase = control_phase(&population, &fixed);
+    let t = fixed.overstep_fraction();
+    let room_tint = journey.tint();
+    let grips = crate::play::Focus::held_entities(players);
     for (entity, picture, tracks, mut sprite, mut transform, corpse, form, light) in &mut views {
         let Ok((prop, position, brain, hp, remains, depth)) = creatures.get(picture.0) else {
             commands.entity(entity).despawn();
@@ -903,56 +943,57 @@ fn draw(
         let obj = &room.objects[prop.0];
         let species = &data.entries[&obj.id];
         let clips = &species.clips;
-        let (sample, motion) =
-            if hp.alive() || matches!(species.stats.rig, Rig::Thunderhead | Rig::Destr1) {
-                if corpse.is_some() {
-                    commands.entity(entity).remove::<Corpse>();
-                }
-                let i = brain.pose_frame(species);
-                (
-                    clips[&brain.clip].frames[i],
-                    tracks.map(|body| body.live(brain, i, phase)),
-                )
-            } else if let Some(body) = remains.filter(|r| r.reforming() && r.revival < 20) {
-                // UnitZombie.animate runs the original death poses in reverse.
-                let i = usize::from(body.revival);
-                let motion = tracks.map(|body| {
-                    let node = body.0[&Clip::Die][i];
-                    (node, node, 0.)
-                });
-                (clips[&Clip::Die].frames[i], motion)
-            } else if clips.contains_key(&Clip::Die) && remains.is_some() {
-                let now = fixed.elapsed_secs_f64() + fixed.overstep().as_secs_f64();
-                // A species with no separate landing clip plays its die strip
-                // exactly once, including while it is falling or being carried.
-                let grounded = brain.standing() || !clips.contains_key(&Clip::Fall);
-                let landing = clips.contains_key(&Clip::Fall)
-                    && (!grounded || corpse.is_some_and(|c| c.landing));
-                let pose = if let Some(state) = corpse.filter(|state| state.grounded == grounded) {
-                    *state
-                } else {
-                    let state = Corpse {
-                        since: Some(now),
-                        landing,
-                        grounded,
-                    };
-                    commands.entity(entity).insert(state);
-                    state
-                };
-                let (clip, i, t) = pose.pose(species, now);
-                let motion = tracks.map(|body| {
-                    let nodes = &body.0[&clip];
-                    (nodes[i], nodes[(i + 1).min(nodes.len() - 1)], t)
-                });
-                (clips[&clip].frames[i], motion)
+        let rig = species.stats.rig;
+        let alive = hp.alive();
+        let (sample, motion) = if alive || matches!(rig, Rig::Thunderhead | Rig::Destr1) {
+            if corpse.is_some() {
+                commands.entity(entity).remove::<Corpse>();
+            }
+            let i = brain.pose_frame(species);
+            (
+                clips[&brain.clip].frames[i],
+                tracks.map(|body| body.live(brain, i, phase)),
+            )
+        } else if let Some(body) = remains.filter(|r| r.reforming() && r.revival < 20) {
+            // UnitZombie.animate runs the original death poses in reverse.
+            let i = usize::from(body.revival);
+            let motion = tracks.map(|body| {
+                let node = body.0[&Clip::Die][i];
+                (node, node, 0.)
+            });
+            (clips[&Clip::Die].frames[i], motion)
+        } else if clips.contains_key(&Clip::Die) && remains.is_some() {
+            let now = fixed.elapsed_secs_f64() + fixed.overstep().as_secs_f64();
+            // A species with no separate landing clip plays its die strip
+            // exactly once, including while it is falling or being carried.
+            let has_fall = clips.contains_key(&Clip::Fall);
+            let grounded = brain.standing() || !has_fall;
+            let landing = has_fall && (!grounded || corpse.is_some_and(|c| c.landing));
+            let pose = if let Some(state) = corpse.filter(|state| state.grounded == grounded) {
+                *state
             } else {
-                commands.entity(entity).despawn();
-                continue;
+                let state = Corpse {
+                    since: Some(now),
+                    landing,
+                    grounded,
+                };
+                commands.entity(entity).insert(state);
+                state
             };
+            let (clip, i, t) = pose.pose(species, now);
+            let motion = tracks.map(|body| {
+                let nodes = &body.0[&clip];
+                (nodes[i], nodes[(i + 1).min(nodes.len() - 1)], t)
+            });
+            (clips[&clip].frames[i], motion)
+        } else {
+            commands.entity(entity).despawn();
+            continue;
+        };
         // Rotation through 180 degrees mirrors the registration point as
         // well as the image, independently of the patrol direction.
         let upended = brain.anchor == Some(Anchor::Slime);
-        let climbing = species.stats.rig == Rig::Ant && brain.combat.climbing();
+        let climbing = rig == Rig::Ant && brain.combat.climbing();
         let facing = if climbing {
             if (brain.facing > 0.) == brain.combat.climbing_up() {
                 1.
@@ -960,7 +1001,7 @@ fn draw(
                 -1.
             }
         } else if matches!(
-            species.stats.rig,
+            rig,
             Rig::Necros | Rig::Thunderhead | Rig::Ttur | Rig::Destr1
         ) {
             1.
@@ -975,7 +1016,7 @@ fn draw(
             if sprite.image != pose.image {
                 sprite.image.clone_from(&pose.image);
             }
-            crate::client::FramePlacement::body(pose, facing, density)
+            FramePlacement::body(pose, facing, density)
         } else {
             sample.placement(facing)
         };
@@ -983,31 +1024,22 @@ fn draw(
         if upended {
             offset.y = 40. / TILE - offset.y;
         }
-        let center = brain.display_center(position.0, fixed.overstep_fraction());
-        let flip = facing < 0. && !matches!(species.stats.rig, Rig::Roller | Rig::Dront);
-        if sprite.flip_y != upended || sprite.flip_x != flip {
+        let center = brain.display_center(position.0, t);
+        let rolling = matches!(rig, Rig::Roller | Rig::Dront);
+        if sprite.flip_y != upended {
             sprite.flip_y = upended;
-            sprite.flip_x = flip;
         }
         // UnitPlayer.actTele brings the held object to the front of its
         // world layer. Keep the atlas untouched for S.A.T.S. and particles.
-        let rig = species.stats.rig;
-        let carried = rig != Rig::Thunderhead && focus.carried == Some(picture.0);
-        let color = if carried {
-            Color::WHITE
-        } else {
-            journey.tint()
-        };
+        let carried = rig != Rig::Thunderhead && grips.contains(&picture.0);
+        let color = if carried { Color::WHITE } else { room_tint };
         let layer = creature_layer(rig, carried, prop.draw_order(&room, depth).1, 0);
         let mut pose = *transform;
         pose.scale.z = crate::client::part_step(layer);
-        let mut tint = if hp.alive() {
-            color.with_alpha(brain.opacity())
-        } else {
-            color
-        };
+        let alpha = if alive { brain.opacity() } else { 1. };
+        let mut tint = color.with_alpha(alpha);
         if let Some(mut form) = form {
-            let shape = if !hp.alive() {
+            let shape = if !alive {
                 PictureFilter::Material
             } else if brain.phasing()
                 && let Some(aspect) = species.stats.aspect
@@ -1018,14 +1050,11 @@ fn draw(
                     Aspect::Blink => [0x55, 0x00, 0x88],
                     Aspect::Psy => [0x00, 0x99, 0x00],
                 };
-                PictureFilter::Phase {
-                    color,
-                    alpha: brain.opacity(),
-                }
+                PictureFilter::Phase { color, alpha }
             } else if brain.in_shadow() {
-                PictureFilter::Shadow(brain.opacity())
+                PictureFilter::Shadow(alpha)
             } else if brain.ghost_form() {
-                PictureFilter::Ghost(brain.opacity())
+                PictureFilter::Ghost(alpha)
             } else {
                 PictureFilter::Material
             };
@@ -1046,14 +1075,13 @@ fn draw(
         }
         let rotation = || brain.turns.angle(brain.rotation, phase);
         let mut rotate = |pivot: Vec2, local: Vec2, angle: f32| {
-            pose.rotation = Quat::from_rotation_z(angle);
-            pose.translation = pivot.extend(layer) + pose.rotation * local.extend(0.);
+            pose = mounted(pivot.extend(layer), local, angle).with_scale(pose.scale);
         };
         if climbing {
             let angle = brain.facing * std::f32::consts::FRAC_PI_2;
             let feet = center + Vec2::X * (brain.facing * obj.size[0] * 0.5);
             rotate(feet, offset, angle);
-        } else if rig == Rig::Fish && hp.alive() {
+        } else if rig == Rig::Fish && alive {
             let mut pivot = Vec2::from(clips[&brain.clip].mounts[brain.frame]) / TILE;
             pivot.x *= facing;
             let scale = if brain.level.hero == 1 { 1.2 } else { 1. };
@@ -1075,7 +1103,7 @@ fn draw(
             rotate(center + pivot, offset, angle);
         } else if rig == Rig::Thunderhead {
             pose.translation = (center - thunder::HIT_OFFSET).extend(layer);
-        } else if matches!(rig, Rig::Roller | Rig::Dront) {
+        } else if rolling {
             rotate(center, offset, rotation());
         } else if matches!(
             rig,
@@ -1102,658 +1130,22 @@ fn draw(
             pose.translation = (center - Vec2::Y * height * 0.5 + offset).extend(layer);
         }
         frame.update(&mut sprite);
-        if sprite.color != tint {
-            sprite.color = tint;
-        }
+        flip_and_tint(&mut sprite, facing < 0. && !rolling, tint);
         transform.set_if_neq(pose);
         if let Some(light) = light
-            && let Ok((mut halo, mut local)) = lights.get_mut(light.0)
+            && let Ok((halo, local)) = lights.get_mut(light.0)
         {
-            let amount = if !hp.alive() {
+            let amount = if !alive {
                 0.
             } else if matches!(brain.veil, veil::Veil::Digging) {
                 ((brain.frame as f32 + phase) * 0.05).clamp(0., 1.)
             } else {
-                brain.opacity()
+                alpha
             };
-            local.translation = (Vec2::Y * (obj.size[1] * 0.5 * amount) - offset).extend(1.);
-            halo.color = Color::linear_rgba(0.12 * amount, 0.5 * amount, 0.04 * amount, amount);
+            let at = (Vec2::Y * (obj.size[1] * 0.5 * amount) - offset).extend(1.);
+            local.map_unchanged(|t| &mut t.translation).set_if_neq(at);
+            let tint = Color::linear_rgba(0.12 * amount, 0.5 * amount, 0.04 * amount, amount);
+            halo.map_unchanged(|s| &mut s.color).set_if_neq(tint);
         }
-    }
-}
-
-#[derive(bevy::ecs::system::SystemParam)]
-struct Emissions<'w, 's> {
-    events: MessageReader<'w, 's, Burst>,
-    tiles: MessageReader<'w, 's, crate::breakable::TileImpact>,
-    metal: MessageReader<'w, 's, Metal>,
-    summons: MessageReader<'w, 's, SummonBurst>,
-    statuses: MessageReader<'w, 's, StatusParticle>,
-    flecks: MessageReader<'w, 's, Fleck>,
-    ripples: MessageReader<'w, 's, Ripple>,
-    hits: MessageReader<'w, 's, HitFx>,
-    bubbles: MessageReader<'w, 's, crate::play::Bubble>,
-    player_fx: MessageReader<'w, 's, crate::play::PlayerEmission>,
-    traps: MessageReader<'w, 's, crate::play::TrapEffect>,
-    levels: MessageReader<'w, 's, crate::play::LevelUp>,
-    unlocks: MessageReader<'w, 's, crate::play::RemoteUnlock>,
-    props: Query<'w, 's, (&'static Prop, &'static Position)>,
-    creatures: Query<'w, 's, (&'static Prop, &'static Brain)>,
-}
-
-// Bullet.explLiquid leaves an emitter on each exposed top surface. The
-// visual particles have no independent damage clock.
-fn residue(room: &Room, center: Vec2, radius: f32, mut emit: impl FnMut(Vec2)) {
-    let extent = Vec2::splat(radius);
-    let lo = (center - extent).floor().as_ivec2().max(IVec2::ZERO);
-    let hi = (center + extent)
-        .floor()
-        .as_ivec2()
-        .min(ivec2(room.columns - 1, room.rows - 3));
-    for x in lo.x..=hi.x {
-        for y in lo.y..=hi.y {
-            let tile = room.tile(x, y);
-            if !(tile.solid || tile.shelf || tile.slope != 0)
-                || tile.slope == 0 && room.tile(x, y + 1).solid
-                || center.distance_squared(vec2(x as f32 + 0.5, y as f32 + 0.5)) >= radius * radius
-            {
-                continue;
-            }
-            let top = (y + 1) as f32 - f32::from(tile.cut) * 0.25;
-            emit(vec2(
-                x as f32 + 0.5 + (fastrand::f32() * 4. - 2.) / TILE,
-                top,
-            ));
-        }
-    }
-}
-
-// Emitter.cast applies overrides to each particle after sampling the part.
-struct Cast {
-    spread: Vec2,
-    start_variation: u32,
-    impulse: Vec2,
-    cell: Option<u32>,
-    alpha: f32,
-    scale: f32,
-    mirror: bool,
-    defeat_frame: Option<u8>,
-}
-
-impl Default for Cast {
-    fn default() -> Self {
-        Self {
-            spread: Vec2::ZERO,
-            start_variation: 0,
-            impulse: Vec2::ZERO,
-            cell: None,
-            alpha: 1.,
-            scale: 1.,
-            mirror: false,
-            defeat_frame: None,
-        }
-    }
-}
-
-fn emit(
-    mut commands: Commands,
-    (server, blend, flash_art): (
-        Res<crate::vector::Artwork>,
-        Res<ScreenBlend>,
-        Res<crate::client::FlashSprites>,
-    ),
-    (mut sheets, mut last_defeat): (Local<HashMap<String, Handle<Image>>>, Local<u8>),
-    (room, journey, visit): (
-        Res<Room>,
-        Res<crate::play::Journey>,
-        Res<crate::play::RoomVisit>,
-    ),
-    data: Res<CreatureData>,
-    (actor, story): (Single<(&Player, &Vitals)>, Res<StoryState>),
-    messages: Emissions,
-    mut flashes: MessageWriter<Flash>,
-) {
-    let (player, vitals) = *actor;
-    let Emissions {
-        mut events,
-        mut metal,
-        mut summons,
-        mut tiles,
-        mut statuses,
-        mut flecks,
-        mut ripples,
-        mut hits,
-        mut bubbles,
-        mut player_fx,
-        mut traps,
-        mut levels,
-        mut unlocks,
-        props,
-        creatures,
-    } = messages;
-    let load = |name: &str| server.load(format!("creatures/{name}"));
-    if sheets.is_empty() || visit.is_changed() {
-        // Warm short-lived sprays before contact. Arms and shields share the
-        // same table but are loaded by their actors. The curse alone is 26 MiB.
-        let curse = creatures.iter().any(|(_, brain)| brain.necr.is_some());
-        if !curse {
-            sheets.remove("magsymbol");
-        }
-        for name in data.effects.keys().map(String::as_str) {
-            let warm = match name {
-                "magsymbol" => curse,
-                "moln_len" => false,
-                "tele" | "teleport" | "impexpl" => true,
-                _ => !room.base && !name.starts_with("vis"),
-            };
-            if warm {
-                sheets.entry_ref(name).or_insert_with(|| load(name));
-            }
-        }
-    }
-    use crate::client::particles;
-    let mut spray = |name: &str, count: u32, position: Vec2, cast: Cast| {
-        // A species with no fragments skips the cast entirely.
-        if count == 0 {
-            return;
-        }
-        let e = &data.effects[name];
-        let image = sheets.entry_ref(name).or_insert_with(|| load(name));
-        let color = if e.tint { journey.tint() } else { Color::WHITE };
-        let (flash_material, alpha) = match name {
-            // Only the teleport departure spray needs the softer intensity.
-            "tele" | "telered" => (Some(&flash_art.screen), cast.alpha * 0.78),
-            "teleport" => (Some(&flash_art.arrival), cast.alpha),
-            _ => (None, cast.alpha),
-        };
-        let material = match (e.blend, flash_material.is_none()) {
-            (ParticleBlend::Screen, true) => Some(&blend.0),
-            (ParticleBlend::Multiply, true) => Some(&blend.1),
-            _ => None,
-        };
-        let premultiplied_tint = material.map(|_| color.to_linear());
-        let scale = e.scale * cast.scale / TILE;
-        let (w, h) = (e.w as f32, e.h as f32);
-        let layer = particles::layer(e.sloy, matches!(e.blend, ParticleBlend::Screen));
-        let offset = vec2(
-            if cast.mirror {
-                e.ax - w * 0.5
-            } else {
-                w * 0.5 - e.ax
-            },
-            e.ay - h * 0.5,
-        );
-        for _ in 0..particles::cast_count(count) {
-            let cell = if e.anim == 0 {
-                cast.cell.unwrap_or_else(|| fastrand::u32(0..e.count))
-            } else {
-                0
-            };
-            let velocity =
-                particles::velocity(cast.impulse, e.dy, e.minv, e.rv, vec2(e.rdx, e.rdy));
-            let gravity = e.grav + particles::variation(e.rgrav);
-            let scale = scale * (1. - e.rsc + particles::variation(e.rsc));
-            let rotation = particles::rotation(e.rot != 0.);
-            let jitter = particles::jitter(cast.spread);
-            let mut entity = commands.spawn((
-                Sprite {
-                    image: image.clone(),
-                    color,
-                    rect: Some(e.cell(cell)),
-                    custom_size: Some(vec2(w, h) * scale),
-                    flip_x: cast.mirror,
-                    ..default()
-                },
-                rotation,
-                Particle {
-                    alpha,
-                    fade: e.alph != 0,
-                    fade_in: e.fade_in,
-                    premultiplied_tint,
-                    defeat_frame: cast.defeat_frame,
-                    animation: if e.anim == 0 {
-                        Animation::Still
-                    } else {
-                        Animation::Grid {
-                            columns: e.columns,
-                            frames: e.count,
-                            loop_start: (e.anim == 2).then(|| fastrand::u32(0..e.count)),
-                            step: e.frame_step,
-                        }
-                    },
-                    spin: 0.,
-                    age: if cast.start_variation == 0 {
-                        0.
-                    } else {
-                        fastrand::u32(1..=cast.start_variation) as f32
-                    },
-                    layer,
-                    position: position + jitter,
-                    offset: offset * scale,
-                    velocity,
-                    gravity: gravity * GRAVITY,
-                    brake: e.brake,
-                    water: e.water,
-                    lifetime: e.minliv + particles::variation(e.rliv).floor(),
-                },
-            ));
-            if e.cloud {
-                entity.insert(Cloud::new(position, vec2(w, h) * scale));
-            }
-            if let Some(handle) = material {
-                entity.insert(SpriteMaterial(handle.clone()));
-            }
-            if let Some(handle) = flash_material {
-                entity.insert(SpriteMaterial(handle.clone()));
-            }
-        }
-    };
-    // UnitPlayer.animate emits once per source frame when 120 < 205 - n < 170.
-    // A render frame may span zero or several of those frames.
-    let now = story.defeat.floor().min(84.) as u8;
-    for frame in (*last_defeat + 1).max(36)..=now {
-        let origin = player.feet + Vec2::X * (20. * f32::from(player.facing) / TILE);
-        spray(
-            "die_spark",
-            1,
-            origin,
-            Cast {
-                spread: Vec2::X * (120. / TILE),
-                defeat_frame: Some(frame),
-                ..default()
-            },
-        );
-    }
-    *last_defeat = now;
-    for &crate::play::RemoteUnlock(target) in unlocks.read() {
-        if let Ok((prop, center)) = props.get(target) {
-            // Interact.shine staggers the animation of ten stationary glints.
-            spray(
-                "unlock",
-                10,
-                center.0,
-                Cast {
-                    spread: room.objects[prop.0].size.into(),
-                    start_variation: 6,
-                    ..default()
-                },
-            );
-        }
-    }
-    for _ in levels.read() {
-        // Unit.newPart emits at the center of the current stance.
-        let center = player.feet + Vec2::Y * player.height(&room) * 0.5;
-        spray("gold_spark", 25, center, default());
-    }
-    for bubble in bubbles.read() {
-        spray("bubble", 1, bubble.0, default());
-    }
-    for emission in player_fx.read() {
-        use crate::play::PlayerEmission;
-        let (name, center) = match *emission {
-            PlayerEmission::Poison(pos) => ("poison", pos),
-            PlayerEmission::Flame(pos) => ("flame", pos),
-            PlayerEmission::Fetter(pos) => ("slow", pos),
-            PlayerEmission::FlightTrail { center, velocity } => {
-                let jitter = particles::jitter(Vec2::splat(4.));
-                spray(
-                    "magrun",
-                    1,
-                    center,
-                    Cast {
-                        impulse: velocity * 0.5 + jitter,
-                        ..default()
-                    },
-                );
-                continue;
-            }
-            PlayerEmission::Alicorn(center) => {
-                spray("redray", 40, center, default());
-                continue;
-            }
-            PlayerEmission::Teleport { from, to } => {
-                spray(
-                    "tele",
-                    30,
-                    from,
-                    Cast {
-                        spread: vec2(room.player.width, room.player.height),
-                        ..default()
-                    },
-                );
-                spray("teleport", 1, to, default());
-                continue;
-            }
-            PlayerEmission::Morph(center) => {
-                spray("black", 30, center, default());
-                continue;
-            }
-            PlayerEmission::Transform(center) => {
-                spray("black", 15, center, default());
-                continue;
-            }
-            PlayerEmission::Blood { center, count } => {
-                spray("blood", count, center, default());
-                continue;
-            }
-            PlayerEmission::Blind(feet) => {
-                let offset = particles::jitter(vec2(600., 400.)) / TILE;
-                ("blind", feet + offset)
-            }
-        };
-        let effect = &data.effects[name];
-        spray(
-            name,
-            1,
-            center,
-            Cast {
-                spread: vec2(effect.rx, effect.ry) / TILE,
-                ..default()
-            },
-        );
-    }
-    for event in traps.read() {
-        use crate::play::TrapVisual;
-        match event.visual {
-            TrapVisual::Plasma => spray("plaexpl", 1, event.center, default()),
-            // ttexpl and ttplaexpl reuse the regular sheets with scale=2, rsc=0.5.
-            TrapVisual::ThunderheadBlast | TrapVisual::ThunderheadPlasma => spray(
-                if event.visual == TrapVisual::ThunderheadBlast {
-                    "expl"
-                } else {
-                    "plaexpl"
-                },
-                1,
-                event.center,
-                Cast {
-                    scale: 1.5 + fastrand::f32() * 0.5,
-                    ..default()
-                },
-            ),
-            TrapVisual::Emp => spray("impexpl", 1, event.center, default()),
-            TrapVisual::Gas => spray("gas", 1, event.center, default()),
-            TrapVisual::PinkCloud => spray("pinkgas", 1, event.center, default()),
-            TrapVisual::Ice => {
-                spray("iceexpl", 1, event.center, default());
-                spray("snow", 16, event.center, default());
-            }
-            TrapVisual::Bale => {
-                spray(
-                    "balefire",
-                    1,
-                    event.center + Vec2::Y * (60. / TILE),
-                    default(),
-                );
-                flashes.write(Flash("baleblast", event.center));
-            }
-            TrapVisual::Sparkle => {
-                spray("expl", 1, event.center, default());
-                flashes.write(Flash("sparkleexpl", event.center));
-                spray("iskr", 16, event.center, default());
-            }
-            TrapVisual::Fire | TrapVisual::Acid => {
-                let (liquid, lift) = if event.visual == TrapVisual::Acid {
-                    spray("acidexpl", 1, event.center, default());
-                    spray("acidkap", fastrand::u32(30..35), event.center, default());
-                    ("acid", 0.)
-                } else {
-                    spray("fireexpl", 1, event.center, default());
-                    spray("flare", 1, event.center, default());
-                    spray("iskr", 16, event.center, default());
-                    ("fire", 33. / TILE)
-                };
-                residue(&room, event.center, event.radius, |at| {
-                    spray(liquid, 1, at + Vec2::Y * lift, default());
-                });
-            }
-            TrapVisual::Underwater => {
-                spray("explw", 1, event.center, default());
-                for _ in 0..30 {
-                    spray(
-                        "bubble",
-                        1,
-                        event.center,
-                        Cast {
-                            spread: Vec2::splat(100. / TILE),
-                            impulse: particles::jitter(Vec2::splat(10.)),
-                            ..default()
-                        },
-                    );
-                }
-            }
-            TrapVisual::Alarm | TrapVisual::Flash => {}
-        }
-    }
-    for (center, flash) in tiles.read().filter_map(|hit| hit.flash(&room.name)) {
-        use crate::breakable::TileFlash;
-        let effect = match flash {
-            TileFlash::BarrierHit => {
-                spray("pole", 5, center, default());
-                continue;
-            }
-            TileFlash::Burn => "bur",
-            TileFlash::Melt => "plav",
-            TileFlash::Secret | TileFlash::Barrier => "fake",
-        };
-        spray(effect, 1, center, default());
-        if flash == TileFlash::Barrier {
-            spray(
-                "pole",
-                10,
-                center,
-                Cast {
-                    spread: Vec2::ONE,
-                    ..default()
-                },
-            );
-        }
-    }
-    for Metal(center) in metal.read() {
-        spray("metal", 3, *center, default());
-    }
-    for event in summons.read() {
-        match *event {
-            SummonBurst::Field { center, size } => {
-                spray(
-                    "pole",
-                    12,
-                    center,
-                    Cast {
-                        spread: size,
-                        ..default()
-                    },
-                );
-            }
-            SummonBurst::Moon(center) => spray("blue_spark", 25, center, default()),
-            SummonBurst::Phoenix(center) => spray("green_spark", 25, center, default()),
-            SummonBurst::Owl(center) => spray("orange_spark", 25, center, default()),
-        }
-    }
-    for particle in statuses.read() {
-        if let Ok((prop, center)) = props.get(particle.source) {
-            let fx = &data.effects[particle.name];
-            let actor = &room.objects[prop.0];
-            if particle.name == "vsos" {
-                let direction =
-                    (center.0 - thunder::HIT_OFFSET - particle.position).normalize_or_zero();
-                let jitter = particles::jitter(Vec2::splat(4.));
-                spray(
-                    "vsos",
-                    1,
-                    particle.position,
-                    Cast {
-                        impulse: direction * 36. + jitter,
-                        scale: 6.,
-                        ..default()
-                    },
-                );
-                continue;
-            }
-            if particle.name == "discharge" {
-                spray("iskr", 5, particle.position, default());
-            }
-            let (count, spread) = match particle.name {
-                "tele" | "telered" => (30, Vec2::from(actor.size)),
-                "unlock" => (1, Vec2::splat(20. / TILE)),
-                // Interact.signal precedes the coordinated door change.
-                "red" | "green" => (6, Vec2::from(actor.size) * vec2(0.5, 0.8)),
-                "black" if actor.id == "bossnecr" => (20, Vec2::ZERO),
-                "blood" if actor.is_blood_moon() => (100, Vec2::from(actor.size) * 0.5),
-                _ => (1, vec2(fx.rx, fx.ry) / TILE),
-            };
-            spray(
-                particle.name,
-                count,
-                particle.position,
-                Cast {
-                    spread,
-                    ..default()
-                },
-            );
-        }
-    }
-    for fleck in flecks.read() {
-        spray(fleck.name, 1, fleck.position, default());
-    }
-    for ripple in ripples.read() {
-        if ripple
-            .source
-            .is_none_or(|source| creatures.contains(source))
-        {
-            spray(
-                ripple.name,
-                1,
-                ripple.feet,
-                Cast {
-                    spread: Vec2::splat(40. / TILE),
-                    alpha: ripple.alpha,
-                    ..default()
-                },
-            );
-        }
-    }
-    let size = vec2(room.player.width, player.height(&room));
-    let avatar = wounds::Body {
-        center: player.feet + Vec2::Y * size.y * 0.5,
-        size,
-        mass: Player::MASS,
-        blood: "blood",
-    };
-    for hit in hits.read() {
-        match *hit {
-            HitFx::Projectile {
-                at,
-                direction,
-                wound,
-            } => {
-                if !vitals.alicorn {
-                    avatar.emit(wound, Some((at, direction)), &mut spray);
-                }
-            }
-            HitFx::Contact {
-                contact,
-                wound,
-                center,
-                scale,
-            } => {
-                if !vitals.alicorn {
-                    wounds::Body { center, ..avatar }.emit(wound, None, &mut spray);
-                }
-                if let Some(contact) = contact {
-                    let effect = match wound.kind {
-                        10 => "buma",
-                        16 => "bumn",
-                        _ => "bum",
-                    };
-                    spray(effect, 1, contact, Cast { scale, ..default() });
-                }
-            }
-        }
-    }
-    for burst in events.read() {
-        let Ok((prop, brain)) = creatures.get(burst.source) else {
-            continue;
-        };
-        let species = &data.entries[&room.objects[prop.0].id];
-        let stats = &species.stats;
-        let explodes = burst.death == Some(Death::Physical)
-            && (!stats.corpse || room.objects[prop.0].in_wave());
-        if stats.rig.machine() && burst.wound.amount <= 0. && burst.death.is_none() {
-            continue;
-        }
-        if brain.warded() {
-            spray("pole", 1, burst.contact, default());
-            continue;
-        }
-        if stats.rig == Rig::Scythe || brain.ghost_form() {
-            continue;
-        }
-        if stats.rig == Rig::Necros {
-            if burst.death.is_some() {
-                spray("black", 24, burst.center, default());
-            }
-            continue;
-        }
-        if stats.rig.machine() {
-            // Unit.damage adds the field ripple at the projectile contact
-            // (Thunderhead's material 10), independent of the death burst.
-            if stats.rig == Rig::Thunderhead && !burst.periodic && burst.direction != Vec2::ZERO {
-                spray("pole2", 1, burst.contact, default());
-            }
-            // Projectile impacts own sparks. Only a broken chassis sheds metal.
-            if explodes || burst.death == Some(Death::Shatter) {
-                let count = match stats.rig {
-                    Rig::Bossultra | Rig::Bossdron | Rig::Thunderhead => 22,
-                    Rig::Sentinel => 12,
-                    _ => 4,
-                };
-                spray("metal", count, burst.center, default());
-                match stats.rig {
-                    Rig::Sentinel | Rig::Ttur => spray("expl", 1, burst.center, default()),
-                    Rig::Bossultra | Rig::Bossdron | Rig::Eqd => (),
-                    _ => spray("miniexpl", 1, burst.center, default()),
-                }
-            }
-            continue;
-        }
-        if explodes {
-            let feet = burst.center - Vec2::Y * burst.size.y * 0.5;
-            spray(
-                &stats.blood,
-                stats.mass as u32,
-                feet,
-                Cast {
-                    spread: burst.size * 0.5,
-                    ..default()
-                },
-            );
-            spray(
-                if stats.id == "eant" {
-                    "schep"
-                } else {
-                    "shmatok"
-                },
-                u32::from(stats.fragments),
-                burst.center,
-                // UnitMonstrik.expl and UnitBloat.expl select different
-                // one-based variants of the same fragment symbol.
-                Cast {
-                    cell: Some(u32::from(stats.flying || stats.fixed)),
-                    ..default()
-                },
-            );
-            if stats.flying {
-                spray("bloat_kap", fastrand::u32(4..=6), burst.center, default());
-            }
-        }
-        let target = wounds::Body {
-            center: burst.center,
-            size: burst.size,
-            mass: stats.mass / 50.,
-            blood: &stats.blood,
-        };
-        let projectile = (!burst.periodic && burst.direction != Vec2::ZERO)
-            .then_some((burst.contact, burst.direction));
-        target.emit(burst.wound, projectile, &mut spray);
     }
 }

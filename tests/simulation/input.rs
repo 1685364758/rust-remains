@@ -20,12 +20,13 @@ struct Steps(Vec<Vec<Edge>>);
 
 fn game() -> App {
     let mut app = App::new();
+    app.world_mut().spawn(Controls::default());
     app.add_plugins((MinimalPlugins, InputPlugin, ControlsPlugin))
         .insert_resource(Time::<Fixed>::from_hz(f64::from(SIMULATION_HZ)))
         .init_resource::<Steps>()
         .add_systems(
             FixedUpdate,
-            (|controls: Res<Controls>, mut steps: ResMut<Steps>| {
+            (|controls: rust_remains::LocalActor<&Controls>, mut steps: ResMut<Steps>| {
                 steps.0.push(controls.edges().to_vec());
             })
             .after(ApplyControls),
@@ -72,7 +73,11 @@ fn step(app: &mut App, count: u32) -> &Controls {
     let delta = app.world().resource::<Time<Fixed>>().timestep() * count;
     app.insert_resource(TimeUpdateStrategy::ManualDuration(delta));
     app.update();
-    app.world().resource::<Controls>()
+    app.world()
+        .try_query::<&Controls>()
+        .unwrap()
+        .single(app.world())
+        .unwrap()
 }
 
 #[test]
@@ -98,7 +103,9 @@ fn wheel_keeps_its_modifier_and_selection_click_is_consumed_until_release() {
     assert!(c.pressed_with(Action::SelectNext, Action::Run) && !c.held(Action::SelectNext));
     assert!(c.pressed(Action::QuickHeal));
     app.world_mut()
-        .resource_mut::<Controls>()
+        .query::<&mut Controls>()
+        .single_mut(app.world_mut())
+        .unwrap()
         .consume(&[Action::Attack]);
     let c = step(&mut app, 3);
     assert!(!c.held(Action::Attack) && c.held(Action::QuickHeal));
@@ -125,7 +132,11 @@ fn consumed_modifier_stays_hidden_only_until_its_release_in_a_batch() {
     );
     step(&mut app, 1);
     {
-        let mut controls = app.world_mut().resource_mut::<Controls>();
+        let mut controls = app
+            .world_mut()
+            .query::<&mut Controls>()
+            .single_mut(app.world_mut())
+            .unwrap();
         controls.consume(&[Action::Run]);
         assert!(controls.pressed(Action::Jump));
         assert!(!controls.pressed_with(Action::Jump, Action::Run));

@@ -241,7 +241,7 @@ impl Visit<'_, '_> {
         // The camera keeps a shared sky alive even when its tint changes.
         // Only charge the previous room for a sky the camera will release.
         let next_sky = self.journey.region.skies.get(&self.journey.at);
-        if let Ok((sky, sprite)) = self.sky.single()
+        if let Some((sky, sprite)) = self.sky.iter().next()
             && next_sky.is_none_or(|next| next.image != sky.0)
         {
             keep(&sprite.image);
@@ -268,9 +268,9 @@ impl Visit<'_, '_> {
 
 pub(super) fn predict(
     room: Res<Room>,
-    actor: Single<&Player>,
+    actor: crate::LocalActor<&Player>,
     clock: Res<Time<Virtual>>,
-    focus: Res<Focus>,
+    focus: crate::LocalActor<&Focus>,
     entering: Query<&Prop, With<Entering>>,
     journey: Res<Journey>,
     mut preload: Preload,
@@ -319,8 +319,8 @@ fn approaching_edge<'a>(
     // composition over several turns. Only the simulation commits the exit.
     let lead = if STREAMED { 6. } else { 3. };
     let step = actor.velocity * (lead / REFERENCE_HZ);
-    let size = vec2(room.player.width - 4. / TILE, actor.height(room));
-    let half = room.player.width * 0.5;
+    let size = actor.size(room);
+    let half = size.x * 0.5;
     let low = vec2(half, 0.);
     let high = vec2(room.columns as f32 - half, room.rows as f32 - size.y);
     for axis in 0..2 {
@@ -338,9 +338,9 @@ fn approaching_edge<'a>(
         // can reach a different opening than the one beside the player now.
         let mut from = actor.feet + step * (distance / step[axis]).max(0.);
         from[axis] = edge[axis];
-        if room.clear_for(from, size)
+        if room.clear_for(from, size - Vec2::X * (4. / TILE))
             && let Some(crate::play::Boundary::Passage(target, _)) =
-                journey.boundary(room, from, size.y, outward)
+                journey.boundary(room, from, size, outward)
         {
             return journey.region.rooms.get_key_value(&target);
         }

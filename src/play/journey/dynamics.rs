@@ -50,19 +50,19 @@ impl Pursuers {
     }
 }
 
-pub(super) struct Step<'a, 'w, 's, 'b, 'c> {
+pub(super) struct Step<'a, 'w, 's> {
     pub dt: f32,
     pub active: Option<&'a mut Room>,
-    pub stats: &'a Vitals,
-    pub bag: &'a mut Mut<'b, Inventory>,
+    pub ear_mult: f32,
+    pub hardcore: bool,
+    pub pacified: &'a dyn Fn(Option<&Brain>) -> bool,
     pub feet: Vec2,
-    pub effects: &'a mut offscreen::Effects<'w>,
+    pub effects: &'a mut offscreen::Effects<'w, 's>,
     pub sounds: &'a mut Vec<SpatialCue>,
     pub mines: &'a mut offscreen::MineSamples,
-    pub commands: &'a mut Commands<'c, 's>,
 }
 
-impl Step<'_, '_, '_, '_, '_> {
+impl Step<'_, '_, '_> {
     pub(super) fn advance(
         &mut self,
         journey: &mut Journey,
@@ -200,7 +200,7 @@ impl Step<'_, '_, '_, '_, '_> {
                     }
                 })
             {
-                motion.pending.push(Trigger::Destroy(door));
+                motion.pending.push(Trigger::Destroy(door, PlayerId::HOST));
             }
         }
         for (index, exit) in departures {
@@ -236,7 +236,7 @@ impl Step<'_, '_, '_, '_, '_> {
             Boundary::Fall if remains.is_some_and(|body| !body.reforming()) => {
                 room.objects[index].remember_health(0.);
             }
-            Boundary::Fall => self.lose_resident(journey, key, motion, index, unit.position.0),
+            Boundary::Fall => self.lose_resident(journey, key, motion, index, &unit),
         }
     }
 
@@ -254,35 +254,34 @@ impl Step<'_, '_, '_, '_, '_> {
                 bounds,
                 (!state.2.grounded).then_some(Layer::Movable),
             ) {
-                fallen.push(index);
+                fallen.push((index, state.2.lifter.and_then(Lifter::player)));
             } else if pos != Vec2::from(obj.center) {
                 room.objects[index].remember_position(pos.into());
             }
         }
         let fx = &mut self.effects;
-        let mut collector = loot::Collector {
-            rolls: &mut fx.rolls,
-            data: &fx.data,
-            catalog: &fx.catalog,
-            stats: self.stats,
-            feet: self.feet,
-        };
         if !fallen.is_empty() {
             let scale = (
                 journey.difficulty_at(&journey.region.rooms[&key], key, &fx.data),
                 journey.loot_limit(),
             );
             let room = journey.region.rooms.get_mut(&key).unwrap();
-            for index in fallen {
-                motion.boxes.remove(&index);
+            for (index, owner) in fallen {
+                motion.remove_body(index);
                 motion.sensors.remove(&index);
+                let (mut collector, recipient) = loot::recover_at(
+                    &mut fx.players,
+                    None,
+                    |id| owner == Some(id),
+                    (&mut fx.rolls, &fx.data, &fx.catalog),
+                );
                 fx.receipts.lose_object(
                     room,
                     index,
                     scale,
                     &mut journey.book_drops,
                     &mut collector,
-                    self.bag,
+                    recipient,
                 );
             }
         }
@@ -293,7 +292,13 @@ impl Step<'_, '_, '_, '_, '_> {
                 if !drop.limit_to_room(room, true) {
                     return true;
                 }
-                fx.receipts.recover_drop(drop, &mut collector, self.bag);
+                let (mut collector, recipient) = loot::recover_at(
+                    &mut fx.players,
+                    None,
+                    |id| drop.requested(id),
+                    (&mut fx.rolls, &fx.data, &fx.catalog),
+                );
+                fx.receipts.recover_drop(drop, &mut collector, recipient);
                 false
             });
         }
@@ -305,9 +310,11 @@ impl Step<'_, '_, '_, '_, '_> {
         key: RoomKey,
         motion: &mut RoomMotion,
         index: usize,
-        center: Vec2,
+        unit: &SleepingCreature,
     ) {
         let fx = &mut self.effects;
+        let owner = unit.brain.fall_owner(unit.health);
+        let (actor, stats, bag) = offscreen::participant(&fx.players, owner);
         let scale = (
             journey.difficulty_at(&journey.region.rooms[&key], key, &fx.data),
             journey.loot_limit(),
@@ -315,27 +322,33 @@ impl Step<'_, '_, '_, '_, '_> {
         let room = journey.region.rooms.get_mut(&key).unwrap();
         let obj = &mut room.objects[index];
         obj.remember_health(0.);
-        fx.defeats.award(obj, None, None);
-        motion.pending.push(Trigger::Destroy(index));
+        motion.pending.push(Trigger::award_defeat(
+            &mut fx.commands,
+            index,
+            obj,
+            owner,
+            None,
+            None,
+        ));
         let mut drops = Vec::new();
         loot::offscreen_loot(
             room,
             index,
-            center,
+            unit.position.0,
             scale,
             &mut journey.book_drops,
             &mut fx.rolls,
             &fx.data,
             loot::Opener {
-                stats: self.stats,
-                bag: self.bag,
+                stats,
+                bag,
                 catalog: &fx.catalog,
             },
             &mut drops,
         );
         for mut item in drops {
-            item.feet = self.feet;
-            self.commands.spawn(item);
+            item.feet = actor.feet;
+            fx.commands.spawn(item);
         }
     }
 }
@@ -418,7 +431,7 @@ fn offscreen_throw_resolves_damage_and_defeat_once() {
         .enumerate()
     {
         obj.center = [x, 1.54];
-        brain.telekinetic_blast(speed * crate::play::SPEED_UNIT, 0, true);
+        brain.telekinetic_blast(speed * crate::play::SPEED_UNIT, 0, Some(PlayerId::HOST));
         room.objects.push(obj.clone());
         journey.rooms.entry(a).or_default().creatures.insert(
             index,
@@ -446,7 +459,11 @@ fn offscreen_throw_resolves_damage_and_defeat_once() {
         let (body, pos, resistance) = crate::creature::Death::Physical
             .body_parts(vec2(1.5 + i as f32, 1.04), species, &mut dead, loss)
             .unwrap();
-        dead.telekinetic_blast(-Vec2::Y * (25. * crate::play::SPEED_UNIT), 0, true);
+        dead.telekinetic_blast(
+            -Vec2::Y * (25. * crate::play::SPEED_UNIT),
+            0,
+            Some(PlayerId::HOST),
+        );
         let mut corpse = obj.clone();
         corpse.id = id.into();
         corpse.center = pos.0.into();
@@ -498,7 +515,7 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
         .body_parts(vec2(4., 0.05), species, &mut brain, 0.)
         .unwrap();
     assert!(!body.reforming() && obj.may_cross_rooms());
-    brain.telekinetic_blast(-Vec2::Y * (20. * SPEED_UNIT), 0, true);
+    brain.telekinetic_blast(-Vec2::Y * (20. * SPEED_UNIT), 0, Some(PlayerId::HOST));
     let (top, mid, here) = ([0, 0, 0], [0, 1, 0], [0, 2, 0]);
     let mut journey = Journey::default();
     journey.at = here;
@@ -563,7 +580,7 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
     world.get_mut::<Brain>(entity).unwrap().telekinetic_blast(
         Vec2::Y * (40. * SPEED_UNIT),
         0,
-        true,
+        Some(PlayerId::HOST),
     );
     depart_creature(
         &mut world.commands(),

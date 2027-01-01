@@ -217,4 +217,5 @@ pub(in crate::play) fn transact(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/play/quests/vendors.rs"]
 mod tests;

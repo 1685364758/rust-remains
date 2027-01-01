@@ -437,6 +437,10 @@ pub(crate) struct Atlas(
 );
 
 impl Atlas {
+    pub(crate) fn library(&self, id: &str) -> Option<&crate::room::expedition::Library> {
+        self.1.get(id)
+    }
+
     /// Reconstruct the installed floor before applying any room-local deltas.
     /// Its seed, trial layout and scaling belong to the expedition, not to
     /// the player's current level.
@@ -499,7 +503,7 @@ impl Atlas {
             let home = self.region(Journey::HOME, runs, None)?;
             return crate::room::expedition::trial_gallery(id, home, &self.1);
         }
-        if let Some(book) = self.1.get(id) {
+        if let Some(book) = self.library(id) {
             let run = runs.get(id).ok_or("missing expedition seed")?;
             return if self.random_floor(id) {
                 book.build_with_trials(run, plan.ok_or("missing live trial layout")?)
@@ -576,10 +580,10 @@ struct Session<'w, 's> {
     language: Res<'w, Language>,
     story: ResMut<'w, StoryState>,
     atlas: Res<'w, Atlas>,
-    vision: ResMut<'w, vision::Vision>,
+    vision: crate::LocalActor<'w, 's, &'static mut vision::Vision>,
     journey: ResMut<'w, Journey>,
     room: Res<'w, Room>,
-    actor: Single<
+    actor: crate::LocalActor<
         'w,
         's,
         (
@@ -844,6 +848,7 @@ impl Session<'_, '_> {
                 &self.room,
                 self.drops.iter().map(|(_, d)| d),
                 loot::Collector {
+                    owner: PlayerId::HOST,
                     rolls: &mut LootRolls(self.rolls.0.clone()),
                     data: &self.data,
                     catalog: &self.catalog,
@@ -950,9 +955,9 @@ impl Session<'_, '_> {
         storage.played = played;
         storage.last_auto = self.fixed.elapsed();
         storage.last_auto_error = None;
-        self.reset_actor(commands, &room, player, bag, stats);
+        let destination = self.reset_actor(commands, &room, player, bag, stats);
         let story = StoryState::arrived(hud, &room.region, down, journey.floor(&room.region));
-        self.install_world(commands, (journey, room, vision, drops), story);
+        self.install_world(commands, destination, (journey, room, vision, drops), story);
         trials::resume_scripts(commands, scripts);
         Ok(())
     }
@@ -964,7 +969,7 @@ impl Session<'_, '_> {
         player: Player,
         bag: Inventory,
         mut stats: Vitals,
-    ) {
+    ) -> Entity {
         // Both starting a game and loading a slot arrive with full combat
         // reserves, once the restored outfit and its upgrades are known.
         stats.replenish_for_travel(&bag, &self.catalog, &self.data);
@@ -977,12 +982,13 @@ impl Session<'_, '_> {
             world.resource_mut::<Messages<StoryCommand>>().clear();
         });
         commands.entity(self.actor.0).despawn();
-        spawn_actor(commands, room, player, bag, stats);
+        spawn_actor(commands, room, player, bag, stats)
     }
 
     fn install_world(
         &mut self,
         commands: &mut Commands,
+        actor: Entity,
         (mut journey, mut room, vision, drops): (Journey, Room, vision::Vision, Vec<Drop>),
         story: StoryState,
     ) {
@@ -1006,11 +1012,15 @@ impl Session<'_, '_> {
         self.vision.replace(vision);
         commands.insert_resource(story);
         commands.insert_resource(journey);
-        commands.insert_resource(Focus::default());
+        commands.entity(actor).insert((
+            self.vision.take_for_departure(),
+            Focus::default(),
+            Pointer::default(),
+            swing::Swing::default(),
+            ranged::Aim::default(),
+            ShortcutWait::default(),
+        ));
         commands.queue(crate::input::reset_session);
-        commands.insert_resource(Pointer::default());
-        commands.insert_resource(swing::Swing::default());
-        commands.insert_resource(ranged::Aim::default());
         commands.insert_resource(ranged::Flights::default());
         self.loaded.write(Loaded);
     }
@@ -1122,7 +1132,7 @@ fn process(
     mut storage: ResMut<Storage>,
     (mut menu, mut opening): (ResMut<Menu>, ResMut<Opening>),
     mut clock: ResMut<Time<Virtual>>,
-    mut focus: ResMut<Focus>,
+    mut focus: crate::LocalActor<&mut Focus>,
     mut levels: MessageReader<LevelUp>,
     triggers: Res<Messages<Trigger>>,
     requests: Res<Messages<StoryRequest>>,
@@ -1209,7 +1219,7 @@ fn process(
                 menu.loaded();
                 menu.install_saves(storage.scan(&session.catalog, &session.data));
                 menu.pause_title(&mut clock);
-                *focus = default();
+                **focus = default();
                 *session.story = default();
                 *opening = Opening::title();
                 commands.write_message(crate::pip::button_cue(3));

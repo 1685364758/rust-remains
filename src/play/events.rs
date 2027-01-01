@@ -19,23 +19,54 @@ pub(super) use switches::{AutoClose, auto_close, clear_transient_switches};
 
 #[derive(Message)]
 pub(crate) enum Trigger {
-    Use(usize),
-    ExitArea(usize),
-    CircuitNotice,
-    ReopenCheckpoint(usize),
-    Teleport(usize),
-    Detonate(usize),
-    Destroy(usize),
-    Take(String),
+    Use(usize, PlayerId),
+    ExitArea(usize, PlayerId),
+    CircuitNotice(Option<PlayerId>),
+    ReopenCheckpoint(usize, PlayerId),
+    Teleport(usize, PlayerId),
+    Detonate(usize, PlayerId),
+    Destroy(usize, PlayerId),
+    Take(String, PlayerId),
     LimitPicked(String),
     Group(String, crate::story::GroupAction),
-    SetOpen(usize, bool),
+    SetOpen(usize, bool, PlayerId),
     ReleaseBarrier(usize),
     PushDoor(usize),
     Apply(Effect),
 }
 
+impl Trigger {
+    // Room scripts use campaign progress. Player actions keep their operator
+    // through any follow-up effects, even when both players act in one tick.
+    fn owner(&self) -> PlayerId {
+        match *self {
+            Self::Use(_, id)
+            | Self::ExitArea(_, id)
+            | Self::Detonate(_, id)
+            | Self::ReopenCheckpoint(_, id)
+            | Self::Teleport(_, id)
+            | Self::Destroy(_, id)
+            | Self::SetOpen(_, _, id)
+            | Self::CircuitNotice(Some(id))
+            | Self::Take(_, id) => id,
+            _ => PlayerId::HOST,
+        }
+    }
+}
+
 impl Object {
+    fn drives_switch(&self) -> bool {
+        match self.kind {
+            Kind::Button => true,
+            Kind::Area | Kind::Fixture | Kind::Terminal | Kind::Container => {
+                self.device.is_some()
+                    || self.link.is_some()
+                    || (!self.group.is_empty() && !self.all_action.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     // Scripts name a uid or use the owner's code for "this".
     pub(crate) fn is_script_target(&self, target: &str) -> bool {
         !target.is_empty() && (self.uid == target || self.code == target)
@@ -83,7 +114,9 @@ fn target_mut<'a>(
 #[derive(Message)]
 pub(super) struct AreaContact {
     index: usize,
-    occupant: Option<Entity>,
+    occupied: bool,
+    owner: PlayerId,
+    arrivals: Vec<(Entity, Vec2)>,
 }
 
 /// Only actors gated by a story flag or ability need this query. A perk
@@ -95,7 +128,7 @@ pub(super) fn availability(
     actors: Query<&Prop, (With<Conditional>, Without<crate::story::Intangible>)>,
     journey: Res<Journey>,
     story: Res<StoryState>,
-    stats: Single<&Vitals>,
+    players: Query<&Vitals, With<Player>>,
     mut room: ResMut<Room>,
 ) {
     for prop in &actors {
@@ -109,7 +142,9 @@ pub(super) fn availability(
             present || obj.enabled && story.running_for(&obj.code)
         } else {
             journey.triggers.contains(&obj.condition)
-                || stats.bonuses.value(&obj.condition, 0.) > 0.
+                || players
+                    .iter()
+                    .any(|stats| stats.bonuses.value(&obj.condition, 0.) > 0.)
         };
         if obj.enabled != enabled {
             room.objects[prop.0].enabled = enabled;
@@ -119,13 +154,18 @@ pub(super) fn availability(
 
 pub(super) fn scan_areas(
     room: Res<Room>,
-    player: Single<(Entity, &Player)>,
+    players: Query<(Entity, &PlayerId, &Player, Option<&Vitals>)>,
     units: Query<(Entity, &Prop, &Position, &Health), Without<crate::creature::Emergence>>,
     mut contacts: MessageWriter<AreaContact>,
+    mut inside: Local<[Vec<(usize, PlayerId)>; 2]>,
 ) {
-    let (player_id, player) = *player;
-    let size = vec2(room.player.width, player.height(&room));
-    let center = player.feet + Vec2::Y * size.y * 0.5;
+    let [previous, current] = &mut *inside;
+    current.clear();
+    let bodies = players
+        .iter()
+        .filter(|(.., stats)| !stats.is_some_and(|s| s.health <= 0.))
+        .map(|(entity, &id, player, _)| (entity, id, player.bounds(&room)))
+        .collect::<smallvec::SmallVec<[_; 2]>>();
     for (index, obj) in room.objects.iter().enumerate() {
         if !obj.enabled
             || !matches!(obj.kind, Kind::Area | Kind::Checkpoint | Kind::Bonus)
@@ -139,10 +179,13 @@ pub(super) fn scan_areas(
                 .cmplt((body + Vec2::from(obj.size)) * 0.5)
                 .all()
         };
+        let portal = obj.area.as_ref().and_then(|a| a.portal).map(Vec2::from);
+        let track = portal.is_some() || obj.area.as_ref().is_some_and(|a| !a.on_exit.is_empty());
+        let mut arrivals = Vec::new();
         let occupant = if let Some(group) = obj.area.as_ref().and_then(|a| a.unit_group) {
             // Area.step latches one rising edge for the entire zone, even
             // when several matching units enter together. Use authored order.
-            units
+            let first = units
                 .iter()
                 .filter(|(_, prop, at, hp)| {
                     let unit = &room.objects[prop.0];
@@ -152,319 +195,51 @@ pub(super) fn scan_areas(
                         && overlaps(at.0, unit.size.into())
                 })
                 .min_by_key(|(_, prop, ..)| prop.0)
-                .map(|(entity, ..)| entity)
+                .map(|(entity, ..)| entity);
+            if let (Some(feet), Some(entity)) = (portal, first)
+                && !obj.opened
+            {
+                arrivals.push((entity, feet));
+            }
+            first.map(|_| PlayerId::HOST)
         } else {
-            overlaps(center, size).then_some(player_id)
+            bodies
+                .iter()
+                .filter(|(_, _, (at, size))| overlaps(*at, *size))
+                .map(|&(entity, id, _)| {
+                    // Scripts fire once for the zone, portals once per entrant.
+                    if track {
+                        current.push((index, id));
+                    }
+                    if let Some(feet) = portal
+                        && (!obj.opened || !previous.contains(&(index, id)))
+                    {
+                        arrivals.push((entity, feet));
+                    }
+                    id
+                })
+                .min()
         };
-        // An active area also needs the exit edge. Checkpoints latch until
-        // a script or a later visit changes them.
         if occupant.is_some() || obj.kind == Kind::Area && obj.opened {
-            contacts.write(AreaContact { index, occupant });
+            // The exit belongs to the last occupant, not necessarily the first entrant.
+            let owner = occupant
+                .or_else(|| {
+                    previous
+                        .iter()
+                        .filter(|(area, _)| *area == index)
+                        .map(|&(_, id)| id)
+                        .min()
+                })
+                .unwrap_or(PlayerId::HOST);
+            contacts.write(AreaContact {
+                index,
+                occupied: occupant.is_some(),
+                owner,
+                arrivals,
+            });
         }
     }
-}
-
-#[test]
-#[ignore = "requires the compiled graveyard and camp"]
-fn hidden_checkpoint_keeps_spawn_contact_without_manual_reactivation() {
-    use bevy::ecs::system::RunSystemOnce;
-    let start = |id: &str| {
-        let mut region = crate::content::test_land(id);
-        region.rooms.remove(&region.start).unwrap()
-    };
-    let room = start("grave");
-    let index = room
-        .objects
-        .iter()
-        .position(|o| o.kind == Kind::Checkpoint)
-        .unwrap();
-    let point = &room.objects[index];
-    assert!(point.enabled && !point.interactive && !point.visible_checkpoint());
-    assert!(point.target_size(None, None).is_none());
-    let mut world = World::new();
-    world.spawn(Player::new(room.spawn_point().unwrap()));
-    world.init_resource::<Messages<AreaContact>>();
-    world.insert_resource(room);
-    world.run_system_once(scan_areas).unwrap();
-    assert!(
-        world
-            .resource_mut::<Messages<AreaContact>>()
-            .drain()
-            .any(|c| c.index == index && c.occupant.is_some())
-    );
-    let mut room = world.resource_mut::<Room>();
-    let point = &mut room.objects[index];
-    point.opened = true;
-    let journey = Journey::default();
-    assert!(point.checkpoint_is_old(&journey) && !point.offers_action(&journey));
-    let camp = start("rbl");
-    let main = camp
-        .objects
-        .iter()
-        .find(|o| o.main && o.visible_checkpoint())
-        .unwrap();
-    let mut journey = Journey::default();
-    journey.at = journey.region.start;
-    assert!(main.checkpoint_destination(&journey).is_none() && !main.offers_action(&journey));
-    journey.expedition = Some("random_plant".into());
-    assert_eq!(main.checkpoint_destination(&journey), Some("random_plant"));
-    assert!(main.offers_action(&journey));
-}
-
-#[test]
-#[ignore = "requires compiled covert rooms"]
-fn village_terminal_registers_the_return_room_without_replaying_activation_rewards() {
-    let region = || crate::content::test_land("covert");
-    let (mut journey, mut room) = Journey::enter(region(), None).unwrap();
-    let (&key, _) = journey
-        .region
-        .rooms
-        .iter()
-        .find(|(_, r)| r.objects.iter().any(|o| o.main && o.visible_checkpoint()))
-        .unwrap();
-    let mut floor = journey.take_floor();
-    journey.arrive_at(key, &mut room, &mut floor).unwrap();
-    let terminal = room
-        .objects
-        .iter()
-        .find(|o| o.main && o.visible_checkpoint())
-        .unwrap();
-    assert!(terminal.offers_action(&journey) && terminal.checkpoint_is_old(&journey));
-    Checkpoint::remember(terminal, &mut journey, &mut Focus::default());
-    assert!(!terminal.checkpoint_is_old(&journey));
-    assert_eq!(journey.checkpoint, Some((key, terminal.checkpoint_feet())));
-    #[cfg(feature = "client")]
-    {
-        let save = journey::JourneySave::snapshot_on_entry(
-            &region(),
-            &journey,
-            &room,
-            &vision::Vision::default(),
-        )
-        .unwrap();
-        let (catalog, data) = crate::content::inventory_tables();
-        let (again, _, _, _) = save.restore(region(), catalog, data).unwrap();
-        assert_eq!(again.at, key);
-        assert_eq!(again.checkpoint, journey.checkpoint);
-    }
-}
-
-#[cfg(test)]
-fn story_app(room: Room) -> App {
-    use crate::content::{Pack, TEST_ROOT};
-    let game = crate::content::test_game();
-    let lang = Pack::language(TEST_ROOT, "zh").unwrap();
-    let mut app = App::new();
-    init_switch_world(app.world_mut(), game, room, Vec2::ZERO);
-    crate::story::load(&mut app, game, &lang).unwrap();
-    let world = app.world_mut();
-    world.init_resource::<vision::Vision>();
-    world.resource_mut::<crate::options::GameOptions>().dialogue = false;
-    world
-        .resource_mut::<Time<Fixed>>()
-        .advance_by(std::time::Duration::from_secs_f64(1. / 30.));
-    app
-}
-
-#[cfg(feature = "client")]
-#[test]
-#[ignore = "requires compiled Steel Rangers conversations"]
-fn a_queued_conversation_can_only_offer_its_reward_once() {
-    use bevy::ecs::system::RunSystemOnce;
-    let base = crate::content::test_land("src");
-    let (mut journey, room) = Journey::enter(base, None).unwrap();
-    let npc = |id: &str| room.objects.iter().position(|o| o.id == id).unwrap();
-    let vendor = npc("vendor_sr");
-    let owner = room.objects[npc("steel")].code.clone();
-    journey
-        .triggers
-        .extend(["dial_vendor_sr_hi".into(), "encl_armor".into()]);
-    let mut app = story_app(room);
-    let world = app.world_mut();
-    world.insert_resource(journey);
-    // The final line waits for a click but still allows player movement.
-    world.write_message(StoryRequest::Script {
-        id: "npc/steel/dialStorm2".into(),
-        owner,
-    });
-    for _ in 0..10 {
-        world.run_schedule(FixedUpdate);
-    }
-    let state = world.resource::<StoryState>();
-    assert!(state.speaking() && !state.input_blocked());
-    for _ in 0..2 {
-        world.write_message(Trigger::Use(vendor));
-        world.run_system_once(resolve).unwrap();
-        world.run_schedule(FixedUpdate);
-    }
-    let requests = world.resource_mut::<Messages<StoryRequest>>().drain()
-        .filter(|r| matches!(r, StoryRequest::Script { id, .. } if id == "npc/vendor_sr/vendor_sr_quest3"))
-        .count();
-    assert_eq!(requests, 1);
-}
-
-#[cfg(test)]
-fn portal_world(room: Room, entry: Vec2) -> (World, Entity, Schedule) {
-    let mut world = World::new();
-    let player = world
-        .spawn((
-            Player::new(entry - Vec2::Y * room.player.height * 0.5),
-            Position(entry),
-            Inventory::default(),
-        ))
-        .id();
-    world.insert_resource(room);
-    let step = area_schedule(&mut world);
-    (world, player, step)
-}
-
-#[cfg(test)]
-fn area_schedule(world: &mut World) -> Schedule {
-    world.init_resource::<Pointer>();
-    world.init_resource::<ranged::Aim>();
-    world.init_resource::<swing::Swing>();
-    world.init_resource::<sats::Sats>();
-    world.init_resource::<Journey>();
-    world.init_resource::<StoryState>();
-    world.init_resource::<Messages<AreaContact>>();
-    world.init_resource::<Messages<StoryRequest>>();
-    world.init_resource::<Messages<Trigger>>();
-    let mut step = Schedule::default();
-    step.add_systems((scan_areas, areas).chain());
-    step
-}
-
-#[test]
-#[ignore = "requires compiled command center and dialogue"]
-fn reentering_the_colonels_area_during_dialogue_grants_one_key() {
-    let mut room = crate::content::test_land("comm")
-        .rooms
-        .remove(&[2, 0, 0])
-        .unwrap();
-    room.apply_rat_size(true);
-    let floor = room.rows as f32 - 16.;
-    let mut app = story_app(room);
-    app.add_systems(FixedUpdate, commands.after(StoryStep));
-    let world = app.world_mut();
-    world.init_resource::<Time<Real>>();
-    world.init_resource::<Messages<Cue>>();
-    let mut step = area_schedule(world);
-    let player = world
-        .query_filtered::<Entity, With<Player>>()
-        .single(world)
-        .unwrap();
-    world.entity_mut(player).insert(Position::default());
-
-    // The 30 px rat enters commStory2 when its center passes x = 25 px.
-    for x in [26., 24., 26.] {
-        world.get_mut::<Player>(player).unwrap().feet = vec2(x / TILE, floor);
-        step.run(world);
-        world.run_schedule(FixedUpdate);
-    }
-    for _ in 0..20 {
-        world.run_schedule(FixedUpdate);
-    }
-    let key = world.resource::<Catalog>().grant_id("key_encl").unwrap();
-    assert_eq!(world.get::<Inventory>(player).unwrap().quantity(key), 1);
-}
-
-#[test]
-#[ignore = "requires the compiled lift trial and inventory"]
-fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
-    let (catalog, data) = crate::content::inventory_tables();
-    let room = &crate::content::LIBRARIES["random_stable"]
-        .templates
-        .iter()
-        .find(|t| t.name == "lift")
-        .unwrap()
-        .room;
-    let (entry, exit) = room
-        .objects
-        .iter()
-        .find_map(|o| Some((Vec2::from(o.center), Vec2::from(o.area.as_ref()?.portal?))))
-        .unwrap();
-    let (mut world, player, mut step) = portal_world(room.clone(), entry);
-    let gun = catalog.find(GoodKind::Weapon, "zebr", 0).unwrap();
-    let mut bag = world.get_mut::<Inventory>(player).unwrap();
-    bag.take(catalog, gun, default()).unwrap();
-    bag.finish_switch();
-    assert_eq!(bag.held(), Some(gun));
-    // Enter on the first shot of a three-round burst.
-    let spec = data.sats_for(catalog.get(gun)).unwrap();
-    let mut sats = world.resource_mut::<sats::Sats>();
-    let initial = sats.available();
-    sats.begin(gun);
-    assert!(sats.select(None, entry, spec, 1.));
-    sats.confirm();
-    let order = sats.current_order().unwrap();
-    sats.used(order, true);
-    world.get_mut::<Player>(player).unwrap().velocity = -Vec2::Y;
-    world.resource_mut::<ranged::Aim>().move_to(entry);
-    world.resource_mut::<swing::Swing>().move_to(entry);
-    step.run(&mut world);
-
-    let actor = world.get::<Player>(player).unwrap();
-    assert_eq!(actor.feet, exit);
-    assert_eq!(actor.velocity, -Vec2::Y);
-    let sats = world.resource::<sats::Sats>();
-    assert_eq!(sats.queued(), 0);
-    assert!((initial - sats.available() - spec.cost / 3.).abs() < 0.001);
-    let center = world.get::<Position>(player).unwrap().0;
-    let aim = world.resource::<ranged::Aim>().primary();
-    let swing = world.resource::<swing::Swing>();
-    assert_eq!(
-        aim.origin,
-        ranged::anchor(actor, room, center, false, false)
-    );
-    assert_eq!(
-        swing.origin,
-        ranged::anchor(actor, room, center, false, true)
-    );
-    assert_eq!(aim.previous, aim.origin);
-    assert_eq!(swing.previous, swing.origin);
-}
-
-#[test]
-#[ignore = "requires the compiled Ministry and camp"]
-fn necromancer_portals_ignore_the_player_and_rearm_only_after_exit() {
-    for land in ["minst", "rbl"] {
-        let region = crate::content::test_land(land);
-        let room = region
-            .rooms
-            .into_values()
-            .find(|room| room.objects.iter().any(|o| o.id == "bossnecr"))
-            .unwrap();
-        let index = room
-            .objects
-            .iter()
-            .position(|o| o.id == "bossnecr")
-            .unwrap();
-        let boss = &room.objects[index];
-        let size = Vec2::from(boss.size);
-        let group = boss.actor.as_ref().unwrap().area_group.unwrap();
-        let mut gates = room.objects.iter().filter_map(|o| {
-            let area = o.area.as_ref()?;
-            (area.unit_group == Some(group))
-                .then_some((Vec2::from(o.center), Vec2::from(area.portal?)))
-        });
-        assert_eq!(gates.clone().count(), 8);
-        let (entry, exit) = gates.find(|(_, feet)| room.clear_for(*feet, size)).unwrap();
-        let (mut world, player, mut step) = portal_world(room, entry);
-        step.run(&mut world);
-        assert_eq!(world.get::<Position>(player).unwrap().0, entry);
-        let body = world.spawn((Prop(index), Position(entry), Health(1.))).id();
-        let end = exit + Vec2::Y * size.y * 0.5;
-        step.run(&mut world);
-        assert_eq!(world.get::<Position>(body).unwrap().0, end);
-        world.get_mut::<Position>(body).unwrap().0 = entry;
-        step.run(&mut world);
-        assert_eq!(world.get::<Position>(body).unwrap().0, entry);
-        world.get_mut::<Position>(body).unwrap().0 = end;
-        step.run(&mut world);
-        world.get_mut::<Position>(body).unwrap().0 = entry;
-        step.run(&mut world);
-        assert_eq!(world.get::<Position>(body).unwrap().0, end);
-    }
+    std::mem::swap(previous, current);
 }
 
 pub(super) fn areas(
@@ -472,8 +247,7 @@ pub(super) fn areas(
     state: Res<StoryState>,
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
-    player: Single<(Entity, &mut Player, &mut Position, &mut Inventory)>,
-    mut portal: PlayerPortal,
+    mut players: Query<(&mut Player, &mut Position, &mut Inventory, PlayerPortal)>,
     mut units: Query<
         (
             &Prop,
@@ -492,22 +266,22 @@ pub(super) fn areas(
         contacts.clear();
         return;
     }
-    let mut destination = None;
-    for &AreaContact { index, occupant } in contacts.read() {
+    for contact in contacts.read() {
+        let index = contact.index;
         let obj = &room.objects[index];
-        if let Some(entity) = occupant {
+        if contact.occupied {
             if !obj.message.is_empty() {
                 story.write(StoryRequest::Message {
                     id: obj.message.clone(),
                     down: obj.down,
                 });
             }
-            if !obj.opened
-                && let Some(port) = obj.area.as_ref().and_then(|area| area.portal)
-            {
-                let feet = Vec2::from(port);
-                if player.0 == entity {
-                    destination = Some(feet);
+            for &(entity, feet) in &contact.arrivals {
+                if let Ok((mut actor, mut position, mut bag, mut portal)) = players.get_mut(entity)
+                {
+                    if room.clear_for(feet, actor.size(&room)) {
+                        portal.land(&room, feet, &mut actor, &mut position, &mut bag);
+                    }
                 } else if let Ok((prop, health, mut pos, brain)) = units.get_mut(entity) {
                     let size = Vec2::from(room.objects[prop.0].size);
                     if health.alive() && room.clear_for(feet, size) {
@@ -526,25 +300,20 @@ pub(super) fn areas(
                         owner: obj.code.clone(),
                     });
                 }
-                triggers.write(Trigger::Use(index));
+                triggers.write(Trigger::Use(index, contact.owner));
             }
         } else if obj.opened && obj.area.as_ref().is_some_and(|a| !a.on_exit.is_empty()) {
-            triggers.write(Trigger::ExitArea(index));
+            triggers.write(Trigger::ExitArea(index, contact.owner));
         }
         if obj.kind == Kind::Area {
-            room.objects[index].opened = occupant.is_some();
-        }
-    }
-    if let Some(feet) = destination {
-        let (_, mut actor, mut position, mut bag) = player.into_inner();
-        if room.clear(feet, actor.height(&room)) {
-            portal.land(&room, feet, &mut actor, &mut position, &mut bag);
+            room.objects[index].opened = contact.occupied;
         }
     }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct Checkpoint<'w, 's> {
+pub(super) struct Checkpoint<'w> {
+    coop: Option<Res<'w, super::coop::Session>>,
     #[cfg(feature = "client")]
     maps: Option<ResMut<'w, Messages<crate::pip::OpenMap>>>,
     #[cfg(feature = "client")]
@@ -554,38 +323,36 @@ pub(super) struct Checkpoint<'w, 's> {
     story: Option<Res<'w, crate::story::Content>>,
     catalog: Res<'w, Catalog>,
     data: Res<'w, PipData>,
-    player: Single<'w, 's, (&'static mut Player, &'static mut Vitals)>,
     numbers: MessageWriter<'w, CombatNumber>,
     quests: MessageWriter<'w, quests::Change>,
     experience: MessageWriter<'w, Experience>,
     time: Res<'w, Time<Fixed>>,
 }
 
-impl Checkpoint<'_, '_> {
+impl Checkpoint<'_> {
     // The same departure checks apply to a door and to a script that
     // credits a quest stage immediately before travelling.
     fn can_travel(
         &self,
         journey: &Journey,
         id: &str,
-        bag: &Inventory,
+        (bag, stats): (&Inventory, &Vitals),
         focus: &mut Focus,
         story: &mut MessageWriter<StoryRequest>,
     ) -> bool {
+        // The two-seat factory session has no campaign or save slot.
+        if self.coop.is_some() {
+            focus.notify("info/noPoss");
+            return false;
+        }
         #[cfg(feature = "client")]
         if self.atlas.as_ref().is_some_and(|a| !a.includes(id)) {
             focus.notify("info/noPoss");
             return false;
         }
-        #[cfg(not(feature = "client"))]
-        let _ = focus;
-        if let Some(key) = self
-            .player
-            .1
-            .departure_error(id, journey.base.as_deref(), || {
-                bag.mass(&self.catalog, &self.data)
-            })
-        {
+        if let Some(key) = stats.departure_error(id, journey.base.as_deref(), || {
+            bag.mass(&self.catalog, &self.data)
+        }) {
             story.write(StoryRequest::Message {
                 id: key.into(),
                 down: false,
@@ -595,38 +362,15 @@ impl Checkpoint<'_, '_> {
         true
     }
 
-    // A one-shot conversation can grant a reward immediately before travel.
-    // Check departure before queuing any step, for both NPCs and objects.
-    fn queue_script(
-        &self,
-        owner: &Object,
-        id: &str,
-        journey: &Journey,
-        bag: &Inventory,
-        focus: &mut Focus,
-        story: &mut MessageWriter<StoryRequest>,
-    ) -> bool {
-        if let Some(destination) = self.story.as_ref().and_then(|s| s.destination(id))
-            && !self.can_travel(journey, destination, bag, focus, story)
-        {
-            return false;
-        }
-        story.write(StoryRequest::Script {
-            id: id.into(),
-            owner: owner.code.clone(),
-        });
-        true
-    }
-
     fn activate(
         &mut self,
         room: &mut Room,
         index: usize,
         journey: &mut Journey,
+        (actor, stats): (&Player, &mut Vitals),
         focus: &mut Focus,
     ) {
-        let (actor, stats) = &mut *self.player;
-        let center = actor.feet + Vec2::Y * actor.height(room) * 0.5;
+        let center = actor.center(room);
         let obj = &mut room.objects[index];
         if obj.main || obj.opened || obj.lock.level > 0 || obj.active_trap().is_some() {
             return;
@@ -668,10 +412,18 @@ pub(super) fn pending(triggers: Res<Messages<Trigger>>) -> bool {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct ObjectFeedback<'w, 's> {
     commands: Commands<'w, 's>,
+    occupants: Local<'s, Vec<Rect>>,
     props: interaction::Props<'w, 's>,
     walls: MessageWriter<'w, WallHit>,
     rolls: ResMut<'w, LootRolls>,
     spatial: MessageWriter<'w, SpatialCue>,
+}
+
+fn source(props: &interaction::Props, index: usize) -> Option<(Entity, Vec2)> {
+    props
+        .iter()
+        .find(|(_, body, _)| body.prop.0 == index)
+        .map(|(entity, body, _)| (entity, body.position.0))
 }
 
 // A scripted terrain change uses the same wall damage queue as contact with
@@ -679,6 +431,7 @@ pub(super) struct ObjectFeedback<'w, 's> {
 pub(super) fn detonate(
     room: &mut Room,
     index: usize,
+    owner: PlayerId,
     pending: &mut VecDeque<Trigger>,
 ) -> Option<burst::Burst> {
     let obj = &mut room.objects[index];
@@ -701,9 +454,10 @@ pub(super) fn detonate(
     for (index, other) in room.objects.iter().enumerate() {
         if other.terrain.is_some() && other.enabled && !other.broken && inside(other.center.into())
         {
-            pending.push_back(Trigger::Detonate(index));
+            pending.push_back(Trigger::Detonate(index, owner));
         }
     }
+    pending.push_front(Trigger::Destroy(index, owner));
     Some(blast)
 }
 
@@ -761,26 +515,6 @@ fn demolition(
     (count > 0).then(|| sum / count as f32)
 }
 
-#[test]
-fn large_demolition_has_one_origin_and_no_replay_on_rubble() {
-    let mut room = crate::creature::tests::arena();
-    for tile in &mut room.tiles[..8] {
-        tile.hp = 100.;
-    }
-    let mut hits = Vec::new();
-    let end = ivec2(8, 1);
-    assert_eq!(demolition(&room, IVec2::ZERO, end, 50., |_| {}), None);
-    assert_eq!(
-        demolition(&room, IVec2::ZERO, end, 100., |hit| hits.push(hit)),
-        Some(vec2(4., 0.5))
-    );
-    assert_eq!(hits.len(), 8);
-    for hit in hits {
-        assert!(crate::breakable::apply_hit(&mut room, &hit));
-    }
-    assert_eq!(demolition(&room, IVec2::ZERO, end, 100., |_| {}), None);
-}
-
 // Land.itemScripts is a once-per-land event. Owning another copy does
 // not mean the event has run. Both pickups and trial settlement use it.
 pub(super) fn take_effects<'a>(
@@ -798,7 +532,7 @@ pub(super) fn take_effects<'a>(
 // The trigger queue has one consumer at two schedule boundaries. Drain
 // it so a late contact cannot replay earlier interactions or pickups.
 pub(super) fn resolve(
-    (mut triggers, mut focus): (ResMut<Messages<Trigger>>, ResMut<Focus>),
+    mut triggers: ResMut<Messages<Trigger>>,
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
     mut feedback: ObjectFeedback,
@@ -807,38 +541,99 @@ pub(super) fn resolve(
         ResMut<StoryState>,
         MessageWriter<StoryCommand>,
     ),
-    mut inventory: Single<&mut Inventory>,
+    mut players: Query<(
+        &PlayerId,
+        &mut Player,
+        &mut Vitals,
+        &mut Inventory,
+        &mut Focus,
+    )>,
     mut checkpoint: Checkpoint,
     mut pending: Local<VecDeque<Trigger>>,
 ) {
+    feedback.occupants.clear();
+    feedback.occupants.extend(
+        players
+            .iter()
+            .filter(|(_, _, stats, ..)| stats.health > 0.)
+            .map(|(_, actor, ..)| actor.rect(&room)),
+    );
     pending.extend(triggers.drain());
     while let Some(event) = pending.pop_front() {
+        let owner = event.owner();
+        let Some((_, mut actor, mut stats, mut inventory, mut focus)) =
+            players.iter_mut().find(|(id, ..)| **id == owner)
+        else {
+            continue;
+        };
         let focus = &mut *focus;
-        let effects = match &event {
-            Trigger::Use(index) => {
-                let obj = &mut room.objects[*index];
-                // Consuming the first topic can expose the travel menu
-                // while this speaker still has dialogue or rewards pending.
+        let (effects, objective) = match event {
+            Trigger::Use(index, _) | Trigger::Teleport(index, _) => {
+                let obj = &mut room.objects[index];
+                let teleport = matches!(event, Trigger::Teleport(..));
+                // A one-shot conversation may grant a reward before travelling.
+                // Validate the departure before queuing any step of the script.
+                let mut queue = |id: &str| {
+                    if let Some(dest) = checkpoint.story.as_ref().and_then(|s| s.destination(id))
+                        && !checkpoint.can_travel(
+                            &journey,
+                            dest,
+                            (&inventory, &stats),
+                            focus,
+                            &mut story,
+                        )
+                    {
+                        return false;
+                    }
+                    story.write(StoryRequest::Script {
+                        id: id.into(),
+                        owner: obj.code.clone(),
+                    });
+                    true
+                };
                 if obj.kind == Kind::Npc && state.owner_busy(&obj.code) {
                     continue;
                 }
-                if !matches!(obj.kind, Kind::Area | Kind::Checkpoint)
+                if !teleport
+                    && !matches!(obj.kind, Kind::Area | Kind::Checkpoint)
                     && !obj.script_on_touch
                     && !obj.script.is_empty()
-                    && !checkpoint.queue_script(
-                        obj,
-                        &obj.script,
-                        &journey,
-                        &inventory,
-                        focus,
-                        &mut story,
-                    )
+                    && !queue(&obj.script)
                 {
+                    continue;
+                }
+                // Player exits share the same combat, dialogue and inventory gates.
+                // Scripted transfers below may happen during a conversation.
+                if teleport || obj.kind == Kind::NextStage {
+                    if journey.boss_fight() {
+                        focus.notify("info/noOutLoc");
+                        continue;
+                    }
+                    if !state.can_travel() {
+                        continue;
+                    }
+                    let (id, via) = if teleport {
+                        let Some(id) = obj.checkpoint_destination(&journey) else {
+                            continue;
+                        };
+                        (id, LandEntry::Checkpoint)
+                    } else {
+                        if !journey.runs.get(&room.region).is_some_and(|r| r.cleared) {
+                            focus.notify("info/noPoss");
+                            continue;
+                        }
+                        (room.region.as_str(), LandEntry::NextFloor)
+                    };
+                    if checkpoint.can_travel(&journey, id, (&inventory, &stats), focus, &mut story)
+                    {
+                        journey.travel = Some((id.to_owned(), via));
+                        state.depart();
+                    }
                     continue;
                 }
                 match obj.kind {
                     Kind::Bonus => {
-                        if let Some(reward) = horseshoes::take(&mut room, *index, &journey) {
+                        if let Some(reward) = horseshoes::take(&mut room, index, &journey) {
                             checkpoint.experience.write(Experience {
                                 amount: reward.xp,
                                 center: Some(reward.center),
@@ -848,33 +643,20 @@ pub(super) fn resolve(
                             if reward.stealth > 0 {
                                 checkpoint.experience.write(Experience {
                                     amount: reward.stealth,
-                                    center: Some(checkpoint.player.0.feet + Vec2::Y * 2.5),
+                                    center: Some(actor.feet + Vec2::Y * 2.5),
                                 });
                                 focus.notify("info/sneakBonus");
                             }
                         }
                         continue;
                     }
-                    Kind::Checkpoint => checkpoint.activate(&mut room, *index, &mut journey, focus),
-                    Kind::NextStage => {
-                        if journey.boss_fight() {
-                            focus.notify("info/noOutLoc");
-                        } else if !state.can_travel() {
-                            continue;
-                        } else if !journey.runs.get(&room.region).is_some_and(|r| r.cleared) {
-                            focus.notify("info/noPoss");
-                        } else if checkpoint.can_travel(
-                            &journey,
-                            &room.region,
-                            &inventory,
-                            focus,
-                            &mut story,
-                        ) {
-                            journey.travel = Some((room.region.clone(), LandEntry::NextFloor));
-                            state.depart();
-                        }
-                        continue;
-                    }
+                    Kind::Checkpoint => checkpoint.activate(
+                        &mut room,
+                        index,
+                        &mut journey,
+                        (&actor, &mut stats),
+                        focus,
+                    ),
                     Kind::Npc => {
                         if journey.room_locked() && obj.all_action == "travel" {
                             focus.notify("info/noOutLoc");
@@ -882,16 +664,13 @@ pub(super) fn resolve(
                         }
                         // A completed hold belongs to the original actor,
                         // even if the pointer now rests on someone else.
-                        let speaker = feedback
-                            .props
-                            .iter()
-                            .find(|(_, body, _)| body.prop.0 == *index);
+                        let speaker = source(&feedback.props, index);
                         if let Some(content) = &checkpoint.story
-                            && let Some((entity, ref body, _)) = speaker
+                            && let Some((entity, position)) = speaker
                         {
                             content.greet(
                                 &obj.id,
-                                checkpoint.player.0.feet.x - body.position.0.x,
+                                actor.feet.x - position.x,
                                 entity,
                                 &mut feedback.commands,
                             );
@@ -904,13 +683,12 @@ pub(super) fn resolve(
                             && let Some(id) = content.conversation(
                                 &obj.id,
                                 &journey,
-                                &checkpoint.player.1.progress,
+                                &stats.progress,
                                 &inventory,
                                 &checkpoint.catalog,
                             )
                         {
-                            checkpoint
-                                .queue_script(obj, id, &journey, &inventory, focus, &mut story);
+                            queue(id);
                             continue;
                         }
                         // Repair is a story interaction. Only a working
@@ -921,7 +699,7 @@ pub(super) fn resolve(
                             };
                             let (id, missing) = journey.autodoc_script(
                                 &obj.id,
-                                &checkpoint.player.1.progress,
+                                &stats.progress,
                                 parts,
                                 &inventory,
                                 &checkpoint.catalog,
@@ -955,33 +733,34 @@ pub(super) fn resolve(
                         // NPC.activate falls back to a "dial" remark. When a
                         // speaker has no such line, the conversation ends quietly.
                     }
-                    Kind::Area | Kind::Fixture | Kind::Terminal | Kind::Container
-                        if obj.device.is_some()
-                            || obj.link.is_some()
-                            || (!obj.group.is_empty() && !obj.all_action.is_empty()) =>
-                    {
-                        switches::activate(&mut room, *index, &mut checkpoint, &mut feedback);
-                    }
-                    Kind::Button => {
-                        // Interact.command("dam") sets open on a target with no
-                        // manual action. Further contacts, even in the same
-                        // volley, must never cancel the solved condition.
-                        if obj.impact.is_some() && !obj.interactive && obj.opened {
+                    _ if obj.drives_switch() => {
+                        // A volley may hit an impact-only latch more than once.
+                        if obj.kind == Kind::Button
+                            && obj.impact.is_some()
+                            && !obj.interactive
+                            && obj.opened
+                        {
                             continue;
                         }
                         let open = !obj.opened;
-                        feedback.button(*index, obj, open);
-                        switches::activate(&mut room, *index, &mut checkpoint, &mut feedback);
+                        switches::activate(
+                            &mut room,
+                            index,
+                            open,
+                            (owner, &mut actor, &mut stats),
+                            &checkpoint.data,
+                            &mut feedback,
+                        );
                     }
                     _ => {}
                 }
-                room.objects[*index].actions.clone()
+                (room.objects[index].actions.clone(), Some(index))
             }
             Trigger::PushDoor(index) => {
-                if let Some(entity) = feedback.entity(*index) {
+                if let Some(entity) = feedback.entity(index) {
                     interaction::push_door(
                         &mut room,
-                        *index,
+                        index,
                         entity,
                         &mut feedback.commands,
                         &mut feedback.spatial,
@@ -990,54 +769,61 @@ pub(super) fn resolve(
                 continue;
             }
             Trigger::ReleaseBarrier(index) => {
-                switches::release_barrier(&mut room, *index, &checkpoint.player.0, &mut feedback);
+                switches::release_barrier(&mut room, index, &mut feedback);
                 continue;
             }
-            Trigger::SetOpen(index, open) => {
-                let obj = &mut room.objects[*index];
+            Trigger::SetOpen(index, open, _) => {
+                let obj = &mut room.objects[index];
                 if obj.broken {
                     continue;
                 }
                 // Interact.command sets a definite state, without looking
                 // for a key or replaying the player's interaction script.
-                let kind = obj.kind;
-                match kind {
-                    Kind::Door => feedback.door(&mut room, *index, &checkpoint.player.0, *open),
-                    Kind::Button if feedback.button(*index, obj, *open) => {
-                        switches::activate(&mut room, *index, &mut checkpoint, &mut feedback);
+                match obj.kind {
+                    Kind::Door => feedback.door(&mut room, index, open),
+                    Kind::Button => {
+                        switches::activate(
+                            &mut room,
+                            index,
+                            open,
+                            (owner, &mut actor, &mut stats),
+                            &checkpoint.data,
+                            &mut feedback,
+                        );
                     }
                     _ => {}
                 }
                 continue;
             }
             Trigger::Group(group, action) => {
-                switches::group(
-                    &mut room,
-                    group,
-                    *action,
-                    None,
-                    &checkpoint.player.0,
-                    &mut feedback,
-                );
+                switches::group(&mut room, &group, action, None, &mut feedback);
                 continue;
             }
-            Trigger::Apply(effect) => vec![effect.clone()],
-            Trigger::CircuitNotice => {
-                focus.notify(if room.electro_damage() > 0. {
+            Trigger::Apply(effect) => (vec![effect], None),
+            Trigger::CircuitNotice(recipient) => {
+                let key = if room.electro_damage() > 0. {
                     "info/electroOn"
                 } else {
                     "info/electroOff"
-                });
+                };
+                if recipient.is_some() {
+                    focus.notify(key);
+                } else {
+                    for (.., mut focus) in &mut players {
+                        focus.notify(key);
+                    }
+                }
                 continue;
             }
-            Trigger::ExitArea(index) => room.objects[*index]
-                .area
-                .as_ref()
-                .expect("exit trigger from a scripted area")
-                .on_exit
-                .clone(),
-            Trigger::ReopenCheckpoint(index) => {
-                let point = &room.objects[*index];
+            Trigger::ExitArea(index, _) => {
+                let area = room.objects[index]
+                    .area
+                    .as_ref()
+                    .expect("exit trigger from a scripted area");
+                (area.on_exit.clone(), None)
+            }
+            Trigger::ReopenCheckpoint(index, _) => {
+                let point = &room.objects[index];
                 if point.kind == Kind::Checkpoint
                     && point.enabled
                     && point.lock.level == 0
@@ -1048,85 +834,65 @@ pub(super) fn resolve(
                 }
                 continue;
             }
-            Trigger::Teleport(index) => {
-                if journey.boss_fight() {
-                    focus.notify("info/noOutLoc");
-                    continue;
-                }
-                if !state.can_travel() {
-                    continue;
-                }
-                let point = &room.objects[*index];
-                let Some(destination) = point.checkpoint_destination(&journey).map(str::to_owned)
-                else {
-                    continue;
-                };
-                vec![Effect::GoToLand(destination, None)]
-            }
-            Trigger::Detonate(index) => {
-                if let Some(blast) = detonate(&mut room, *index, &mut pending) {
+            Trigger::Detonate(index, _) => {
+                if let Some(blast) = detonate(&mut room, index, owner, &mut pending) {
                     feedback.commands.write_message(blast);
-                    pending.push_front(Trigger::Destroy(*index));
                 }
                 continue;
             }
-            Trigger::Destroy(index) => {
+            Trigger::Destroy(index, _) => {
                 // A lethal blow can precede the caster's next control tick.
-                switches::release_barrier(&mut room, *index, &checkpoint.player.0, &mut feedback);
+                switches::release_barrier(&mut room, index, &mut feedback);
                 // Unit.die creates the next generation before checking the
                 // trial. A later creature tick would let the exit open early.
                 crate::creature::nest::divide(
                     &mut room,
                     &journey,
                     &mut feedback.commands,
-                    *index,
-                    || {
-                        feedback.props.iter().find_map(|(_, body, _)| {
-                            (body.prop.0 == *index).then_some(body.position.0)
-                        })
-                    },
+                    index,
+                    || source(&feedback.props, index).map(|(_, position)| position),
                 );
-                let obj = &room.objects[*index];
+                let obj = &room.objects[index];
                 if obj.actor.as_ref().is_some_and(|actor| actor.hero > 0) {
                     focus.notify("info/killHero").name = Some(format!("unit/{}", obj.label));
                 }
                 // A room may link the same defeat to a local door group
                 // and a named campaign script. The story queue preserves
                 // both in order even while another speaker has control.
-                if obj.kind == Kind::Creature && !obj.script.is_empty() {
-                    story.write(StoryRequest::Script {
-                        id: obj.script.clone(),
-                        owner: obj.code.clone(),
-                    });
+                let mut queue = |id: &str| {
+                    if !id.is_empty() {
+                        story.write(StoryRequest::Script {
+                            id: id.into(),
+                            owner: obj.code.clone(),
+                        });
+                    }
+                };
+                if obj.kind == Kind::Creature {
+                    queue(&obj.script);
                 }
                 if let Some(actor) = &obj.actor
-                    && !actor.dialogue.is_empty()
                     && actor.dialogue != obj.script
                 {
-                    story.write(StoryRequest::Script {
-                        id: actor.dialogue.clone(),
-                        owner: obj.code.clone(),
-                    });
+                    queue(&actor.dialogue);
                 }
-                obj.on_die.clone()
+                (obj.on_die.clone(), Some(index))
             }
             Trigger::LimitPicked(name) => {
-                journey::record_limited_pickup(&mut journey.triggers, name);
+                journey::record_limited_pickup(&mut journey.triggers, &name);
                 continue;
             }
-            Trigger::Take(id) => {
+            Trigger::Take(id, _) => {
                 let journey = &mut *journey;
                 let Some(effects) =
-                    take_effects(&journey.region, &room.region, id, &mut journey.triggers)
+                    take_effects(&journey.region, &room.region, &id, &mut journey.triggers)
                 else {
                     continue;
                 };
-                effects.clone()
+                (effects.clone(), None)
             }
         };
-        // Read goals after the current action (switch, pickup or death) has
-        // changed its state, before running any secondary script commands.
-        if let Trigger::Use(index) | Trigger::Destroy(index) = event {
+        // Check the new switch or death state before secondary scripts run.
+        if let Some(index) = objective {
             trials::check(
                 &mut room,
                 &mut journey,
@@ -1170,7 +936,7 @@ pub(super) fn resolve(
                 }
                 Effect::Open(id) => {
                     if let Some(i) = room.objects.iter().position(|o| o.is_script_target(&id)) {
-                        pending.push_back(Trigger::SetOpen(i, true));
+                        pending.push_back(Trigger::SetOpen(i, true, owner));
                     }
                 }
                 Effect::Check(id) => {
@@ -1178,9 +944,15 @@ pub(super) fn resolve(
                         o.is_script_target(&id) && o.kind == Kind::Checkpoint && o.enabled
                     }) {
                         if room.objects[i].opened {
-                            pending.push_back(Trigger::ReopenCheckpoint(i));
+                            pending.push_back(Trigger::ReopenCheckpoint(i, owner));
                         } else {
-                            checkpoint.activate(&mut room, i, &mut journey, focus);
+                            checkpoint.activate(
+                                &mut room,
+                                i,
+                                &mut journey,
+                                (&actor, &mut stats),
+                                focus,
+                            );
                         }
                     }
                 }
@@ -1205,61 +977,60 @@ pub(super) fn resolve(
                 Effect::Break(id) => {
                     // Keep breakage in the same system as ordinary impacts so
                     // glass, collision, sound and persistent state agree.
-                    if let Some(i) = room.live_target(&id, |_| true) {
-                        let obj = &room.objects[i];
-                        // Doors own tiles, not a Health component. One broken
-                        // cell removes their entire span in the wall pass.
-                        if obj.kind == Kind::Door {
-                            if let Some(cell) = room.tiles.iter().position(|tile| {
-                                tile.door_index() == Some(i) && tile.solid && tile.hp > 0.
-                            }) {
-                                feedback.walls.write(WallHit {
-                                    cell: ivec2(
-                                        cell as i32 % room.columns,
-                                        cell as i32 / room.columns,
-                                    ),
-                                    damage: obj.hp.max(obj.threshold).ceil(),
-                                    impulse: Vec2::ZERO,
-                                    point: None,
-                                    decal: 0,
-                                    audible: false,
-                                });
-                            }
-                        } else if let Some(entity) = feedback.entity(i) {
-                            feedback.commands.write_message(strike::Blow {
-                                target: strike::Impact::Container(entity, obj.center.into()),
-                                force: obj.hp + obj.threshold,
-                                damage: 0.,
+                    let Some(i) = room.live_target(&id, |_| true) else {
+                        continue;
+                    };
+                    let obj = &room.objects[i];
+                    // Doors own tiles, not a Health component. One broken
+                    // cell removes their entire span in the wall pass.
+                    if obj.kind == Kind::Door {
+                        if let Some(cell) = room.tiles.iter().position(|tile| {
+                            tile.door_index() == Some(i) && tile.solid && tile.hp > 0.
+                        }) {
+                            feedback.walls.write(WallHit {
+                                cell: ivec2(cell as i32 % room.columns, cell as i32 / room.columns),
+                                damage: obj.hp.max(obj.threshold).ceil(),
                                 impulse: Vec2::ZERO,
-                                kind: 2,
+                                point: None,
+                                decal: 0,
                                 audible: false,
-                                effects: strike::HitEffects::plain(),
                             });
                         }
+                    } else if let Some(entity) = feedback.entity(i) {
+                        let mut effects = strike::HitEffects::plain();
+                        effects.owner = owner;
+                        feedback.commands.write_message(strike::Blow {
+                            target: strike::Impact::Container(entity, obj.center.into()),
+                            force: obj.hp + obj.threshold,
+                            damage: 0.,
+                            impulse: Vec2::ZERO,
+                            kind: 2,
+                            audible: false,
+                            effects,
+                        });
                     }
                 }
                 Effect::Unlock(id) => {
                     commands.write(StoryCommand::Unlock(id));
                 }
                 Effect::Damage(id, damage) => {
-                    if let Some(index) = room.live_target(&id, |_| true) {
-                        let target = &room.objects[index];
-                        if target.terrain.is_some() {
-                            pending.push_back(Trigger::Detonate(index));
-                        } else if target.kind == Kind::Area && damage > 0. {
-                            if let Some(origin) =
-                                damage_area(&room, index, damage, &mut feedback.walls)
-                            {
-                                let (sample, reach) =
-                                    TrapVisual::burst(0, room.wet(origin)).feedback();
-                                sound_at(&mut feedback.spatial, origin, sample, 1.);
-                                feedback
-                                    .commands
-                                    .write_message(crate::creature::Alarm::at(origin, reach));
-                            }
-                        } else if target.device.is_some() {
-                            devices::trigger_payload(&mut room.objects[index]);
+                    let Some(index) = room.live_target(&id, |_| true) else {
+                        continue;
+                    };
+                    let target = &room.objects[index];
+                    if target.terrain.is_some() {
+                        pending.push_back(Trigger::Detonate(index, owner));
+                    } else if target.kind == Kind::Area && damage > 0. {
+                        if let Some(origin) = damage_area(&room, index, damage, &mut feedback.walls)
+                        {
+                            let (sample, reach) = TrapVisual::burst(0, room.wet(origin)).feedback();
+                            sound_at(&mut feedback.spatial, origin, sample, 1.);
+                            feedback
+                                .commands
+                                .write_message(crate::creature::Alarm::at(origin, reach));
                         }
+                    } else if target.device.is_some() {
+                        devices::trigger_payload(&mut room.objects[index]);
                     }
                 }
                 Effect::Enable(id, on) => {
@@ -1340,7 +1111,7 @@ pub(super) fn resolve(
                     if let Some(index) = room.objects.iter().position(|o| o.is_script_target(&id))
                         && let Some(entity) = feedback.entity(index)
                     {
-                        let target = checkpoint.player.0.feet;
+                        let target = actor.feet;
                         feedback
                             .commands
                             .entity(entity)
@@ -1350,7 +1121,8 @@ pub(super) fn resolve(
                 }
                 Effect::Alarm => journey.signal(&room, &mut feedback.walls),
                 Effect::GoToLand(id, at) => {
-                    if checkpoint.can_travel(&journey, &id, &inventory, focus, &mut story) {
+                    if checkpoint.can_travel(&journey, &id, (&inventory, &stats), focus, &mut story)
+                    {
                         transfer = Some((id, at));
                     }
                 }
@@ -1367,9 +1139,7 @@ pub(super) fn resolve(
             }
         }
         if let Some((id, at)) = transfer {
-            let via = if matches!(event, Trigger::Teleport(_)) {
-                LandEntry::Checkpoint
-            } else if passed {
+            let via = if passed {
                 LandEntry::Exit(at)
             } else {
                 LandEntry::Transfer(at)
@@ -1440,7 +1210,8 @@ pub(super) fn commands(
     ),
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
-    (mut focus, mut checkpoint): (ResMut<Focus>, Checkpoint),
+    mut actors: Query<(&PlayerId, &Player, &mut Vitals, &mut Inventory, &mut Focus)>,
+    mut checkpoint: Checkpoint,
     (mut story, props): (ResMut<StoryState>, Query<(Entity, &Prop)>),
     live: Query<ActiveProp>,
     (mut sounds, mut spatial, mut story_events): (
@@ -1448,14 +1219,22 @@ pub(super) fn commands(
         MessageWriter<SpatialCue>,
         MessageWriter<ItemTaken>,
     ),
-    (mut bag, clock): (Single<&mut Inventory>, Res<Time<Real>>),
+    clock: Res<Time<Real>>,
 ) {
-    // UnitPlayer.controlOff releases loose objects and cancels the timed
-    // action even if the player is still physically holding the buttons.
+    // UnitPlayer.controlOff interrupts all participants, including players
+    // with a button still held. Campaign gifts belong to the campaign owner.
     if !story.control {
-        focus.drop_carried();
-        focus.working = None;
+        for (_, _, _, _, mut focus) in &mut actors {
+            focus.interrupt();
+        }
     }
+    if events.is_empty() {
+        return;
+    }
+    let (_, actor, mut stats, mut bag, mut focus) = actors
+        .iter_mut()
+        .find(|(id, ..)| **id == PlayerId::HOST)
+        .unwrap();
     for event in events.read() {
         match event {
             StoryCommand::SetActive(id, on) => {
@@ -1466,7 +1245,13 @@ pub(super) fn commands(
                     && obj.kind == Kind::Checkpoint
                     && let Some(index) = local
                 {
-                    checkpoint.activate(&mut room, index, &mut journey, &mut focus);
+                    checkpoint.activate(
+                        &mut room,
+                        index,
+                        &mut journey,
+                        (actor, &mut stats),
+                        &mut focus,
+                    );
                 } else {
                     set_active(obj, *on);
                 }
@@ -1512,16 +1297,11 @@ pub(super) fn commands(
                     } else {
                         f32::from(*seconds)
                     };
-                    if checkpoint
-                        .player
-                        .1
-                        .add_effect(&checkpoint.data, id, duration)
-                    {
+                    if stats.add_effect(&checkpoint.data, id, duration) {
                         focus.notify(format!("eff_start/{id}"));
                     }
                     if treatment::transforms_body(id) {
-                        let actor = &checkpoint.player.0;
-                        let center = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
+                        let center = actor.center(&room);
                         commands.write_message(PlayerEmission::Transform(center));
                     }
                 } else {
@@ -1529,9 +1309,8 @@ pub(super) fn commands(
                 }
             }
             StoryCommand::RemoveEffect(id) => {
-                if checkpoint.player.1.remove_effect(&checkpoint.data, id) {
-                    let actor = &checkpoint.player.0;
-                    let center = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
+                if stats.remove_effect(&checkpoint.data, id) {
+                    let center = actor.center(&room);
                     if let Some(fx) =
                         focus.effect_ended(id, checkpoint.data.timed_effects[id].meal, center)
                     {
@@ -1554,7 +1333,7 @@ pub(super) fn commands(
                     matches!(o.kind, Kind::Door | Kind::Button) && o.is_script_target(id)
                 };
                 if let Some(index) = room.objects.iter().position(linked) {
-                    commands.write_message(Trigger::SetOpen(index, *open));
+                    commands.write_message(Trigger::SetOpen(index, *open, PlayerId::HOST));
                 } else if let Some((other, index)) =
                     journey.region.rooms.values_mut().find_map(|r| {
                         let index = r.objects.iter().position(linked)?;
@@ -1595,9 +1374,10 @@ pub(super) fn commands(
                     focus.withdrawn(id, bag.remove_up_to(id, n.unsigned_abs()));
                 } else if *n > 0 {
                     let pickup = ItemTaken {
+                        owner: PlayerId::HOST,
                         id,
                         count: if stack { *n as u32 } else { 1 },
-                        feet: Some(checkpoint.player.0.feet),
+                        feet: Some(actor.feet),
                     };
                     let source = if matches!(event, StoryCommand::Reward(..)) {
                         Acquisition::Reward
@@ -1607,7 +1387,7 @@ pub(super) fn commands(
                     if pickup
                         .acquire(
                             (&checkpoint.catalog, &checkpoint.data),
-                            (&checkpoint.player.1, &mut bag),
+                            (&stats, &mut bag),
                             clock.elapsed(),
                             &mut focus,
                             source,
@@ -1627,11 +1407,11 @@ pub(super) fn commands(
             StoryCommand::Refill => {
                 if journey.restock(
                     &room,
-                    &live,
+                    live,
                     &checkpoint.catalog,
                     &checkpoint.data,
                     &mut bag,
-                    &checkpoint.player.1,
+                    &stats,
                 ) {
                     focus.notify("info/refill");
                 }
@@ -1646,7 +1426,6 @@ pub(super) fn commands(
                     warn!("Unknown story perk {id}");
                     continue;
                 };
-                let stats = &mut checkpoint.player.1;
                 if focus.grant_perk(&mut stats.progress, perk, &mut sounds) {
                     stats.recalculate(&checkpoint.data);
                 }
@@ -1667,7 +1446,7 @@ pub(super) fn commands(
                 encounter,
                 passed,
             } => {
-                if checkpoint.can_travel(&journey, id, &bag, &mut focus, &mut requests) {
+                if checkpoint.can_travel(&journey, id, (&bag, &stats), &mut focus, &mut requests) {
                     let via = match encounter {
                         Some(flag) => LandEntry::Encounter {
                             flag: flag.clone(),
@@ -1703,51 +1482,6 @@ pub(super) fn commands(
     }
 }
 
-#[test]
-#[ignore = "requires the compiled graveyard checkpoint"]
-fn scripted_unlock_and_checkpoint_rewards_belong_to_the_active_room() {
-    use bevy::ecs::system::RunSystemOnce;
-    let game = crate::content::test_game();
-    let mut grave = crate::content::test_land("grave");
-    let mut here = grave.rooms.remove(&grave.start).unwrap();
-    here.objects.retain(|o| o.kind == Kind::Checkpoint);
-    let point = &mut here.objects[0];
-    point.uid = "shared".into();
-    point.code = "here".into();
-    point.lock.level = 1;
-    point.main = false;
-    point.opened = false;
-    point.xp = 10;
-    // The points share a UID and room slot but have distinct local codes.
-    let mut away = here.clone();
-    away.objects[0].code = "away".into();
-    away.objects[0].enabled = false;
-    let mut world = switches::tests::switch_world(game, here, Vec2::ZERO);
-    world.init_resource::<Time<Real>>();
-    world.init_resource::<Messages<Cue>>();
-    world.init_resource::<Messages<RemoteUnlock>>();
-    let local = world.spawn(Prop(0)).id();
-    let other = [1, 0, 0];
-    let mut journey = world.resource_mut::<Journey>();
-    journey.region.rooms.insert(other, away);
-    for event in [
-        StoryCommand::Unlock("shared".into()),
-        StoryCommand::SetActive("here".into(), true),
-        StoryCommand::SetActive("here".into(), true),
-        StoryCommand::Unlock("away".into()),
-        StoryCommand::SetActive("away".into(), true),
-    ] {
-        world.write_message(event);
-    }
-    world.run_system_once(commands).unwrap();
-    let unlocks: Vec<_> = world
-        .resource_mut::<Messages<RemoteUnlock>>()
-        .drain()
-        .map(|e| e.0)
-        .collect();
-    assert_eq!(unlocks, [local]);
-    assert!(world.resource::<Room>().objects[0].opened);
-    assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
-    let point = &world.resource::<Journey>().region.rooms[&other].objects[0];
-    assert!(point.enabled && point.lock.level == 0 && !point.opened);
-}
+#[cfg(test)]
+#[path = "../../tests/unit/play/events.rs"]
+mod tests;

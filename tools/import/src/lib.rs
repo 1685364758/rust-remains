@@ -142,12 +142,16 @@ pub fn import(source: &Path, build: &Path, mode: Mode) -> Result<()> {
         .prefix("import-")
         .tempdir_in(build)?;
     cx.out = temp.path().join("reference");
-    let reuse = mode == Mode::ReuseArt
-        && fs::read(reference.join("manifest.csv")).is_ok_and(|old| old == manifest)
-        && reference.join("source-jpeg.bin").is_file()
-        && reference.join("vector.bin").is_file();
     println!("Gameplay and translations");
     let (rooms, residents) = stage::run(&cx, &assets)?;
+    // The importer can add room variants even when the Steam files are unchanged.
+    let index = "scene/region.csv";
+    let reuse = mode == Mode::ReuseArt
+        && fs::read(reference.join("manifest.csv")).is_ok_and(|old| old == manifest)
+        && ["source-jpeg.bin", "vector.bin", "terrain.bin", index]
+            .iter()
+            .all(|name| reference.join(name).is_file())
+        && fs::read(reference.join(index))? == fs::read(cx.out.join(index))?;
     if reuse {
         println!("Reusing artwork and audio");
     } else {

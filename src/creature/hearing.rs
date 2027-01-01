@@ -30,6 +30,7 @@ pub(crate) enum Alarm {
     Telepathy {
         source: usize,
         group: Group,
+        player: PlayerId,
         target: Vec2,
     },
 }
@@ -102,10 +103,12 @@ impl Alarm {
             Self::Telepathy {
                 source,
                 group: sender,
+                player,
                 target,
             } => {
                 if source != index && sender.shares_sight_with(group) && !listener.tracking {
                     listener.reported_target(target);
+                    listener.quarry = player;
                     listener.tracking = true;
                 }
                 return None;
@@ -156,6 +159,7 @@ fn telepathy_crosses_the_room_but_never_crosses_factions() {
     let signal = Alarm::Telepathy {
         source: 3,
         group: Group::Alicorns,
+        player: PlayerId(1),
         target,
     };
     let wake = Alarm::AlicornCall {
@@ -201,7 +205,8 @@ fn telepathy_crosses_the_room_but_never_crosses_factions() {
         signal.receive(&mut listener, false, (4, Group::Alicorns), far, 0., 0.),
         None
     );
-    assert!(listener.tracking && listener.mode == Mode::Idle);
+    assert_eq!(listener.tracked_player(), Some(PlayerId(1)));
+    assert!(listener.mode == Mode::Idle);
     assert_eq!(
         (listener.target, listener.memory, listener.shock),
         (target, 0, 0)
@@ -277,6 +282,30 @@ fn a_machine_alarm_starts_a_scan_without_a_hit_or_a_weapon_lock() {
     }
 }
 
+#[test]
+fn alarms_consider_each_living_players_truce() {
+    let socks = Senses::with_socks();
+    let host = Vitals::new(default());
+    let mut guest = Vitals::new(default());
+    let mut hostility = Hostility::default();
+    let peaceful = |stats: &Vitals, senses: &Senses, hostility: &Hostility| {
+        Senses::party_pacifies(
+            [
+                (&PlayerId::HOST, &host, &socks),
+                (&PlayerId(1), stats, senses),
+            ]
+            .into_iter(),
+            Some(hostility),
+        )
+    };
+    assert!(!peaceful(&guest, &Senses::default(), &hostility));
+    assert!(peaceful(&guest, &socks, &hostility));
+    hostility.remember(Offender::Player(PlayerId(1)), true);
+    assert!(!peaceful(&guest, &socks, &hostility));
+    guest.health = 0.;
+    assert!(peaceful(&guest, &socks, &hostility));
+}
+
 #[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled creature and encounter tables"]
@@ -287,13 +316,13 @@ fn absorbed_impact_alerts_allies_without_identifying_a_shooter_or_restarting_pur
     let mut world = World::new();
     world.insert_resource(game.decode::<CreatureData>("creatures").unwrap());
     world.init_resource::<crate::play::Journey>();
-    world.init_resource::<crate::play::Focus>();
-    world.init_resource::<crate::play::vision::Vision>();
     world.init_resource::<Messages<Alarm>>();
     world.init_resource::<Messages<Ripple>>();
-    let mut senses = Senses::default();
-    senses.signature.socks = true;
-    world.spawn((Player::new(vec2(7., 1.)), senses));
+    world.spawn((
+        Player::new(vec2(7., 1.)),
+        Vitals::new(default()),
+        Senses::with_socks(),
+    ));
     let rats = [2., 3.].map(|x| {
         let mut obj = prototype.clone();
         obj.initialize_unit(Some(1.));
@@ -323,7 +352,7 @@ fn absorbed_impact_alerts_allies_without_identifying_a_shooter_or_restarting_pur
     for rat in rats {
         let brain = world.get::<Brain>(rat).unwrap();
         assert!(brain.mode.chasing() && !brain.tracking);
-        assert!(!brain.hostility.player() && brain.rival.is_none());
+        assert!(!brain.hostility.player(crate::play::PlayerId::HOST) && brain.rival.is_none());
     }
     world.get_mut::<Brain>(rats[0]).unwrap().shock = 0;
     armor_hit(&mut world);
@@ -340,11 +369,9 @@ fn arrivals_receive_their_orders_once_before_the_fade() {
     let mut world = World::new();
     world.insert_resource(game.decode::<CreatureData>("creatures").unwrap());
     world.init_resource::<crate::play::Journey>();
-    world.init_resource::<crate::play::Focus>();
-    world.init_resource::<crate::play::vision::Vision>();
     world.init_resource::<Messages<Alarm>>();
     world.init_resource::<Messages<Ripple>>();
-    world.spawn(Player::new(vec2(7., 1.)));
+    world.spawn((Player::new(vec2(7., 1.)), Vitals::new(default())));
     let origin = vec2(2., 2.);
     let report = vec2(5., 1.);
     let [quiet, alarm, sent] = [
@@ -383,13 +410,13 @@ fn arrivals_receive_their_orders_once_before_the_fade() {
 pub(crate) struct Ripple {
     pub(crate) name: &'static str,
     pub(crate) source: Option<Entity>,
+    pub(crate) unseen: Option<Vec2>,
     pub(crate) feet: Vec2,
     pub(crate) alpha: f32,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Noises<'w> {
-    vision: Res<'w, crate::play::vision::Vision>,
     ripples: MessageWriter<'w, Ripple>,
 }
 
@@ -398,18 +425,18 @@ impl Noises<'_> {
         self.ripples.write(Ripple {
             name: "necronoise",
             source: Some(source),
+            unseen: None,
             feet,
             alpha,
         });
     }
 
     fn emit(&mut self, source: Entity, center: Vec2, feet: Vec2, alpha: Option<f32>) {
-        if let Some(alpha) = alpha
-            && !self.vision.sees_unit(center)
-        {
+        if let Some(alpha) = alpha {
             self.ripples.write(Ripple {
                 name: "noise",
                 source: Some(source),
+                unseen: Some(center),
                 feet,
                 alpha,
             });
@@ -749,7 +776,7 @@ impl Brain {
             }
             self.hostility.remember(who, false);
             self.notice_delay = 0;
-            if who != Offender::Player {
+            if !matches!(who, Offender::Player(_)) {
                 self.decision = 0;
                 return None;
             }
@@ -874,26 +901,37 @@ pub(super) fn witness(
 
 pub(super) fn alarms(
     (room, data, journey): (Res<Room>, Res<CreatureData>, Res<crate::play::Journey>),
-    (focus, player, mut carried): (
-        Res<crate::play::Focus>,
-        Single<&Player>,
-        Local<Option<Entity>>,
-    ),
+    players: Query<(&PlayerId, &Player, &crate::play::Focus, &Senses, &Vitals)>,
+    mut carried: Local<Vec<(PlayerId, Entity)>>,
     (mut events, mut calls): (MessageReader<Alarm>, Local<Radio>),
     mut commands: Commands,
     mut turrets: Query<(&Prop, &Position, &Health, &mut turret::Turret), Without<Brain>>,
     mut noises: Noises,
     mut creatures: Query<Listener, With<Resistance>>,
-    senses: Query<&Senses>,
 ) {
-    let senses = senses.single().ok();
-    let peaceful = |provoked| senses.is_some_and(|s| s.pacifies(provoked));
+    let players = players.iter().collect::<smallvec::SmallVec<[_; 2]>>();
+    let peaceful = |hostility: &Hostility| {
+        Senses::party_pacifies(
+            players
+                .iter()
+                .map(|&(id, _, _, senses, stats)| (id, stats, senses)),
+            Some(hostility),
+        )
+    };
+    let difficulty = players
+        .iter()
+        .find(|p| *p.0 == PlayerId::HOST)
+        .map_or(1., |(_, p, ..)| p.exertion.ear_mult);
     for &event in events.read() {
         calls.broadcast(event);
     }
     // UnitPlayer sends alarma once on pickup, not continuously while carrying.
-    let lifted = focus.carried.filter(|entity| Some(*entity) != *carried);
-    *carried = focus.carried;
+    let lifted = |entity| {
+        players.iter().find_map(|&(&id, player, focus, ..)| {
+            (focus.carried == Some(entity) && !carried.contains(&(id, entity)))
+                .then_some(player.feet)
+        })
+    };
     // Reuse each species' communication channel, without turning unrelated
     // sounds or later relays into evidence of a player attack.
     for mut victim in &mut creatures {
@@ -928,7 +966,7 @@ pub(super) fn alarms(
                 (creature.prop.0, obj),
                 stats,
                 feet,
-                player.exertion.ear_mult,
+                difficulty,
             )?
         } else if brain.field.is_some()
             || brain.collapsing()
@@ -941,15 +979,15 @@ pub(super) fn alarms(
                     || matches!(brain.mode, Mode::Strike | Mode::Spray))
         {
             return None;
-        } else if lifted == Some(creature.entity) {
-            player.feet
+        } else if let Some(source) = lifted(creature.entity) {
+            source
         } else {
             // Unit.damage calls alarma() with no coordinates. Keep
             // setCel's previous waypoint unless given a new report.
             brain.target
         };
         if !obj.is_boss()
-            && peaceful(brain.hostility.player())
+            && peaceful(&brain.hostility)
             && !hurt
             && !matches!(call, Some(Alarm::Call { .. }))
         {
@@ -1023,7 +1061,8 @@ pub(super) fn alarms(
             || !creature.brain.killed_by_rival
                 && creature.brain.last_hp > 0.
                 && creature.health.0 < creature.brain.last_hp;
-        let picked_up = lifted == Some(creature.entity) && creature.health.alive();
+        let source = lifted(creature.entity);
+        let picked_up = source.is_some() && creature.health.alive();
         if !hurt && !picked_up {
             continue;
         }
@@ -1033,7 +1072,7 @@ pub(super) fn alarms(
         let Some(group) = Group::of(obj) else {
             continue;
         };
-        if (!hurt && !obj.is_boss() && peaceful(creature.brain.hostility.player()))
+        if (!hurt && !obj.is_boss() && peaceful(&creature.brain.hostility))
             || !group.rival(Group::Player)
             || creature.brain.rival.is_some()
         {
@@ -1061,7 +1100,7 @@ pub(super) fn alarms(
                 commands.write_message(crate::play::Trigger::Apply(
                     crate::room::Effect::ActivateCells,
                 ));
-                let target = if picked_up { player.feet } else { feet };
+                let target = source.unwrap_or(feet);
                 calls.broadcast(Alarm::robot_from(feet, 500., target, group));
             } else if hurt && stats.raider() {
                 calls.broadcast(Alarm::call(feet, 500., group));
@@ -1074,7 +1113,7 @@ pub(super) fn alarms(
     while let Some((call, report)) = calls.next_call() {
         if matches!(call, Alarm::Robot { .. }) {
             for (prop, position, health, mut turret) in &mut turrets {
-                if health.alive() && (report.is_some() || !peaceful(turret.hostility.player())) {
+                if health.alive() && (report.is_some() || !peaceful(&turret.hostility)) {
                     turret.hear((call, report), &room.objects[prop.0], &data, position.0);
                 }
             }
@@ -1085,4 +1124,10 @@ pub(super) fn alarms(
             }
         }
     }
+    carried.clear();
+    carried.extend(
+        players
+            .iter()
+            .filter_map(|&(&id, _, focus, ..)| Some((id, focus.carried?))),
+    );
 }

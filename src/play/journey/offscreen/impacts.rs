@@ -3,7 +3,10 @@ use super::*;
 use std::cell::LazyCell;
 
 impl Targets<'_> {
-    pub(super) fn box_hits(&mut self, data: &CreatureData) -> Vec<(usize, f32, Vec2, bool)> {
+    pub(super) fn box_hits(
+        &mut self,
+        data: &CreatureData,
+    ) -> Vec<(usize, f32, Vec2, Option<PlayerId>)> {
         let mut hits = Vec::new();
         let mut boxes = std::mem::take(&mut self.motion.boxes);
         for (&source, (velocity, _, fall)) in &mut boxes {
@@ -63,18 +66,13 @@ impl Targets<'_> {
                 };
                 let stats = &spec.stats;
                 let alive = obj.hp > 0.;
-                if alive && fall.lift_faction == Some(stats.faction_for(obj)) {
+                if alive && fall.lifter.map(Lifter::faction) == Some(stats.faction_for(obj)) {
                     continue;
                 }
                 let before = brain.map_or(Vec2::ZERO, Brain::velocity);
                 let (raw, after) =
                     stats.collide_box(brain, alive, body.mass, speed2, &mut velocity.0);
-                hits.push((
-                    index,
-                    raw,
-                    after - before,
-                    fall.finish_impact() == Some(100),
-                ));
+                hits.push((index, raw, after - before, fall.finish_impact()));
             }
         }
         self.motion.boxes = boxes;
@@ -111,7 +109,7 @@ fn an_inverted_couch_hits_with_its_back_before_the_background_solver_starts() {
     room.objects = vec![couch, target];
     let mut targets = Targets {
         drops: &mut [],
-        socks: false,
+        pacified: &|_| false,
         protected: false,
         earshot: None,
         room: &mut room,
@@ -128,7 +126,7 @@ fn an_inverted_couch_hits_with_its_back_before_the_background_solver_starts() {
             default(),
         ),
     );
-    assert!(matches!(targets.box_hits(data).as_slice(), [(1, damage, _, false)] if *damage > 0.));
+    assert!(matches!(targets.box_hits(data).as_slice(), [(1, damage, _, None)] if *damage > 0.));
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -153,7 +151,7 @@ fn launch_overlaps_end_on_separation_even_during_a_slow_step() {
     room.objects[1].size = [1., 1.];
     let mut targets = Targets {
         drops: &mut [],
-        socks: false,
+        pacified: &|_| false,
         protected: false,
         earshot: None,
         room: &mut room,
@@ -165,7 +163,7 @@ fn launch_overlaps_end_on_separation_even_during_a_slow_step() {
     let speed = LinearVelocity(Vec2::X * 20. * SPEED_UNIT);
     let fall = Falling {
         launched: true,
-        lift_faction: Some(100),
+        lifter: Some(Lifter::Player(PlayerId(1))),
         launch_overlaps: vec![1],
         ..default()
     };
@@ -177,6 +175,8 @@ fn launch_overlaps_end_on_separation_even_during_a_slow_step() {
     assert!(targets.box_hits(data).is_empty());
     targets.room.objects[1].center = [9.1, 8.];
     targets.motion.boxes.get_mut(&0).unwrap().0 = speed;
-    assert!(matches!(targets.box_hits(data).as_slice(), [(1, damage, _, true)] if *damage > 0.));
+    assert!(
+        matches!(targets.box_hits(data).as_slice(), [(1, damage, _, Some(PlayerId(1)))] if *damage > 0.)
+    );
     assert!(!targets.motion.boxes[&0].2.launched);
 }

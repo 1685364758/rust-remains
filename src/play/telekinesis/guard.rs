@@ -41,15 +41,15 @@ impl TeleGuard<'_, '_> {
     }
 
     /// Box.udarBullet(bullet, 0) rolls once per projectile and held box.
-    /// A block transfers knockback and returns the impact material.
+    /// A block transfers knockback to the body. The holder pays for
+    /// the same impulse, even when another player was the intended victim.
     pub(crate) fn block(
         &mut self,
         room: &Room,
         entity: Entity,
         direction: Vec2,
         knock: f32,
-        vitals: &mut Vitals,
-    ) -> Option<u8> {
+    ) -> Option<(u8, f32)> {
         let (_, prop, _, _, mut velocity) = self.boxes.get_mut(entity).ok()?;
         let obj = room.objects.get(prop.0)?;
         let mut chance = *self.data.bullet_shields.get(&obj.id)?;
@@ -61,8 +61,13 @@ impl TeleGuard<'_, '_> {
         }
         let impulse = knock * ((0.8 + fastrand::f32() * 0.4) / obj.mass).min(3.);
         velocity.0 += direction * (impulse * SPEED_UNIT);
-        vitals.mana = (vitals.mana - vitals.lift_cost * impulse * 5.).max(0.);
-        Some(obj.mat)
+        Some((obj.mat, impulse))
+    }
+}
+
+impl Vitals {
+    pub(crate) fn guard_recoil(&mut self, impulse: f32) {
+        self.mana = (self.mana - self.lift_cost * impulse * 5.).max(0.);
     }
 }
 
@@ -102,7 +107,9 @@ fn only_a_confirmed_hit_on_the_rotated_box_transfers_force_and_mana() {
         let mut vitals = Vitals::new(default());
         vitals.mana = 100.;
         vitals.lift_cost = 1.;
-        assert_eq!(guard.block(&room, hit, direction, 1., &mut vitals), Some(3));
+        let (mat, impulse) = guard.block(&room, hit, direction, 1.).unwrap();
+        assert_eq!(mat, 3);
+        vitals.guard_recoil(impulse);
         (100. - vitals.mana) / 5.
     };
     let impulse = world.run_system_once(check).unwrap();

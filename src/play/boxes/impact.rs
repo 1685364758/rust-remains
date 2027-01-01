@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::play) struct Impact {
+    start: (Vec2, Rotation),
     normal: Vec2,
     surface: Option<Entity>,
     energy: f32,
@@ -36,13 +37,24 @@ pub(super) type Barrels<'w, 's> = Query<'w, 's, (&'static barrel::BarrelOf, &'st
 
 // The Avian narrow phase can recycle a resting manifold. In that case it
 // updates penetration but leaves normal_speed from the original impact.
-// Capture this step's velocities after kicks, throws and explosions.
+// Capture the start pose and velocities after kicks, throws and explosions.
 pub(in crate::play) fn capture(
-    mut bodies: Query<(&LinearVelocity, &AngularVelocity, &mut Falling)>,
+    mut bodies: Query<(
+        &Position,
+        &Rotation,
+        &LinearVelocity,
+        &AngularVelocity,
+        &mut Falling,
+    )>,
     mut barrels: Query<(&LinearVelocity, &AngularVelocity, &mut BarrelMotion)>,
 ) {
-    for (velocity, spin, mut fall) in &mut bodies {
-        fall.before_step(velocity.0, spin.0);
+    for (position, rotation, velocity, spin, mut fall) in &mut bodies {
+        fall.impact.start = (position.0, *rotation);
+        fall.approach = velocity.0;
+        fall.approach_spin = spin.0;
+        if velocity.x.abs() > MIN_SPEED || velocity.y > MIN_SPEED {
+            fall.placing = false;
+        }
     }
     for (velocity, spin, mut motion) in &mut barrels {
         motion.velocity = velocity.0;
@@ -50,17 +62,48 @@ pub(in crate::play) fn capture(
     }
 }
 
-impl Falling {
-    pub(super) fn before_step(&mut self, velocity: Vec2, spin: f32) {
-        self.approach = velocity;
-        self.approach_spin = spin;
-        if velocity.x.abs() > MIN_SPEED || velocity.y > MIN_SPEED {
-            self.placing = false;
-        }
-    }
-}
-
 impl Impact {
+    // Only simultaneous new contacts need a sweep. Each impact spends
+    // momentum, so resolve the earliest contact before mutating velocity.
+    pub(super) fn player_order(
+        &self,
+        (shape, center, rotation): (&Collider, Vec2, Rotation),
+        id: PlayerId,
+        actor: &Player,
+        size: Vec2,
+    ) -> (bevy::math::FloatOrd, PlayerId) {
+        use avian2d::parry::{
+            math::Pose,
+            query::{NonlinearRigidMotion, cast_shapes_nonlinear},
+            shape::Cuboid,
+        };
+        let (from, angle) = self.start;
+        let prop = NonlinearRigidMotion::new(
+            Pose::new(from, angle.as_radians()),
+            Vec2::ZERO,
+            center - from,
+            angle.angle_between(rotation),
+        );
+        let player = NonlinearRigidMotion::new(
+            Pose::from_translation(actor.previous + Vec2::Y * size.y * 0.5),
+            Vec2::ZERO,
+            actor.feet - actor.previous,
+            0.,
+        );
+        let time = cast_shapes_nonlinear(
+            &prop,
+            shape.shape().as_ref(),
+            &player,
+            &Cuboid::new(size * 0.5),
+            0.,
+            1.,
+            true,
+        )
+        .expect("valid box and player shapes")
+        .map_or(1., |hit| hit.time_of_impact);
+        (bevy::math::FloatOrd(time), id)
+    }
+
     pub(super) fn record(&mut self, energy: f32, point: Vec2, normal: Vec2, surface: Entity) {
         // A wall strike after landing is a separate impact even while
         // the floor manifold is still reporting the landing impulse.
@@ -244,6 +287,33 @@ fn structural_impacts_select_one_cell_and_respect_resistance() {
         tile.threshold = 1200.;
         assert_eq!(hit.effective_damage(&tile), None);
         assert!(impact.take(1.).is_none());
+    }
+}
+
+#[test]
+fn a_box_spends_momentum_in_contact_order_regardless_of_player_order() {
+    let impact = Impact::default();
+    let shape = Collider::rectangle(1., 1.);
+    let sweep = (&shape, Vec2::X, Rotation::IDENTITY);
+    let first = |ids: [PlayerId; 2], tied: bool| {
+        ids.into_iter()
+            .min_by_key(|&id| {
+                // The guest is further away at the end of the step, but
+                // touched the moving box earlier while running away.
+                let mut p = Player::new(vec2(1.1, -0.5));
+                p.feet.x = 1.7;
+                if !tied && id == PlayerId::HOST {
+                    p.previous.x = 1.95;
+                    p.feet.x = 1.35;
+                }
+                impact.player_order(sweep, id, &p, Vec2::ONE)
+            })
+            .unwrap()
+    };
+    let (a, b) = (PlayerId::HOST, PlayerId(1));
+    for order in [[a, b], [b, a]] {
+        assert_eq!(first(order, false), b);
+        assert_eq!(first(order, true), a);
     }
 }
 

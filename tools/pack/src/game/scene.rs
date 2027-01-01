@@ -802,7 +802,6 @@ fn room(
         mirrored: false,
         apertures: Vec::new(),
         flow: None,
-        standing_size: None,
         last_spawn: 0,
         open_sky: h.sky,
         tremor: h.tremor,

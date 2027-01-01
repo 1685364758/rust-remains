@@ -492,17 +492,15 @@ fn grounded_c4_can_be_selected_disarmed_recovered_or_shot() {
     sight.enter(&room, [0; 3], &player);
     *world.query::<&mut Player>().single_mut(&mut world).unwrap() = player;
     world.insert_resource(room);
-    world.insert_resource(sight);
+    *crate::local_mut::<vision::Vision>(&mut world) = sight;
     world.init_resource::<crate::room::picking::Silhouettes>();
-    world.init_resource::<sats::Sats>();
     world.init_resource::<Messages<burst::Burst>>();
-    world.init_resource::<Messages<crate::hud::Remark>>();
-    world.insert_resource(Controls::holding(&[Action::Interact]));
+    *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Interact]);
     world
         .resource_mut::<Time<Fixed>>()
         .advance_by(std::time::Duration::from_secs_f32(1. / REFERENCE_HZ));
     let start = vec2(2.5, 1.01);
-    world.insert_resource(Pointer(Some(start)));
+    *crate::local_mut::<Pointer>(&mut world) = Pointer(Some(start));
     let gear = world
         .resource::<Catalog>()
         .find(GoodKind::Weapon, "exc4", 0)
@@ -515,7 +513,7 @@ fn grounded_c4_can_be_selected_disarmed_recovered_or_shot() {
     tick.add_systems((advance, interaction::interact).chain());
     let first = world.spawn(charge.clone()).id();
     tick.run(&mut world);
-    let focus = world.resource::<Focus>();
+    let focus = crate::local::<Focus>(&world);
     assert_eq!(focus.selected, Some(first));
     assert!(focus.can_use && focus.working.unwrap().duration > 0.);
     // Resolve just the last step of a guaranteed successful attempt.
@@ -526,8 +524,7 @@ fn grounded_c4_can_be_selected_disarmed_recovered_or_shot() {
             .disarm_failures
             .record();
     }
-    world
-        .resource_mut::<Focus>()
+    crate::local_mut::<Focus>(&mut world)
         .working
         .as_mut()
         .unwrap()
@@ -537,7 +534,7 @@ fn grounded_c4_can_be_selected_disarmed_recovered_or_shot() {
     assert_eq!(world.query::<&Drop>().single(&world).unwrap().id, "exc4");
     assert!(world.resource::<Messages<burst::Burst>>().is_empty());
 
-    world.insert_resource(Controls::default());
+    *crate::local_mut::<Controls>(&mut world) = Controls::default();
     let second = world.spawn(charge).id();
     world
         .query::<&mut Inventory>()
@@ -545,7 +542,7 @@ fn grounded_c4_can_be_selected_disarmed_recovered_or_shot() {
         .unwrap()
         .set_rat(true);
     tick.run(&mut world);
-    let focus = world.resource::<Focus>();
+    let focus = crate::local::<Focus>(&world);
     assert_eq!(focus.selected, Some(second));
     assert!(!focus.can_use);
     let hp = world.get::<Health>(second).unwrap().0;

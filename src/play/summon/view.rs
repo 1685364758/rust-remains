@@ -91,28 +91,11 @@ type Subjects<'w, 's> = Query<
     Or<(With<Wall>, With<Pet>, With<wild::Wild>)>,
 >;
 
-// UnitPet uses one companion at a time. Restart the strip on takeoff,
-// not when the owner turns around or the current target changes.
-#[derive(Default)]
-struct Flight {
-    started: Option<(Entity, f32)>,
-}
-
-impl Flight {
-    fn column(&mut self, entity: Entity, pet: &Pet, last: u32) -> u32 {
-        if pet.perched {
-            self.started = None;
-            return 0;
-        }
-        let start = match self.started {
-            Some((id, age)) if id == entity && age <= pet.age => age,
-            _ => {
-                self.started = Some((entity, pet.age));
-                pet.age
-            }
-        };
+impl Pet {
+    fn column(&self, last: u32) -> u32 {
+        let Some(start) = self.takeoff else { return 0 };
         // BlitAnim: firstf=1, retf=2. Column one plays once per takeoff.
-        match (pet.age - start) as u32 {
+        match (self.age - start) as u32 {
             0 => 1,
             n => 2 + (n - 1) % (last - 1),
         }
@@ -126,7 +109,6 @@ fn draw(
     art: Res<Artwork>,
     subjects: Subjects,
     mut views: Query<(&mut Sprite, &mut Transform, &Frame)>,
-    mut flight: Local<Flight>,
 ) {
     for (e, wall, shield, pet, wild) in &subjects {
         let mut cell = None;
@@ -136,7 +118,7 @@ fn draw(
                 Kind::Owl => ("creatures/owl", 61., vec2(31., 48.), 8),
                 Kind::Moon => unreachable!("moon uses a rotating timeline"),
             };
-            let x = anim.map_or(0, |p| flight.column(e, p, last)) as f32 * side;
+            let x = anim.map_or(0, |p| p.column(last)) as f32 * side;
             let left = facing < 0;
             cell = Some((Rect::new(x, 0., x + side, side), left));
             // AllData.vis registers each untrimmed square at the feet.
@@ -214,60 +196,67 @@ fn owl_muzzle(
     room: Res<Room>,
     art: Res<Artwork>,
     blend: Res<ScreenBlend>,
-    bird: Single<(Entity, &Pet, &Shield, &Transform, Option<&mut PulseOrigin>), Without<Muzzle>>,
-    mut flash: Query<(&mut Sprite, &mut Transform, &mut Visibility), With<Muzzle>>,
+    mut birds: Query<
+        (Entity, &Pet, &Shield, &Transform, Option<&mut PulseOrigin>),
+        Without<Muzzle>,
+    >,
+    mut flashes: Query<(&ChildOf, &mut Sprite, &mut Transform, &mut Visibility), With<Muzzle>>,
 ) {
-    let (entity, pet, shield, body, source) = bird.into_inner();
-    if pet.kind != Kind::Owl {
-        return;
-    }
-    let Some((mount, angle, index)) = pet
-        .weapon
-        .flash()
-        .filter(|_| !room.pet_off && pet.age >= 60.)
-    else {
-        if let Ok((_, _, mut visible)) = flash.single_mut() {
-            visible.set_if_neq(Visibility::Hidden);
+    for (entity, pet, shield, body, source) in &mut birds {
+        if pet.kind != Kind::Owl {
+            continue;
         }
-        return;
-    };
-    let origin = pet.display_center(shield, fixed.overstep_fraction()) + mount;
-    if let Some(mut source) = source {
-        source.origin = origin;
-        source.angle = angle;
-    } else {
-        commands.entity(entity).insert(PulseOrigin {
-            gunner: crate::pulse::Gunner::Companion,
-            symbol: "visowllaser".into(),
-            origin,
-            angle,
-            left: false,
-        });
-    }
-    let pose = Transform::from_translation((origin - body.translation.truncate()).extend(0.1))
-        .with_rotation(Quat::from_rotation_z(angle));
-    let key = "spells/owllaser";
-    let size = art.canvas_size(key).expect("owl muzzle strip") * vec2(1., 0.25);
-    let top = Vec2::Y * size.y * index as f32;
-    let rect = Rect::from_corners(top, top + size);
-    if let Ok((mut sprite, mut transform, mut visible)) = flash.single_mut() {
-        transform.set_if_neq(pose);
-        visible.set_if_neq(Visibility::Inherited);
-        if sprite.rect != Some(rect) {
-            sprite.rect = Some(rect);
+        let flash = flashes
+            .iter_mut()
+            .find(|(parent, ..)| parent.parent() == entity);
+        let Some((mount, angle, index)) = pet
+            .weapon
+            .flash()
+            .filter(|_| !room.pet_off && pet.age >= 60.)
+        else {
+            if let Some((_, _, _, mut visible)) = flash {
+                visible.set_if_neq(Visibility::Hidden);
+            }
+            continue;
+        };
+        let origin = pet.display_center(shield, fixed.overstep_fraction()) + mount;
+        if let Some(mut source) = source {
+            source.origin = origin;
+            source.angle = angle;
+        } else {
+            commands.entity(entity).insert(PulseOrigin {
+                gunner: crate::pulse::Gunner::Companion(entity),
+                symbol: "visowllaser".into(),
+                origin,
+                angle,
+                left: false,
+            });
         }
-    } else {
-        commands.spawn((
-            Muzzle,
-            ChildOf(entity),
-            Sprite {
-                rect: Some(rect),
-                custom_size: Some(size * (0.5 / TILE)),
-                ..Sprite::from_image(art.load(key))
-            },
-            SpriteMaterial(blend.0.clone()),
-            pose,
-        ));
+        let pose = Transform::from_translation((origin - body.translation.truncate()).extend(0.1))
+            .with_rotation(Quat::from_rotation_z(angle));
+        let key = "spells/owllaser";
+        let size = art.canvas_size(key).expect("owl muzzle strip") * vec2(1., 0.25);
+        let top = Vec2::Y * size.y * index as f32;
+        let rect = Rect::from_corners(top, top + size);
+        if let Some((_, mut sprite, mut transform, mut visible)) = flash {
+            transform.set_if_neq(pose);
+            visible.set_if_neq(Visibility::Inherited);
+            if sprite.rect != Some(rect) {
+                sprite.rect = Some(rect);
+            }
+        } else {
+            commands.spawn((
+                Muzzle,
+                ChildOf(entity),
+                Sprite {
+                    rect: Some(rect),
+                    custom_size: Some(size * (0.5 / TILE)),
+                    ..Sprite::from_image(art.load(key))
+                },
+                SpriteMaterial(blend.0.clone()),
+                pose,
+            ));
+        }
     }
 }
 

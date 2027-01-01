@@ -79,18 +79,18 @@ impl Sats {
 // attributed to the mode and pointer position that were current at that edge.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Planner<'w, 's> {
-    state: ResMut<'w, Sats>,
-    pub(crate) focus: ResMut<'w, Focus>,
+    state: crate::LocalActor<'w, 's, &'static mut Sats>,
+    pub(crate) focus: crate::LocalActor<'w, 's, &'static mut Focus>,
     keys: Res<'w, Bindings>,
     room: Res<'w, Room>,
-    vision: Res<'w, vision::Vision>,
+    vision: crate::LocalActor<'w, 's, &'static vision::Vision>,
     catalog: Res<'w, Catalog>,
     data: Res<'w, PipData>,
     creatures: Res<'w, crate::creature::CreatureData>,
-    aim: Res<'w, ranged::Aim>,
+    aim: crate::LocalActor<'w, 's, &'static ranged::Aim>,
     origins: Res<'w, CastOrigins>,
-    swing: Res<'w, swing::Swing>,
-    camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera2d>>,
+    swing: crate::LocalActor<'w, 's, &'static swing::Swing>,
+    camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), crate::client::MainCamera>,
     objects: Query<'w, 's, (Entity, Subject<'static>, Option<&'static Rotation>)>,
     actors: Query<'w, 's, &'static crate::creature::Brain>,
     mounts: Query<'w, 's, &'static crate::creature::Turret>,
@@ -98,6 +98,10 @@ pub(crate) struct Planner<'w, 's> {
 }
 
 impl Planner<'_, '_> {
+    pub(crate) fn inventory_controls(&mut self) -> (&mut Focus, &mut Sats) {
+        (&mut self.focus, &mut self.state)
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.state.planning
     }

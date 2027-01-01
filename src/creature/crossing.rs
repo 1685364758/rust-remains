@@ -175,7 +175,7 @@ impl CreatureItem<'_, '_> {
         &mut self,
         crossing: Approach,
         interact: &mut Interactions,
-        avatar: &AvatarItem,
+        players: &[AvatarItem],
         species: &Species,
         size: Vec2,
     ) -> bool {
@@ -225,11 +225,11 @@ impl CreatureItem<'_, '_> {
                     }
                     body.revival = 0;
                 }
+                let owner = self.brain.fall_owner(*self.health);
+                self.brain.reward_owner = owner;
                 self.health.0 = 0.;
-                impact::defeat(&mut interact.commands, self.prop.0, obj, None);
-                let player = &avatar.player;
-                let loot_at = player.feet + Vec2::Y * player.height(room) * 0.5;
-                self.react_to_damage(interact, avatar, room, species, Some(loot_at));
+                impact::defeat(&mut interact.commands, self.prop.0, obj, owner, None);
+                self.react_to_damage(interact, players, room, species, true);
                 true
             }
             None => false,
@@ -255,6 +255,16 @@ fn inward(last: i8, low: f32, high: f32, radius: f32, braking: f32, heading: f32
 }
 
 impl Brain {
+    // A throw owns the fall. An unassisted fall preserves credit only
+    // for a body whose defeat was deferred until it could no longer rise.
+    pub(crate) fn fall_owner(&self, health: Health) -> PlayerId {
+        self.player_throw.unwrap_or(if health.alive() {
+            PlayerId::HOST
+        } else {
+            self.reward_owner
+        })
+    }
+
     // Search memory also responds to sounds. Only a confirmed player contact
     // can start following, even if sight is broken just before the exit.
     pub(super) fn remembers_player(&self) -> bool {
@@ -355,7 +365,14 @@ impl Brain {
         self.inactive.pursuit = None;
     }
 
-    pub(crate) fn player_vanished(&mut self) {
+    pub(crate) fn player_vanished(&mut self, id: PlayerId) {
+        // The first hit can come from someone other than the current target.
+        if matches!(self.retaliation, Some((Offender::Player(owner), _)) if owner == id) {
+            self.retaliation = None;
+        }
+        if self.quarry != id {
+            return;
+        }
         // A previous crossing can leave a confirmed trail in another room.
         // A siren or gunshot still has its own location to investigate.
         if self.following().is_some_and(Pursuit::follows_player) {
@@ -592,7 +609,7 @@ impl Brain {
     }
 
     fn approach_point(&mut self, body: &Body, stats: &Stats, goal: Vec2, dir: IVec2, dt: f32) {
-        let center = body.feet + Vec2::Y * body.size.y * 0.5;
+        let center = body.center();
         let delta = goal - center;
         self.target = goal;
         let free = self.flight.is_some() || self.soaring() || body.wet && stats.rig == Rig::Fish;
@@ -1158,19 +1175,19 @@ mod tests {
                 lifted: false,
             };
             let mut brain = Brain::default();
-            brain.telekinetic_blast(Vec2::X * speed, 0, true);
+            brain.telekinetic_blast(Vec2::X * speed, 0, Some(crate::play::PlayerId::HOST));
             let thrown = brain.thrown;
             let (center, contact) = brain.sweep_body(&body, 0.01, 10., 0., 0., true);
             let feet = Brain::feet_at(center, size);
             let dir = brain.outward(&body, feet, &contact, Motion::Passive, thrown);
             if wall {
                 assert_eq!(dir, IVec2::ZERO);
-                assert!(contact.impact.unwrap().player_throw);
-                assert!(!brain.player_throw && brain.thrown == 0);
+                assert!(contact.impact.unwrap().player_throw.is_some());
+                assert!(brain.player_throw.is_none() && brain.thrown == 0);
             } else {
                 assert_eq!(dir, IVec2::X);
                 assert!(contact.impact.is_none());
-                assert!(brain.player_throw && brain.thrown == thrown);
+                assert!(brain.player_throw.is_some() && brain.thrown == thrown);
                 assert_eq!(brain.velocity.x, 0.);
                 brain.cross_seam(contact.rim, thrown);
                 assert_eq!(brain.velocity.x, speed);
@@ -1341,6 +1358,10 @@ fn only_confirmed_breachers_attack_closed_doors() {
     brain.tracking = true;
     assert!(brain.breach_target());
     brain.tracking = false;
-    brain.register_hit(Some(Offender::Player), Vec2::ZERO, Vec2::X);
+    brain.register_hit(
+        Some(Offender::Player(crate::play::PlayerId::HOST)),
+        Vec2::ZERO,
+        Vec2::X,
+    );
     assert!(brain.breach_target());
 }

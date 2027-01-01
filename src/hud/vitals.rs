@@ -1,10 +1,10 @@
 //! GUI.hpBarBoss is a persistent screen element. Ordinary unit health
 //! belongs to the world and follows the same interpolated pose as the unit.
-use super::rect;
+use super::{PlayerView, ViewOf, rect, spawn_readout};
 use crate::{
     creature::{Brain, CreatureData, Intangible, Rig, Turret},
     play::{
-        Health, Journey, Prop, Transient, Vitals,
+        Health, Journey, PlayerId, Prop, Transient, Vitals,
         summon::{Shield, pet::Pet},
     },
     room::{HudArt, Room, TILE},
@@ -14,8 +14,7 @@ use avian2d::prelude::Position;
 use bevy::prelude::*;
 
 pub(super) fn install(app: &mut App) {
-    app.add_systems(Startup, setup)
-        .add_systems(Update, (attach, (boss, overhead)).chain());
+    app.add_systems(Update, (attach, (boss, overhead)).chain());
 }
 
 #[derive(Component)]
@@ -28,9 +27,11 @@ enum Strip {
     Field,
 }
 
-fn setup(mut commands: Commands, art: Res<Artwork>, layout: Res<HudArt>) {
-    commands
-        .spawn((
+pub(super) fn spawn_boss(commands: &mut Commands, camera: Entity, art: &Artwork, layout: &HudArt) {
+    spawn_readout(
+        commands,
+        camera,
+        (
             Node {
                 position_type: PositionType::Absolute,
                 left: percent(50.),
@@ -40,30 +41,31 @@ fn setup(mut commands: Commands, art: Res<Artwork>, layout: Res<HudArt>) {
                 ..default()
             },
             ZIndex(-1),
-        ))
-        .with_children(|root| {
-            for (strip, key) in [
-                (Strip::Health, "boss_hp"),
-                (Strip::Frame, "boss_frame"),
-                (Strip::Field, "boss_hp"),
-            ] {
-                let [x, y, w, h] = layout.0[key];
-                let mut image = ImageNode {
-                    image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-                    ..ImageNode::new(art.load(format!("hud/{key}")))
-                };
-                let node = if matches!(strip, Strip::Field) {
-                    image.color = Color::srgb(0.4, 0.85, 1.);
-                    rect(x, y + h + 1., w, h / 3.)
-                } else {
-                    rect(x, y, w, h)
-                };
-                let mut bar = root.spawn((strip, node, image, Visibility::Hidden));
-                if matches!(strip, Strip::Frame) {
-                    bar.insert(BossFrame);
-                }
+        ),
+    )
+    .with_children(|root| {
+        for (strip, key) in [
+            (Strip::Health, "boss_hp"),
+            (Strip::Frame, "boss_frame"),
+            (Strip::Field, "boss_hp"),
+        ] {
+            let [x, y, w, h] = layout.0[key];
+            let mut image = ImageNode {
+                image_mode: bevy::ui::widget::NodeImageMode::Stretch,
+                ..ImageNode::new(art.load(format!("hud/{key}")))
+            };
+            let node = if matches!(strip, Strip::Field) {
+                image.color = Color::srgb(0.4, 0.85, 1.);
+                rect(x, y + h + 1., w, h / 3.)
+            } else {
+                rect(x, y, w, h)
+            };
+            let mut bar = root.spawn((strip, node, image, Visibility::Hidden));
+            if matches!(strip, Strip::Frame) {
+                bar.insert(BossFrame);
             }
-        });
+        }
+    });
 }
 
 #[derive(Component)]
@@ -144,21 +146,30 @@ fn boss(
     journey: Res<Journey>,
     layout: Res<HudArt>,
     hud: super::PipDisplay,
+    cameras: Query<&PlayerView>,
+    roots: Query<&ViewOf>,
+    players: Query<&Vitals>,
     units: Query<(&Prop, &Brain, &Health)>,
-    mut bars: Query<(&Strip, &mut Node, &mut Visibility)>,
+    mut bars: Query<(&Strip, &ChildOf, &mut Node, &mut Visibility)>,
 ) {
     let active = journey
         .boss
-        .filter(|_| hud.visible() && !hud.menu.open)
+        .filter(|_| !hud.menu.open)
         .and_then(|entity| units.get(entity).ok());
     let width = layout.0["boss_hp"][2];
-    for (strip, mut node, mut visible) in &mut bars {
-        let ratio = active.and_then(|(prop, brain, hp)| match strip {
-            Strip::Frame => Some(1.),
-            Strip::Health if brain.collapsing() => None,
-            Strip::Health => fraction(hp.0, room.objects[prop.0].full_health()),
-            Strip::Field => brain.field_health().and_then(|(v, max)| fraction(v, max)),
-        });
+    for (strip, parent, mut node, mut visible) in &mut bars {
+        let ratio = active
+            .filter(|_| {
+                let view = roots.get(parent.parent()).unwrap();
+                let owner = cameras.get(view.0).unwrap().owner;
+                players.get(owner).is_ok_and(|stats| hud.visible(stats))
+            })
+            .and_then(|(prop, brain, hp)| match strip {
+                Strip::Frame => Some(1.),
+                Strip::Health if brain.collapsing() => None,
+                Strip::Health => fraction(hp.0, room.objects[prop.0].full_health()),
+                Strip::Field => brain.field_health().and_then(|(v, max)| fraction(v, max)),
+            });
         let Some(ratio) = ratio else {
             visible.set_if_neq(Visibility::Hidden);
             continue;
@@ -185,7 +196,7 @@ fn overhead(
         &Health,
         Has<Intangible>,
     )>,
-    (companions, owner): (Query<(&Pet, &Shield)>, Query<&Vitals>),
+    (companions, owners): (Query<(&Pet, &Shield)>, Query<(&PlayerId, &Vitals)>),
     mut bars: Query<(
         Entity,
         &Overhead,
@@ -194,7 +205,7 @@ fn overhead(
         &mut Visibility,
     )>,
 ) {
-    for (entity, bar, mut transform, mut sprite, mut visible) in &mut bars {
+    for (entity, bar, transform, mut sprite, mut visible) in &mut bars {
         let (head, ratio, order, alpha) = if let Ok((prop, (brain, gun), pos, prev, hp, buried)) =
             units.get(bar.source)
         {
@@ -239,10 +250,12 @@ fn overhead(
                 brain.map_or(1., Brain::opacity),
             )
         } else if let Ok((pet, body)) = companions.get(bar.source) {
-            let Some((head, ratio, alpha)) = owner
-                .single()
-                .ok()
-                .and_then(|stats| pet.health_bar(&room, body, stats, time.overstep_fraction()))
+            let Some((head, ratio, alpha)) = owners
+                .iter()
+                .find(|(id, _)| **id == body.owner)
+                .and_then(|(_, stats)| {
+                    pet.health_bar(&room, body, stats, time.overstep_fraction())
+                })
             else {
                 visible.set_if_neq(Visibility::Hidden);
                 continue;
@@ -252,7 +265,9 @@ fn overhead(
             commands.entity(entity).despawn();
             continue;
         };
-        sprite.color.set_alpha(alpha);
+        if sprite.color.alpha() != alpha {
+            sprite.color.set_alpha(alpha);
+        }
         let [x, y, w, h] = layout.0[bar.detail.key()];
         let offset = vec2(x + w * 0.5, -y - h * 0.5) / TILE;
         // Unit.setHpbarPos clamps the shared origin before positioning
@@ -260,10 +275,13 @@ fn overhead(
         let top = head.y + 20. / TILE;
         let at = vec2(head.x, top.min(room.rows as f32 - 20. / TILE)) + offset;
         let order = order * (Detail::Star as usize + 1) + bar.detail as usize;
-        transform.translation = at.extend(crate::client::ordered_layer(7., order));
+        transform
+            .map_unchanged(|t| &mut t.translation)
+            .set_if_neq(at.extend(crate::client::ordered_layer(7., order)));
         let row = ((1. - ratio) * 20.).floor().min(19.);
-        sprite.rect = Some(Rect::new(0., row * h, w, row * h + h));
-        sprite.custom_size = Some(vec2(w, h) / TILE);
+        let rect = Rect::new(0., row * h, w, row * h + h);
+        crate::client::FramePlacement::new(rect, Vec2::ZERO, Vec2::splat(1. / TILE))
+            .update(&mut sprite);
         visible.set_if_neq(Visibility::Inherited);
     }
 }

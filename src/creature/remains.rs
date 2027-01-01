@@ -269,6 +269,7 @@ impl Death {
             player_throw: brain.player_throw,
             last_hp: brain.last_hp,
             killed_by_rival: brain.killed_by_rival,
+            reward_owner: brain.reward_owner,
             walk: brain.walk,
             level: brain.level,
             armor: brain.armor,
@@ -426,7 +427,7 @@ fn a_thrown_body_preserves_lateral_motion_at_the_synthetic_ceiling() {
     let mut room = crate::creature::tests::arena();
     let mut brain = Brain {
         thrown: 45,
-        player_throw: true,
+        player_throw: Some(crate::play::PlayerId::HOST),
         ..default()
     };
     let body = Body::dry(&room, vec2(3.5, 3.75), Vec2::ONE);
@@ -436,7 +437,7 @@ fn a_thrown_body_preserves_lateral_motion_at_the_synthetic_ceiling() {
         assert!(center.abs_diff_eq(vec2(3.75, 4.5), 1e-5));
         assert_eq!(brain.velocity, Vec2::X);
         assert_eq!(brain.thrown, 45);
-        assert!(brain.player_throw && contact.impact.is_none());
+        assert!(brain.player_throw.is_some() && contact.impact.is_none());
     }
 
     room.tiles[4 * 8 + 3].solid = true;
@@ -444,7 +445,7 @@ fn a_thrown_body_preserves_lateral_motion_at_the_synthetic_ceiling() {
     brain.velocity = vec2(0., 24. * SPEED);
     let (center, contact) = brain.sweep_body(&body, 0.125, 10., 0., 0., true);
     assert_eq!(center.y, 3.5);
-    assert!(contact.impact.unwrap().player_throw);
+    assert!(contact.impact.unwrap().player_throw.is_some());
 }
 
 #[test]

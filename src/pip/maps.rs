@@ -224,8 +224,8 @@ impl Floor {
 pub(super) fn populate(
     mut commands: Commands,
     panels: Query<Entity, Added<Panel>>,
-    (room, journey, vision): (Res<Room>, Res<Journey>, Res<Vision>),
-    player: Single<&Player>,
+    (room, journey, vision): (Res<Room>, Res<Journey>, crate::LocalActor<&Vision>),
+    player: crate::LocalActor<&Player>,
     props: Query<(&Prop, &Position)>,
     art: Res<crate::vector::Artwork>,
     mut images: ResMut<Assets<Image>>,
@@ -257,7 +257,7 @@ pub(super) fn populate(
         let positions = if at == journey.at { &live } else { &resting };
         floor.paint(r, at, origin(at), &vision, positions);
     }
-    let center = player.feet + Vec2::Y * player.height(&room) * 0.5;
+    let center = player.center(&room);
     let at = origin(journey.at).as_vec2() + vec2(center.x, room.rows as f32 - center.y);
     let mut texture = Image::new(
         Extent3d {

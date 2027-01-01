@@ -329,6 +329,7 @@ impl Brain {
         species: &Species,
         battle: &mut grip::Battle,
         senses: &mut Senses,
+        population: &mut opponents::Population,
     ) -> Option<bool> {
         // The last scan is at aiTCh == 1, after decrementing the windup.
         // State 7 freezes that result until superSilaVse.
@@ -350,6 +351,7 @@ impl Brain {
                     player: battle.player,
                     bonuses: &battle.vitals.bonuses,
                     senses,
+                    population,
                     journey: battle.journey,
                 },
             );

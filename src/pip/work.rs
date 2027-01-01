@@ -350,9 +350,13 @@ pub(super) fn rewards(
     for (id, count) in menu.received.drain(..) {
         let entry = data.entry(catalog.get(id));
         if entry.category == "impl" {
-            triggers.write(crate::play::Trigger::Take(entry.id.clone()));
+            triggers.write(crate::play::Trigger::Take(
+                entry.id.clone(),
+                crate::play::PlayerId::HOST,
+            ));
         }
         items.write(crate::play::ItemTaken {
+            owner: crate::play::PlayerId::HOST,
             id,
             count,
             feet: None,

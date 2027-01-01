@@ -110,7 +110,7 @@ pub(super) struct Carrier {
 pub(super) struct Formation {
     center: Vec2,
     extent: Vec2,
-    target: Vec2,
+    target: (PlayerId, Vec2),
     armed: bool,
     reload_divisor: f32,
 }
@@ -178,7 +178,7 @@ impl Carrier {
         &mut self,
         hull: &mut CreatureItem,
         room: &Room,
-        player: &mut Player,
+        players: &mut [AvatarItem],
         commands: &mut Commands,
         pulse: bool,
         phase: f32,
@@ -187,7 +187,6 @@ impl Carrier {
         let alive = hull.health.alive();
         hull.brain.previous = hull.pos.0;
         hull.brain.facing = 1.;
-        hull.brain.tracking = alive;
         if pulse {
             // Finish the last leg even if the hull died between control ticks.
             self.previous = self.next;
@@ -198,23 +197,39 @@ impl Carrier {
         hull.pos.0 = self.position(phase);
         let center = hull.pos.0 - HIT_OFFSET;
         let extent = self.middle * 2.;
-        let target = player_target(room, player);
+        let nearest = players
+            .iter()
+            .min_by_key(|actor| {
+                (
+                    actor.vitals.health <= 0.,
+                    actor.player.feet.distance_squared(center).to_bits(),
+                    *actor.id,
+                )
+            })
+            .unwrap();
+        hull.brain.quarry = *nearest.id;
+        hull.brain.tracking = alive && nearest.vitals.health > 0.;
+        let target = (*nearest.id, player_target(room, &nearest.player));
         if pulse {
             hull.brain.emission = hull.brain.emission.wrapping_add(1);
             let hp = hull.health.0 / obj.full_health();
             let force = if obj.triggered {
-                player.facing = if player.velocity.x > 0. { 1 } else { -1 };
+                for actor in players.iter_mut().filter(|p| p.vitals.health > 0.) {
+                    actor.player.facing = if actor.player.velocity.x > 0. { 1 } else { -1 };
+                }
                 5.
             } else if alive {
                 self.pull -= 1;
                 let strong = self.pull < 120;
                 #[cfg(feature = "client")]
                 if strong && self.pull.is_multiple_of(3) {
-                    commands.write_message(view::StatusParticle {
-                        source: hull.entity,
-                        position: player.feet + Vec2::Y * (40. / TILE),
-                        name: "vsos",
-                    });
+                    for player in players.iter().filter(|p| p.vitals.health > 0.) {
+                        commands.write_message(view::StatusParticle {
+                            source: hull.entity,
+                            position: player.player.feet + Vec2::Y * (40. / TILE),
+                            name: "vsos",
+                        });
+                    }
                 }
                 if self.pull == 0 {
                     self.pull = 450;
@@ -231,7 +246,10 @@ impl Carrier {
             } else {
                 0.
             };
-            player.velocity += (center - player.feet).normalize_or_zero() * (force * SPEED);
+            for actor in players.iter_mut().filter(|p| p.vitals.health > 0.) {
+                let player = &mut *actor.player;
+                player.velocity += (center - player.feet).normalize_or_zero() * (force * SPEED);
+            }
             if alive && (1. - hp) * f32::from(self.total) > f32::from(self.spent) {
                 let pos = center.clamp(Vec2::splat(CLEARANCE), extent - Vec2::splat(CLEARANCE));
                 commands.write_message(nest::Hatch::Interceptor(hull.prop.0, pos, self.spent));
@@ -242,7 +260,7 @@ impl Carrier {
             center,
             extent,
             target,
-            armed: alive && self.intro == 0,
+            armed: hull.brain.tracking && self.intro == 0,
             reload_divisor: self.reload_divisor,
         }
     }
@@ -303,7 +321,8 @@ impl Formation {
         // delay, inside the firing area. Its weapon runs on every frame.
         let trigger = gun.trigger(foot, self.extent);
         if trigger {
-            brain.target = self.target;
+            brain.quarry = self.target.0;
+            brain.target = self.target.1;
             brain.tracking = true;
         }
         let shot = &species.projectiles[socket.weapon];

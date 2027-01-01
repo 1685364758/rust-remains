@@ -11,11 +11,56 @@ use crate::{
 use avian2d::prelude::*;
 use bevy::{ecs::query::QueryData, prelude::*};
 
+/// Stable within a session, independent of the current room and its ECS entities.
+#[derive(Component, Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[require(
+    Focus,
+    Pointer,
+    Surfaces,
+    ShortcutWait,
+    ranged::Aim,
+    swing::Swing,
+    sats::Sats,
+    vision::Vision,
+    electrical::Circuit,
+    crate::creature::Senses
+)]
+pub struct PlayerId(pub u32);
+
+impl PlayerId {
+    pub const HOST: Self = Self(0);
+}
+
+#[derive(Component, Default)]
+struct ShortcutWait([bool; SHORTCUT_ACTIONS.len()]);
+
 #[derive(Component, Clone, Copy)]
 pub struct Prop(pub usize);
 
 #[derive(Component)]
 pub(crate) struct AnchoredStorage;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Lifter {
+    Player(PlayerId),
+    Resident(i32),
+}
+
+impl Lifter {
+    fn faction(self) -> i32 {
+        match self {
+            Self::Player(_) => hazards::proximity::PLAYER,
+            Self::Resident(side) => side,
+        }
+    }
+
+    fn player(self) -> Option<PlayerId> {
+        match self {
+            Self::Player(id) => Some(id),
+            Self::Resident(_) => None,
+        }
+    }
+}
 
 #[derive(Component, Default)]
 pub(crate) struct Falling {
@@ -27,30 +72,31 @@ pub(crate) struct Falling {
     approach_spin: f32,
     placing: bool,
     pub(crate) slow_frames: u8,
-    lift_faction: Option<i32>,
+    lifter: Option<Lifter>,
     pub(crate) launched: bool,
     // Non-rigid targets enclosing the center at release. Room slots survive
     // entity replacement when the room moves to the background.
     launch_overlaps: Vec<usize>,
     // Remaining Unit.t_throw time for units driven by Avian.
     through_ledges: f32,
-    touching_player: bool,
+    touching_players: smallvec::SmallVec<[PlayerId; 2]>,
     riders: boxes::Riders,
     turning: bool,
 }
 
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub struct Pointer(pub Option<Vec2>);
 
-#[derive(bevy::ecs::system::SystemParam)]
-struct PlayerPortal<'w> {
-    pointer: Res<'w, Pointer>,
-    aim: ResMut<'w, ranged::Aim>,
-    swing: ResMut<'w, swing::Swing>,
-    sats: ResMut<'w, sats::Sats>,
+#[derive(QueryData)]
+#[query_data(mutable)]
+struct PlayerPortal {
+    pointer: &'static Pointer,
+    aim: &'static mut ranged::Aim,
+    swing: &'static mut swing::Swing,
+    sats: &'static mut sats::Sats,
 }
 
-impl PlayerPortal<'_> {
+impl PlayerPortalItem<'_, '_> {
     // Area.teleport and both blink spells use Unit.teleport. Reset both
     // ends of the equipped weapon's motion before the next contact sample.
     fn land(
@@ -62,7 +108,7 @@ impl PlayerPortal<'_> {
         bag: &mut Inventory,
     ) {
         actor.teleport(feet);
-        position.0 = feet + Vec2::Y * actor.height(room) * 0.5;
+        position.0 = actor.center(room);
         // A surviving order would restart the whole burst after setNull.
         self.sats.clear();
         if bag.held().is_some() {
@@ -80,6 +126,7 @@ impl PlayerPortal<'_> {
 
 #[derive(Message)]
 pub struct ItemTaken {
+    pub owner: PlayerId,
     pub id: crate::catalog::Id,
     pub count: u32,
     /// World pickups, scripted gifts and quest rewards have a world caption.
@@ -96,7 +143,7 @@ pub enum PlayerEmission {
     Morph(Vec2),
     Alicorn(Vec2),
     FlightTrail { center: Vec2, velocity: Vec2 },
-    Teleport { from: Vec2, to: Vec2 },
+    Teleport { from: Vec2, to: Vec2, size: Vec2 },
     Fetter(Vec2),
 }
 
@@ -154,6 +201,7 @@ pub struct SpatialCue(pub Cue, pub Vec2);
 /// sounds, two users of the same sample must never share the player's loop.
 #[derive(Message)]
 pub struct MotorCue {
+    pub owner: PlayerId,
     pub sample: String,
     pub x: f32,
     /// Remaining spin on a new press. Subsequent requests only sustain it.
@@ -177,9 +225,9 @@ pub enum NumberKind {
     Periodic,
     PinkCloud,
     Status(Entity, &'static str),
-    Player,
-    PlayerCritical,
-    Miss,
+    Player(PlayerId),
+    PlayerCritical(PlayerId),
+    Miss(PlayerId),
     Potion,
     Regeneration,
     MagicHealth,
@@ -215,7 +263,7 @@ impl CombatNumber {
 }
 
 #[derive(Message, Debug, Clone, Copy)]
-pub struct UseShortcut(pub u8);
+pub struct UseShortcut(pub u8, pub Entity);
 
 #[derive(Message)]
 pub struct Experience {
@@ -224,7 +272,10 @@ pub struct Experience {
 }
 
 #[derive(Message)]
-pub struct LevelUp(pub u32);
+pub struct LevelUp {
+    pub owner: PlayerId,
+    pub level: u32,
+}
 
 /// Motion input (including kick priority) is ready for inventory actions.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -257,14 +308,18 @@ pub(crate) struct Notice {
 }
 
 impl Focus {
-    pub(crate) const MAX_NOTICES: usize = 6;
-
-    fn cancels_targeting(&self, input: &Controls) -> bool {
-        // Once a grip is established the same key can rotate the held object.
-        self.tele_key != telekinesis::TeleKey::Grip
-            && (input.chord(Action::Attack, Action::Telekinesis)
-                || input.automatic() && input.active(Action::Telekinesis))
+    // Snapshot grips for one pass over sprites or bodies. A room change
+    // can replace the entities, so never cache this list between systems.
+    pub(crate) fn held_entities<'a>(
+        players: impl IntoIterator<Item = &'a Self>,
+    ) -> smallvec::SmallVec<[Entity; 2]> {
+        players
+            .into_iter()
+            .filter_map(|focus| focus.carried)
+            .collect()
     }
+
+    pub(crate) const MAX_NOTICES: usize = 6;
 
     pub(crate) fn notify(
         &mut self,
@@ -322,7 +377,7 @@ impl Focus {
     }
 }
 
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub struct Focus {
     pub selected: Option<Entity>,
     pub(crate) can_use: bool,
@@ -333,6 +388,8 @@ pub struct Focus {
     pub(crate) grip_mass: f32,
     pub carried: Option<Entity>,
     pub(crate) notices: std::collections::VecDeque<Notice>,
+    #[cfg(feature = "client")]
+    pub(crate) remark: Option<&'static str>,
     pickup_time: f32,
     used: bool,
     tele_key: telekinesis::TeleKey,
@@ -371,6 +428,7 @@ mod events;
 pub(crate) mod hazards;
 mod journey;
 mod quests;
+#[cfg(test)]
 pub(crate) use quests::Change as QuestChange;
 #[cfg(feature = "client")]
 pub(crate) use quests::vendors::{AcceptAllQuests, TaskState, VendorQuest};
@@ -383,7 +441,7 @@ pub(crate) use spell::CastOrigins;
 mod stomp;
 mod strike;
 #[cfg(feature = "client")]
-pub(crate) use strike::WeaponStats;
+pub(crate) use strike::{Kick, WeaponStats};
 pub(crate) mod summon;
 pub(crate) mod toss;
 mod traps;
@@ -397,7 +455,7 @@ pub(crate) use events::Trigger;
 pub(crate) use events::heal::HealBonus;
 pub use journey::Journey;
 pub(crate) use journey::LandEntry;
-pub(crate) use journey::{Boundary, depart_creature};
+pub(crate) use journey::{Boundary, Downed, depart_creature};
 #[cfg(feature = "client")]
 pub(crate) use journey::{JourneySave, rescale_difficulty};
 mod boxes;
@@ -435,6 +493,8 @@ pub enum Loadout {
     SkipTraining,
 }
 
+pub mod coop;
+
 pub struct PlayPlugin;
 impl Plugin for PlayPlugin {
     fn build(&self, app: &mut App) {
@@ -444,7 +504,6 @@ impl Plugin for PlayPlugin {
         spell::install(app);
         #[cfg(feature = "client")]
         app.add_message::<save::Loaded>()
-            .add_message::<crate::hud::Remark>()
             .add_systems(
                 RunFixedMainLoop,
                 hazards::reveal
@@ -460,19 +519,12 @@ impl Plugin for PlayPlugin {
                 quests::vendors::transact
                     .run_if(on_message::<VendorQuest>.or_eager(on_message::<AcceptAllQuests>)),
             );
-        app.init_resource::<Surfaces>()
-            .init_resource::<crate::room::picking::Silhouettes>()
-            .init_resource::<Pointer>()
+        app.init_resource::<crate::room::picking::Silhouettes>()
             .init_resource::<Loadout>()
-            .init_resource::<Focus>()
             .init_resource::<LootRolls>()
             .init_resource::<Journey>()
             .init_resource::<StoryState>()
-            .init_resource::<swing::Swing>()
-            .init_resource::<ranged::Aim>()
             .init_resource::<ranged::Flights>()
-            .init_resource::<sats::Sats>()
-            .init_resource::<vision::Vision>()
             .add_message::<crate::pulse::PulseFx>()
             .add_message::<crate::creature::Disturbance>()
             .add_message::<crate::creature::Alarm>()
@@ -508,6 +560,7 @@ impl Plugin for PlayPlugin {
             .init_resource::<CastOrigins>()
             .add_message::<electrical::Shock>()
             .add_message::<MotionEvent>()
+            .add_message::<strike::Kick>()
             .add_message::<Cue>()
             .add_message::<ItemTaken>()
             .add_message::<SpatialCue>()
@@ -546,10 +599,7 @@ impl Plugin for PlayPlugin {
             .add_systems(
                 FixedUpdate,
                 (
-                    (
-                        transformation::update.run_if(transformation::active),
-                        spell::blink.run_if(spell::blink_input),
-                    )
+                    (transformation::update, spell::blink::<false>)
                         .after(ApplyControls)
                         .after(advance_switches)
                         .before(prepare_control),
@@ -617,8 +667,7 @@ impl Plugin for PlayPlugin {
                         spell::advance.after(ranged::route),
                         swing::advance.after(spell::advance),
                         ranged::advance.after(swing::advance),
-                        spell::blink
-                            .run_if(spell::alicorn_blink_input)
+                        spell::blink::<true>
                             .after(ranged::advance)
                             .before(toss::advance),
                         burst::linger
@@ -718,7 +767,8 @@ impl Plugin for PlayPlugin {
                         loot::pit_receipts,
                         encounters::reinforce.run_if(encounters::alert),
                         trials::waves::tick.run_if(trials::waves::counting),
-                        electrical::conduct.run_if(resource_exists::<electrical::Circuit>),
+                        electrical::conduct
+                            .run_if(|room: Res<Room>| !room.power_sources.is_empty()),
                         journey::transfer::collect_exits,
                         journey::offscreen::step.run_if(journey::offscreen::active),
                         quests::resolve,
@@ -745,35 +795,51 @@ fn spawn_room(
     pip: Res<crate::pip_data::PipData>,
 ) {
     let feet = room.spawn_point().expect("compiled player spawn");
-    let mut stats = Vitals::new(pip.physiology);
-    stats.medical = journey.base.as_deref() == Some(room.region.as_str());
-    if matches!(*loadout, Loadout::SkipTraining) {
-        stats.progress.perks.insert("levitation".into(), 1);
-    }
-    stats.recalculate(&pip);
-    spawn_actor(
-        &mut commands,
-        &room,
-        Player::new(feet),
-        Inventory::new_game(&catalog, matches!(*loadout, Loadout::SkipTraining)),
-        stats,
-    );
+    let (bag, stats) = starter(&room, &journey, &catalog, &pip, &loadout);
+    spawn_actor(&mut commands, &room, Player::new(feet), bag, stats);
     room.refresh_residents(&journey, false);
     spawn_environment(&mut commands, &room, &journey, default());
     loot::restore_floor(&mut commands, journey.take_floor());
 }
 
-fn spawn_actor(commands: &mut Commands, room: &Room, actor: Player, bag: Inventory, stats: Vitals) {
-    commands.insert_resource(sats::Sats::full(&stats));
-    let size = room.player;
+fn starter(
+    room: &Room,
+    journey: &Journey,
+    catalog: &Catalog,
+    pip: &crate::pip_data::PipData,
+    loadout: &Loadout,
+) -> (Inventory, Vitals) {
+    let mut stats = Vitals::new(pip.physiology);
+    stats.medical = journey.base.as_deref() == Some(room.region.as_str());
+    let trained = matches!(loadout, Loadout::SkipTraining);
+    if trained {
+        stats.progress.perks.insert("levitation".into(), 1);
+    }
+    stats.recalculate(pip);
+    (Inventory::new_game(catalog, trained), stats)
+}
+
+fn spawn_actor(
+    commands: &mut Commands,
+    room: &Room,
+    actor: Player,
+    bag: Inventory,
+    stats: Vitals,
+) -> Entity {
+    commands.spawn(player_body(room, actor, bag, stats)).id()
+}
+
+fn player_body(room: &Room, actor: Player, bag: Inventory, stats: Vitals) -> impl Bundle {
+    let size = actor.standing_size(room);
     let feet = actor.feet;
-    commands.spawn((
+    (
+        sats::Sats::full(&stats),
         actor,
         bag,
         stats,
-        Layer::actor(Collider::rectangle(size.width, size.height)),
-        Position(feet + Vec2::Y * size.height * 0.5),
-    ));
+        Layer::actor(Collider::rectangle(size.x, size.y)),
+        Position(feet + Vec2::Y * size.y * 0.5),
+    )
 }
 
 /// Short-lived effects can survive a pause, but never a world replacement.
@@ -810,12 +876,10 @@ impl Health {
     }
 }
 
-/// A new visit invalidates local presentation even when several physics
-/// steps take us back to the same room before the next rendered frame.
-/// Consumers use Bevy change detection, independent of scene names or keys.
-#[cfg(feature = "client")]
-#[derive(Resource)]
-pub(crate) struct RoomVisit;
+/// A return to the same room is a fresh visit, even between rendered frames.
+/// The counter scopes incoming commands. Local views use change detection.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomVisit(pub u64);
 
 /// Owned by the current visit. Unlike an in-flight projectile, a muzzle
 /// flash, decal particle or terrain collider cannot cross a room boundary.
@@ -848,7 +912,10 @@ fn spawn_environment(
         clear_room_messages::<burst::Burst>(world);
         clear_room_messages::<crate::pulse::PulseFx>(world);
         clear_room_messages::<MotionEvent>(world);
+        clear_room_messages::<strike::Kick>(world);
+        clear_room_messages::<electrical::Shock>(world);
         clear_room_messages::<TrapEffect>(world);
+        world.get_resource_or_init::<RoomVisit>().0 += 1;
         #[cfg(feature = "client")]
         {
             clear_room_messages::<CameraImpulse>(world);
@@ -857,7 +924,6 @@ fn spawn_environment(
             clear_room_messages::<RemoteUnlock>(world);
             crate::creature::view::clear_room_effects(world);
             clear_room_messages::<CombatNumber>(world);
-            world.insert_resource(RoomVisit);
         }
     });
     returning.resume_signals(commands);
@@ -1021,7 +1087,7 @@ fn spawn_prop(
         && !obj.pushed_open
         && obj.auto_close > 0.
     {
-        entity.insert(events::AutoClose(obj.auto_close));
+        entity.insert(events::AutoClose(obj.auto_close, PlayerId::HOST));
     }
     if obj.kind == Kind::Npc || obj.kind != Kind::Creature && !obj.condition.is_empty() {
         entity.insert(events::Conditional);
@@ -1188,34 +1254,29 @@ pub(crate) fn spawn_prop_physics(
     }
 }
 
-#[derive(bevy::ecs::system::SystemParam)]
-struct PlayerInput<'w, 's> {
-    focus: Res<'w, Focus>,
-    time: Res<'w, Time<Fixed>>,
-    controls: ResMut<'w, Controls>,
-    waiting: Local<'s, [bool; SHORTCUT_ACTIONS.len()]>,
-    shortcuts: MessageWriter<'w, UseShortcut>,
-}
-
-impl PlayerInput<'_, '_> {
-    fn dispatch_shortcuts(&mut self, ready: bool) {
+impl ShortcutWait {
+    fn dispatch(
+        &mut self,
+        actor: Entity,
+        controls: &mut Controls,
+        shortcuts: &mut MessageWriter<UseShortcut>,
+        ready: bool,
+    ) {
         // UnitPlayer.control consumes each physical key once, in key order.
         // A blocked key remains eligible only until release, even if Shift changes.
-        for (i, pending) in self.waiting.iter_mut().enumerate() {
+        for (i, pending) in self.0.iter_mut().enumerate() {
             let key = i as u8 + 1;
             let slots = [key, key + SHORTCUT_ACTIONS.len() as u8];
-            let tap = slots
-                .into_iter()
-                .find(|&s| self.controls.shortcut_pressed(s));
+            let tap = slots.into_iter().find(|&s| controls.shortcut_pressed(s));
             if !*pending && tap.is_none() {
                 continue;
             }
-            let held = slots.into_iter().find(|&s| self.controls.shortcut_held(s));
+            let held = slots.into_iter().find(|&s| controls.shortcut_held(s));
             *pending = !ready && held.is_some();
             if ready && let Some(slot) = tap.or(held) {
-                self.shortcuts.write(UseShortcut(slot));
-                self.controls.consume_after_step(Action::Defend);
-                self.controls.consume_after_step(Action::Attack);
+                shortcuts.write(UseShortcut(slot, actor));
+                controls.consume_after_step(Action::Defend);
+                controls.consume_after_step(Action::Attack);
             }
         }
     }
@@ -1232,6 +1293,9 @@ type Board<'a> = (
 );
 
 type DrivenPlayer<'a> = (
+    Entity,
+    &'a mut Controls,
+    &'a Surfaces,
     &'a mut Player,
     &'a mut Position,
     &'a mut Collider,
@@ -1241,8 +1305,46 @@ type DrivenPlayer<'a> = (
     Option<&'a crate::creature::Thrown>,
 );
 
+// Motor input depends on the hands at the start of the step. A client
+// can replay this decision without cloning inventory or firing a weapon.
+#[derive(Clone, Copy)]
+struct Hands {
+    switching: bool,
+    unarmed: bool,
+    alicorn: bool,
+    tele_key: telekinesis::TeleKey,
+}
+
+impl Hands {
+    fn new(bag: &Inventory, stats: &Vitals, focus: &Focus) -> Self {
+        let switching = bag.is_switching();
+        Self {
+            switching,
+            unarmed: !switching && bag.held().is_none() && !stats.alicorn && !stats.forced_attack(),
+            alicorn: stats.alicorn,
+            tele_key: focus.tele_key,
+        }
+    }
+
+    fn prepare(self, actor: &mut Player, room: &Room, input: &mut Controls) {
+        actor.release_interrupted_hover(input);
+        if room.base {
+            input.suppress_camp_actions();
+        }
+        if self.unarmed && input.active(Action::Attack) && !self.tele_key.cancels_targeting(input) {
+            input.unarmed_attack();
+        }
+    }
+
+    fn strike_blocked(self, input: &Controls) -> bool {
+        // In this form F belongs to the spell handler after weapon fire.
+        self.switching || self.alicorn && input.active(Action::Punch)
+    }
+}
+
 fn prepare_control(
-    mut input: PlayerInput,
+    time: Res<Time<Fixed>>,
+    mut shortcuts: MessageWriter<UseShortcut>,
     targets: strike::Contacts,
     (room, journey): (Res<Room>, Res<Journey>),
     (boards, quakes): (
@@ -1250,190 +1352,226 @@ fn prepare_control(
         Query<&crate::creature::Quake>,
     ),
     (contacts, narrow_phase): (Collisions, Res<NarrowPhaseConfig>),
-    mut surfaces: ResMut<Surfaces>,
-    player: Single<(&mut Player, &Inventory, &Vitals)>,
+    mut players: Query<(
+        &mut Player,
+        &Inventory,
+        &Vitals,
+        &Focus,
+        &mut Controls,
+        &mut Surfaces,
+        &mut ShortcutWait,
+        Entity,
+    )>,
 ) {
-    let (mut actor, inventory, vitals) = player.into_inner();
-    actor.release_interrupted_hover(&mut input.controls);
-    // The selector keeps its confirm/cancel clicks in ApplyControls.
-    // Camp restrictions here affect the motor and interactions after blink.
-    if room.base {
-        input.controls.suppress_camp_actions();
-    }
-    surfaces.shelves.clear();
-    surfaces.cover = None;
-    surfaces.contact_tolerance = narrow_phase.contact_tolerance;
     let [x, y, z] = journey.at;
-    surfaces.sky_above = journey
+    let sky_above = journey
         .region
         .skies
         .get(&journey.at)
         .is_some_and(|sky| sky.outdoor)
         && !room.open_sky
         && (room.trial.is_some() || !journey.region.rooms.contains_key(&[x, y - 1, z]));
-    surfaces.cliff_below =
-        actor.feet.y < 1. && actor.fetter.is_none() && journey.cliff_below(&room);
-    surfaces.strong_quake = quakes.iter().any(|q| q.unseats(journey.at));
-    let current = actor.cover_prop();
-    let seek = current.is_none() && input.controls.released(Action::Up);
-    let probe = actor.feet + Vec2::Y * (10. / TILE);
-    let mut priority = None;
-    for (id, prop, center, rotation, fall, travel, suspended) in &boards {
-        if suspended || Some(id) == input.focus.carried {
-            continue;
-        }
-        let object = &room.objects[prop.0];
-        let size = Vec2::from(object.size);
-        let pose = rotation.copied().unwrap_or_default();
-        let bounds = object.body_bounds(pose);
-        if object.supports_rider(travel.is_some()) {
-            let half_height = object.body_top(pose, actor.feet.x - center.x, room.player.width);
-            // A raised outline and the load-bearing base share a single
-            // rigid body. Offer the base only when it actually faces up.
-            if object.overhang.is_some() && pose.cos > pose.sin.abs() {
-                let seat = shelf_top(
-                    size,
-                    Some(&pose),
-                    actor.feet.x - center.x,
-                    room.player.width,
-                );
-                if seat + 1. / TILE < half_height {
+    let strong_quake = quakes.iter().any(|q| q.unseats(journey.at));
+    for (mut actor, inventory, vitals, focus, mut controls, mut surfaces, mut waiting, entity) in
+        &mut players
+    {
+        let hands = Hands::new(inventory, vitals, focus);
+        hands.prepare(&mut actor, &room, &mut controls);
+        surfaces.shelves.clear();
+        surfaces.cover = None;
+        surfaces.contact_tolerance = narrow_phase.contact_tolerance;
+        surfaces.sky_above = sky_above;
+        surfaces.strong_quake = strong_quake;
+        surfaces.cliff_below =
+            actor.feet.y < 1. && actor.fetter.is_none() && journey.cliff_below(&room);
+        let width = actor.size(&room).x;
+        let current = actor.cover_prop();
+        let seek = current.is_none() && controls.released(Action::Up);
+        let probe = actor.feet + Vec2::Y * (10. / TILE);
+        let mut priority = None;
+        for (id, prop, center, rotation, fall, travel, suspended) in &boards {
+            if suspended || Some(id) == focus.carried {
+                continue;
+            }
+            let object = &room.objects[prop.0];
+            let ride = object.supports_rider(travel.is_some());
+            let cover = object.cover.filter(|_| seek || current == Some(id));
+            if !ride && cover.is_none() {
+                continue;
+            }
+            let size = Vec2::from(object.size);
+            let pose = rotation.copied().unwrap_or_default();
+            let bounds = object.body_bounds(pose);
+            if ride {
+                let dx = actor.feet.x - center.x;
+                let half_height = object.body_top(pose, dx, width);
+                // A raised outline and the load-bearing base share a single
+                // rigid body. Offer the base only when it actually faces up.
+                if object.overhang.is_some() && pose.cos > pose.sin.abs() {
+                    let seat = shelf_top(size, Some(&pose), dx, width);
+                    if seat + 1. / TILE < half_height {
+                        surfaces.shelves.push(Shelf {
+                            id,
+                            top: center.0 + Vec2::Y * seat,
+                            previous_top: None,
+                            width: size.x * pose.cos.abs() + size.y * pose.sin.abs(),
+                            mat: object.mat,
+                        });
+                    }
+                }
+                if half_height.is_finite() {
                     surfaces.shelves.push(Shelf {
                         id,
-                        top: center.0 + Vec2::Y * seat,
-                        previous_top: None,
-                        width: size.x * pose.cos.abs() + size.y * pose.sin.abs(),
+                        top: center.0 + vec2(bounds.center().x, half_height),
+                        previous_top: travel.map(|path| path.previous_y + half_height),
+                        width: bounds.width(),
                         mat: object.mat,
                     });
                 }
             }
-            if half_height.is_finite() {
-                surfaces.shelves.push(Shelf {
-                    id,
-                    top: center.0 + vec2(bounds.center().x, half_height),
-                    previous_top: travel.map(|path| path.previous_y + half_height),
-                    width: bounds.width(),
-                    mat: object.mat,
-                });
+            if let Some(kind) = cover {
+                // The first authored object wins ties irrespective of ECS iteration order.
+                let order = (kind, std::cmp::Reverse(prop.0));
+                if priority.is_none_or(|best| order > best)
+                    && (pose.inverse() * (center.0 - probe))
+                        .abs()
+                        .cmplt(size * 0.5)
+                        .all()
+                    && fall.is_none_or(|state| state.supported(id, &contacts))
+                {
+                    priority = Some(order);
+                    surfaces.cover = Some(CoverProp {
+                        kind,
+                        entity: id,
+                        center: center.0,
+                        width: bounds.width(),
+                    });
+                }
             }
         }
-        if (seek || current == Some(id))
-            && let Some(kind) = object.cover
-        {
-            // The first authored object wins ties irrespective of ECS iteration order.
-            let order = (kind, std::cmp::Reverse(prop.0));
-            if priority.is_none_or(|best| order > best)
-                && (rotation.copied().unwrap_or_default().inverse() * (center.0 - probe))
-                    .abs()
-                    .cmplt(size * 0.5)
-                    .all()
-                && fall.is_none_or(|state| state.supported(id, &contacts))
-            {
-                priority = Some(order);
-                surfaces.cover = Some(CoverProp {
-                    kind,
-                    entity: id,
-                    center: center.0,
-                    width: bounds.width(),
-                });
-            }
+        let busy = hands.switching || actor.strike.is_some();
+        actor.exertion.fetter_radius = vitals.fetter_radius();
+        actor.exertion.disoriented = vitals.disoriented();
+        actor.begin_step(
+            &room,
+            &controls,
+            time.delta_secs(),
+            &surfaces,
+            hands.strike_blocked(&controls),
+        );
+        if !busy && actor.strike.is_some() {
+            strike::aim_front(&mut actor, &room, &targets);
+            controls.consume_after_step(Action::Defend);
         }
+        // A new strike wins over simultaneous number keys. Held keys can
+        // wait for recovery, while released taps are discarded.
+        let ready = !busy
+            && actor.strike.is_none()
+            && !vitals.forced_attack()
+            && !actor.cover_blocks_actions(&controls);
+        waiting.dispatch(entity, &mut controls, &mut shortcuts, ready);
     }
-    let switching = inventory.is_switching();
-    if input.controls.active(Action::Attack)
-        && !switching
-        && inventory.held().is_none()
-        && !vitals.alicorn
-        && !vitals.forced_attack()
-        && !input.focus.cancels_targeting(&input.controls)
-    {
-        input.controls.unarmed_attack();
-    }
-    let busy = switching || actor.strike.is_some();
-    actor.exertion.fetter_radius = vitals.fetter_radius();
-    actor.exertion.disoriented = vitals.disoriented();
-    // In this form F belongs to the spell handler after weapon fire.
-    let casting = vitals.alicorn && input.controls.active(Action::Punch);
-    actor.begin_step(
-        &room,
-        &input.controls,
-        input.time.delta_secs(),
-        &surfaces,
-        switching || casting,
-    );
-    if !busy && actor.strike.is_some() {
-        strike::aim_front(&mut actor, &room, &targets);
-        input.controls.consume_after_step(Action::Defend);
-    }
-    // A new strike wins over simultaneous number keys. Held keys can
-    // wait for recovery, while released taps are discarded.
-    let ready = !busy
-        && actor.strike.is_none()
-        && !vitals.forced_attack()
-        && !actor.cover_blocks_actions(&input.controls);
-    input.dispatch_shortcuts(ready);
 }
 
 fn drive(
-    mut controls: ResMut<Controls>,
-    (room, time, surfaces): (Res<Room>, Res<Time<Fixed>>, Res<Surfaces>),
+    (room, time): (Res<Room>, Res<Time<Fixed>>),
     (journey, story): (Res<Journey>, Res<StoryState>),
     (catalog, data): (Res<Catalog>, Res<crate::pip_data::PipData>),
     mut events: MessageWriter<MotionEvent>,
-    mut player: Single<DrivenPlayer>,
+    mut kicks: MessageWriter<strike::Kick>,
+    mut players: Query<DrivenPlayer, Without<Downed>>,
 ) {
-    let (actor, position, shape, inventory, vitals, lifted, thrown) = &mut *player;
-    actor.crystal = vitals.spells.crystal > 0.;
-    actor.exertion = vitals.exertion(journey.in_battle());
-    actor.exertion.lifted = *lifted;
-    actor.exertion.thrown = thrown.is_some_and(|flight| flight.active_in(journey.at));
-    // controlOff also bypasses involuntary movement. Empty key input
-    // alone would let a burning character run through a cutscene.
-    actor.exertion.panic &= vitals.health > 0. && !story.input_blocked();
-    if let Some(id) = inventory.held() {
-        let def = catalog.get(id);
-        let item = data.entry(def);
-        let mass = item.weapon_mass_for(def.variant);
-        if mass >= 0.1 {
-            actor.exertion.weapon_speed = 1. - mass * vitals.bonuses.value("bigGunsSlow", 1.);
+    for (
+        entity,
+        mut controls,
+        surfaces,
+        mut actor,
+        mut position,
+        mut shape,
+        inventory,
+        vitals,
+        lifted,
+        thrown,
+    ) in &mut players
+    {
+        actor.crystal = vitals.spells.crystal > 0.;
+        actor.exertion = vitals.exertion(journey.in_battle());
+        actor.exertion.lifted = lifted;
+        actor.exertion.thrown = thrown.is_some_and(|flight| flight.active_in(journey.at));
+        // controlOff also bypasses involuntary movement. Empty key input
+        // alone would let a burning character run through a cutscene.
+        actor.exertion.panic &= vitals.health > 0. && !story.input_blocked();
+        if let Some(id) = inventory.held() {
+            let def = catalog.get(id);
+            let item = data.entry(def);
+            let mass = item.weapon_mass_for(def.variant);
+            if mass >= 0.1 {
+                actor.exertion.weapon_speed = 1. - mass * vitals.bonuses.value("bigGunsSlow", 1.);
+            }
         }
+        let transformed = actor.rat_form();
+        actor.exertion.can_fly &= !room.levit_off && !transformed;
+        let magic = !transformed && !room.levit_off;
+        actor.air_jump = if magic && vitals.can_air_jump() {
+            vitals.bonuses.value("djumpdy", 6.)
+        } else {
+            0.
+        };
+        actor.can_hover = magic && vitals.can_levitate(lifted);
+        let height = actor.height(&room);
+        move_step(
+            &mut actor,
+            &room,
+            &mut controls,
+            time.delta_secs(),
+            surfaces,
+            |e| match e {
+                MotionEvent::Strike(strike) => {
+                    kicks.write(strike::Kick(entity, strike));
+                }
+                MotionEvent::Step { .. } | MotionEvent::Land { .. } if transformed => {}
+                _ => {
+                    events.write(e);
+                }
+            },
+        );
+        let new_height = actor.height(&room);
+        if height != new_height {
+            *shape = Collider::rectangle(actor.size(&room).x, new_height);
+        }
+        position.0 = actor.feet + Vec2::Y * new_height * 0.5;
     }
-    let transformed = room.standing_size.is_some();
-    actor.exertion.can_fly &= !room.levit_off && !transformed;
-    let magic = !transformed && !room.levit_off;
-    actor.air_jump = if magic && vitals.can_air_jump() {
-        vitals.bonuses.value("djumpdy", 6.)
-    } else {
-        0.
-    };
-    actor.can_hover = magic && vitals.can_levitate(*lifted);
-    let height = actor.height(&room);
-    let release_jump = actor.move_body(&room, &controls, time.delta_secs(), &surfaces, |e| {
-        if !transformed || !matches!(e, MotionEvent::Step { .. } | MotionEvent::Land { .. }) {
-            events.write(e);
-        }
-    });
-    actor.route_cover_input(&mut controls);
+}
+
+// Prediction repeats only the motor. It cannot spend ammo, create a hit
+// or play an effect a second time.
+fn move_step(
+    actor: &mut Player,
+    room: &Room,
+    controls: &mut Controls,
+    dt: f32,
+    surfaces: &Surfaces,
+    emit: impl FnMut(MotionEvent),
+) {
+    let release_jump = actor.move_body(room, controls, dt, surfaces, emit);
+    actor.route_cover_input(controls);
     if release_jump {
         controls.consume(&[Action::Jump]);
     }
     if actor.jump_thrust() {
         controls.consume_after_step(Action::Defend);
     }
-    let new_height = actor.height(&room);
-    if height != new_height {
-        **shape = Collider::rectangle(room.player.width, new_height);
-    }
-    position.0 = actor.feet + Vec2::Y * new_height * 0.5;
 }
 
 // UnitPlayer.control consumes both buttons when an attack cancels targeting.
 // A selector has already claimed its own events in ApplyControls.
-fn cancel_targeting(mut input: ResMut<Controls>, focus: Res<Focus>) {
-    if focus.cancels_targeting(&input) {
-        input.consume_attack();
-        input.consume(&[Action::Telekinesis]);
-        input.consume_after_step(Action::Defend);
+fn cancel_targeting(mut players: Query<(&mut Controls, &Focus)>) {
+    for (mut input, focus) in &mut players {
+        if focus.tele_key.cancels_targeting(&input) {
+            input.consume_attack();
+            input.consume(&[Action::Telekinesis]);
+            input.consume_after_step(Action::Defend);
+        }
     }
 }
 
@@ -1453,12 +1591,10 @@ struct AttackInput<'w> {
     origins: Res<'w, CastOrigins>,
     data: Res<'w, crate::pip_data::PipData>,
     time: Res<'w, Time<Fixed>>,
-    pointer: Res<'w, Pointer>,
-    focus: ResMut<'w, Focus>,
     spatial: MessageWriter<'w, SpatialCue>,
 }
 
-impl AttackInput<'_> {
+impl Pointer {
     fn weapon_cursor(
         &self,
         input: &Controls,
@@ -1469,7 +1605,7 @@ impl AttackInput<'_> {
         target
             .or_else(|| input.compulsion.map(|attack| attack.aim))
             .or_else(|| press.and_then(|e| e.cursor))
-            .or(self.pointer.0)
+            .or(self.0)
             .unwrap_or(fallback)
     }
 }

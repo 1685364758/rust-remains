@@ -19,13 +19,13 @@ mod stroke;
 use stroke::{Stroke, StrokeView};
 
 /// Center and native-to-screen scale of the SWF radius shape, in physical pixels.
-#[derive(Resource, Default, PartialEq)]
-pub(crate) struct BlastPreview(pub(crate) Vec3);
+#[derive(Component, Default, PartialEq)]
+pub(crate) struct BlastPreview(pub(crate) Option<Vec3>);
 
 pub(crate) struct SatsView;
 impl Plugin for SatsView {
     fn build(&self, app: &mut App) {
-        app.init_resource::<BlastPreview>()
+        app.register_required_components::<Camera2d, BlastPreview>()
             .add_systems(PostStartup, setup)
             .add_systems(Update, localize_meter.run_if(resource_changed::<Language>))
             .add_systems(Update, gauge)
@@ -63,7 +63,7 @@ struct Help(Rect);
 struct HelpInk;
 
 fn fade_help(
-    sight: Res<crate::hud::Sightline>,
+    sight: Single<&crate::hud::Sightline, crate::client::MainCamera>,
     mut panels: Query<(&Help, &mut ImageNode)>,
     mut ink: Query<&mut TextColor, With<HelpInk>>,
 ) {
@@ -82,7 +82,10 @@ fn fade_help(
 
 // Planning freezes simulation. Keep the snapshot and only swap visibility
 // as the cursor moves, without rebuilding the panel or its text.
-fn reveal_analysis(sats: Res<Sats>, mut targets: Query<(&TargetInfo, &mut Visibility)>) {
+fn reveal_analysis(
+    sats: crate::LocalActor<&Sats>,
+    mut targets: Query<(&TargetInfo, &mut Visibility)>,
+) {
     let hovered = sats.screen.hovered().map(|target| target.entity);
     for (target, mut shown) in &mut targets {
         shown.set_if_neq(if hovered == Some(target.0) {
@@ -355,12 +358,14 @@ fn setup(mut commands: Commands, layout: Layout, mut images: ResMut<Assets<Image
 }
 
 fn gauge(
-    sats: Res<Sats>,
+    actor: crate::LocalActor<(&Sats, &crate::play::Vitals, Has<crate::input::Streamed>)>,
     room: Res<Room>,
     display: crate::hud::PipDisplay,
     mut meter: Single<&mut Visibility, With<Meter>>,
 ) {
-    let visible = sats.gear.is_some() && display.visible() && permitted(&room, &display.stats);
+    let (sats, stats, streamed) = *actor;
+    let visible =
+        !streamed && sats.gear.is_some() && display.visible(stats) && permitted(&room, stats);
     meter.set_if_neq(if visible {
         Visibility::Inherited
     } else {
@@ -389,9 +394,9 @@ fn meter_sightline_uses_the_laid_out_label_and_strip_bounds() {
 }
 
 fn paint_meter(
-    sats: Res<Sats>,
-    stats: Single<&crate::play::Vitals>,
-    sight: Res<crate::hud::Sightline>,
+    sats: crate::LocalActor<&Sats>,
+    stats: crate::LocalActor<&crate::play::Vitals>,
+    sight: Single<&crate::hud::Sightline, crate::client::MainCamera>,
     meter: Single<(&Visibility, &ComputedNode, &UiGlobalTransform), With<Meter>>,
     mut bar: Single<(&ComputedNode, &mut ImageNode), With<Bar>>,
     mut label: Single<&mut TextColor, With<MeterLabel>>,
@@ -424,7 +429,7 @@ fn paint_meter(
 #[derive(bevy::ecs::system::SystemParam)]
 struct Canvas<'w, 's> {
     ui: Res<'w, UiScale>,
-    camera: Single<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera2d>>,
+    camera: Single<'w, 's, (&'static Camera, &'static GlobalTransform), crate::client::MainCamera>,
 }
 
 impl Canvas<'_, '_> {
@@ -470,11 +475,17 @@ fn sats_help_clears_xp_and_disappears_with_boss_bar() {
 
 fn overlay(
     mut commands: Commands,
-    sats: Res<Sats>,
+    sats: crate::LocalActor<&Sats>,
     labels: Labels,
     layout: Layout,
     canvas: Canvas,
-    boss: Single<&Visibility, With<crate::hud::BossFrame>>,
+    boss: Single<
+        &Visibility,
+        (
+            With<crate::hud::BossFrame>,
+            Without<crate::client::GuestView>,
+        ),
+    >,
     mut last: Local<Option<(u64, Vec2, f32, Option<f32>)>>,
     panels: Query<Entity, With<Panel>>,
 ) {
@@ -626,12 +637,12 @@ struct TracePool {
 }
 
 fn trace(
-    sats: Res<Sats>,
+    sats: crate::LocalActor<&Sats>,
     room: Res<Room>,
     canvas: Canvas,
     mut pool: Local<TracePool>,
     mut view: StrokeView,
-    mut blast: ResMut<BlastPreview>,
+    mut blast: Single<&mut BlastPreview, crate::client::MainCamera>,
 ) {
     let pool = &mut *pool;
     let screen = &sats.screen;
@@ -676,5 +687,5 @@ fn trace(
     let shape = center.zip(tile).map_or(Vec3::ZERO, |(p, tile)| {
         (p * pixels).extend(tile * pixels * screen.radius / 100.)
     });
-    blast.set_if_neq(BlastPreview(shape));
+    blast.set_if_neq(BlastPreview(sats.planning().then_some(shape)));
 }

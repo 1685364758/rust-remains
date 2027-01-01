@@ -5,7 +5,7 @@ use crate::{
     content::{Pack, RoomImages, STREAMED},
     inventory::Inventory,
     motor::Player,
-    play::{Drop, Focus, Journey, PlayPlugin, Prop},
+    play::{Drop, Focus, Journey, PlayPlugin, PlayerId, Prop},
     room::{Clip, Kind, Language, Object, REFERENCE_HZ, Room, TILE},
     sound::SoundPlugin,
     story::StoryState,
@@ -26,6 +26,7 @@ use std::{error::Error, path::Path};
 mod camera;
 pub(crate) mod console;
 mod diagnostics;
+mod duo;
 mod glow;
 mod hazards;
 mod lift;
@@ -46,7 +47,9 @@ pub use title::{check_startup, enable_title};
 mod host;
 mod water;
 pub use crate::hud::{Observation, ThrowArrow, ThrowTrail};
-pub(crate) use camera::Projected;
+pub use camera::GuestView;
+pub(crate) use camera::{MainCamera, PlayerView, Projected, WorldViews, view_layer};
+pub use duo::{enable_coop, enter_factory, guest_window};
 pub(crate) use prop_motion::PreviousPose;
 pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend};
 pub(crate) use target::TargetPart;
@@ -81,10 +84,15 @@ pub(crate) fn ordered_layer(base: f32, index: usize) -> f32 {
 // Each actor is drawn as a unit. Reserve a slot on either side of each
 // part for filters. A turret can have up to five visible parts.
 const PART_STRIDE: usize = 3;
+const ACTOR_STRIDE: usize = 16;
 
 pub(crate) fn actor_layer(base: f32, rank: usize, part: usize) -> f32 {
     debug_assert!(part < 5);
-    ordered_layer(base, rank * 16 + part * PART_STRIDE + 1)
+    ordered_layer(base, rank * ACTOR_STRIDE + part * PART_STRIDE + 1)
+}
+
+pub(crate) fn player_layer(base: f32, id: PlayerId) -> f32 {
+    f32::from_bits(base.to_bits() + id.0 * ACTOR_STRIDE as u32)
 }
 
 // Child transforms use integer part indices. Map a single local Z unit to
@@ -201,8 +209,9 @@ pub(crate) struct AvatarLayers(f32);
 impl AvatarLayers {
     // Above recessed scenery, below the entire furniture layer. A pile of
     // crates can cover the pose even when only one owns the hide gesture.
-    pub(crate) fn new(player: &Player, story: &StoryState) -> Self {
-        Self::from_cover(Self::cover(player, story))
+    pub(crate) fn new(player: &Player, story: &StoryState, id: PlayerId) -> Self {
+        let base = Self::from_cover(Self::cover(player, story));
+        Self(player_layer(base.0, id))
     }
 
     fn cover(player: &Player, story: &StoryState) -> Option<crate::room::CoverKind> {
@@ -282,8 +291,39 @@ enum Avatar {
     Horn,
 }
 
-#[derive(Resource, Default)]
-struct HornLight(f32);
+/// Locally predicted feet for presentation only. Gameplay keeps its own pose.
+#[derive(Component, Clone, Copy, Default)]
+pub(crate) struct LocalMotion {
+    pub previous: Vec2,
+    pub feet: Vec2,
+}
+
+impl LocalMotion {
+    pub(crate) fn feet_at(player: &Player, predicted: Option<&Self>, t: f32) -> Vec2 {
+        match predicted {
+            Some(local) => local.previous.lerp(local.feet, t),
+            None => player.previous.lerp(player.feet, t),
+        }
+    }
+}
+
+// World-space sprites and camera layers share the lifetime of their
+// owner without inheriting its transform.
+#[derive(Component)]
+#[relationship(relationship_target = ViewParts)]
+pub(crate) struct ViewOf(pub Entity);
+
+#[derive(Component)]
+#[relationship_target(relationship = ViewOf, linked_spawn)]
+pub(crate) struct ViewParts(Vec<Entity>);
+
+#[derive(Component)]
+struct AvatarView {
+    body: Entity,
+    horn: Entity,
+    weapon: Entity,
+    light: f32,
+}
 
 #[derive(Component)]
 struct View {
@@ -308,16 +348,20 @@ impl crate::room::Frame {
 
     pub(crate) fn scaled(self, scale: Vec2) -> FramePlacement {
         let [x, y, w, h] = self.rect.map(|v| v as f32);
-        let [ax, ay] = self.anchor;
-        FramePlacement {
-            rect: Rect::new(x, y, x + w, y + h),
-            size: vec2(w, h) * scale,
-            offset: vec2(w * 0.5 - ax, ay - h * 0.5) * scale,
-        }
+        FramePlacement::new(Rect::new(x, y, x + w, y + h), self.anchor.into(), scale)
     }
 }
 
 impl FramePlacement {
+    pub(crate) fn new(rect: Rect, anchor: Vec2, scale: Vec2) -> Self {
+        let size = rect.size();
+        Self {
+            rect,
+            size: size * scale,
+            offset: (size * 0.5 - anchor) * scale * vec2(1., -1.),
+        }
+    }
+
     pub(crate) fn body(pose: &crate::vector::actor::Frame, facing: f32, density: u32) -> Self {
         Self {
             rect: Rect::from_corners(Vec2::ZERO, (pose.size * (TILE * density as f32)).round()),
@@ -473,6 +517,7 @@ pub fn application_at(
         DefaultPlugins
             .build()
             .disable::<bevy::audio::AudioPlugin>()
+            .set(crate::frame_tasks())
             .set(bevy::log::LogPlugin {
                 custom_layer: diagnostics::capture,
                 ..default()
@@ -505,7 +550,6 @@ pub fn application_at(
     .insert_resource(journey)
     .insert_resource(creatures)
     .insert_resource(pulses)
-    .init_resource::<HornLight>()
     .insert_resource(text)
     .insert_resource(items)
     .insert_resource(ClearColor(Color::BLACK))
@@ -537,7 +581,9 @@ pub fn application_at(
         paint::PaintPlugin,
         signposts::Signposts,
     ))
-    .add_systems(Startup, (setup, hazards::preload))
+    .init_resource::<BodyMaterials>()
+    .add_observer(spawn_avatar)
+    .add_systems(Startup, hazards::preload)
     .add_systems(
         Last,
         (
@@ -725,18 +771,68 @@ struct BodyMaterials {
     frozen: Handle<glow::Dash>,
 }
 
-fn setup(mut commands: Commands, mut materials: ResMut<Assets<glow::Dash>>) {
-    let body = BodyMaterials {
-        normal: materials.add(glow::Dash { frost: 0 }),
-        frozen: materials.add(glow::Dash { frost: 1 }),
-    };
-    commands.spawn((
-        Sprite::default(),
-        Avatar::Body,
-        SpriteMaterial(body.normal.clone()),
-    ));
-    commands.insert_resource(body);
-    commands.spawn((Sprite::default(), Avatar::Horn));
+impl FromWorld for BodyMaterials {
+    fn from_world(world: &mut World) -> Self {
+        let mut materials = world.resource_mut::<Assets<glow::Dash>>();
+        Self {
+            normal: materials.add(glow::Dash { frost: 0 }),
+            frozen: materials.add(glow::Dash { frost: 1 }),
+        }
+    }
+}
+
+fn spawn_avatar(event: On<Add<Player>>, mut commands: Commands, materials: Res<BodyMaterials>) {
+    let owner = event.entity;
+    let body = commands
+        .spawn((
+            ViewOf(owner),
+            Sprite::default(),
+            Avatar::Body,
+            SpriteMaterial(materials.normal.clone()),
+        ))
+        .id();
+    let horn = commands
+        .spawn((ViewOf(owner), Sprite::default(), Avatar::Horn))
+        .id();
+    let weapon = crate::held::spawn(&mut commands, owner);
+    commands.entity(owner).insert(AvatarView {
+        body,
+        horn,
+        weapon,
+        light: 0.,
+    });
+}
+
+#[test]
+fn replacing_one_player_retires_only_their_sprites_and_weapon() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    world.init_resource::<Assets<glow::Dash>>();
+    world.init_resource::<BodyMaterials>();
+    world.init_resource::<Time<Fixed>>();
+    world.init_resource::<StoryState>();
+    world.add_observer(spawn_avatar);
+    let [host, guest] = [PlayerId::HOST, PlayerId(1)].map(|id| {
+        let mut stats = crate::play::Vitals::new(default());
+        if id != PlayerId::HOST {
+            stats.spells.glow = 1.;
+        }
+        world.spawn((id, Player::new(Vec2::ZERO), stats)).id()
+    });
+    world.flush();
+    world.run_system_once(horn_light).unwrap();
+    let guest_view = world.get::<AvatarView>(guest).unwrap();
+    assert_eq!(guest_view.light, 1.);
+    assert_eq!(world.get::<AvatarView>(host).unwrap().light, 0.);
+    let weapon = guest_view.weapon;
+    world.despawn(host);
+    assert_eq!(world.get::<ViewOf>(weapon).unwrap().0, guest);
+    assert!(
+        world
+            .query::<&ViewOf>()
+            .iter(&world)
+            .all(|part| part.0 == guest)
+    );
 }
 
 fn backdrop(
@@ -789,7 +885,7 @@ pub(crate) fn display_shortcut(
 // mouse must not trigger additional updates between deadlines.
 fn frame_rate(
     prefs: Res<crate::options::GameOptions>,
-    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    mut windows: Query<&mut Window>,
     mut settings: ResMut<bevy::winit::WinitSettings>,
 ) {
     use crate::options::FrameRate;
@@ -800,8 +896,10 @@ fn frame_rate(
     } else {
         PresentMode::AutoNoVsync
     };
-    if window.present_mode != present {
-        window.present_mode = present;
+    for mut window in &mut windows {
+        if window.present_mode != present {
+            window.present_mode = present;
+        }
     }
     settings.focused_mode = match rate.limit() {
         None => UpdateMode::Continuous,
@@ -815,16 +913,28 @@ fn frame_rate(
 }
 
 fn fullscreen(
-    window: Single<&mut Window, With<PrimaryWindow>>,
-    keys: Res<ButtonInput<KeyCode>>,
+    mut windows: Query<&mut Window>,
+    mut keys: MessageReader<bevy::input::keyboard::KeyboardInput>,
     capture: Res<crate::input::UiCapture>,
 ) {
-    if keys.just_pressed(KeyCode::F11) && !capture.rebinding && !capture.console {
-        toggle_fullscreen(window);
+    for key in keys.read() {
+        if key.key_code == KeyCode::F11
+            && key.state.is_pressed()
+            && !key.repeat
+            && !capture.rebinding
+            && !capture.console
+            && let Ok(mut window) = windows.get_mut(key.window)
+        {
+            toggle_window(&mut window);
+        }
     }
 }
 
 pub(crate) fn toggle_fullscreen(mut window: Single<&mut Window, With<PrimaryWindow>>) {
+    toggle_window(&mut window);
+}
+
+fn toggle_window(window: &mut Window) {
     window.mode = match window.mode {
         WindowMode::Windowed => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
         _ => WindowMode::Windowed,
@@ -835,56 +945,55 @@ pub(crate) fn toggle_fullscreen(mut window: Single<&mut Window, With<PrimaryWind
 // A throw changes the sprite alpha, but the horn stays lit until detach.
 fn horn_light(
     time: Res<Time<Fixed>>,
-    focus: Res<Focus>,
     story: Res<StoryState>,
-    actor: Single<(Ref<Player>, &crate::play::health::Vitals)>,
-    held: Single<&crate::held::Held>,
-    mut light: ResMut<HornLight>,
+    mut players: Query<(Ref<Player>, &crate::play::Vitals, &Focus, &mut AvatarView)>,
+    held: Query<&crate::held::Held>,
 ) {
-    let (player, stats) = actor.into_inner();
-    let equipped = story.control && held.levitating();
-    let target = if story.pose().is_some() || stats.rat_form() {
-        0.
-    } else if stats.spells.glow > 0.
-        || stats.spells.crystal > 0.
-        || player.hovering().is_some()
-        || focus.carried.is_some() && focus.carried_mass >= 1.
-    {
-        1.
-    } else if focus.carried.is_some() || equipped {
-        0.5
-    } else {
-        0.
-    };
-    light.0 = if player.is_added() {
-        target
-    } else {
-        light
-            .0
-            .move_towards(target, 0.05 * time.delta_secs() * REFERENCE_HZ)
-    };
+    for (player, stats, focus, mut view) in &mut players {
+        let equipped = story.control && held.get(view.weapon).unwrap().levitating();
+        let target = if story.pose().is_some() || stats.rat_form() {
+            0.
+        } else if stats.spells.glow > 0.
+            || stats.spells.crystal > 0.
+            || player.hovering().is_some()
+            || focus.carried.is_some() && focus.carried_mass >= 1.
+        {
+            1.
+        } else if focus.carried.is_some() || equipped {
+            0.5
+        } else {
+            0.
+        };
+        view.light = if player.is_added() {
+            target
+        } else {
+            view.light
+                .move_towards(target, 0.05 * time.delta_secs() * REFERENCE_HZ)
+        };
+    }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct AvatarArt<'w, 's> {
     materials: Res<'w, BodyMaterials>,
-    body: Single<'w, 's, &'static mut SpriteMaterial<glow::Dash>>,
+    body: Query<'w, 's, &'static mut SpriteMaterial<glow::Dash>>,
     catalog: Res<'w, Catalog>,
     motion: Res<'w, Motion>,
-    light: Res<'w, HornLight>,
     cache: Frames<'w, 's, 256>,
-    window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
-    camera: Single<'w, 's, &'static Projection, With<Camera2d>>,
+    screens: WorldViews<'w, 's>,
 }
 
 fn animate(
     time: Res<Time<Fixed>>,
     state: (Res<StoryState>, Res<Journey>),
-    actor: Single<(
+    players: Query<(
         &Player,
         &Inventory,
         Option<&crate::creature::Senses>,
         &crate::play::Vitals,
+        &PlayerId,
+        &AvatarView,
+        Has<crate::play::Downed>,
     )>,
     mut art: AvatarArt,
     title: Option<Res<title::Title>>,
@@ -894,153 +1003,158 @@ fn animate(
         art.cache.clear();
         return;
     }
-    let (player, bag, senses, stats) = actor.into_inner();
-    let cloaked = senses.is_some_and(crate::creature::Senses::cloaked);
     let AvatarArt {
         materials,
         mut body,
         catalog,
         motion,
-        light,
         mut cache,
-        window,
-        camera,
+        screens,
     } = art;
-    let material = if stats.effects.iter().any(|e| e.id == "freezing") {
-        &materials.frozen
-    } else {
-        &materials.normal
-    };
-    if body.0 != *material {
-        body.0.clone_from(material);
-    }
-    let rat = stats.rat_form();
-    let outfit = if bag.alicorn() {
-        Some("ali")
-    } else {
-        bag.worn().map(|id| catalog.get(id).name.as_ref())
-    };
-    let t = time.overstep_fraction();
-    let wings = if outfit == Some("ali") {
-        let speed = player.velocity.x.abs() * TILE / REFERENCE_HZ;
-        (10 + speed.round().min(40.) as u8, 0)
-    } else {
-        let frame = player.wing_frame();
-        if frame < 2. {
-            (frame as u8, 0)
-        } else {
-            let phase = crate::motion::control_phase(frame - 2., t).max(0.);
-            let step = (phase * 4.).round() as u32 % 32;
-            (2 + step as u8 / 4, step as u8 % 4)
-        }
-    };
-    // Quantize density, never the animation's registration point. The
-    // guard for initial camera setup avoids allocating at an invalid scale.
-    let density = match camera.into_inner() {
-        Projection::Orthographic(p) if p.scale > 0. => (2. * window.scale_factor()
-            / (p.scale * TILE))
-            .ceil()
-            .clamp(1., 8.) as u32,
-        _ => 1,
-    };
-    let feet = player.previous.lerp(player.feet, t);
-    let left = player.facing < 0;
+    let density = screens.density(2);
     let (story, journey) = state;
+    let t = time.overstep_fraction();
     let timeline = story.pose_at(t);
-    let clip = timeline.map_or(player.pose.clip, |t| t.0);
-    let eye = if timeline.is_some() {
-        1
-    } else {
-        player.pose.eye()
-    };
-    let (frames, horns) = motion.tracks(clip, left, eye);
-    let outfit = cache.outfit(outfit);
-    let (index, next, fraction) = timeline.map_or_else(
-        || {
-            player
-                .pose
-                .display_frames(player.velocity, player.facing, frames.len(), t)
-        },
-        |(_, frame)| (frame as usize, frame.ceil() as usize, frame.fract()),
-    );
-    let pitch = if clip == Clip::CrouchPunch {
-        let pitch = |i| f32::from(crate::vector::scene::crouch_pitch(i));
-        pitch(index).lerp(pitch(next), fraction).round() as i8
-    } else if timeline.is_none() {
-        player.pose.display_pitch(t)
-    } else {
-        0
-    };
-    let layers = AvatarLayers::new(player, &story);
-    let rotation = if !rat && timeline.is_none() && clip == Clip::Punch {
-        Quat::from_rotation_z(player.strike.map_or(0., |s| s.pitch()))
-    } else if !rat && clip == Clip::Swim {
-        Quat::from_rotation_z((player.velocity.y * TILE / REFERENCE_HZ * 1.5).to_radians())
-    } else {
-        Quat::IDENTITY
-    };
-    let opacity = story.defeat_opacity();
-    let alpha = opacity * if cloaked { CLOAK_OPACITY } else { 1. };
-    for (view, mut sprite, mut transform, mut visible) in &mut views {
-        let horn = matches!(view, Avatar::Horn);
-        if horn {
-            if rat || timeline.is_some() || light.0 <= 0. {
-                visible.set_if_neq(Visibility::Hidden);
-                continue;
-            }
-            visible.set_if_neq(Visibility::Inherited);
-        }
-        let frame = if rat {
-            cache.frame(motion.rat, density)
+    for (player, bag, senses, stats, &owner, avatar, down) in &players {
+        let cloaked = senses.is_some_and(crate::creature::Senses::cloaked);
+        let mut body = body.get_mut(avatar.body).unwrap();
+        let material = if stats.effects.iter().any(|e| e.id == "freezing") {
+            &materials.frozen
         } else {
-            let track = if horn { horns } else { frames };
-            cache.animated(
-                PoseSample::new(track[index], track[next], fraction),
-                density,
-                crate::vector::scene::ActorStyle {
-                    appearance: stats.appearance,
-                    iris_shift: if horn || timeline.is_some() {
-                        [0; 2]
-                    } else {
-                        player.pose.iris_shift
-                    },
-                    pitch,
-                    outfit: if horn { 0 } else { outfit },
-                    wings: if horn { (0, 0) } else { wings },
-                    face: stats.bonuses.value("mordaN", 1.).clamp(1., 3.) as u8,
-                    view: default(),
-                },
-            )
+            &materials.normal
         };
-        let offset = frame.offset * vec2(f32::from(player.facing), 1.);
-        let center = feet.extend(0.) + rotation * offset.extend(0.);
-        sprite.color = match view {
-            // UnitPlayer.setFilters stacks the hidden-source black shadow
-            // (alpha .5) and stealth opacity (.5) on the body silhouette.
-            Avatar::Body if stats.shadow_form() => Color::srgba(0., 0., 0., opacity * 0.25),
-            Avatar::Horn => Color::srgba(1., 1., 1., light.0 * alpha),
-            _ => journey.tint().with_alpha(alpha),
-        };
-        if sprite.image != frame.image {
-            sprite.image = frame.image.clone();
+        if body.0 != *material {
+            body.0.clone_from(material);
         }
-        if matches!(view, Avatar::Body) {
-            let width = if !rat && timeline.is_none() {
-                player.dash_blur()
+        let rat = stats.rat_form();
+        let outfit = if bag.alicorn() {
+            Some("ali")
+        } else {
+            bag.worn().map(|id| catalog.get(id).name.as_ref())
+        };
+        let wings = if outfit == Some("ali") {
+            let speed = player.velocity.x.abs() * TILE / REFERENCE_HZ;
+            (10 + speed.round().min(40.) as u8, 0)
+        } else {
+            let frame = player.wing_frame();
+            if frame < 2. {
+                (frame as u8, 0)
             } else {
-                0.
-            };
-            glow::Dash::size(&mut sprite, frame.size, density, width, cloaked);
+                let phase = crate::motion::control_phase(frame - 2., t).max(0.);
+                let step = (phase * 4.).round() as u32 % 32;
+                (2 + step as u8 / 4, step as u8 % 4)
+            }
+        };
+        let feet = player.previous.lerp(player.feet, t);
+        let left = player.facing < 0;
+        let clip = if down {
+            Clip::Die
         } else {
-            sprite.custom_size = Some(frame.size);
-        }
-        sprite.flip_x = left;
-        transform.rotation = rotation;
-        transform.translation = center
-            + match view {
-                Avatar::Body => vec3(0., 0., layers.0),
-                Avatar::Horn => vec3(0., 0., layers.horn()),
+            timeline.map_or(player.pose.clip, |t| t.0)
+        };
+        let eye = if down || timeline.is_some() {
+            1
+        } else {
+            player.pose.eye()
+        };
+        let (frames, horns) = motion.tracks(clip, left, eye);
+        // A downed teammate stays on the last death pose without starting
+        // the campaign's defeat timeline for the other player.
+        let timeline = if down {
+            Some((frames.len() - 1) as f32)
+        } else {
+            timeline.map(|(_, frame)| frame)
+        };
+        let outfit = cache.outfit(outfit);
+        let (index, next, fraction) = timeline.map_or_else(
+            || {
+                player
+                    .pose
+                    .display_frames(player.velocity, player.facing, frames.len(), t)
+            },
+            |frame| (frame as usize, frame.ceil() as usize, frame.fract()),
+        );
+        let pitch = if clip == Clip::CrouchPunch {
+            let pitch = |i| f32::from(crate::vector::scene::crouch_pitch(i));
+            pitch(index).lerp(pitch(next), fraction).round() as i8
+        } else if timeline.is_none() {
+            player.pose.display_pitch(t)
+        } else {
+            0
+        };
+        let layers = AvatarLayers::new(player, &story, owner);
+        let rotation = if !rat && timeline.is_none() && clip == Clip::Punch {
+            Quat::from_rotation_z(player.strike.map_or(0., |s| s.pitch()))
+        } else if !rat && clip == Clip::Swim {
+            Quat::from_rotation_z((player.velocity.y * TILE / REFERENCE_HZ * 1.5).to_radians())
+        } else {
+            Quat::IDENTITY
+        };
+        let opacity = story.defeat_opacity();
+        let alpha = opacity * if cloaked { CLOAK_OPACITY } else { 1. };
+        for (view, mut sprite, mut transform, mut visible) in
+            views.get_many_mut([avatar.body, avatar.horn]).unwrap()
+        {
+            let horn = matches!(view, Avatar::Horn);
+            if horn {
+                if rat || timeline.is_some() || avatar.light <= 0. {
+                    visible.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
+                visible.set_if_neq(Visibility::Inherited);
+            }
+            let frame = if rat {
+                cache.frame(motion.rat, density)
+            } else {
+                let track = if horn { horns } else { frames };
+                cache.animated(
+                    PoseSample::new(track[index], track[next], fraction),
+                    density,
+                    crate::vector::scene::ActorStyle {
+                        appearance: stats.appearance,
+                        iris_shift: if horn || timeline.is_some() {
+                            [0; 2]
+                        } else {
+                            player.pose.iris_shift
+                        },
+                        pitch,
+                        outfit: if horn { 0 } else { outfit },
+                        wings: if horn { (0, 0) } else { wings },
+                        face: stats.bonuses.value("mordaN", 1.).clamp(1., 3.) as u8,
+                        view: default(),
+                    },
+                )
             };
+            let offset = frame.offset * vec2(f32::from(player.facing), 1.);
+            let center = feet.extend(0.) + rotation * offset.extend(0.);
+            let color = match view {
+                // UnitPlayer.setFilters stacks the hidden-source black shadow
+                // (alpha .5) and stealth opacity (.5) on the body silhouette.
+                Avatar::Body if stats.shadow_form() => Color::srgba(0., 0., 0., opacity * 0.25),
+                Avatar::Horn => Color::srgba(1., 1., 1., avatar.light * alpha),
+                _ => journey.tint().with_alpha(alpha),
+            };
+            let mut next = Sprite {
+                image: frame.image.clone(),
+                color,
+                flip_x: left,
+                custom_size: Some(frame.size),
+                ..default()
+            };
+            if !horn {
+                let width = if !rat && timeline.is_none() {
+                    player.dash_blur()
+                } else {
+                    0.
+                };
+                glow::Dash::size(&mut next, frame.size, density, width, cloaked);
+            }
+            sprite.set_if_neq(next);
+            let layer = if horn { layers.horn() } else { layers.0 };
+            transform.set_if_neq(
+                Transform::from_translation(center.with_z(layer)).with_rotation(rotation),
+            );
+        }
     }
 }
 
@@ -1151,9 +1265,8 @@ fn move_props(
     mut commands: Commands,
     props: Query<PropPose>,
     (room, time, assets): (Res<Room>, Res<Time<Fixed>>, Res<Assets<Image>>),
-    focus: Res<Focus>,
+    actors: Query<(&Player, &Focus)>,
     journey: Res<Journey>,
-    actor: Single<&Player>,
     mut shutters: Query<(&mut Sprite, &mut Visibility), Without<View>>,
     mut views: Query<(
         Entity,
@@ -1164,7 +1277,12 @@ fn move_props(
         &mut Visibility,
     )>,
 ) {
-    let cover = actor.behind_cover().and_then(|_| actor.cover_prop());
+    let held = Focus::held_entities(actors.iter().map(|(_, focus)| focus));
+    let covers: smallvec::SmallVec<[_; 2]> = actors
+        .iter()
+        .filter(|(actor, _)| actor.behind_cover().is_some())
+        .filter_map(|(actor, _)| actor.cover_prop())
+        .collect();
     let tint = journey.tint();
     for (entity, view, images, mut sprite, mut transform, mut visibility) in &mut views {
         let Ok((prop, pos, rotation, previous, entering, depth, falling, clock)) =
@@ -1197,7 +1315,7 @@ fn move_props(
             commands.entity(entity).despawn();
             continue;
         }
-        let carried = focus.carried == Some(view.source);
+        let carried = held.contains(&view.source);
         let (image, rect) = if obj.kind == Kind::Mine
             && obj.opened
             && let (Some(strip), Some(clock)) = (&images.open, clock)
@@ -1244,7 +1362,7 @@ fn move_props(
             at.extend(if let Some(plane) = raised_prop_plane(carried, falling) {
                 actor_layer(plane, rank, 0)
             } else {
-                prop_layer(layer, rank, cover == Some(view.source))
+                prop_layer(layer, rank, covers.contains(&view.source))
             })
         };
         if obj.kind == Kind::Mine {
@@ -1273,7 +1391,7 @@ fn show_loot(
     mut commands: Commands,
     (server, data): (Res<Artwork>, Res<crate::pip_data::PipData>),
     flash: Res<FlashSprites>,
-    (focus, journey): (Res<Focus>, Res<Journey>),
+    (actors, journey): (Query<&Focus>, Res<Journey>),
     time: Res<Time<Fixed>>,
     drops: Query<(Entity, &Drop, &Position, &Rotation, &PreviousPose)>,
     added: Query<(), Added<Drop>>,
@@ -1297,10 +1415,11 @@ fn show_loot(
         }));
         order.sort_unstable_by_key(|&(stack, ..)| stack);
     }
+    let held = Focus::held_entities(actors);
     let tint = journey.tint();
     for (index, &(_, entity, artifact)) in order.iter().enumerate() {
         let (_, drop, position, rotation, previous) = drops.get(entity).unwrap();
-        let carried = focus.carried == Some(entity);
+        let carried = held.contains(&entity);
         let color = if carried || artifact {
             Color::WHITE
         } else {
@@ -1476,10 +1595,12 @@ fn signs(
         let [x, y, w, h] = art.0["sign"];
         let size = vec2(w, h);
         let corner = vec2((i % 5) as f32, (i / 5) as f32) * size * 2.;
-        sprite.rect = Some(Rect::from_corners(corner, corner + size * 2.));
-        sprite.custom_size = Some(size / TILE);
+        let rect = Rect::from_corners(corner, corner + size * 2.);
+        let frame = FramePlacement::new(rect, Vec2::ZERO, Vec2::splat(0.5 / TILE));
+        frame.update(&mut sprite);
         let at = PreviousPose::position(previous, pos.0, fixed.overstep_fraction());
-        transform.translation = (at + vec2(x + w * 0.5, -y - h * 0.5) / TILE).extend(8.5);
+        let center = at + vec2(x, -y) / TILE + frame.offset;
+        transform.set_if_neq(Transform::from_translation(center.extend(8.5)));
     }
     for (entity, prop) in &unmarked {
         if room.objects[prop.0].sign {

@@ -118,17 +118,17 @@ impl Supports {
     pub(super) fn sample(
         &mut self,
         room: &Room,
-        carried: Option<Entity>,
+        carried: impl Fn(Entity) -> bool,
         props: &Query<(Entity, &Prop, &Position, Option<&Rotation>)>,
         charges: &Query<(Entity, &mut Toss, Option<&Health>)>,
     ) {
         self.charges(
             charges
                 .iter()
-                .filter_map(|(entity, item, hp)| (Some(entity) != carried).then_some((item, hp))),
+                .filter_map(|(entity, item, hp)| (!carried(entity)).then_some((item, hp))),
         );
         for (entity, prop, pos, rotation) in props {
-            if Some(entity) != carried {
+            if !carried(entity) {
                 self.prop(&room.objects[prop.0], pos.0, rotation.copied());
             }
         }

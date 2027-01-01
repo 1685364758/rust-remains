@@ -24,6 +24,7 @@ pub(super) enum Difficulty {
 
 pub(super) fn describe(
     info: &HoverInfo,
+    viewer: &ViewerItem<'_, '_>,
     charge_trap: Option<crate::room::Trap>,
     object: Option<&Object>,
     feet: Vec2,
@@ -34,14 +35,14 @@ pub(super) fn describe(
         color: message_color(2),
         ..default()
     };
-    if info.focus.carried.is_some() {
+    if viewer.focus.carried.is_some() {
         if !info.preferences.telekinesis_hints {
             return text;
         }
         text.description = format!("\n[{}] - {}", info.key(Action::Telekinesis), tr("gui/drop"));
         return text;
     }
-    let (bag, stats, actor, _) = *info.player;
+    let (bag, stats, actor) = (viewer.bag, viewer.stats, viewer.actor);
     let layer = match object {
         Some(obj) => obj.work_layer(stats),
         None => charge_trap.map_or(WorkLayer::Use, WorkLayer::Trap),
@@ -67,7 +68,7 @@ pub(super) fn describe(
     };
     // Only the title, action and progress remain while holding. In
     // particular, "use key" is a prompt and never the ongoing action.
-    if info.focus.working.is_some() {
+    if viewer.focus.working.is_some() {
         if !verb.is_empty() {
             text.description = format!("\n{}", tr(verb));
         }
@@ -98,7 +99,7 @@ pub(super) fn describe(
     if !state.is_empty() {
         text.state = format!(" [{}]", tr(state));
     }
-    if !info.focus.can_use {
+    if !viewer.focus.can_use {
         return text;
     }
     let key = info.key(Action::Interact);

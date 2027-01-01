@@ -173,6 +173,7 @@ impl Session<'_, '_> {
         mission: &str,
         via: LandEntry,
         residents: &mut journey::Residents,
+        sats: &mut sats::Sats,
     ) -> Result<(), String> {
         if via == LandEntry::WorldMap {
             if !self
@@ -220,7 +221,7 @@ impl Session<'_, '_> {
             LandEntry::Transfer(at) | LandEntry::Exit(at) => at,
             _ => None,
         };
-        let fresh = if let Some(book) = self.atlas.1.get(id)
+        let fresh = if let Some(book) = self.atlas.library(id)
             && let Some(stage) =
                 via.new_stage(self.journey.runs.get(id), selected_base == Some(true))?
         {
@@ -319,7 +320,7 @@ impl Session<'_, '_> {
             &self.room,
             self.drops.iter().map(|(_, d)| d),
             (&self.catalog, &self.data, &mut self.rolls),
-            (bag, stats),
+            (crate::play::PlayerId::HOST, bag, stats),
             self.real.elapsed(),
             commands,
             player.feet,
@@ -327,7 +328,7 @@ impl Session<'_, '_> {
         let restocked = advance
             && self.journey.restock(
                 &self.room,
-                &self.props,
+                self.props,
                 &self.catalog,
                 &self.data,
                 bag,
@@ -404,14 +405,14 @@ impl Session<'_, '_> {
         // A clinic evacuation is still in the defeat blackout. Restore AP
         // at resurrection, not at the preceding land transfer.
         if refill {
-            residents.sats.refill_for_transition(&self.actor.2);
+            sats.refill_for_transition(&self.actor.2);
         } else {
-            residents.sats.clear();
+            sats.clear();
         }
-        let center = player.feet + Vec2::Y * room.player.height * 0.5;
+        let (center, size) = player.bounds(&room);
         commands.entity(self.actor.0).insert((
             Position(center),
-            Collider::rectangle(room.player.width, room.player.height),
+            Collider::rectangle(size.x, size.y),
             player,
         ));
         let mut story = StoryState::arrived(
@@ -433,13 +434,19 @@ impl Session<'_, '_> {
             // a slot instead always starts from a fresh StoryState.
             story.defeat = self.story.defeat;
         }
-        self.install_world(commands, (journey, room, vision, drops), story);
+        self.install_world(
+            commands,
+            self.actor.0,
+            (journey, room, vision, drops),
+            story,
+        );
         if lost_flight {
-            Focus::queue_effect_end(commands, "potion_fly", false, center);
+            Focus::queue_effect_end(commands, self.actor.0, "potion_fly", false, center);
         }
         if restocked {
-            commands.queue(|world: &mut World| {
-                world.resource_mut::<Focus>().notify("info/refill");
+            let actor = self.actor.0;
+            commands.queue(move |world: &mut World| {
+                world.get_mut::<Focus>(actor).unwrap().notify("info/refill");
             });
         }
         Ok(())
@@ -489,11 +496,12 @@ pub(super) fn travel(
     mut session: Session,
     mut commands: Commands,
     mut residents: journey::Residents,
+    mut sats: crate::LocalActor<&mut sats::Sats>,
 ) {
     let Some((id, via)) = session.journey.travel.take() else {
         return;
     };
-    if let Err(error) = session.change_land(&mut commands, &id, via, &mut residents) {
+    if let Err(error) = session.change_land(&mut commands, &id, via, &mut residents, &mut sats) {
         recovery::travel_failed(format_args!("Unable to enter {id}: {error}"));
         if !session.journey.respawn_pending {
             *session.story = StoryState::loaded(session.story.hud_after_scene());
@@ -516,8 +524,6 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
     world.init_resource::<Messages<quests::Change>>();
     world.init_resource::<Messages<Loaded>>();
     journey::init_transfer(&mut world);
-    world.init_resource::<crate::input::Pending>();
-    world.init_resource::<Controls>();
     let source = crate::play::debug::QUEST_HALL;
     let target = Journey::HOME;
     let flag = format!("passed_{source}");
@@ -529,7 +535,7 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
         default(),
     ));
     let depart = |world: &mut World| {
-        world.write_message(Trigger::Use(0));
+        world.write_message(Trigger::Use(0, PlayerId::HOST));
         world.run_system_once(events::resolve).unwrap();
         let journey = world.resource::<Journey>();
         assert!(matches!(journey.travel, Some((_, LandEntry::Exit(None)))));

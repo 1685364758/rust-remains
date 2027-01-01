@@ -80,12 +80,7 @@ fn firing_world() -> (World, Entity, Entity) {
             .decode::<PulseData>("pulse")
             .unwrap(),
     );
-    world.init_resource::<Controls>();
-    world.init_resource::<Aim>();
-    world.init_resource::<Pointer>();
     world.init_resource::<CastOrigins>();
-    world.init_resource::<swing::Swing>();
-    world.init_resource::<sats::Sats>();
     world.init_resource::<Messages<Disturbance>>();
     world.init_resource::<Messages<burst::Burst>>();
     world.init_resource::<Messages<MotorCue>>();
@@ -104,7 +99,13 @@ fn firing_world() -> (World, Entity, Entity) {
 fn pistol_shot(world: &World, origin: Vec2) -> Flights {
     let spec = &world.resource::<crate::pip_data::PipData>().ranged["p10mm"][0];
     let mut flights = Flights::default();
-    flights.companion(Entity::PLACEHOLDER, "p10mm", spec, origin, 0.);
+    flights.companion(
+        (PlayerId::HOST, Entity::PLACEHOLDER),
+        "p10mm",
+        spec,
+        origin,
+        0.,
+    );
     flights
 }
 
@@ -277,16 +278,16 @@ fn ripper_releases_motor_before_the_committed_stroke_ends() {
         .progress
         .skills
         .insert("melee".into(), 100);
-    world.insert_resource(Controls::holding(&[Action::Attack]));
+    *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Attack]);
     step.run(&mut world);
-    assert!(world.resource::<swing::Swing>().spinning);
+    assert!(crate::local::<swing::Swing>(&world).spinning);
     let mut cues = world.resource_mut::<Messages<MotorCue>>();
     let start = cues.drain().next().unwrap();
     assert_eq!(start.sample, "pila_s");
     assert!(start.start_charge.is_some());
-    world.insert_resource(Controls::default());
+    *crate::local_mut::<Controls>(&mut world) = Controls::default();
     step.run(&mut world);
-    let saw = world.resource::<swing::Swing>();
+    let saw = crate::local::<swing::Swing>(&world);
     assert!(!saw.spinning);
     assert_eq!(saw.attacking(), Some(tool));
     assert_eq!(world.get::<Inventory>(player).unwrap().loaded(tool), 4);
@@ -302,7 +303,7 @@ fn lone_wanderer_rearms_after_one_tick_up_without_auto_fire() {
         .resource_mut::<Time<Fixed>>()
         .advance_by(std::time::Duration::from_secs_f32(1. / 128.));
     for remaining in [3, 2] {
-        world.insert_resource(Controls::holding(&[Action::Attack]));
+        *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Attack]);
         for _ in 0..48 {
             step.run(&mut world);
         }
@@ -310,7 +311,7 @@ fn lone_wanderer_rearms_after_one_tick_up_without_auto_fire() {
             world.get::<Inventory>(player).unwrap().loaded(gun),
             remaining
         );
-        world.insert_resource(Controls::default());
+        *crate::local_mut::<Controls>(&mut world) = Controls::default();
         step.run(&mut world);
     }
 }
@@ -399,7 +400,7 @@ fn player_rounds_hit_placed_charges_across_a_room_seam() {
             journey.move_toss(next, item, Some(Health(hp)), None);
         }
         for shot in shots.ordinary.iter_mut().chain(&mut shots.through) {
-            shot.path.gunner = crate::pulse::Gunner::Player;
+            shot.path.gunner = crate::pulse::Gunner::Player(crate::play::PlayerId::HOST);
             shot.path.dir = Vec2::X;
             if weapon == "plar" {
                 // Residual damage after passing armor. The same plasma round
@@ -450,9 +451,15 @@ fn incoming_magic_ray_obeys_the_same_material_sound_gate_as_local_fire() {
         world.insert_resource(journey);
         let mut shots = Flights::default();
         let spec = &world.resource::<crate::pip_data::PipData>().ranged[weapon][0];
-        shots.companion(Entity::PLACEHOLDER, &spec.cast, spec, vec2(7.8, 2.5), 0.);
+        shots.companion(
+            (PlayerId::HOST, Entity::PLACEHOLDER),
+            &spec.cast,
+            spec,
+            vec2(7.8, 2.5),
+            0.,
+        );
         for shot in shots.ordinary.iter_mut().chain(&mut shots.through) {
-            shot.path.gunner = crate::pulse::Gunner::Player;
+            shot.path.gunner = crate::pulse::Gunner::Player(crate::play::PlayerId::HOST);
             shot.path.dir = Vec2::X;
             shot.path.span = 3.;
         }
@@ -507,7 +514,7 @@ fn rocket_ownership_and_remaining_travel_survive_crossing() {
     }
     for shot in shots.ordinary.iter_mut().chain(&mut shots.through) {
         if shot.effects.credits_player() {
-            shot.path.gunner = crate::pulse::Gunner::Player;
+            shot.path.gunner = crate::pulse::Gunner::Player(crate::play::PlayerId::HOST);
         }
         shot.path.dir = Vec2::X;
         shot.path.span = 3.;
@@ -579,7 +586,13 @@ fn explosive_flights_detonate_once_on_steam_wall_boundary_or_expiry() {
         (15., "bfg", Some("crystal_6")),
     ] {
         let spec = &data.ranged[model][0];
-        shots.companion(Entity::PLACEHOLDER, &spec.cast, spec, vec2(x, 8.5), 0.);
+        shots.companion(
+            (PlayerId::HOST, Entity::PLACEHOLDER),
+            &spec.cast,
+            spec,
+            vec2(x, 8.5),
+            0.,
+        );
         let shot = shots.ordinary.last_mut().unwrap();
         let ammo = round.map(|id| &data.entries[&GoodKind::Item][id]);
         shot.apply_round(spec, ammo, if model == "eclipse" { 1. } else { 0. });
@@ -625,9 +638,9 @@ fn an_empty_burst_finishes_on_time_without_extra_shots() {
     world
         .resource_mut::<Time<Fixed>>()
         .advance_by(std::time::Duration::from_secs_f32(1. / 128.));
-    world.insert_resource(Controls::holding(&[Action::Attack]));
+    *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Attack]);
     step.run(&mut world);
-    world.insert_resource(Controls::default());
+    *crate::local_mut::<Controls>(&mut world) = Controls::default();
     let busy = |world: &World| world.get::<Inventory>(player).unwrap().attack_cooldown() > 0.;
     assert_eq!(world.get::<Inventory>(player).unwrap().loaded(gun), 0);
     // zebr occupies 4 intervals of 3 frames, including the silent tail.
@@ -653,7 +666,7 @@ fn stowing_allows_the_current_burst_only_while_the_gun_is_attached() {
     let (mut world, player, _) = firing_world();
     let (mut step, gun) = load_rifle(&mut world, player, 24);
     step.add_systems(advance_switches.before(sats::step));
-    world.insert_resource(Controls::holding(&[Action::Attack]));
+    *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Attack]);
     step.run(&mut world);
     assert_eq!(world.get::<Inventory>(player).unwrap().loaded(gun), 23);
     world.get_mut::<Inventory>(player).unwrap().stow();
@@ -683,7 +696,7 @@ fn a_committed_burst_tracks_a_turn_without_spending_a_replacement_order() {
     let bag = |world: &World| world.get::<Inventory>(player).unwrap().loaded(gun);
     let order = |world: &mut World| {
         let point = world.get::<Position>(target).unwrap().0;
-        let mut sats = world.resource_mut::<sats::Sats>();
+        let mut sats = crate::local_mut::<sats::Sats>(world);
         sats.begin(gun);
         assert!(sats.select(Some(target), point, &spec, 1.));
         sats.confirm();
@@ -691,7 +704,7 @@ fn a_committed_burst_tracks_a_turn_without_spending_a_replacement_order() {
     };
     let initial = order(&mut world);
     // Neither quick slot is bound. Holding G/T must leave the order intact.
-    world.insert_resource(Controls::holding(&[Action::Throw, Action::Magic]));
+    *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Throw, Action::Magic]);
     for _ in 0..15 {
         step.run(&mut world);
         if bag(&world) < 24 {
@@ -706,7 +719,7 @@ fn a_committed_burst_tracks_a_turn_without_spending_a_replacement_order() {
     }
     assert_eq!(bag(&world), 22);
     assert!(
-        (initial - world.resource::<sats::Sats>().points() - spec.cost * 2. / 3.).abs() < 0.001
+        (initial - crate::local::<sats::Sats>(&world).points() - spec.cost * 2. / 3.).abs() < 0.001
     );
 
     // Replanning on the very same entity must not transfer the last shot.
@@ -715,8 +728,8 @@ fn a_committed_burst_tracks_a_turn_without_spending_a_replacement_order() {
         step.run(&mut world);
     }
     assert_eq!(bag(&world), 21);
-    assert_eq!(world.resource::<sats::Sats>().points(), remaining);
-    assert_eq!(world.resource::<sats::Sats>().queued(), 1);
+    assert_eq!(crate::local::<sats::Sats>(&world).points(), remaining);
+    assert_eq!(crate::local::<sats::Sats>(&world).queued(), 1);
     assert!(world.get::<Inventory>(player).unwrap().attack_cooldown() > 3.);
 }
 
@@ -749,7 +762,7 @@ fn sats_doubles_reload_and_the_last_burst_recovery_without_extra_ap() {
     let ordinary = progress(&world);
     let point = world.get::<Position>(target).unwrap().0;
     let initial = {
-        let mut sats = world.resource_mut::<sats::Sats>();
+        let mut sats = crate::local_mut::<sats::Sats>(&mut world);
         sats.begin(gun);
         assert!(sats.select(Some(target), point, &spec, 1.));
         assert_eq!(sats.weapon_frames(gun, 1.), 1.);
@@ -760,25 +773,26 @@ fn sats_doubles_reload_and_the_last_burst_recovery_without_extra_ap() {
     assert!((progress(&world) - 3. * ordinary).abs() < 0.00001);
     // Waiting for the magazine cannot spend AP. A zebr burst then fires
     // on frames 0, 3 and 6, followed by six frames of recovery.
-    assert_eq!(world.resource::<sats::Sats>().points(), initial);
+    assert_eq!(crate::local::<sats::Sats>(&world).points(), initial);
     let mut crossed = false;
     for _ in 0..reload + 15 {
         step.run(&mut world);
         if !crossed && world.get::<Inventory>(player).unwrap().loaded(gun) == 23 {
-            let mut aim = world.remove_resource::<Aim>().unwrap();
-            let mut sats = world.resource_mut::<sats::Sats>();
+            let (mut aim, mut sats) = world
+                .query::<(&mut Aim, &mut sats::Sats)>()
+                .get_mut(&mut world, player)
+                .unwrap();
             aim.translate(Vec2::X, &mut sats);
             assert_eq!(sats.aimed_entity(), None);
             assert_eq!(sats.aiming_at(), Some(point + Vec2::X));
-            world.insert_resource(aim);
             crossed = true;
         }
-        if world.resource::<sats::Sats>().queued() == 0 {
+        if crate::local::<sats::Sats>(&world).queued() == 0 {
             break;
         }
     }
     assert!(crossed);
-    let points = world.resource::<sats::Sats>().points();
+    let points = crate::local::<sats::Sats>(&world).points();
     assert!((initial - points - spec.cost).abs() < 0.001);
     let bag = world.get::<Inventory>(player).unwrap();
     assert_eq!(bag.loaded(gun), 21);
@@ -791,7 +805,10 @@ fn sats_doubles_reload_and_the_last_burst_recovery_without_extra_ap() {
         0.
     );
     step.run(&mut world);
-    assert_eq!(world.resource::<sats::Sats>().weapon_frames(gun, 1.), 1.);
+    assert_eq!(
+        crate::local::<sats::Sats>(&world).weapon_frames(gun, 1.),
+        1.
+    );
 }
 
 #[cfg(feature = "client")]
@@ -819,7 +836,7 @@ fn sats_executes_with_the_switch_destination_only_after_it_is_ready() {
     world.resource_mut::<Time<Fixed>>().advance_by(delta);
     let point = world.get::<Position>(target).unwrap().0;
     let initial = {
-        let mut sats = world.resource_mut::<sats::Sats>();
+        let mut sats = crate::local_mut::<sats::Sats>(&mut world);
         sats.begin(rifle);
         assert!(sats.select(Some(target), point, &spec, 1.));
         assert_eq!(sats.switch_time(rifle, delta), delta);
@@ -844,7 +861,7 @@ fn sats_executes_with_the_switch_destination_only_after_it_is_ready() {
         assert_eq!(bag.held(), held);
         assert!(bag.is_switching());
         assert_eq!(bag.loaded(rifle), 1);
-        let sats = world.resource::<sats::Sats>();
+        let sats = crate::local::<sats::Sats>(&world);
         assert_eq!(sats.queued(), 1);
         assert_eq!(sats.points(), initial);
     }
@@ -857,7 +874,7 @@ fn sats_executes_with_the_switch_destination_only_after_it_is_ready() {
         step.run(&mut world);
     }
     assert_eq!(world.get::<Inventory>(player).unwrap().loaded(rifle), 0);
-    assert!(world.resource::<sats::Sats>().points() < initial);
+    assert!(crate::local::<sats::Sats>(&world).points() < initial);
 }
 
 #[cfg(feature = "client")]
@@ -886,11 +903,11 @@ fn a_quick_throw_waits_for_recovery_only_when_it_is_the_primary_weapon() {
             bag.set_hidden(catalog, grenade, true).unwrap();
         }
         world.entity_mut(player).insert(bag);
-        world.insert_resource(Controls::holding(&[Action::Throw]));
+        *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Throw]);
         step.run(&mut world);
         assert_eq!(world.get::<Inventory>(player).unwrap().quantity(item), 1);
-        assert!(!world.resource::<Controls>().held(Action::Throw));
-        world.insert_resource(Controls::holding(&[Action::Throw]));
+        assert!(!crate::local::<Controls>(&world).held(Action::Throw));
+        *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Throw]);
         for _ in 0..=rapid.ceil() as u32 {
             step.run(&mut world);
         }
@@ -898,7 +915,7 @@ fn a_quick_throw_waits_for_recovery_only_when_it_is_the_primary_weapon() {
             world.get::<Inventory>(player).unwrap().quantity(item),
             u32::from(!primary)
         );
-        assert!(!world.resource::<Controls>().held(Action::Throw));
+        assert!(!crate::local::<Controls>(&world).held(Action::Throw));
     }
 }
 
@@ -923,9 +940,9 @@ fn an_empty_reload_consumes_attack_even_with_free_ammunition() {
         bag.finish_switch();
         assert!(bag.reload(catalog, world.resource(), None));
         world.entity_mut(player).insert(bag);
-        world.insert_resource(Controls::holding(&[Action::Attack]));
+        *crate::local_mut::<Controls>(&mut world) = Controls::holding(&[Action::Attack]);
         step.run(&mut world);
-        assert!(!world.resource::<Controls>().held(Action::Attack));
+        assert!(!crate::local::<Controls>(&world).held(Action::Attack));
         assert_eq!(
             world.get::<Inventory>(player).unwrap().reload_progress(),
             Some(0.)
@@ -967,12 +984,7 @@ fn defense_casts_once_with_primary_but_quick_magic_preempts_only_defense() {
         .insert_resource(crate::creature::tests::arena())
         .insert_resource(catalog)
         .insert_resource(data)
-        .init_resource::<Pointer>()
-        .init_resource::<Focus>()
-        .init_resource::<Aim>()
-        .init_resource::<swing::Swing>()
         .init_resource::<CastOrigins>()
-        .init_resource::<sats::Sats>()
         .add_message::<SpatialCue>()
         .add_systems(
             FixedUpdate,
@@ -992,7 +1004,7 @@ fn defense_casts_once_with_primary_but_quick_magic_preempts_only_defense() {
     world.run_schedule(FixedUpdate);
     let mut tick = |queue: bool, edges: &[(MouseButton, bevy::input::ButtonState)]| {
         if queue {
-            let mut sats = world.resource_mut::<sats::Sats>();
+            let mut sats = crate::local_mut::<sats::Sats>(world);
             sats.begin(main);
             assert!(sats.select(None, Vec2::ONE, &order, 1.));
             sats.confirm();
@@ -1009,11 +1021,11 @@ fn defense_casts_once_with_primary_but_quick_magic_preempts_only_defense() {
             .advance_by(Duration::from_secs_f32(1. / REFERENCE_HZ));
         world.run_schedule(PreUpdate);
         world.run_schedule(FixedUpdate);
-        assert_eq!(world.resource::<sats::Sats>().queued(), 0);
+        assert_eq!(crate::local::<sats::Sats>(world).queued(), 0);
         let crystal = world.get::<Vitals>(actor).unwrap().spells.crystal;
         (
             (crystal * REFERENCE_HZ).round() as u8,
-            world.resource::<Controls>().held(Action::Attack),
+            crate::local::<Controls>(world).held(Action::Attack),
         )
     };
     use MouseButton::{Back, Forward, Left, Right};
@@ -1164,7 +1176,13 @@ fn parked_grenade_crosses_a_ceiling_and_falls_back_without_a_second_launch() {
     spec.gravity = TILE * 0.25;
     spec.acceleration = 0.;
     let mut flights = Flights::default();
-    flights.companion(Entity::PLACEHOLDER, &spec.cast, spec, vec2(3.5, 4.75), 0.);
+    flights.companion(
+        (PlayerId::HOST, Entity::PLACEHOLDER),
+        &spec.cast,
+        spec,
+        vec2(3.5, 4.75),
+        0.,
+    );
     let mut parked = Vec::new();
     flights.park(&mut parked);
     let mut shot = parked.pop().unwrap();

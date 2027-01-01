@@ -652,7 +652,9 @@ impl Toss {
         let feet = self.foot();
         if let Some(sensor) = &mut self.waiting
             && sensor
-                .check_with(frames, spec, feet, proximity::PLAYER, carried, None, near)
+                .check_with(frames, spec, feet, proximity::PLAYER, carried, |scan| {
+                    near(scan).then_some(proximity::Trip::Other)
+                })
                 .is_some()
         {
             self.trigger();
@@ -966,6 +968,7 @@ impl Toss {
         let error = Self::deviation(spec, modifiers.skill, modifiers.mazil);
         let path = ArcSpec::new(spec, modifiers).launch(start, cursor, error);
         let mut effects = spec.player_effects(modifiers);
+        effects.owner = modifiers.effects.owner;
         effects.source_gear = Some(gear);
         let sapper = stats.bonuses.value("sapper", 1.);
         let damage = spec.player_damage(modifiers, sapper);
@@ -1094,8 +1097,6 @@ impl Toss {
 }
 
 type Detonators<'w, 's> = (
-    Res<'w, Controls>,
-    Single<'w, 's, (&'static Inventory, &'static Player, &'static Vitals)>,
     devices::Residents<'w, 's>,
     Query<
         'w,
@@ -1114,52 +1115,61 @@ type Detonators<'w, 's> = (
 
 pub(super) fn advance(
     (time, room, journey): (Res<Time<Fixed>>, Res<Room>, Res<Journey>),
-    (aim, data, catalog): (LiftAim, Res<crate::pip_data::PipData>, Res<Catalog>),
+    (data, catalog): (Res<crate::pip_data::PipData>, Res<Catalog>),
     mut flying: Query<(Entity, &mut Toss, Option<&Health>)>,
-    (controls, actor, residents, boxes, mut shelves, mut mines, bases): Detonators,
-    (mut focus, mut commands): (ResMut<Focus>, Commands),
+    (residents, boxes, mut shelves, mut mines, bases): Detonators,
+    mut players: Query<(&PlayerId, &Player, &Vitals, &Inventory, LiftAim, &mut Focus)>,
+    mut commands: Commands,
     mut sound: MessageWriter<SpatialCue>,
     mut bursts: MessageWriter<burst::Burst>,
 ) {
-    let (bag, player, vitals) = *actor;
-    let target = focus.selected.and_then(|entity| {
+    let sticky_target = |entity| {
         let (_, prop, pos, _) = boxes.get(entity).ok()?;
         let obj = &room.objects[prop.0];
         (obj.sticky_target && obj.enabled && !obj.opened && !obj.broken)
             .then(|| (prop.0, Rect::from_center_size(pos.0, obj.size.into())))
-    });
+    };
     if flying.iter().any(|(_, item, _)| item.placed()) {
-        shelves.sample(&room, focus.carried);
-        mines.sample(&room, focus.carried, &boxes, &flying);
+        let grips = Focus::held_entities(players.iter().map(|(.., focus)| focus));
+        let carried = |id| grips.contains(&id);
+        shelves.sample(&room, carried);
+        mines.sample(&room, carried, &boxes, &flying);
     }
     for (entity, mut item, health) in &mut flying {
         if health.is_some_and(|hp| !hp.alive()) {
             item.path.left = 0.;
         }
         let spec = &data.toss[catalog.get(item.gear).name.as_ref()];
-        let carried = focus.carried == Some(entity);
         let waiting = item.waiting.is_some();
-        if spec.motion == TossMotion::Remote
-            && waiting
-            && controls.pressed(Action::Reload)
-            && bag.held() == Some(item.gear)
-        {
-            item.trigger();
-        }
-        // Only a manual turn starts the proximity fuse. Terrain pitch
-        // and a carried charge's existing spin are never input commands.
-        if carried {
-            let turn = focus.turn_rate(entity);
-            if spec.motion == TossMotion::Proximity {
-                if turn != 0. && waiting {
+        let from = item.path.pos;
+        let mut held = None;
+        let mut target = None;
+        // The thrower owns the remote and sticky aim. A different player
+        // can take physical control without taking ownership of the fuse.
+        for (id, _, _, bag, aim, focus) in &players {
+            if item.effects.credits_player() && *id == item.effects.owner {
+                if spec.motion == TossMotion::Sticky {
+                    target = focus.selected.and_then(sticky_target);
+                } else if spec.motion == TossMotion::Remote
+                    && waiting
+                    && aim.input.pressed(Action::Reload)
+                    && bag.held() == Some(item.gear)
+                {
                     item.trigger();
                 }
-            } else {
-                item.angular_speed = turn;
+            }
+            if focus.carried == Some(entity) {
+                held = Some((aim.point().unwrap_or(from), focus.guide));
+                let turn = focus.turn_rate(entity);
+                if spec.motion == TossMotion::Proximity {
+                    if turn != 0. && waiting {
+                        item.trigger();
+                    }
+                } else {
+                    item.angular_speed = turn;
+                }
             }
         }
-        let from = item.path.pos;
-        let held = carried.then(|| (aim.point().unwrap_or(from), focus.guide));
         let mut vanished = item
             .simulate(
                 &room,
@@ -1168,13 +1178,22 @@ pub(super) fn advance(
                 Some((&mut shelves, &mines)),
                 held,
                 target,
-                |point, side| residents.contains_opponent(&room, point, side, player, vitals),
+                |point, side| {
+                    residents.contains_opponent(
+                        &room,
+                        point,
+                        side,
+                        players.iter().map(|(_, actor, stats, ..)| (actor, stats)),
+                    )
+                },
                 |scan| residents.near_placement(&room, scan),
                 |pos, key, volume| sound_at(&mut sound, pos, key, volume),
             )
             .is_none();
         if waiting && item.waiting.is_none() {
-            focus.end_interaction(entity);
+            for (.., mut focus) in &mut players {
+                focus.end_interaction(entity);
+            }
         }
         if let Some(dir) = item.outward() {
             let first = !item.crossed;
@@ -1193,12 +1212,7 @@ pub(super) fn advance(
                 vanished = item.spent();
             }
         }
-        if vanished {
-            focus.forget(entity);
-            commands.entity(entity).despawn();
-            continue;
-        }
-        if let Some(speed) = item.water_entry(&room, from) {
+        if !vanished && let Some(speed) = item.water_entry(&room, from) {
             sound_at(&mut sound, item.path.pos, "fall_item_water", speed / 10.);
             commands.write_message(MotionEvent::Splash {
                 position: item.path.pos,
@@ -1207,13 +1221,13 @@ pub(super) fn advance(
                 count: 5,
             });
         }
-        if !item.spent() {
+        if !vanished && !item.spent() {
             if let Some(shell) = item.path.shell {
                 shell.support(
                     &mut commands,
                     entity,
                     bases.get(entity).ok(),
-                    (!carried && item.path.resting()).then(|| item.pose()),
+                    (held.is_none() && item.path.resting()).then(|| item.pose()),
                 );
             }
             if health.is_none() && item.stuck() {
@@ -1223,12 +1237,17 @@ pub(super) fn advance(
             }
             continue;
         }
-        focus.forget(entity);
+        for (.., mut focus) in &mut players {
+            focus.forget(entity);
+        }
         commands.entity(entity).despawn();
-        item.burst(spec)
-            .emit(spec.pulses, &mut commands, &mut bursts);
+        if !vanished {
+            item.burst(spec)
+                .emit(spec.pulses, &mut commands, &mut bursts);
+        }
     }
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/play/toss.rs"]
 mod tests;

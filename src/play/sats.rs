@@ -68,11 +68,7 @@ pub(super) fn look(
     rear: Option<f32>,
 ) -> bool {
     let facing = f32::from(player.facing);
-    let eye = player.feet
-        + vec2(
-            room.player.width * 0.25 * facing,
-            player.height(room) * 0.75,
-        );
+    let eye = player.feet + player.size(room) * vec2(facing * 0.25, 0.75);
     let d = target - eye;
     let distance2 = d.length_squared();
     if let Some(reach) = rear {
@@ -112,7 +108,7 @@ struct Order {
 // its standing sprite anchor even though its hittable center has moved.
 type Subject<'a> = (&'a Prop, (&'a Position, Option<&'a LowProfile>), &'a Health);
 
-#[derive(Resource)]
+#[derive(Component)]
 pub struct Sats {
     available: f32,
     gear: Option<Id>,
@@ -389,76 +385,77 @@ fn permitted(room: &Room, stats: &Vitals) -> bool {
 }
 
 pub(super) fn step(
-    mut sats: ResMut<Sats>,
+    mut players: Query<(&Inventory, &Vitals, &mut Sats)>,
     (time, data, catalog): (Res<Time<Fixed>>, Res<PipData>, Res<Catalog>),
-    actor: Single<(&Inventory, &Vitals)>,
     room: Res<Room>,
     props: Query<Subject>,
 ) {
     let data = &*data;
-    if sats.planning {
-        return;
-    }
-    let (bag, stats) = *actor;
-    let dt = time.delta_secs() * REFERENCE_HZ;
-    if sats.recovering && !bag.weapon_busy() {
-        sats.recovering = false;
-    }
-    // Plan against the destination. Neither the outgoing weapon nor the
-    // empty hand between phases should invalidate an order for that target.
-    let equipped = bag
-        .selected()
-        .filter(|&id| data.sats_for(catalog.get(id)).is_some());
-    if sats.gear != equipped {
-        sats.clear();
-        sats.gear = equipped;
-    }
-    if stats.health <= 0. || stats.pip_off() {
-        sats.clear();
-    } else if let Some(first) = sats.orders.front()
-        && !(first.melee && first.started)
-        && equipped.is_none_or(|id| unavailable(bag, stats, id, &catalog, data).is_some())
-    {
-        // A powered swing spends its cell at the start but pays AP at
-        // the end. Finish that stroke before refunding the unplayable
-        // queue, and retain the last successful shot's recovery clock.
-        sats.refund_orders();
-    }
-    while let Some(first) = sats.orders.front_mut() {
-        let Some(entity) = first.target else {
-            break;
-        };
-        if let Ok((prop, pose, hp)) = props.get(entity) {
-            // SatsCel keeps tracking while a melee wielder approaches.
-            // WClub.ready checks the actual grip when a stroke starts.
-            if let Some((center, _)) = room.objects[prop.0].impact_bounds(pose, Some(hp), None) {
-                first.point = center;
+    for (bag, stats, mut sats) in &mut players {
+        if sats.planning {
+            continue;
+        }
+        let dt = time.delta_secs() * REFERENCE_HZ;
+        if sats.recovering && !bag.weapon_busy() {
+            sats.recovering = false;
+        }
+        // Plan against the destination. Neither the outgoing weapon nor the
+        // empty hand between phases should invalidate an order for that target.
+        let equipped = bag
+            .selected()
+            .filter(|&id| data.sats_for(catalog.get(id)).is_some());
+        if sats.gear != equipped {
+            sats.clear();
+            sats.gear = equipped;
+        }
+        if stats.health <= 0. || stats.pip_off() {
+            sats.clear();
+        } else if let Some(first) = sats.orders.front()
+            && !(first.melee && first.started)
+            && equipped.is_none_or(|id| unavailable(bag, stats, id, &catalog, data).is_some())
+        {
+            // A powered swing spends its cell at the start but pays AP at
+            // the end. Finish that stroke before refunding the unplayable
+            // queue, and retain the last successful shot's recovery clock.
+            sats.refund_orders();
+        }
+        while let Some(first) = sats.orders.front_mut() {
+            let Some(entity) = first.target else {
                 break;
+            };
+            if let Ok((prop, pose, hp)) = props.get(entity) {
+                // SatsCel keeps tracking while a melee wielder approaches.
+                // WClub.ready checks the actual grip when a stroke starts.
+                if let Some((center, _)) = room.objects[prop.0].impact_bounds(pose, Some(hp), None)
+                {
+                    first.point = center;
+                    break;
+                }
+                if first.started {
+                    let (pos, _) = pose;
+                    first.point = pos.0;
+                    break;
+                }
             }
+            // Sats.getReady lets a committed burst finish even if its first
+            // shot destroyed the target. Keep its last aim if no body remains.
             if first.started {
-                let (pos, _) = pose;
-                first.point = pos.0;
+                first.target = None;
                 break;
             }
+            // Sats.unsetCel(true) releases an unstarted order in full.
+            let refund = first.reserved;
+            sats.orders.pop_front();
+            sats.available += refund;
         }
-        // Sats.getReady lets a committed burst finish even if its first
-        // shot destroyed the target. Keep its last aim if no body remains.
-        if first.started {
-            first.target = None;
-            break;
+        if sats.orders.is_empty() {
+            let cap = stats.bonuses.value("maxOd", SATS_MAX_OD);
+            if sats.available < cap {
+                sats.available = (sats.available + SATS_REGEN * dt).min(cap);
+            }
+        } else if sats.settle > 0. && !bag.is_switching() {
+            sats.settle -= dt * EXECUTION_RATE;
         }
-        // Sats.unsetCel(true) releases an unstarted order in full.
-        let refund = first.reserved;
-        sats.orders.pop_front();
-        sats.available += refund;
-    }
-    if sats.orders.is_empty() {
-        let cap = stats.bonuses.value("maxOd", SATS_MAX_OD);
-        if sats.available < cap {
-            sats.available = (sats.available + SATS_REGEN * dt).min(cap);
-        }
-    } else if sats.settle > 0. && !bag.is_switching() {
-        sats.settle -= dt * EXECUTION_RATE;
     }
 }
 
@@ -632,7 +629,7 @@ fn sats_tracks_crouch_and_stand_then_refunds_an_unstarted_order() {
     sats.begin(gear);
     assert!(sats.select(Some(target), center, gun, 1.));
     sats.confirm();
-    world.insert_resource(sats);
+    *crate::local_mut::<Sats>(&mut world) = sats;
     let player = world
         .query_filtered::<Entity, With<Player>>()
         .single(&world)
@@ -642,13 +639,16 @@ fn sats_tracks_crouch_and_stand_then_refunds_an_unstarted_order() {
 
     world.entity_mut(target).insert(LowProfile(1.));
     world.run_system_once(step).unwrap();
-    assert_eq!(world.resource::<Sats>().aiming_at(), Some(center - Vec2::Y));
+    assert_eq!(
+        crate::local::<Sats>(&world).aiming_at(),
+        Some(center - Vec2::Y)
+    );
     world.entity_mut(target).remove::<LowProfile>();
     world.run_system_once(step).unwrap();
-    assert_eq!(world.resource::<Sats>().aiming_at(), Some(center));
+    assert_eq!(crate::local::<Sats>(&world).aiming_at(), Some(center));
     world.get_mut::<Health>(target).unwrap().0 = 0.;
     world.run_system_once(step).unwrap();
-    let sats = world.resource::<Sats>();
+    let sats = crate::local::<Sats>(&world);
     assert_eq!(sats.queued(), 0);
     assert_eq!(sats.available(), before);
 }

@@ -178,10 +178,10 @@ pub(super) struct Context<'a, 'w, 's> {
     pub source: usize,
     pub actor: &'a Player,
     pub pet: Option<Vec2>,
-    pub vitals: &'a mut Vitals,
-    pub guard: &'a mut crate::play::TeleGuard<'w, 's>,
-    pub carried: Option<Entity>,
+    pub vitals: &'a Vitals,
+    pub targets: &'a mut grip::Targets<'w, 's>,
     pub senses: &'a mut Senses,
+    pub population: &'a mut opponents::Population,
     pub journey: &'a mut Journey,
     pub content: &'a PipData,
     pub catalog: &'a Catalog,
@@ -210,6 +210,7 @@ impl Context<'_, '_, '_> {
             player: self.actor,
             bonuses: &self.vitals.bonuses,
             senses: self.senses,
+            population: self.population,
             journey: self.journey,
         }
     }
@@ -236,8 +237,8 @@ impl opponents::Population {
 }
 
 enum Source {
-    Club(club::Hit),
-    Touch,
+    Club(Entity, club::Hit),
+    Touch(Entity),
     Ranged(projectile::Volley),
 }
 
@@ -297,10 +298,10 @@ impl Attack {
         }
     }
 
-    pub(super) fn touch(origin: Vec2, spec: &TurretSpec) -> Self {
+    pub(super) fn touch(target: Entity, origin: Vec2, spec: &TurretSpec) -> Self {
         Self {
             origin,
-            source: Source::Touch,
+            source: Source::Touch(target),
             critical: Critical::default(),
             penetration: 0.,
             damage: spec.damage * (0.8 + fastrand::f32() * 0.4),
@@ -699,7 +700,7 @@ impl Brain {
                     stats.current_group(self.allegiance),
                 ));
             }
-            if self.evade_grenade(stats, body, ctx.senses) {
+            if self.evade_grenade(stats, body, &ctx.population.grenades) {
                 return false;
             }
         }
@@ -751,6 +752,7 @@ impl Brain {
                     ctx.commands.write_message(Alarm::Telepathy {
                         source: ctx.source,
                         group: stats.current_group(self.allegiance),
+                        player: self.quarry,
                         target: self.target,
                     });
                 }
@@ -1191,52 +1193,64 @@ pub(super) struct Output<'w, 's> {
     numbers: MessageWriter<'w, CombatNumber>,
     art: Option<Res<'w, PulseData>>,
     commands: Commands<'w, 's>,
-    focus: ResMut<'w, Focus>,
 }
 
 pub(super) fn resolve(
     mut actions: MessageReader<Attack>,
     (room, journey, story): (Res<Room>, Res<Journey>, Res<crate::story::StoryState>),
     (catalog, data, time): (Res<Catalog>, Res<PipData>, Res<Time<Fixed>>),
-    mut victim: Single<(&mut Player, &mut Vitals, &mut Inventory)>,
+    mut victims: Query<ballistics::VictimBody>,
     mut out: Output,
 ) {
-    let (player, stats, bag) = &mut *victim;
-    let center = player.feet + Vec2::Y * player.height(&room) * 0.5;
     for attack in actions.read() {
         let from = attack.origin;
         if !attack.sound.is_empty() {
             out.sound
                 .write(SpatialCue(Cue(attack.sound.clone(), 1.), from));
         }
-        if stats.health <= 0. || room.protects_player() {
+        if room.protects_player() {
             continue;
         }
-        if let Source::Ranged(volley) = &attack.source {
-            volley.launch(
-                attack,
-                &catalog,
-                &data,
-                (&room, journey.at, ShotScene::Visible),
-                out.art.as_deref(),
-                &mut out.commands,
-            );
+        let target = match &attack.source {
+            Source::Touch(entity) | Source::Club(entity, _) => *entity,
+            Source::Ranged(volley) => {
+                if !victims.iter().any(|(_, _, stats, _, _)| stats.health > 0.) {
+                    continue;
+                }
+                volley.launch(
+                    attack,
+                    &catalog,
+                    &data,
+                    (&room, journey.at, ShotScene::Visible),
+                    out.art.as_deref(),
+                    &mut out.commands,
+                );
+                continue;
+            }
+        };
+        let Ok((&id, mut actor, mut vitals, mut inventory, mut focus)) = victims.get_mut(target)
+        else {
+            continue;
+        };
+        let (player, stats, bag) = (&mut *actor, &mut *vitals, &mut *inventory);
+        if stats.health <= 0. {
             continue;
         }
+        let center = player.center(&room);
         // Re-read protection for each pellet. An earlier hit can consume
         // the shield or break armor before the next pellet arrives.
         let protection = Protection::equipped(bag, &catalog, &data).during(&story);
         // WClub is a tipBullet=1 hit and shares the base dexterity gate.
         // Body contacts bypass it. Arriving rounds already rolled in flight.
         let can_dodge = match attack.source {
-            Source::Club(_) => ballistics::dexterity(stats, &protection) > 0.,
-            Source::Touch => true,
+            Source::Club(..) => ballistics::dexterity(stats, &protection) > 0.,
+            Source::Touch(_) => true,
             Source::Ranged(_) => false,
         };
         if can_dodge && ballistics::dodges_contact(player, stats, &protection, 0.) {
             out.numbers.write(CombatNumber {
                 center,
-                kind: NumberKind::Miss,
+                kind: NumberKind::Miss(id),
                 amount: 0.,
                 time: time.elapsed_secs_f64(),
             });
@@ -1250,27 +1264,34 @@ pub(super) fn resolve(
             critical: attack.critical.roll(),
             ..DirectHit::new(attack.damage, attack.kind)
         };
-        let wound = protection.hit(player, stats, hit, bag, &mut out.focus);
+        let wound = protection.hit(player, stats, hit, bag, &mut focus);
         let amount = wound.amount();
         let defense = (&*data, protection.after_hit(bag));
-        if let Source::Club(club) = &attack.source {
-            club.apply(attack, (hit, wound), player, stats, defense, &mut out);
-        } else if matches!(attack.source, Source::Touch) {
+        if let Source::Club(_, club) = &attack.source {
+            club.apply(
+                attack,
+                (hit, wound),
+                (player, stats, &room),
+                defense,
+                &mut focus,
+                &mut out,
+            );
+        } else if matches!(attack.source, Source::Touch(_)) {
             contact_feedback(
                 &mut out.commands,
                 (player.feet, center, from),
                 hit,
-                amount,
+                Some((player, stats, &room, amount)),
                 false,
             );
         }
         out.numbers.write(CombatNumber {
-            center: if matches!(attack.source, Source::Touch) {
+            center: if matches!(attack.source, Source::Touch(_)) {
                 center
             } else {
                 from
             },
-            kind: hit.number(),
+            kind: hit.number(id),
             amount,
             time: time.elapsed_secs_f64(),
         });

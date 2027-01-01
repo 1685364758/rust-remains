@@ -83,7 +83,14 @@ fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
     } else {
         env::current_dir()?.join(".build/play")
     };
-    let mut app = if training {
+    let coop = env::args().any(|arg| arg == "--coop-factory");
+    let mut app = if coop {
+        let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
+        let mut app = rust_remains::client::application_at(&directory, code, !probe, None)?;
+        rust_remains::client::enable_coop(&mut app)?;
+        app.add_systems(bevy::prelude::Startup, rust_remains::client::guest_window);
+        app
+    } else if training {
         let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
         rust_remains::client::application_at(&directory, code, true, Some([4, 1]))?
     } else {

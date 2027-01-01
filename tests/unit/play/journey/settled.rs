@@ -13,12 +13,7 @@ fn physics_pair(
     let floor = journey.take_floor();
     let mut app = crate::physics::test_app();
     app.init_resource::<crate::creature::CreatureData>()
-        .init_resource::<sats::Sats>()
-        .init_resource::<swing::Swing>()
-        .init_resource::<ranged::Aim>()
         .init_resource::<ranged::Flights>()
-        .init_resource::<Focus>()
-        .init_resource::<Pointer>()
         .init_resource::<StoryState>()
         .init_resource::<LootRolls>()
         .add_message::<MotionEvent>()
@@ -27,6 +22,7 @@ fn physics_pair(
         .add_message::<crate::creature::view::Fleck>()
         .add_message::<ItemTaken>()
         .add_message::<burst::Burst>()
+        .add_message::<strike::Kick>()
         .add_message::<Cue>()
         .add_message::<SpatialCue>()
         .add_message::<Experience>()

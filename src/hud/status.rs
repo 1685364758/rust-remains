@@ -1,10 +1,13 @@
 //! The quick overview shows the same injury breakpoints as the player.
 //! Layers are ordered back to front. Empty frames have no draw call.
-use super::{HudArt, Inventory, Label, Vitals, favorites::Overview, quick, rect};
+use super::{
+    HudArt, Inventory, Label, PlayerView, ViewParts, Vitals, favorites::Overview, quick, rect,
+    spawn_readout,
+};
 use crate::vector::Artwork;
 use bevy::prelude::*;
 
-#[derive(Default)]
+#[derive(Component, Default)]
 pub(super) struct Diagram {
     parts: [Option<Entity>; 7],
     shown: Option<[usize; 7]>,
@@ -43,64 +46,69 @@ fn pet_row_keeps_quick_item_clear_of_injury_diagram() {
 
 pub(super) fn draw(
     mut commands: Commands,
-    overview: Res<Overview>,
-    mut diagram: Local<Diagram>,
-    actor: Single<(&Inventory, &Vitals)>,
+    mut views: Query<(Entity, &PlayerView, &ViewParts, &Overview, &mut Diagram)>,
+    players: Query<(&Inventory, &Vitals)>,
     (art, server): (Res<HudArt>, Res<Artwork>),
     labels: Query<(&Label, &Text)>,
     items: Query<&Node, (With<quick::Panel>, With<Text>)>,
 ) {
-    if !overview.0 {
-        if diagram.shown.take().is_some() {
-            for &id in diagram.parts.iter().flatten() {
-                commands.entity(id).insert(Visibility::Hidden);
-            }
-        }
-        return;
-    }
-    let (bag, stats) = *actor;
-    let [head, torso, legs, blood, magic] = stats.injury_stages();
-    let armor = bag
-        .worn()
-        .and_then(|id| bag.durability(id))
-        .map_or(0, Vitals::damage_stage);
-    let stages = [0, torso, legs, head, magic, blood, armor];
-    // GUI.setMana can grow to four lines. Its second line already reaches
-    // the head of the diagram, and the quick item pushes it down further.
-    let beside_status = labels
-        .iter()
-        .any(|(role, text)| matches!(role, Label::Status(_)) && !text.0.is_empty());
-    let dx = clearance(&art, beside_status, items.single().ok());
-    let moved = diagram.offset != dx;
-    if !moved && diagram.shown == Some(stages) {
-        return;
-    }
-    diagram.offset = dx;
-    let old = diagram.shown.replace(stages);
-    let names = ["tail", "tors", "legs", "head", "magic", "blood", "armor"];
-    for (i, name) in names.into_iter().enumerate() {
-        if !moved && old.is_some_and(|levels| levels[i] == stages[i]) {
-            continue;
-        }
-        let track = format!("status/{name}");
-        let [u, v, w, h] = art.0[&format!("{track}/{}", stages[i] + 1)];
-        if w == 0. || h == 0. {
-            if let Some(id) = diagram.parts[i] {
-                commands.entity(id).insert(Visibility::Hidden);
+    for (camera, actors, parts, overview, mut diagram) in &mut views {
+        if !overview.0 {
+            if diagram.shown.take().is_some() {
+                for &id in diagram.parts.iter().flatten() {
+                    commands.entity(id).insert(Visibility::Hidden);
+                }
             }
             continue;
         }
-        let [x, y, width, height] = art.0[&track];
-        let id = *diagram.parts[i]
-            .get_or_insert_with(|| commands.spawn(GlobalZIndex(10 + i as i32)).id());
-        commands.entity(id).insert((
-            rect(x + dx, y, width, height),
-            Visibility::Inherited,
-            ImageNode {
-                image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-                rect: Some(Rect::new(u, v, u + w, v + h)),
-                ..ImageNode::new(server.load("hud/status"))
-            },
-        ));
+        let Ok((bag, stats)) = players.get(actors.owner) else {
+            continue;
+        };
+        let [head, torso, legs, blood, magic] = stats.injury_stages();
+        let armor = bag
+            .worn()
+            .and_then(|id| bag.durability(id))
+            .map_or(0, Vitals::damage_stage);
+        let stages = [0, torso, legs, head, magic, blood, armor];
+        // GUI.setMana can grow to four lines. Its second line already reaches
+        // the head of the diagram, and the quick item pushes it down further.
+        let beside_status = parts.iter().any(
+            |part| matches!(labels.get(part), Ok((Label::Status(_), text)) if !text.0.is_empty()),
+        );
+        let item = parts.iter().find_map(|part| items.get(part).ok());
+        let dx = clearance(&art, beside_status, item);
+        let moved = diagram.offset != dx;
+        if !moved && diagram.shown == Some(stages) {
+            continue;
+        }
+        diagram.offset = dx;
+        let old = diagram.shown.replace(stages);
+        let names = ["tail", "tors", "legs", "head", "magic", "blood", "armor"];
+        for (i, name) in names.into_iter().enumerate() {
+            if !moved && old.is_some_and(|levels| levels[i] == stages[i]) {
+                continue;
+            }
+            let track = format!("status/{name}");
+            let [u, v, w, h] = art.0[&format!("{track}/{}", stages[i] + 1)];
+            if w == 0. || h == 0. {
+                if let Some(id) = diagram.parts[i] {
+                    commands.entity(id).insert(Visibility::Hidden);
+                }
+                continue;
+            }
+            let [x, y, width, height] = art.0[&track];
+            let id = *diagram.parts[i].get_or_insert_with(|| {
+                spawn_readout(&mut commands, camera, GlobalZIndex(10 + i as i32)).id()
+            });
+            commands.entity(id).insert((
+                rect(x + dx, y, width, height),
+                Visibility::Inherited,
+                ImageNode {
+                    image_mode: bevy::ui::widget::NodeImageMode::Stretch,
+                    rect: Some(Rect::new(u, v, u + w, v + h)),
+                    ..ImageNode::new(server.load("hud/status"))
+                },
+            ));
+        }
     }
 }

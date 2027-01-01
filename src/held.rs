@@ -2,7 +2,7 @@
 //! pose. Only the inventory switch decides when that sprite is attached.
 use crate::{
     catalog::{Catalog, Detail, Id, Kind},
-    client::{PreviousPose, SWING_TRAIL_Z, WEAPON_Z},
+    client::{PreviousPose, SWING_TRAIL_Z, ViewOf, WEAPON_Z, player_layer},
     inventory::Inventory,
     motor::Player,
     pip_data::{HeldPose, Model, PipData, SwingMotion, SwingSpec},
@@ -33,19 +33,6 @@ impl Plugin for HeldPlugin {
                     ordinary: server.load("held/swing"),
                     empowered: server.load("held/swing_empowered"),
                 });
-                commands.spawn((
-                    Name::new("Swing trail"),
-                    Trail,
-                    Sprite::default(),
-                    Visibility::Hidden,
-                ));
-                commands.spawn((
-                    Held::default(),
-                    LevitationMask::default(),
-                    PulseOrigin::default(),
-                    Sprite::default(),
-                    Visibility::Hidden,
-                ));
             },
         )
         .add_systems(
@@ -63,8 +50,29 @@ impl Plugin for HeldPlugin {
     }
 }
 
+pub(crate) fn spawn(commands: &mut Commands, owner: Entity) -> Entity {
+    let weapon = commands
+        .spawn((
+            ViewOf(owner),
+            Held::default(),
+            LevitationMask::default(),
+            PulseOrigin::default(),
+            Sprite::default(),
+            Visibility::Hidden,
+        ))
+        .id();
+    commands.spawn((
+        ViewOf(owner),
+        Name::new("Swing trail"),
+        Trail(weapon),
+        Sprite::default(),
+        Visibility::Hidden,
+    ));
+    weapon
+}
+
 #[derive(Component)]
-struct Trail;
+struct Trail(Entity);
 
 #[derive(Resource)]
 pub(crate) struct TrailFrames {
@@ -92,6 +100,7 @@ pub(crate) struct LevitationMask(pub Option<Handle<Image>>);
 #[derive(Component, Default)]
 pub(crate) struct Held {
     id: Option<Id>,
+    last: Option<(Vec2, Option<Id>)>,
     art: Option<Appearance>,
 }
 
@@ -377,170 +386,180 @@ fn airborne(
 
 fn attach(
     story: Res<crate::story::StoryState>,
-    actor: Single<(&Player, Ref<Inventory>)>,
+    players: Query<(&Player, &Inventory, Has<crate::play::Downed>)>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
     server: Res<crate::vector::Artwork>,
     room: Res<Room>,
-    view: Single<(&mut Held, &mut Sprite, &mut Visibility, &mut LevitationMask)>,
+    mut views: Query<(
+        &ViewOf,
+        &mut Held,
+        &mut Sprite,
+        &mut Visibility,
+        &mut LevitationMask,
+    )>,
 ) {
-    let (player, inventory) = actor.into_inner();
-    let (mut held, mut sprite, mut visibility, mut mask) = view.into_inner();
-    // The view outlives the actor. A new inventory starts a fresh animation
-    // even when the previous character equipped the same model.
     let visible = story.control && story.pose().is_none();
-    if !inventory.is_added() {
-        if !visible {
+    for (owner, mut held, mut sprite, mut visibility, mut mask) in &mut views {
+        let (player, inventory, down) = players.get(owner.0).unwrap();
+        if !visible || down {
             visibility.set_if_neq(Visibility::Hidden);
-            return;
+            continue;
         }
         if held.id == inventory.held() {
             if let Some(art) = &held.art {
-                visibility.set_if_neq(art.visibility(&inventory));
+                visibility.set_if_neq(art.visibility(inventory));
             }
-            return;
+            continue;
         }
+        held.id = inventory.held();
+        held.art = None;
+        mask.0 = None;
+        *visibility = Visibility::Hidden;
+        sprite.image = Handle::default();
+        let Some(id) = held.id else { continue };
+        let definition = catalog.get(id);
+        if data
+            .ranged
+            .get(definition.name.as_ref())
+            .is_some_and(|rows| rows.first().is_some_and(|s| !s.cast.is_empty()))
+        {
+            continue;
+        }
+        let Detail::Image { symbol, frame, .. } = &definition.detail else {
+            continue;
+        };
+        let Some(model) = data.held.get(&(symbol.to_string(), *frame)) else {
+            warn!("Missing equipped image for {symbol} frame {frame}");
+            continue;
+        };
+        let size = vec2(model.width, model.height) / TILE;
+        let melee = swing::weapon(&data, definition);
+        let origin = player.center(&room);
+        let mut art = Appearance {
+            symbol: symbol.to_string(),
+            action: None,
+            pose: model.pose,
+            stack: if model.pose == HeldPose::Toss {
+                catalog.find(Kind::Item, &definition.name, 0)
+            } else {
+                None
+            },
+            length: melee.map_or(0., |spec| spec.length / TILE),
+            registration: Registration::new(model, melee),
+            previous: origin,
+            origin,
+            angle: 0.,
+            previous_angle: None,
+            side: f32::from(player.facing),
+        };
+        sprite.image = server.load(format!("held/{}", model.path));
+        mask.0 = model
+            .has_glow_mask
+            .then(|| server.load(format!("held/mask/{}", model.path)));
+        sprite.custom_size = Some(size);
+        art.action = ActionArt::load(&server, &art.symbol, art.pose, &sprite, Some(&mask));
+        *visibility = art.visibility(inventory);
+        held.art = Some(art);
     }
-    held.id = if visible { inventory.held() } else { None };
-    held.art = None;
-    mask.0 = None;
-    *visibility = Visibility::Hidden;
-    sprite.image = Handle::default();
-    let Some(id) = held.id else { return };
-    let definition = catalog.get(id);
-    if data
-        .ranged
-        .get(definition.name.as_ref())
-        .is_some_and(|rows| rows.first().is_some_and(|s| !s.cast.is_empty()))
-    {
-        return;
-    }
-    let Detail::Image { symbol, frame, .. } = &definition.detail else {
-        return;
-    };
-    let Some(model) = data.held.get(&(symbol.to_string(), *frame)) else {
-        warn!("Missing equipped image for {symbol} frame {frame}");
-        return;
-    };
-    let size = vec2(model.width, model.height) / TILE;
-    let melee = swing::weapon(&data, definition);
-    let origin = player.feet + Vec2::Y * player.height(&room) * 0.5;
-    let mut art = Appearance {
-        symbol: symbol.to_string(),
-        action: None,
-        pose: model.pose,
-        stack: if model.pose == HeldPose::Toss {
-            catalog.find(Kind::Item, &definition.name, 0)
-        } else {
-            None
-        },
-        length: melee.map_or(0., |spec| spec.length / TILE),
-        registration: Registration::new(model, melee),
-        previous: origin,
-        origin,
-        angle: 0.,
-        previous_angle: None,
-        side: f32::from(player.facing),
-    };
-    sprite.image = server.load(format!("held/{}", model.path));
-    mask.0 = model
-        .has_glow_mask
-        .then(|| server.load(format!("held/mask/{}", model.path)));
-    sprite.custom_size = Some(size);
-    art.action = ActionArt::load(&server, &art.symbol, art.pose, &sprite, Some(&mask));
-    *visibility = art.visibility(&inventory);
-    held.art = Some(art);
 }
 
 fn follow(
-    poses: (Res<Swing>, Res<Aim>),
-    sats: Res<crate::play::sats::Sats>,
+    players: Query<(
+        &Player,
+        &Inventory,
+        &Swing,
+        &Aim,
+        &crate::play::sats::Sats,
+        &Pointer,
+    )>,
     time: Res<Time<Fixed>>,
     room: Res<Room>,
-    pointer: Res<Pointer>,
-    actor: Single<(&Player, &Inventory)>,
-    mut held: Single<&mut Held>,
-    mut last: Local<Option<(Vec2, Option<Id>)>>,
+    mut views: Query<(&ViewOf, &mut Held)>,
 ) {
     use HeldPose::*;
-    let (swing, aim) = poses;
-    let aim = aim.primary();
-    let (player, inventory) = *actor;
     let dt = time.delta_secs() * REFERENCE_HZ;
     if dt == 0. {
         return;
     }
-    let last = last.replace((player.feet, held.id));
-    let continuous = last == Some((player.previous, held.id));
-    if let Some(id) = aim.id
-        && Some(id) == held.id
-    {
-        if let Some(view) = &mut held.art {
-            if let Some(ActionArt {
-                motion: Motion::Gun(gun),
-                ..
-            }) = &mut view.action
-            {
-                gun.advance(sats.weapon_frames(id, dt), aim, inventory);
+    for (owner, mut held) in &mut views {
+        let (player, inventory, swing, aim, sats, pointer) = players.get(owner.0).unwrap();
+        let aim = aim.primary();
+        let id = held.id;
+        let last = held.last.replace((player.feet, id));
+        let continuous = last == Some((player.previous, held.id));
+        if let Some(id) = aim.id
+            && Some(id) == held.id
+        {
+            if let Some(view) = &mut held.art {
+                if let Some(ActionArt {
+                    motion: Motion::Gun(gun),
+                    ..
+                }) = &mut view.action
+                {
+                    gun.advance(sats.weapon_frames(id, dt), aim, inventory);
+                }
+                view.previous = aim.previous;
+                view.origin = aim.origin;
+                // WThrow.animate keeps the held model upright. Only the
+                // projectile uses the throw angle and its own spin.
+                let angle = if view.pose == Toss {
+                    0.
+                } else {
+                    aim.angle + if aim.side < 0. { PI } else { 0. }
+                };
+                view.turn(aim.side, angle, continuous);
             }
-            view.previous = aim.previous;
-            view.origin = aim.origin;
-            // WThrow.animate keeps the held model upright. Only the
-            // projectile uses the throw angle and its own spin.
-            let angle = if view.pose == Toss {
-                0.
-            } else {
-                aim.angle + if aim.side < 0. { PI } else { 0. }
-            };
-            view.turn(aim.side, angle, continuous);
+            continue;
         }
-        return;
-    }
-    let retract = inventory.selected() != inventory.held();
-    // The final contact pose can outlive the attack clock by one fixed step.
-    if swing.id.is_some() && swing.id == held.id && (!retract || swing.action.is_some()) {
-        if let Some(view) = &mut held.art {
-            view.previous = if continuous {
-                view.origin
-            } else {
-                swing.display
-            };
-            view.origin = swing.display;
-            view.turn(swing.side, swing.angle, continuous);
+        let retract = inventory.selected() != inventory.held();
+        // The final contact pose can outlive the attack clock by one fixed step.
+        if swing.id.is_some() && swing.id == held.id && (!retract || swing.action.is_some()) {
+            if let Some(view) = &mut held.art {
+                view.previous = if continuous {
+                    view.origin
+                } else {
+                    swing.display
+                };
+                view.origin = swing.display;
+                view.turn(swing.side, swing.angle, continuous);
+            }
+            continue;
         }
-        return;
-    }
-    let Some(view) = &mut held.art else { return };
-    view.previous_angle = None;
-    let feet = player.feet;
-    let facing = f32::from(player.facing);
-    let height = player.height(&room);
-    let middle = feet + Vec2::Y * height * 0.5;
-    let cursor = pointer
-        .0
-        .unwrap_or(middle + Vec2::X * facing * room.player.width);
-    let near = matches!(view.pose, Swing | Point | Center);
-    let base = anchor(player, &room, cursor, retract, near);
-    if last.is_some_and(|(feet, _)| feet != player.previous) {
-        view.origin = base;
-    }
-    view.previous = view.origin;
-    view.origin = view.origin.lerp(base, 1. - 0.8_f32.powf(dt));
-    if view.pose == Follow {
-        let delta = cursor - view.origin;
-        let side = if delta.x < 0. { -1. } else { 1. };
-        let angle = delta.to_angle() + if side < 0. { PI } else { 0. };
-        view.turn(side, angle, continuous);
+        let Some(view) = &mut held.art else { continue };
+        view.previous_angle = None;
+        let feet = player.feet;
+        let facing = f32::from(player.facing);
+        let size = player.size(&room);
+        let middle = feet + Vec2::Y * size.y * 0.5;
+        let cursor = pointer.0.unwrap_or(middle + Vec2::X * facing * size.x);
+        let near = matches!(view.pose, Swing | Point | Center);
+        let base = anchor(player, &room, cursor, retract, near);
+        if last.is_some_and(|(feet, _)| feet != player.previous) {
+            view.origin = base;
+        }
+        view.previous = view.origin;
+        view.origin = view.origin.lerp(base, 1. - 0.8_f32.powf(dt));
+        if view.pose == Follow {
+            let delta = cursor - view.origin;
+            let side = if delta.x < 0. { -1. } else { 1. };
+            let angle = delta.to_angle() + if side < 0. { PI } else { 0. };
+            view.turn(side, angle, continuous);
+        }
     }
 }
 
 fn draw(
-    senses: Single<Option<&crate::creature::Senses>, With<Player>>,
+    players: Query<(
+        &crate::play::PlayerId,
+        Option<&crate::creature::Senses>,
+        &Swing,
+        &crate::play::sats::Sats,
+    )>,
     time: Res<Time<Fixed>>,
-    swing: Res<Swing>,
-    sats: Res<crate::play::sats::Sats>,
     server: Res<crate::vector::Artwork>,
-    view: Single<(
+    mut views: Query<(
+        &ViewOf,
         &mut Held,
         &mut Sprite,
         &mut Transform,
@@ -549,60 +568,65 @@ fn draw(
         &Visibility,
     )>,
 ) {
-    let (mut held, mut sprite, mut transform, mut pulse, mut mask, visibility) = view.into_inner();
-    pulse.symbol.clear();
-    let id = held.id;
-    let Some(art) = &mut held.art else { return };
-    let alpha = if senses.is_some_and(crate::creature::Senses::cloaked) {
-        crate::client::CLOAK_OPACITY
-    } else {
-        1.
-    };
-    sprite.color.set_alpha(alpha);
-    let t = time.overstep_fraction();
-    let mut offset = art.registration.idle;
-    if let Some(action) = &mut art.action {
-        let phase = swing.action.filter(|_| swing.id == id).map(|contact| {
-            let age = match (&action.motion, id) {
-                (Motion::Powered(..), Some(weapon)) => {
-                    let step = sats.weapon_frames(weapon, time.delta_secs() * REFERENCE_HZ);
-                    (swing.age - (1. - t) * step).max(0.)
+    for (owner, mut held, mut sprite, mut transform, mut pulse, mut mask, visibility) in &mut views
+    {
+        let (&player, senses, swing, sats) = players.get(owner.0).unwrap();
+        pulse.gunner = crate::pulse::Gunner::Player(player);
+        pulse.symbol.clear();
+        let id = held.id;
+        let Some(art) = &mut held.art else { continue };
+        let alpha = if senses.is_some_and(crate::creature::Senses::cloaked) {
+            crate::client::CLOAK_OPACITY
+        } else {
+            1.
+        };
+        sprite.color.set_alpha(alpha);
+        let t = time.overstep_fraction();
+        let mut offset = art.registration.idle;
+        if let Some(action) = &mut art.action {
+            let phase = swing.action.filter(|_| swing.id == id).map(|contact| {
+                let age = match (&action.motion, id) {
+                    (Motion::Powered(..), Some(weapon)) => {
+                        let step = sats.weapon_frames(weapon, time.delta_secs() * REFERENCE_HZ);
+                        (swing.age - (1. - t) * step).max(0.)
+                    }
+                    _ => swing.age,
+                };
+                (contact, age)
+            });
+            let animated = action.show_at(&server, &mut sprite, phase, t);
+            if animated {
+                if mask.0 != action.mask {
+                    mask.0.clone_from(&action.mask);
                 }
-                _ => swing.age,
-            };
-            (contact, age)
-        });
-        let animated = action.show_at(&server, &mut sprite, phase, t);
-        if animated {
-            if mask.0 != action.mask {
-                mask.0.clone_from(&action.mask);
+                offset = art.registration.action;
+            } else if mask.0 != action.idle_mask {
+                mask.0.clone_from(&action.idle_mask);
             }
-            offset = art.registration.action;
-        } else if mask.0 != action.idle_mask {
-            mask.0.clone_from(&action.idle_mask);
         }
+        sprite.flip_x = art.side < 0. && art.pose == HeldPose::Follow;
+        sprite.flip_y = art.side < 0.
+            && matches!(
+                art.pose,
+                HeldPose::Swing | HeldPose::Point | HeldPose::Center
+            );
+        if sprite.flip_x {
+            offset.x = -offset.x;
+        }
+        if sprite.flip_y {
+            offset.y = -offset.y;
+        }
+        let (origin, angle) = art.transform(t);
+        if *visibility != Visibility::Hidden && art.pose == HeldPose::Follow {
+            pulse.symbol.clone_from(&art.symbol);
+            pulse.origin = origin;
+            pulse.left = sprite.flip_x;
+            pulse.angle = angle - if sprite.flip_x { PI } else { 0. };
+        }
+        transform.rotation = Quat::from_rotation_z(angle);
+        transform.translation =
+            origin.extend(player_layer(WEAPON_Z, player)) + transform.rotation * offset.extend(0.);
     }
-    sprite.flip_x = art.side < 0. && art.pose == HeldPose::Follow;
-    sprite.flip_y = art.side < 0.
-        && matches!(
-            art.pose,
-            HeldPose::Swing | HeldPose::Point | HeldPose::Center
-        );
-    if sprite.flip_x {
-        offset.x = -offset.x;
-    }
-    if sprite.flip_y {
-        offset.y = -offset.y;
-    }
-    let (origin, angle) = art.transform(t);
-    if *visibility != Visibility::Hidden && art.pose == HeldPose::Follow {
-        pulse.symbol.clone_from(&art.symbol);
-        pulse.origin = origin;
-        pulse.left = sprite.flip_x;
-        pulse.angle = angle - if sprite.flip_x { PI } else { 0. };
-    }
-    transform.rotation = Quat::from_rotation_z(angle);
-    transform.translation = origin.extend(WEAPON_Z) + transform.rotation * offset.extend(0.);
 }
 
 /// The player's and the raider's WClub use the same right-facing trail.
@@ -617,33 +641,36 @@ pub(crate) fn trail_bounds(art: &HudArt, length_tiles: f32) -> (Vec2, Vec2) {
 
 fn trail(
     time: Res<Time<Fixed>>,
-    swing: Res<Swing>,
+    players: Query<(&crate::play::PlayerId, &Swing)>,
     art: Res<HudArt>,
     frames: Res<TrailFrames>,
-    held: Single<(&Held, &Visibility), Without<Trail>>,
-    trail: Single<(&mut Sprite, &mut Transform, &mut Visibility), With<Trail>>,
+    weapons: Query<(&ViewOf, &Held, &Visibility), Without<Trail>>,
+    mut trails: Query<(&Trail, &mut Sprite, &mut Transform, &mut Visibility)>,
 ) {
-    let (mut sprite, mut transform, mut visible) = trail.into_inner();
-    let (held, visibility) = *held;
-    let Some(view) = held.art.as_ref().filter(|view| {
-        view.action.is_none()
-            && *visibility != Visibility::Hidden
-            && swing.id == held.id
-            && swing.trail > 0.
-    }) else {
-        visible.set_if_neq(Visibility::Hidden);
-        return;
-    };
-    visible.set_if_neq(Visibility::Visible);
-    frames.apply(&mut sprite, swing.empowered);
-    let (size, offset) = trail_bounds(&art, view.length);
-    sprite.custom_size = Some(size);
-    sprite.flip_y = swing.side < 0.;
-    sprite.color = Color::WHITE.with_alpha(swing.trail);
-    let (origin, angle) = view.transform(time.overstep_fraction());
-    let offset = vec2(offset.x, offset.y * swing.side);
-    transform.rotation = Quat::from_rotation_z(angle);
-    transform.translation = origin.extend(SWING_TRAIL_Z) + transform.rotation * offset.extend(0.);
+    for (trail, mut sprite, mut transform, mut visible) in &mut trails {
+        let (owner, held, visibility) = weapons.get(trail.0).unwrap();
+        let (&player, swing) = players.get(owner.0).unwrap();
+        let Some(view) = held.art.as_ref().filter(|view| {
+            view.action.is_none()
+                && *visibility != Visibility::Hidden
+                && swing.id == held.id
+                && swing.trail > 0.
+        }) else {
+            visible.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        visible.set_if_neq(Visibility::Visible);
+        frames.apply(&mut sprite, swing.empowered);
+        let (size, offset) = trail_bounds(&art, view.length);
+        sprite.custom_size = Some(size);
+        sprite.flip_y = swing.side < 0.;
+        sprite.color = Color::WHITE.with_alpha(swing.trail);
+        let (origin, angle) = view.transform(time.overstep_fraction());
+        let offset = vec2(offset.x, offset.y * swing.side);
+        transform.rotation = Quat::from_rotation_z(angle);
+        transform.translation = origin.extend(player_layer(SWING_TRAIL_Z, player))
+            + transform.rotation * offset.extend(0.);
+    }
 }
 
 #[cfg(test)]

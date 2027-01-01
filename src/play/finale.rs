@@ -50,7 +50,7 @@ pub(super) fn transform(
     mut commands: Commands,
     catalog: Res<Catalog>,
     data: Res<PipData>,
-    player: Single<(&mut Vitals, &mut Inventory, &Position), With<Player>>,
+    player: crate::LocalActor<(&mut Vitals, &mut Inventory, &Position), With<Player>>,
     companions: Query<Entity, With<summon::pet::Pet>>,
 ) {
     let (mut stats, mut bag, pos) = player.into_inner();

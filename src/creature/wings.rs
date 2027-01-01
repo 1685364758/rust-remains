@@ -1064,16 +1064,15 @@ fn psychic_attack_fires_at_the_remembered_point_after_losing_sight() {
     let mut world = World::new();
     world.insert_resource(game.decode::<PipData>("pip").unwrap());
     world.init_resource::<Messages<SpatialCue>>();
-    let mut state =
-        SystemState::<(Commands, crate::play::TeleGuard, Res<PipData>)>::new(&mut world);
-    let (mut commands, mut guard, pip) = state.get_mut(&mut world).unwrap();
+    let mut state = SystemState::<(Commands, grip::Targets, Res<PipData>)>::new(&mut world);
+    let (mut commands, mut targets, pip) = state.get_mut(&mut world).unwrap();
     let mut ctx = raider::Context {
+        population: &mut default(),
         source: 0,
         actor: &Player::new(vec2(1., 6.)),
         pet: None,
-        vitals: &mut Vitals::new(pip.physiology),
-        guard: &mut guard,
-        carried: None,
+        vitals: &Vitals::new(pip.physiology),
+        targets: &mut targets,
         senses: &mut default(),
         journey: &mut default(),
         content: &pip,

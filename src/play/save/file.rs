@@ -319,16 +319,13 @@ fn session_world(
     world.insert_resource(data);
     world.insert_resource(state.journey);
     world.insert_resource(state.room);
-    world.insert_resource(state.vision);
     world.init_resource::<Time<Fixed>>();
     world.init_resource::<Time<Real>>();
     world.init_resource::<Language>();
     world.init_resource::<StoryState>();
     world.init_resource::<Messages<Loaded>>();
     journey::init_transfer(&mut world);
-    world.init_resource::<crate::input::Pending>();
-    world.init_resource::<Controls>();
-    world.spawn((state.player, state.bag, state.stats));
+    world.spawn((state.player, state.bag, state.stats, state.vision));
     world.spawn_batch(state.drops);
     world
 }
@@ -355,13 +352,10 @@ fn saving_a_cleared_trial_collects_only_the_copy_until_departure() {
         let id = catalog.find(kind, reward, 0).unwrap();
         let mut world = trials::trial_world(game, room, journey);
         world.insert_resource(atlas);
-        world.init_resource::<vision::Vision>();
-        world.init_resource::<crate::input::Pending>();
         world.init_resource::<Messages<LevelUp>>();
         world.init_resource::<Language>();
         world.init_resource::<Messages<Loaded>>();
         journey::init_transfer(&mut world);
-        world.init_resource::<Controls>();
         let actor = world
             .query_filtered::<Entity, With<Player>>()
             .single(&world)

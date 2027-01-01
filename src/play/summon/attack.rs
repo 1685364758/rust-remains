@@ -4,7 +4,7 @@ use super::pet::Kind;
 use crate::{
     pip_data::{Affliction, RangedSpec},
     play::{
-        Cue, SpatialCue,
+        Cue, PlayerId, SpatialCue,
         ranged::{AlliedCycle, Discharge, Flights},
     },
     room::TILE,
@@ -112,7 +112,7 @@ impl Weapon {
 
     pub(super) fn step(
         &mut self,
-        (commands, flights, owner): (&mut Commands, &mut Flights, Entity),
+        (commands, flights, owner): (&mut Commands, &mut Flights, (PlayerId, Entity)),
         kind: Kind,
         center: Vec2,
         target: Option<Vec2>,

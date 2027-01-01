@@ -51,12 +51,30 @@ impl Thrown {
     }
 }
 
+/// Sampled once per physics step, in player order. A melee sweep may
+/// hit several shields, independently of the creature's current target.
+pub(super) struct Held {
+    pub body: Entity,
+    pub owner: usize,
+    pub recoil: f32,
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Targets<'w, 's> {
     pub(super) guard: TeleGuard<'w, 's>,
     held: Query<'w, 's, &'static EnemyLift>,
-    // Two casters can act on the same pulse before commands are applied.
+    // Include players' current grips before any other caster can claim them.
+    pub(super) carried: Local<'s, Vec<Held>>,
     pub(super) pending: Local<'s, Vec<Entity>>,
+}
+
+impl Targets<'_, '_> {
+    pub(super) fn holder(&self, id: Entity) -> Option<usize> {
+        self.carried
+            .iter()
+            .find(|held| held.body == id)
+            .map(|held| held.owner)
+    }
 }
 
 pub(super) struct Battle<'a, 'w, 's> {
@@ -70,7 +88,6 @@ pub(super) struct Battle<'a, 'w, 's> {
     pub(super) commands: &'a mut Commands<'w, 's>,
     pub(super) targets: &'a mut Targets<'w, 's>,
     pub(super) faction: i32,
-    pub(super) carried: Option<Entity>,
     pub(super) control_locked: bool,
 }
 
@@ -196,7 +213,11 @@ impl Caster {
             Self::Alicorn(_) => (0.25, 600.),
         };
         let targets = &mut *battle.targets;
-        let available = |id| !targets.pending.contains(&id) && !targets.held.contains(id);
+        let available = |id| {
+            targets.holder(id).is_none()
+                && !targets.pending.contains(&id)
+                && !targets.held.contains(id)
+        };
         let target = if !battle.control_locked
             && sees_player
             && available(battle.avatar)
@@ -220,7 +241,6 @@ impl Caster {
                     let item = &body.room.objects[prop.0];
                     item.loose_scenery()
                         && item.mass >= 1.
-                        && Some(*id) != battle.carried
                         && available(*id)
                         && item.enabled
                         && eye.distance_squared(pos.0) <= (radius / TILE).powi(2)
@@ -254,7 +274,10 @@ impl Grip {
 
     pub(super) fn guide(&mut self, battle: &mut Battle, body: &Body, facing: f32) -> bool {
         let (feet, reach, velocity) = match &mut self.target {
-            Target::Player(_, left) => {
+            Target::Player(id, left) => {
+                if *id != battle.avatar {
+                    return false;
+                }
                 let actor = &mut battle.player;
                 if actor.resisting_lift() {
                     *left = left.saturating_sub(1);
@@ -267,7 +290,7 @@ impl Grip {
                 (actor.feet, 150., &mut actor.velocity)
             }
             Target::Object(entity) => {
-                if battle.carried == Some(*entity) {
+                if battle.targets.holder(*entity).is_some() {
                     return false;
                 }
                 let Ok((_, prop, pos, _, speed)) = battle.targets.guard.boxes.get_mut(*entity)
@@ -294,7 +317,7 @@ impl Grip {
         Self::release(Some(self), battle.commands);
         let impulse = |x, mass, delta| self.caster.impulse(x, room.columns as f32, mass, delta);
         match self.target {
-            Target::Player(entity, _) if !battle.control_locked => {
+            Target::Player(entity, _) if entity == battle.avatar && !battle.control_locked => {
                 let actor = &mut battle.player;
                 actor.velocity +=
                     impulse(actor.feet.x, Player::MASS, vec2(100. * facing, 30.) / TILE);
@@ -306,7 +329,7 @@ impl Grip {
                     remaining: 30.,
                 });
             }
-            Target::Object(entity) if Some(entity) != battle.carried => {
+            Target::Object(entity) if battle.targets.holder(entity).is_none() => {
                 if let Ok((_, prop, pos, _, mut velocity)) =
                     battle.targets.guard.boxes.get_mut(entity)
                 {
@@ -318,7 +341,9 @@ impl Grip {
                         .commands
                         .entity(entity)
                         .entry::<crate::play::Falling>()
-                        .and_modify(move |mut body| body.begin_throw(faction));
+                        .and_modify(move |mut body| {
+                            body.begin_throw(crate::play::Lifter::Resident(faction))
+                        });
                 }
             }
             _ => (),
@@ -358,24 +383,26 @@ fn hostile_lift_respects_rank_mass_and_only_weakens_boss_throws_at_edges() {
 
 pub(in crate::creature) fn ward_cleanup(
     mut commands: Commands,
-    held: Query<(Entity, &EnemyLift)>,
+    held: Query<(Entity, &EnemyLift, Option<&Vitals>)>,
     controllers: Query<(&Brain, &Health)>,
 ) {
-    for (target, lift) in &held {
-        if !controllers.get(lift.source).is_ok_and(|(brain, health)| {
-            health.alive()
-                && match lift.spell {
-                    Spell::Pull => brain
-                        .power
-                        .as_deref()
-                        .is_some_and(|power| power.pulling(target)),
-                    Spell::Throw(caster) => match caster {
-                        Caster::Moon => brain.moon.as_ref().and_then(|moon| moon.grip),
-                        Caster::Alicorn(_) => brain.wings.as_deref().and_then(|w| w.grip()),
+    for (target, lift, player) in &held {
+        if player.is_some_and(|stats| stats.health <= 0.)
+            || !controllers.get(lift.source).is_ok_and(|(brain, health)| {
+                health.alive()
+                    && match lift.spell {
+                        Spell::Pull => brain
+                            .power
+                            .as_deref()
+                            .is_some_and(|power| power.pulling(target)),
+                        Spell::Throw(caster) => match caster {
+                            Caster::Moon => brain.moon.as_ref().and_then(|moon| moon.grip),
+                            Caster::Alicorn(_) => brain.wings.as_deref().and_then(|w| w.grip()),
+                        }
+                        .is_some_and(|grip| grip.entity() == target),
                     }
-                    .is_some_and(|grip| grip.entity() == target),
-                }
-        }) {
+            })
+        {
             commands.entity(target).remove::<EnemyLift>();
         }
     }
@@ -386,26 +413,22 @@ pub(in crate::creature) fn wall_damage(
     (room, journey, clock): (Res<Room>, Res<Journey>, Res<Time<Fixed>>),
     story: Res<crate::story::StoryState>,
     (catalog, pip): (Res<Catalog>, Res<PipData>),
-    mut focus: ResMut<crate::play::Focus>,
-    mut motion: MessageReader<MotionEvent>,
     mut players: Query<(
         Entity,
+        &PlayerId,
         &mut Thrown,
         &mut Player,
         &mut Vitals,
         &mut Inventory,
+        &mut crate::play::Focus,
     )>,
 ) {
-    let impact = motion.read().find_map(|event| match *event {
-        MotionEvent::ThrownImpact { at, scale } => Some((at, scale)),
-        _ => None,
-    });
-    for (entity, mut flight, mut player, mut stats, mut bag) in &mut players {
+    for (entity, &id, mut flight, mut player, mut stats, mut bag, mut focus) in &mut players {
         if !flight.active_in(journey.at) || stats.health <= 0. {
             commands.entity(entity).remove::<Thrown>();
             continue;
         }
-        let Some((_at, scale)) = impact else {
+        let Some((_at, scale)) = player.thrown_impact else {
             // The caster launches after player movement. Count only steps
             // in which the player actually moved under the throw.
             if player.exertion.thrown {
@@ -424,11 +447,11 @@ pub(in crate::creature) fn wall_damage(
         let raw = scale * flight.force;
         let amount =
             protection.hit_with_impact(&mut player, &mut stats, raw, 2, &mut bag, &mut focus);
-        let center = player.feet + Vec2::Y * player.height(&room) * 0.5;
+        let center = player.center(&room);
         #[cfg(feature = "client")]
         commands.write_message(HitFx::Contact {
             contact: Some(_at),
-            center,
+            body: HitFx::body(&player, &stats, &room),
             scale: 1.,
             wound: WoundFx {
                 kind: 2,
@@ -438,7 +461,7 @@ pub(in crate::creature) fn wall_damage(
         });
         commands.write_message(CombatNumber {
             center,
-            kind: NumberKind::Player,
+            kind: NumberKind::Player(id),
             amount,
             time: clock.elapsed_secs_f64(),
         });

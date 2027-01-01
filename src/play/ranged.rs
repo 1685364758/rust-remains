@@ -13,7 +13,7 @@ use crate::{
     pulse::{PulseData, PulseFx},
 };
 
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub(crate) struct Aim {
     // UnitPlayer.actions advances the equipped weapon and both quick hands.
     // A weapon also bound to a shortcut has just one clock and one pose.
@@ -135,6 +135,7 @@ impl Cycle {
     // reference frame sustains the sample without allocating on every tick.
     fn preparation(
         &mut self,
+        owner: PlayerId,
         sample: &str,
         x: f32,
         charge: Option<f32>,
@@ -148,6 +149,7 @@ impl Cycle {
         let before = self.sound_tick.floor();
         self.sound_tick += dt;
         (start || before < self.sound_tick.floor()).then(|| MotorCue {
+            owner,
             sample: sample.to_owned(),
             x,
             // Weapon.actions spends one reference frame after attack
@@ -228,7 +230,7 @@ impl Flights {
 
     pub(super) fn companion(
         &mut self,
-        owner: Entity,
+        (owner, entity): (PlayerId, Entity),
         symbol: &str,
         spec: &RangedSpec,
         origin: Vec2,
@@ -240,7 +242,8 @@ impl Flights {
             ..default()
         };
         let mut stats = WeaponStats::support(1.);
-        stats.effects.companion = Some(owner);
+        stats.effects.companion = Some(entity);
+        stats.effects.owner = owner;
         stats.effects.critical = strike::Critical::weapon(spec.crit, spec.crit_damage, 0.);
         self.allied(symbol, spec, aim, Vec2::ZERO, stats, None);
     }
@@ -270,11 +273,10 @@ impl Flights {
                     radius: 1.,
                 },
             );
-            flight.path.gunner = if stats.effects.companion.is_some() {
-                crate::pulse::Gunner::Companion
-            } else {
-                crate::pulse::Gunner::Fixed
-            };
+            flight.path.gunner = stats
+                .effects
+                .companion
+                .map_or(crate::pulse::Gunner::Fixed, crate::pulse::Gunner::Companion);
             flight.apply_round(spec, round, 0.);
             self.launch(flight);
         }
@@ -356,8 +358,9 @@ pub(crate) fn anchor(
     }
     let mut base = feet + Vec2::Y * height * if near { 0.4 } else { 0.7 };
     let facing = f32::from(player.facing);
-    if !near && player.ladder == 0 && (cursor.x - feet.x) * facing > room.player.width * 0.5 {
-        let front = base + Vec2::X * room.player.width * facing;
+    let width = player.size(room).x;
+    if !near && player.ladder == 0 && (cursor.x - feet.x) * facing > width * 0.5 {
+        let front = base + Vec2::X * width * facing;
         let tip = front + Vec2::X * (15. / TILE) * facing;
         if room.ray_blocker(front).is_none() && room.ray_blocker(tip).is_none() {
             base = front;
@@ -608,7 +611,15 @@ impl Flight {
         let dir = Vec2::from_angle(angle + offset);
         let knock = spec.knock * bonus.knock;
         Self {
-            path: Trajectory::launch(symbol, spec, pos, dir, bonus.speed, index),
+            path: Trajectory::launch(
+                crate::pulse::Gunner::Player(effects.owner),
+                symbol,
+                spec,
+                pos,
+                dir,
+                bonus.speed,
+                index,
+            ),
             blast: (spec.splash > 0.).then(|| burst::Burst {
                 area: crate::pip_data::TossArea::Blast,
                 repeat: false,
@@ -714,400 +725,432 @@ pub(super) fn primary_open(actor: &Player, bag: &Inventory) -> bool {
 /// Resolve the trigger once. UnitPlayer.control checks the quick hands
 /// before defense and the main weapon after it, including manual melee.
 pub(super) fn route(
-    mut aim: ResMut<Aim>,
-    swing: Res<swing::Swing>,
-    mut input: ResMut<Controls>,
-    mut sats: ResMut<sats::Sats>,
+    mut players: Query<(
+        &Player,
+        &Inventory,
+        &Vitals,
+        &mut Aim,
+        &swing::Swing,
+        &mut Controls,
+        &mut sats::Sats,
+    )>,
     (catalog, data): (Res<Catalog>, Res<crate::pip_data::PipData>),
-    player: Single<(&Player, &Inventory, &Vitals)>,
     room: Res<Room>,
 ) {
-    let (actor, bag, vitals) = *player;
-    let torso = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-    if vitals.health <= 0. || bag.rat_form() {
-        aim.equip([None; 3], torso);
-        aim.pull = None;
-        return;
-    }
-    let held = bag.held();
-    let keys = {
-        let primary = held.filter(|&id| {
-            let name = catalog.get(id).name.as_ref();
-            data.ranged.contains_key(name) || data.toss.contains_key(name)
-        });
-        // Both quick hands can hold a throw or a spell. Only WMagic rejects
-        // a hidden entry, so leave that check to the weapon below.
-        let quick = |slot| {
-            bag.slot(slot)
-                .filter(|&id| Inventory::accepts_slot(&catalog, &data, id, slot))
+    for (actor, bag, vitals, mut aim, swing, mut input, mut sats) in &mut players {
+        let torso = actor.center(&room);
+        if vitals.health <= 0. || bag.rat_form() {
+            aim.equip([None; 3], torso);
+            aim.pull = None;
+            continue;
+        }
+        let held = bag.held();
+        let keys = {
+            let primary = held.filter(|&id| {
+                let name = catalog.get(id).name.as_ref();
+                data.ranged.contains_key(name) || data.toss.contains_key(name)
+            });
+            // Both quick hands can hold a throw or a spell. Only WMagic rejects
+            // a hidden entry, so leave that check to the weapon below.
+            let quick = |slot| {
+                bag.slot(slot)
+                    .filter(|&id| Inventory::accepts_slot(&catalog, &data, id, slot))
+            };
+            [primary, quick(29), quick(30)]
         };
-        [primary, quick(29), quick(30)]
-    };
-    aim.equip(keys, torso);
+        aim.equip(keys, torso);
 
-    // UnitPlayer.atkWeapon lets a recovering hand keep its own input.
-    // WClub owns the hand until its stroke ends or the weapon detaches.
-    let owner = swing
-        .attacking()
-        .filter(|&id| held == Some(id))
-        .or_else(|| bag.firing_weapon());
-    // A reload locks G/T but leaves the primary available for preparation.
-    // A kick or a switch does the opposite. Empty shortcuts cancel nothing.
-    aim.pull = if !bag.reloading()
-        && let Some(quick) = aim.shortcut(keys, owner, &input)
-    {
-        sats.clear();
-        input.consume(&[Action::Defend]);
-        Some(quick)
-    } else if primary_open(actor, bag) && held.is_some() && (owner.is_none() || owner == held) {
-        Some((0, Action::Attack))
-    } else {
-        None
-    };
+        // UnitPlayer.atkWeapon lets a recovering hand keep its own input.
+        // WClub owns the hand until its stroke ends or the weapon detaches.
+        let owner = swing
+            .attacking()
+            .filter(|&id| held == Some(id))
+            .or_else(|| bag.firing_weapon());
+        // A reload locks G/T but leaves the primary available for preparation.
+        // A kick or a switch does the opposite. Empty shortcuts cancel nothing.
+        aim.pull = if !bag.reloading()
+            && let Some(quick) = aim.shortcut(keys, owner, &input)
+        {
+            sats.clear();
+            input.consume(&[Action::Defend]);
+            Some(quick)
+        } else if primary_open(actor, bag) && held.is_some() && (owner.is_none() || owner == held) {
+            Some((0, Action::Attack))
+        } else {
+            None
+        };
+    }
 }
 
 pub(super) fn advance(
-    state: (ResMut<Aim>, ResMut<Flights>, ResMut<sats::Sats>),
+    mut players: Query<(
+        &PlayerId,
+        &Player,
+        &mut Inventory,
+        &mut Vitals,
+        &mut Aim,
+        &mut sats::Sats,
+        &mut Controls,
+        &Pointer,
+        &mut Focus,
+    )>,
+    mut flights: ResMut<Flights>,
     mut tick: AttackInput,
-    resources: (Res<Catalog>, Res<PulseData>, ResMut<Controls>),
-    player: Single<(&Player, &mut Inventory, &mut Vitals)>,
+    (catalog, art): (Res<Catalog>, Res<PulseData>),
     room: Res<Room>,
     props: Contacts<'_, '_>,
     (mut commands, mut out): (Commands, Effects),
 ) {
-    let (mut aim, mut flights, mut sats) = state;
-    let (catalog, art, mut input) = resources;
     let data = &*tick.data;
-    let (actor, mut bag, mut vitals) = player.into_inner();
     let world_dt = tick.time.delta_secs() * REFERENCE_HZ;
-    let primary_dt = aim.hands[0]
-        .id
-        .map_or(world_dt, |id| sats.weapon_frames(id, world_dt));
-    let torso = actor.feet + Vec2::Y * actor.height(&room) * 0.5;
-    let can_start = aim.pull.is_some();
-    let (selected, action) = aim.pull.unwrap_or((0, Action::Attack));
-    let press = input.press_edge(action);
-    let trigger =
-        press.is_some() || input.held(action) || action == Action::Attack && input.automatic();
-    let order = if action == Action::Attack
-        && aim.hands[selected].id.is_some_and(|id| sats.for_weapon(id))
+    for (&owner, actor, mut bag, mut vitals, mut aim, mut sats, mut input, pointer, mut focus) in
+        &mut players
     {
-        aim.hands[selected].cycle.order(&sats)
-    } else {
-        None
-    };
-    let queued = order.is_some();
-    let cursor = tick.weapon_cursor(
-        &input,
-        press,
-        order.and(sats.aiming_at()),
-        torso + Vec2::X * f32::from(actor.facing) * room.player.width,
-    );
-    let hands = &mut aim.hands;
-    let mut active = None;
-    for (index, hand) in hands.iter_mut().enumerate() {
-        let Some(id) = hand.id else { continue };
-        let dt = if index == 0 { primary_dt } else { world_dt };
-        hand.track(actor, &room, cursor, bag.selected() != Some(id), dt);
-        hand.cycle.tick(index == selected, dt);
-        let def = catalog.get(id);
-        if let Some((spec, symbol)) = data.ranged_emitter(def) {
-            let casting = !spec.cast.is_empty();
-            if casting {
-                hand.center = tick.origins.position(actor, &room);
-            }
-            let turn = spec.turn_rate(hand.cycle.charge > 0. || bag.firing_weapon() == Some(id));
-            let handling = if casting {
-                1.
-            } else {
-                vitals.bonuses.value("drotMult", 1.)
-            };
-            let aligned = hand.point(cursor, turn * handling * dt);
-            if index == selected {
-                active = art
-                    .emit(symbol)
-                    .map(|marker| (id, spec, symbol, marker, data.entry(def), aligned));
-            }
+        let primary_dt = aim.hands[0]
+            .id
+            .map_or(world_dt, |id| sats.weapon_frames(id, world_dt));
+        let torso = actor.center(&room);
+        let can_start = aim.pull.is_some();
+        let (selected, action) = aim.pull.unwrap_or((0, Action::Attack));
+        let press = input.press_edge(action);
+        let trigger =
+            press.is_some() || input.held(action) || action == Action::Attack && input.automatic();
+        let order = if action == Action::Attack
+            && aim.hands[selected].id.is_some_and(|id| sats.for_weapon(id))
+        {
+            aim.hands[selected].cycle.order(&sats)
         } else {
-            hand.origin = hand.center;
-            hand.side = f32::from(actor.facing);
-        }
-    }
-    let aim = &mut hands[selected];
-    let dt = if selected == 0 { primary_dt } else { world_dt };
-    // A physical release rearms the trigger even when the next press is
-    // collected in the same fixed step. The weapon still owns its cooldown.
-    if !queued && (!trigger || press.is_some()) {
-        aim.release = 0.;
-    }
-    if let Some((id, spec, symbol, marker, entry, aligned)) = active {
-        let casting = !spec.cast.is_empty();
-        // WMagic.attack(true) skips Weapon.ready. A charged ray keeps
-        // firing along its current bearing as it turns toward a S.A.T.S. mark.
-        let trying = if queued {
-            sats.ready() && (casting || aligned)
-        } else {
-            trigger
+            None
         };
-        let variant = catalog.get(id).variant;
-        let mag = entry.magazine(variant);
-        // Weapon.actions emits the other dkol rounds itself. Releasing the
-        // trigger or queuing a reload does not cancel a committed series.
-        let empty = (trying || aim.cycle.series.is_some()) && mag.needs_reload(bag.loaded(id));
-        let jammed = bag.jammed(id);
-        if empty || jammed || bag.held() != Some(id) {
-            aim.cycle.series = None;
-        }
-        let follow_up = aim.cycle.series.is_some();
-        let quick_spell = casting && action != Action::Attack;
-        // A continuous semi-automatic pull cannot prepare another shot.
-        let latched =
-            !queued && !spec.repeat && !bag.alicorn() && trying && aim.release > 0. && !follow_up;
-        if latched {
-            aim.release = 3.;
-        }
-        let holding = follow_up
-            || trying && can_start && aim.cycle.accepts_pull(&mut input, action, latched, casting);
-        let disabled = casting && spell::Cost::disabled(&vitals);
-        let hidden = casting && bag.hidden(id);
-        let restriction = if disabled {
-            Some("info/noSpells")
-        } else if hidden {
-            Some("info/disSpell")
-        } else {
-            entry.weapon_restriction(&vitals.progress, None)
-        };
-        let condition = bag.durability(id).unwrap_or(1.);
-        let preparing = trying
-            && holding
-            && restriction.is_none()
-            && !empty
-            && !jammed
-            && (casting || condition > 0.);
-        let charge = aim.cycle.pull_charge(spec.warmup);
-        if !spec.prepare.is_empty() {
-            let x = aim.origin.x;
-            if let Some(cue) =
-                aim.cycle
-                    .preparation(&spec.prepare, x, preparing.then_some(charge), dt)
-            {
-                out.preparation.write(cue);
-            }
-        }
-        let ready = aim.cycle.prepare(preparing, spec.warmup, dt);
-        // Weapon.attack checks the holder before t_reload. An empty
-        // attempt releases the trigger, but a partial magazine can spool
-        // up while waiting. Never retarget a pending ammunition swap.
-        if holding && empty && bag.reloading() {
-            input.consume(&[action]);
-        } else if holding && (ready || !preparing) {
-            let wear = (1. - 2. * condition).max(0.);
-            if let Some(reason) = restriction {
-                if (disabled || hidden) && press.is_some() {
-                    sound_at(&mut tick.spatial, aim.origin, "nomagic", 1.);
+        let queued = order.is_some();
+        let cursor = pointer.weapon_cursor(
+            &input,
+            press,
+            order.and(sats.aiming_at()),
+            torso + Vec2::X * f32::from(actor.facing) * actor.size(&room).x,
+        );
+        let hands = &mut aim.hands;
+        let mut active = None;
+        for (index, hand) in hands.iter_mut().enumerate() {
+            let Some(id) = hand.id else { continue };
+            let dt = if index == 0 { primary_dt } else { world_dt };
+            hand.track(actor, &room, cursor, bag.selected() != Some(id), dt);
+            hand.cycle.tick(index == selected, dt);
+            let def = catalog.get(id);
+            if let Some((spec, symbol)) = data.ranged_emitter(def) {
+                let casting = !spec.cast.is_empty();
+                if casting {
+                    hand.center = tick.origins.position(actor, &room);
                 }
-                if !quick_spell {
-                    input.consume(&[action]);
-                }
-                if !quick_spell || press.is_some() {
-                    let notice = tick.focus.notify(reason);
-                    if disabled {
-                        notice.at = Some(aim.origin);
-                    }
-                }
-                aim.cycle.series = None;
-                sats.clear();
-            } else {
-                let (series, recovery) = aim.cycle.next(spec.burst, order);
-                let cost = spell::Cost::new(&vitals, spec.magic, spec.mana);
-                let attempt = if casting {
-                    if bag.attack_cooldown() > 0. {
-                        Err(AttackError::Busy)
-                    } else if let Some(reason) = cost.blocked(&vitals, spell::Cost::WEAPON_LIMIT) {
-                        // WMagic.attack spends three frames of recovery per
-                        // frame of accumulated charge after an exhausted cast.
-                        aim.cycle.recovery = charge * 3.;
-                        tick.focus.notify(reason).at = Some(aim.origin);
-                        sound_at(&mut tick.spatial, aim.origin, "nomagic", 1.);
-                        Err(AttackError::Disabled)
-                    } else {
-                        bag.reserve_cast(id, spec.rapid * recovery)
-                    }
+                let turn =
+                    spec.turn_rate(hand.cycle.charge > 0. || bag.firing_weapon() == Some(id));
+                let handling = if casting {
+                    1.
                 } else {
-                    bag.try_attack(
-                        &catalog,
-                        data,
-                        id,
-                        if follow_up {
-                            FirePhase::FollowUp(spec.rapid * recovery)
-                        } else {
-                            FirePhase::Pull(spec.rapid * recovery)
-                        },
-                        room.practice(),
-                        &vitals.bonuses,
-                    )
+                    vitals.bonuses.value("drotMult", 1.)
                 };
-                match attempt {
-                    Ok(()) => {
-                        let empty =
-                            (series.is_some() || queued) && mag.needs_reload(bag.loaded(id));
-                        aim.cycle.series = match series {
-                            Some(rest) if empty => {
-                                bag.finish_empty_burst(rest.left, spec.rapid);
-                                None
-                            }
-                            _ => series,
-                        };
-                        let mut bonus = WeaponStats::new(&vitals, entry, None);
-                        bonus.effects.critical.apply_player_weapon(
-                            spec.kind,
-                            spec.crit,
-                            spec.crit_damage,
-                        );
-                        if casting {
-                            cost.pay(&mut vitals, room.practice());
-                        }
-                        // One action pays the cost once. Each member of its
-                        // volley rolls and travels independently.
-                        let round = bag.ammo_id(id).map(|ammo| data.entry(catalog.get(ammo)));
-                        let profile = art.variant(symbol, variant);
-                        let profile = art.shot_profile(profile, bag.alicorn());
-                        let drift = fastrand::f32() - 0.5;
-                        let radius = vitals.bonuses.value("explRadMult", 1.);
-                        let bypass = WeaponStats::bypass_chance(&vitals, spec.crit);
-                        for index in 0..spec.count {
-                            let volley = Volley {
-                                wear,
-                                drift,
-                                index,
-                                radius,
-                            };
-                            let mut flight =
-                                Flight::new(profile, aim, marker, spec, &bonus, volley);
-                            flight.apply_round(spec, round, bypass);
-                            if queued {
-                                flight.designated = sats.aimed_entity();
-                            } else {
-                                // A deliberate hull shot bypasses the stray-fire gate.
-                                // It still has to cross the moving damage rectangle.
-                                flight.designated = tick.focus.selected.filter(|&id| {
-                                    props.get(id).is_ok_and(|target| {
-                                        room.objects[target.prop.0].id == "thunderhead"
-                                    })
-                                });
-                                flight.apply_stance(actor, aim.side, &vitals);
-                            }
-                            flights.launch(flight);
-                        }
-                        if let Some(order) = order {
-                            sats.used(
-                                order,
-                                !empty
-                                    && (series.is_some() || !bag.reloading())
-                                    && bag.durability(id) != Some(0.),
-                            );
-                        }
-                        let visual = &art.visuals[symbol];
-                        if !casting && visual.shell {
-                            // Cases leave the receiver on every shot, even
-                            // while the previous muzzle flash is still playing.
-                            out.fx.write(PulseFx::shell(aim.origin, aim.side));
-                        }
-                        #[cfg(any(feature = "client", test))]
-                        if !casting || spec.warmup == 0 {
-                            // The weapon body runs t_shoot even if there is no muzzle light.
-                            aim.cycle
-                                .flash(visual.flash.map_or(0, |clip| clip.count), dt);
-                        }
-                        out.signals.write(Disturbance {
-                            noise: spec.noise,
-                            shine: spec.shine,
-                        });
-                        if spec.sound != spec.prepare {
-                            sound_at(&mut tick.spatial, aim.origin, &spec.sound, 1.);
-                        }
-                        aim.impulse(spec.recoil, vitals.bonuses.value("recoilMult", 1.));
-                        aim.release = 3.;
+                let aligned = hand.point(cursor, turn * handling * dt);
+                if index == selected {
+                    active = art
+                        .emit(symbol)
+                        .map(|marker| (id, spec, symbol, marker, data.entry(def), aligned));
+                }
+            } else {
+                hand.origin = hand.center;
+                hand.side = f32::from(actor.facing);
+            }
+        }
+        let aim = &mut hands[selected];
+        let dt = if selected == 0 { primary_dt } else { world_dt };
+        // A physical release rearms the trigger even when the next press is
+        // collected in the same fixed step. The weapon still owns its cooldown.
+        if !queued && (!trigger || press.is_some()) {
+            aim.release = 0.;
+        }
+        if let Some((id, spec, symbol, marker, entry, aligned)) = active {
+            let casting = !spec.cast.is_empty();
+            // WMagic.attack(true) skips Weapon.ready. A charged ray keeps
+            // firing along its current bearing as it turns toward a S.A.T.S. mark.
+            let trying = if queued {
+                sats.ready() && (casting || aligned)
+            } else {
+                trigger
+            };
+            let variant = catalog.get(id).variant;
+            let mag = entry.magazine(variant);
+            // Weapon.actions emits the other dkol rounds itself. Releasing the
+            // trigger or queuing a reload does not cancel a committed series.
+            let empty = (trying || aim.cycle.series.is_some()) && mag.needs_reload(bag.loaded(id));
+            let jammed = bag.jammed(id);
+            if empty || jammed || bag.held() != Some(id) {
+                aim.cycle.series = None;
+            }
+            let follow_up = aim.cycle.series.is_some();
+            let quick_spell = casting && action != Action::Attack;
+            // A continuous semi-automatic pull cannot prepare another shot.
+            let latched = !queued
+                && !spec.repeat
+                && !bag.alicorn()
+                && trying
+                && aim.release > 0.
+                && !follow_up;
+            if latched {
+                aim.release = 3.;
+            }
+            let holding = follow_up
+                || trying
+                    && can_start
+                    && aim.cycle.accepts_pull(&mut input, action, latched, casting);
+            let disabled = casting && spell::Cost::disabled(&vitals);
+            let hidden = casting && bag.hidden(id);
+            let restriction = if disabled {
+                Some("info/noSpells")
+            } else if hidden {
+                Some("info/disSpell")
+            } else {
+                entry.weapon_restriction(&vitals.progress, None)
+            };
+            let condition = bag.durability(id).unwrap_or(1.);
+            let preparing = trying
+                && holding
+                && restriction.is_none()
+                && !empty
+                && !jammed
+                && (casting || condition > 0.);
+            let charge = aim.cycle.pull_charge(spec.warmup);
+            if !spec.prepare.is_empty() {
+                let x = aim.origin.x;
+                if let Some(cue) =
+                    aim.cycle
+                        .preparation(owner, &spec.prepare, x, preparing.then_some(charge), dt)
+                {
+                    out.preparation.write(cue);
+                }
+            }
+            let ready = aim.cycle.prepare(preparing, spec.warmup, dt);
+            // Weapon.attack checks the holder before t_reload. An empty
+            // attempt releases the trigger, but a partial magazine can spool
+            // up while waiting. Never retarget a pending ammunition swap.
+            if holding && empty && bag.reloading() {
+                input.consume(&[action]);
+            } else if holding && (ready || !preparing) {
+                let wear = (1. - 2. * condition).max(0.);
+                if let Some(reason) = restriction {
+                    if (disabled || hidden) && press.is_some() {
+                        sound_at(&mut tick.spatial, aim.origin, "nomagic", 1.);
                     }
-                    Err(AttackError::Busy) => {}
-                    Err(error @ (AttackError::Misfire | AttackError::Jammed)) => {
-                        // Weapon.shoot kicks the receiver without raising
-                        // the barrel. A fresh jam leaves the trigger live
-                        // for weaponAttack to start clearing it.
-                        aim.cycle.series = if error == AttackError::Jammed {
-                            None
+                    if !quick_spell {
+                        input.consume(&[action]);
+                    }
+                    if !quick_spell || press.is_some() {
+                        let notice = focus.notify(reason);
+                        if disabled {
+                            notice.at = Some(aim.origin);
+                        }
+                    }
+                    aim.cycle.series = None;
+                    sats.clear();
+                } else {
+                    let (series, recovery) = aim.cycle.next(spec.burst, order);
+                    let cost = spell::Cost::new(&vitals, spec.magic, spec.mana);
+                    let attempt = if casting {
+                        if bag.attack_cooldown() > 0. {
+                            Err(AttackError::Busy)
+                        } else if let Some(reason) =
+                            cost.blocked(&vitals, spell::Cost::WEAPON_LIMIT)
+                        {
+                            // WMagic.attack spends three frames of recovery per
+                            // frame of accumulated charge after an exhausted cast.
+                            aim.cycle.recovery = charge * 3.;
+                            focus.notify(reason).at = Some(aim.origin);
+                            sound_at(&mut tick.spatial, aim.origin, "nomagic", 1.);
+                            Err(AttackError::Disabled)
                         } else {
-                            series
-                        };
-                        if !jammed {
-                            aim.recoil = 2.;
+                            bag.reserve_cast(id, spec.rapid * recovery)
                         }
-                    }
-                    Err(error) => {
-                        aim.cycle.series = None;
-                        if !casting || error != AttackError::Disabled {
-                            input.consume(&[action]);
+                    } else {
+                        bag.try_attack(
+                            &catalog,
+                            data,
+                            id,
+                            if follow_up {
+                                FirePhase::FollowUp(spec.rapid * recovery)
+                            } else {
+                                FirePhase::Pull(spec.rapid * recovery)
+                            },
+                            room.practice(),
+                            &vitals.bonuses,
+                        )
+                    };
+                    match attempt {
+                        Ok(()) => {
+                            let empty =
+                                (series.is_some() || queued) && mag.needs_reload(bag.loaded(id));
+                            aim.cycle.series = match series {
+                                Some(rest) if empty => {
+                                    bag.finish_empty_burst(rest.left, spec.rapid);
+                                    None
+                                }
+                                _ => series,
+                            };
+                            let mut bonus = WeaponStats::new(&vitals, entry, None);
+                            bonus.effects.owner = owner;
+                            bonus.effects.critical.apply_player_weapon(
+                                spec.kind,
+                                spec.crit,
+                                spec.crit_damage,
+                            );
+                            if casting {
+                                cost.pay(&mut vitals, room.practice());
+                            }
+                            // One action pays the cost once. Each member of its
+                            // volley rolls and travels independently.
+                            let round = bag.ammo_id(id).map(|ammo| data.entry(catalog.get(ammo)));
+                            let profile = art.variant(symbol, variant);
+                            let profile = art.shot_profile(profile, bag.alicorn());
+                            let drift = fastrand::f32() - 0.5;
+                            let radius = vitals.bonuses.value("explRadMult", 1.);
+                            let bypass = WeaponStats::bypass_chance(&vitals, spec.crit);
+                            for index in 0..spec.count {
+                                let volley = Volley {
+                                    wear,
+                                    drift,
+                                    index,
+                                    radius,
+                                };
+                                let mut flight =
+                                    Flight::new(profile, aim, marker, spec, &bonus, volley);
+                                flight.apply_round(spec, round, bypass);
+                                if queued {
+                                    flight.designated = sats.aimed_entity();
+                                } else {
+                                    // A deliberate hull shot bypasses the stray-fire gate.
+                                    // It still has to cross the moving damage rectangle.
+                                    flight.designated = focus.selected.filter(|&id| {
+                                        props.get(id).is_ok_and(|target| {
+                                            room.objects[target.prop.0].id == "thunderhead"
+                                        })
+                                    });
+                                    flight.apply_stance(actor, aim.side, &vitals);
+                                }
+                                flights.launch(flight);
+                            }
+                            if let Some(order) = order {
+                                sats.used(
+                                    order,
+                                    !empty
+                                        && (series.is_some() || !bag.reloading())
+                                        && bag.durability(id) != Some(0.),
+                                );
+                            }
+                            let visual = &art.visuals[symbol];
+                            if !casting && visual.shell {
+                                // Cases leave the receiver on every shot, even
+                                // while the previous muzzle flash is still playing.
+                                out.fx.write(PulseFx::shell(aim.origin, aim.side));
+                            }
+                            #[cfg(any(feature = "client", test))]
+                            if !casting || spec.warmup == 0 {
+                                // The weapon body runs t_shoot even if there is no muzzle light.
+                                aim.cycle
+                                    .flash(visual.flash.map_or(0, |clip| clip.count), dt);
+                            }
+                            out.signals.write(Disturbance {
+                                owner,
+                                noise: spec.noise,
+                                shine: spec.shine,
+                            });
+                            if spec.sound != spec.prepare {
+                                sound_at(&mut tick.spatial, aim.origin, &spec.sound, 1.);
+                            }
+                            aim.impulse(spec.recoil, vitals.bonuses.value("recoilMult", 1.));
+                            aim.release = 3.;
                         }
-                        if error != AttackError::Reloading {
-                            sats.clear();
+                        Err(AttackError::Busy) => {}
+                        Err(error @ (AttackError::Misfire | AttackError::Jammed)) => {
+                            // Weapon.shoot kicks the receiver without raising
+                            // the barrel. A fresh jam leaves the trigger live
+                            // for weaponAttack to start clearing it.
+                            aim.cycle.series = if error == AttackError::Jammed {
+                                None
+                            } else {
+                                series
+                            };
+                            if !jammed {
+                                aim.recoil = 2.;
+                            }
+                        }
+                        Err(error) => {
+                            aim.cycle.series = None;
+                            if !casting || error != AttackError::Disabled {
+                                input.consume(&[action]);
+                            }
+                            if error != AttackError::Reloading {
+                                sats.clear();
+                            }
                         }
                     }
                 }
             }
-        }
-    } else if let Some(id) = aim.id
-        && let def = catalog.get(id)
-        && let Some(spec) = data.toss.get(def.name.as_ref())
-        && let Some(stack) = catalog.find(GoodKind::Item, &def.name, 0)
-    {
-        let shortcut = action != Action::Attack;
-        let fire = can_start && if queued { sats.ready() } else { trigger };
-        // UnitPlayer consumes a quick throw on the attempt, even while
-        // WThrow is still recovering. It must not fire on a later tick.
-        if fire && shortcut {
-            input.consume(&[action]);
-        }
-        if fire && !queued && !bag.alicorn() && aim.release > 0. {
-            aim.release = 3.;
-            input.consume(&[action]);
-        } else if fire {
-            let modifiers = WeaponStats::new(&vitals, data.entry(def), Some(spec));
-            if modifiers.confidence <= 0. {
-                tick.focus.notify("info/weaponSkillLevel");
+        } else if let Some(id) = aim.id
+            && let def = catalog.get(id)
+            && let Some(spec) = data.toss.get(def.name.as_ref())
+            && let Some(stack) = catalog.find(GoodKind::Item, &def.name, 0)
+        {
+            let shortcut = action != Action::Attack;
+            let fire = can_start && if queued { sats.ready() } else { trigger };
+            // UnitPlayer consumes a quick throw on the attempt, even while
+            // WThrow is still recovering. It must not fire on a later tick.
+            if fire && shortcut {
                 input.consume(&[action]);
-                sats.clear();
-            } else {
-                match bag.try_toss(id, stack, spec.rapid, room.practice()) {
-                    Ok(()) => {
-                        let start =
-                            if spec.motion.placed() && !toss::can_place(&room, aim.origin, spec) {
+            }
+            if fire && !queued && !bag.alicorn() && aim.release > 0. {
+                aim.release = 3.;
+                input.consume(&[action]);
+            } else if fire {
+                let mut modifiers = WeaponStats::new(&vitals, data.entry(def), Some(spec));
+                modifiers.effects.owner = owner;
+                if modifiers.confidence <= 0. {
+                    focus.notify("info/weaponSkillLevel");
+                    input.consume(&[action]);
+                    sats.clear();
+                } else {
+                    match bag.try_toss(id, stack, spec.rapid, room.practice()) {
+                        Ok(()) => {
+                            let start = if spec.motion.placed()
+                                && !toss::can_place(&room, aim.origin, spec)
+                            {
                                 torso
                             } else {
                                 aim.origin
                             };
-                        let item = toss::Toss::new(
-                            id,
-                            spec,
-                            &vitals,
-                            &modifiers,
-                            start,
-                            cursor,
-                            press.map_or_else(|| input.held(Action::Run), |e| e.held(Action::Run)),
-                        );
-                        let mut projectile = commands.spawn((Terrain, item));
-                        if spec.motion.placed() {
-                            projectile.insert(Health(data.entry(def).max_hp as f32));
+                            let item = toss::Toss::new(
+                                id,
+                                spec,
+                                &vitals,
+                                &modifiers,
+                                start,
+                                cursor,
+                                press.map_or_else(
+                                    || input.held(Action::Run),
+                                    |e| e.held(Action::Run),
+                                ),
+                            );
+                            let mut projectile = commands.spawn((Terrain, item));
+                            if spec.motion.placed() {
+                                projectile.insert(Health(data.entry(def).max_hp as f32));
+                            }
+                            if let Some(order) = order {
+                                sats.used(order, bag.quantity(stack) > 0);
+                            }
+                            sound_at(&mut tick.spatial, aim.origin, &spec.sound, 1.);
+                            aim.release = 3.;
                         }
-                        if let Some(order) = order {
-                            sats.used(order, bag.quantity(stack) > 0);
+                        Err(AttackError::Busy) => {}
+                        Err(_) => {
+                            input.consume(&[action]);
+                            sats.clear();
                         }
-                        sound_at(&mut tick.spatial, aim.origin, &spec.sound, 1.);
-                        aim.release = 3.;
-                    }
-                    Err(AttackError::Busy) => {}
-                    Err(_) => {
-                        input.consume(&[action]);
-                        sats.clear();
                     }
                 }
             }
@@ -1119,4 +1162,5 @@ pub(super) fn advance(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/play/ranged.rs"]
 mod tests;

@@ -51,7 +51,7 @@ impl Journey {
 }
 
 pub(crate) fn rescale_difficulty(
-    stats: Single<&Vitals>,
+    stats: crate::LocalActor<&Vitals>,
     data: Res<CreatureData>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,

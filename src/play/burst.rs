@@ -263,6 +263,7 @@ impl Burst {
             // explGas calls Unit.damage directly. Keep source attribution
             // without reapplying a projectile's status or critical roll.
             let mut effects = HitEffects::plain();
+            effects.owner = self.effects.owner;
             effects.resident_attacker = self.effects.resident_attacker;
             effects.periodic = match self.effects.periodic {
                 None => Some(Periodic::PlayerCloud),
@@ -430,7 +431,7 @@ pub(super) fn resolve(
     mut incoming: ResMut<Messages<Burst>>,
     targets: Contacts,
     residents: Query<&crate::creature::Brain>,
-    mut player: Single<(&mut Player, &mut Vitals, &mut Inventory)>,
+    mut players: Query<hazards::HitPlayer>,
     mut out: Feedback,
 ) {
     for ref item in incoming.drain() {
@@ -447,58 +448,64 @@ pub(super) fn resolve(
         }
         let wave = Wave::detonate(*item, &mut room, |room, hit| out.walls.strike(room, hit));
         out.loose.apply(&wave, *item, &room);
-        let (actor, stats, bag) = &mut *player;
-        let size = vec2(room.player.width, actor.height(&room));
-        let middle = actor.feet + Vec2::Y * size.y * 0.5;
-        let exposure = wave.contact(*item, &room, middle, size, actor.support.is_some());
-        // Feedback::hurt handles room immunity. Unit.udarBullet still applies
-        // knockback when the player takes no damage in training.
-        if exposure.scale > 0. && stats.health > 0. {
-            let self_damage = match (item.effects.periodic, item.effects.weapon) {
-                (None, Some(_)) | (Some(Periodic::CreatureBlast(100)), _) => {
-                    stats.bonuses.value("autoExpl", 1.)
+        out.summoned.hit_tiles(*item);
+        for mut player in &mut players {
+            let id = *player.id;
+            let (middle, size) = player.actor.bounds(&room);
+            let exposure = wave.contact(*item, &room, middle, size, player.actor.support.is_some());
+            // Feedback::hurt handles room immunity. Unit.udarBullet still applies
+            // knockback when the player takes no damage in training.
+            if exposure.scale > 0. && player.stats.health > 0. {
+                let self_damage = if id == item.effects.owner
+                    && matches!(
+                        (item.effects.periodic, item.effects.weapon),
+                        (None, Some(_)) | (Some(Periodic::CreatureBlast(100)), _)
+                    ) {
+                    player.stats.bonuses.value("autoExpl", 1.)
+                } else {
+                    1.
+                };
+                // Bullet.explBullet calls udarBullet separately for each hit.
+                // Gas uses a direct damage pulse and has no weapon penetration.
+                let hit = health::DirectHit::projectile(
+                    crate::creature::damage_roll(item.damage * exposure.scale * self_damage),
+                    item.kind,
+                    effects,
+                );
+                let allows_effects = out
+                    .contact
+                    .hurt(&time, &room, &mut player, hit, None)
+                    .allows_effects(&player.stats);
+                if allows_effects
+                    && let Some(proc) = effects.affliction
+                    && proc.triggered()
+                    && let Some(key) = player.stats.ranged_effect(
+                        &out.contact.data,
+                        &out.contact.protection(&player.bag),
+                        proc.kind,
+                        proc.power,
+                    )
+                {
+                    player.focus.notify(key);
                 }
-                _ => 1.,
-            };
-            // Bullet.explBullet calls udarBullet separately for each hit.
-            // Gas uses a direct damage pulse and has no weapon penetration.
-            let hit = health::DirectHit::projectile(
-                crate::creature::damage_roll(item.damage * exposure.scale * self_damage),
-                item.kind,
-                effects,
-            );
-            let allows_effects = out
-                .contact
-                .hurt(&time, &room, (actor, stats, bag), hit, None)
-                .allows_effects(stats);
-            if allows_effects
-                && let Some(proc) = effects.affliction
-                && proc.triggered()
-                && let Some(key) = stats.ranged_effect(
-                    &out.contact.data,
-                    &out.contact.protection(bag),
-                    proc.kind,
-                    proc.power,
-                )
-            {
-                out.contact.focus.notify(key);
+                if allows_effects
+                    && let Some(power) = effects.incendiary
+                    && player.stats.incendiary_round(&out.contact.data, power)
+                {
+                    player.focus.notify("eff_start/burning");
+                }
+                out.contact
+                    .protection(&player.bag)
+                    .knockback(&mut player.actor, exposure.impulse);
             }
-            if allows_effects
-                && let Some(power) = effects.incendiary
-                && stats.incendiary_round(&out.contact.data, power)
-            {
-                out.contact.focus.notify("eff_start/burning");
+            let mut summoned = *item;
+            if room.unit_immunity(&out.contact.data, item.kind) {
+                // Tile destruction is independent of immunity to damage.
+                summoned.damage = 0.;
             }
-            out.contact
-                .protection(bag)
-                .knockback(actor, exposure.impulse);
+            out.summoned
+                .hit_units(&room, (id, &mut player.stats), summoned, &effects, &wave);
         }
-        let mut summoned = *item;
-        if room.unit_immunity(&out.contact.data, item.kind) {
-            // Tile destruction is independent of immunity to damage.
-            summoned.damage = 0.;
-        }
-        out.summoned.affect(&room, stats, summoned, &effects, &wave);
         for (entity, bounds, _) in toss::living(&out.bodies) {
             let point = bounds.center();
             let scale = wave.contact(*item, &room, point, bounds.size(), true).scale;
@@ -560,27 +567,67 @@ pub(super) fn resolve(
 }
 
 #[cfg(all(test, feature = "client"))]
-#[test]
-#[ignore = "requires compiled player data"]
-fn training_blasts_stack_without_hurting_the_player() {
+fn blast_scene() -> (World, Schedule, Entity) {
     let (mut world, _, target, _) = strike::mortal_target();
     world.despawn(target);
-    let mut room = crate::creature::tests::arena();
-    room.train = true;
-    world.insert_resource(room);
+    world.insert_resource(crate::creature::tests::arena());
     world.init_resource::<StoryState>();
     world.init_resource::<Messages<Burst>>();
     world.init_resource::<crate::breakable::WallChanges>();
     world.init_resource::<Messages<TrapEffect>>();
+    world.init_resource::<Messages<crate::creature::HitFx>>();
     let id = world
         .query_filtered::<Entity, With<Player>>()
         .single(&world)
         .unwrap();
     world.get_mut::<Player>(id).unwrap().feet = vec2(4., 1.1);
-    let hp = world.get::<Vitals>(id).unwrap().health;
-    let blast = traps::explosion(vec2(3., 1.2), 3., 100., 30., Periodic::CreatureBlast(100));
     let mut schedule = Schedule::default();
     schedule.add_systems(resolve);
+    (world, schedule, id)
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+#[ignore = "requires compiled player data"]
+fn one_blast_hits_each_player_but_only_the_thrower_gets_self_protection() {
+    use crate::progression::{Contribution, Operation, Step};
+    let (mut world, mut schedule, host) = blast_scene();
+    world.resource_mut::<Room>().tiles[3].hp = 100.;
+    let guest = strike::spawn_guest(&mut world, vec2(2., 1.1));
+    for actor in [host, guest] {
+        world
+            .get_mut::<Vitals>(actor)
+            .unwrap()
+            .bonuses
+            .add_effect(Contribution {
+                source: "test",
+                target: "autoExpl",
+                step: Step(Operation::Set, 0.),
+            });
+    }
+    let hp = world.get::<Vitals>(host).unwrap().health;
+    let mut blast = traps::explosion(vec2(3., 1.2), 3., 40., 30., Periodic::Discharge);
+    blast.effects = HitEffects::plain();
+    blast.effects.owner = PlayerId(1);
+    blast.effects.weapon = Some(strike::PlayerWeapon::Projectile);
+    world.write_message(blast);
+    schedule.run(&mut world);
+    assert_eq!(world.resource::<Room>().tiles[3].hp, 70.);
+    assert_eq!(world.resource::<Messages<TrapEffect>>().len(), 1);
+    assert!(world.get::<Player>(host).unwrap().velocity.x > 0.);
+    assert!(world.get::<Player>(guest).unwrap().velocity.x < 0.);
+    assert!(world.get::<Vitals>(host).unwrap().health < hp);
+    assert_eq!(world.get::<Vitals>(guest).unwrap().health, hp);
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+#[ignore = "requires compiled player data"]
+fn training_blasts_stack_without_hurting_the_player() {
+    let (mut world, mut schedule, id) = blast_scene();
+    world.resource_mut::<Room>().train = true;
+    let hp = world.get::<Vitals>(id).unwrap().health;
+    let blast = traps::explosion(vec2(3., 1.2), 3., 100., 30., Periodic::CreatureBlast(100));
     let mut previous = Vec2::ZERO;
     for _ in 0..2 {
         world.write_message(blast);

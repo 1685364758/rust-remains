@@ -493,7 +493,7 @@ impl Brain {
             ctx.journey.at,
             ctx.content,
             ctx.commands,
-            Some(&ctx.senses.population),
+            Some(ctx.population),
             |cmd, sample| {
                 cmd.write_message(SpatialCue(Cue(sample.into(), 1.), origin));
             },

@@ -126,41 +126,40 @@ fn opponent(room: &Room, (entity, prop, pose, rotation, hp, _): Candidate) -> Op
     })
 }
 
+pub(super) struct Owner<'a> {
+    pub id: PlayerId,
+    pub actor: &'a Player,
+    pub sight: &'a vision::Vision,
+    pub senses: Option<&'a crate::creature::Senses>,
+    pub pet: Entity,
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Orders<'w, 's> {
-    senses: Query<'w, 's, &'static crate::creature::Senses>,
-    followers: Query<'w, 's, Entity, With<pet::Pet>>,
     targets: Query<'w, 's, Candidate<'static>, Without<Intangible>>,
     velocities: Query<'w, 's, &'static LinearVelocity>,
     brains: Query<'w, 's, &'static mut Brain>,
     creatures: Res<'w, CreatureData>,
-    input: Res<'w, Controls>,
-    pointer: Res<'w, Pointer>,
-    sight: Res<'w, vision::Vision>,
     story: Res<'w, StoryState>,
 }
 
 impl Orders<'_, '_> {
-    fn neutral(&self, entity: Entity, turret: Option<&Turret>) -> bool {
-        let Ok(senses) = self.senses.single() else {
+    fn neutral(&self, owner: &Owner, entity: Entity, turret: Option<&Turret>) -> bool {
+        let Some(senses) = owner.senses else {
             return false;
         };
         let hostility = turret
             .map(|t| &t.hostility)
             .or_else(|| self.brains.get(entity).ok().map(|b| &b.hostility));
         senses.pacifies(hostility.is_some_and(|h| {
-            h.player()
-                || self
-                    .followers
-                    .single()
-                    .is_ok_and(|id| h.hostile_to(crate::creature::Offender::Companion(id)))
+            h.player(owner.id) || h.hostile_to(crate::creature::Offender::Companion(owner.pet))
         }))
     }
 
     pub fn target(
         &self,
         room: &Room,
-        owner: &Player,
+        owner: &Owner,
         body: &Shield,
         order: Order,
     ) -> Option<Target> {
@@ -168,7 +167,7 @@ impl Orders<'_, '_> {
         let target = opponent(room, candidate)?;
         if matches!(order, Order::Automatic(_))
             && !room.objects[target.index].is_boss()
-            && self.neutral(candidate.0, candidate.5)
+            && self.neutral(owner, candidate.0, candidate.5)
         {
             return None;
         }
@@ -179,16 +178,7 @@ impl Orders<'_, '_> {
         {
             return None;
         }
-        self.tracks(room, owner, body, target.center)
-            .then_some(target)
-    }
-
-    fn tracks(&self, room: &Room, owner: &Player, body: &Shield, point: Vec2) -> bool {
-        // Shared sight permits pursuit. Firing and starting a blade dash
-        // still require the companion's own unobstructed path.
-        sees(room, body, point)
-            || Group::Player.shares_sight_with(Group::Companions)
-                && self.sight.observes(room, owner, point)
+        tracks(room, owner.actor, owner.sight, body, target.center).then_some(target)
     }
 
     /// Test the whole path of the circular blade in the target's local
@@ -234,8 +224,8 @@ impl Orders<'_, '_> {
         &self,
         room: &Room,
         button: &mut Button,
-        owner: &Player,
-        selected: Option<Entity>,
+        owner: &Owner,
+        (input, pointer, selected): (&Controls, &Pointer, Option<Entity>),
         body: &Shield,
         step: f32,
     ) -> Option<Order> {
@@ -244,7 +234,6 @@ impl Orders<'_, '_> {
             *button = Button::default();
             return None;
         }
-        let input = &self.input;
         let signal = button.step(
             input.held(Pet),
             input.pressed(Pet),
@@ -264,11 +253,11 @@ impl Orders<'_, '_> {
             return self.target(room, owner, body, order).map(|_| order);
         }
         let point = if recall {
-            owner.feet + Vec2::Y
+            owner.actor.feet + Vec2::Y
         } else {
-            self.pointer.0?
+            pointer.0?
         };
-        (room.base || self.sight.can_direct_pet(point)).then_some(Order::Go {
+        (room.base || owner.sight.can_direct_pet(point)).then_some(Order::Go {
             // goto stores a foot position 20 source pixels below the cursor.
             center: point + Vec2::Y * (body.half.y - 20. / TILE),
             recall,
@@ -281,6 +270,7 @@ impl Orders<'_, '_> {
     fn can_engage(
         &self,
         room: &Room,
+        owner: &Owner,
         target: Target,
         turret: Option<&Turret>,
         round: Option<&RangedSpec>,
@@ -290,7 +280,7 @@ impl Orders<'_, '_> {
         // goes through UnitPet.atk and can keep striking a practice target.
         let brain = self.brains.get(target.entity).ok();
         if obj.kind == Kind::Training
-            || !obj.is_boss() && self.neutral(target.entity, turret)
+            || !obj.is_boss() && self.neutral(owner, target.entity, turret)
             || brain.is_some_and(|b| !b.visible_for_targeting())
         {
             return false;
@@ -335,7 +325,7 @@ impl Orders<'_, '_> {
     pub fn scan(
         &self,
         room: &Room,
-        owner: &Player,
+        owner: &Owner,
         body: &Shield,
         current: Option<Target>,
         kind: pet::Kind,
@@ -363,12 +353,19 @@ impl Orders<'_, '_> {
                     && !obj.actor.as_ref().is_some_and(|a| a.no_agro)
                     && enemy_feet.distance_squared(feet) <= (800. / TILE).powi(2)
                     && !room.wet(target.center + (target.center - enemy_feet) * 0.5)
-                    && self.can_engage(room, target, turret, round.as_ref())
-                    && self.tracks(room, owner, body, target.center))
+                    && self.can_engage(room, owner, target, turret, round.as_ref())
+                    && tracks(room, owner.actor, owner.sight, body, target.center))
                 .then_some(target)
             })
             .min_by_key(|t| (t.index, t.entity))
     }
+}
+
+fn tracks(room: &Room, owner: &Player, sight: &vision::Vision, body: &Shield, point: Vec2) -> bool {
+    // Shared sight permits pursuit. Firing and starting a blade dash
+    // still require the companion's own unobstructed path.
+    sees(room, body, point)
+        || Group::Player.shares_sight_with(Group::Companions) && sight.observes(room, owner, point)
 }
 
 pub(super) fn sees(room: &Room, body: &Shield, at: Vec2) -> bool {
@@ -403,6 +400,7 @@ fn companion_aim_and_moon_sweep_follow_crouches_and_tipped_dummies() {
     let crosses = |subject: Target, height: f32| {
         let line = at + Vec2::Y * height;
         let blade = Shield {
+            owner: PlayerId::HOST,
             center: line + Vec2::X * 3.,
             half: Vec2::splat(19. / TILE),
             power: None,
@@ -434,26 +432,19 @@ fn pet_uses_the_owners_current_view_but_needs_a_clear_shot_of_its_own() {
         room.tiles[(y * room.columns + 3) as usize].solid = true;
     }
     let shield = Shield {
+        owner: PlayerId::HOST,
         center: vec2(1., 2.),
         half: Vec2::splat(19. / TILE),
         power: None,
     };
-    let mut world = World::new();
-    world.insert_resource(vision);
-    world.init_resource::<CreatureData>();
-    world.init_resource::<Controls>();
-    world.init_resource::<Pointer>();
-    world.init_resource::<StoryState>();
-    let mut state = bevy::ecs::system::SystemState::<Orders>::new(&mut world);
-    let orders = state.get_mut(&mut world).unwrap();
     let target = vec2(6., 2.);
     assert!(!sees(&room, &shield, target));
-    assert!(orders.tracks(&room, &owner, &shield, target));
+    assert!(tracks(&room, &owner, &vision, &shield, target));
     owner.feet.x = 1.;
     // The entire room is explored. A remembered tile is not a live report.
-    assert!(orders.sight.sees_unit(target));
-    assert!(!orders.tracks(&room, &owner, &shield, target));
-    assert!(orders.tracks(&room, &owner, &shield, vec2(2., 2.)));
+    assert!(vision.sees_unit(target));
+    assert!(!tracks(&room, &owner, &vision, &shield, target));
+    assert!(tracks(&room, &owner, &vision, &shield, vec2(2., 2.)));
 }
 
 #[test]
@@ -478,15 +469,19 @@ fn pet_recall_is_a_single_command_and_skips_release() {
 #[ignore = "requires compiled creatures"]
 fn companion_respects_socks_until_ordered_or_provoked() {
     let (mut world, _, enemy, at) = strike::mortal_target();
-    world.spawn(crate::creature::Senses::with_socks());
-    world.init_resource::<Controls>();
-    world.init_resource::<Pointer>();
     world.init_resource::<StoryState>();
     let mut room = world.remove_resource::<Room>().unwrap();
     room.tiles.fill(default());
     room.objects[0].enabled = true;
-    let owner = Player::new(at - Vec2::X);
+    let owner = Owner {
+        id: PlayerId::HOST,
+        actor: &Player::new(at - Vec2::X),
+        sight: &vision::Vision::default(),
+        senses: Some(&crate::creature::Senses::with_socks()),
+        pet: Entity::PLACEHOLDER,
+    };
     let body = Shield {
+        owner: PlayerId::HOST,
         center: at,
         half: Vec2::splat(0.4),
         power: None,
@@ -501,6 +496,10 @@ fn companion_respects_socks_until_ordered_or_provoked() {
             .scan(&room, &owner, &body, None, pet::Kind::Moon, 100.)
             .is_none()
     );
-    orders.brains.get_mut(enemy).unwrap().provoke_player();
+    orders
+        .brains
+        .get_mut(enemy)
+        .unwrap()
+        .provoke_player(PlayerId::HOST);
     assert!(aim(&orders, Order::Automatic(enemy)));
 }

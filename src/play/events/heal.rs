@@ -74,18 +74,29 @@ pub(in crate::play) fn advance(
     mut commands: Commands,
     time: Res<Time<Fixed>>,
     room: Res<Room>,
-    player: Single<(&Player, &mut Vitals)>,
+    mut players: Query<(&PlayerId, &Player, &mut Vitals)>,
     mut bonuses: Query<(Entity, &mut HealBonus)>,
     mut sounds: MessageWriter<SpatialCue>,
     mut numbers: MessageWriter<CombatNumber>,
 ) {
-    let (actor, mut stats) = player.into_inner();
-    let size = vec2(room.player.width, actor.height(&room));
-    let center = actor.feet + Vec2::Y * size.y * 0.5;
-    let half = (size + Vec2::splat(40. / TILE)) * 0.5;
     for (entity, mut bonus) in &mut bonuses {
-        let touching = stats.health > 0. && (center - bonus.center).abs().cmplt(half).all();
-        if let Some(amount) = bonus.step(time.delta_secs() * REFERENCE_HZ, touching) {
+        let recipient = players
+            .iter_mut()
+            .filter_map(|(&id, actor, stats)| {
+                let (center, size) = actor.bounds(&room);
+                let half = (size + Vec2::splat(40. / TILE)) * 0.5;
+                let delta = center - bonus.center;
+                (stats.health > 0. && delta.abs().cmplt(half).all()).then_some((
+                    delta.length_squared(),
+                    id,
+                    center,
+                    stats,
+                ))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        if let Some(amount) = bonus.step(time.delta_secs() * REFERENCE_HZ, recipient.is_some())
+            && let Some((_, _, center, mut stats)) = recipient
+        {
             let recovered = stats.recover_health(amount);
             sound_at(&mut sounds, bonus.center, "bonus1", 1.);
             if let Some(number) = CombatNumber::healing(recovered, center, &time) {
@@ -96,6 +107,32 @@ pub(in crate::play) fn advance(
             commands.entity(entity).despawn();
         }
     }
+}
+
+#[test]
+fn shared_healing_goes_to_the_closest_living_actor_then_lower_id() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    let room = Room::test_grid(8, 5);
+    let center = vec2(3., 1. + room.player.height * 0.5);
+    world.insert_resource(room);
+    world.init_resource::<Time<Fixed>>();
+    world.init_resource::<Messages<SpatialCue>>();
+    world.init_resource::<Messages<CombatNumber>>();
+    let mut join = |id, x| {
+        let mut stats = Vitals::new(default());
+        stats.set_health(10.);
+        world
+            .spawn((PlayerId(id), Player::new(vec2(x, 1.)), stats))
+            .id()
+    };
+    let guest = join(1, 3.25);
+    let host = join(0, 2.75);
+    world.spawn(HealBonus::new(center, 20., 2));
+    world.spawn(HealBonus::new(center + Vec2::X * 0.25, 30., 2));
+    world.run_system_once(advance).unwrap();
+    assert_eq!(world.get::<Vitals>(host).unwrap().health, 30.);
+    assert_eq!(world.get::<Vitals>(guest).unwrap().health, 40.);
 }
 
 #[test]

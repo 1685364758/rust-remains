@@ -3,31 +3,16 @@ use crate::room::Effect;
 
 fn merchant_world() -> (World, Entity) {
     let game = crate::content::test_game();
-    let (catalog, data) = game.test_inventory();
     let (journey, mut room) = Journey::enter(game.decode("region").unwrap(), None).unwrap();
     room.base = true;
     let mut world = World::new();
-    let player = world
-        .spawn((
-            Player::new(Vec2::ZERO),
-            Inventory::default(),
-            Vitals::new(data.physiology),
-        ))
-        .id();
-    world.insert_resource(catalog);
-    world.insert_resource(data);
+    let player = events::init_switch_world(&mut world, game, room, Vec2::ZERO);
     world.insert_resource(journey);
-    world.insert_resource(room);
     world.init_resource::<Time<Real>>();
     world.init_resource::<GameOptions>();
-    world.init_resource::<Focus>();
     world.init_resource::<Messages<Cue>>();
-    world.init_resource::<Messages<Experience>>();
-    world.init_resource::<Messages<ItemTaken>>();
-    world.init_resource::<Messages<StoryRequest>>();
     world.init_resource::<Messages<VendorQuest>>();
     world.init_resource::<Messages<AcceptAllQuests>>();
-    world.init_resource::<Messages<Change>>();
     (world, player)
 }
 
@@ -104,6 +89,7 @@ fn cryo_commission_counts_outcomes_only_after_acceptance_and_keeps_spent_items()
     for (tool, id) in targets {
         world.get_mut::<Inventory>(player).unwrap().add_stack(id, 1);
         world.write_message(ItemTaken {
+            owner: crate::play::PlayerId::HOST,
             id,
             count: 1,
             feet: None,
@@ -449,21 +435,9 @@ fn trial_contract(region: &str, name: &str) -> (World, Entity, Schedule, Schedul
     spawn_environment(&mut world.commands(), &room, &Default::default(), default());
     world.flush();
     world.insert_resource(room);
-    world.init_resource::<Time<Fixed>>();
-    world.init_resource::<LootRolls>();
-    world.init_resource::<StoryState>();
-    world.init_resource::<Messages<StoryCommand>>();
     world.init_resource::<Messages<events::AreaContact>>();
-    world.init_resource::<Pointer>();
-    world.init_resource::<ranged::Aim>();
-    world.init_resource::<swing::Swing>();
-    world.init_resource::<sats::Sats>();
-    world.init_resource::<Messages<Trigger>>();
-    world.init_resource::<Messages<SpatialCue>>();
-    world.init_resource::<Messages<CombatNumber>>();
     world.init_resource::<Messages<RemoteUnlock>>();
     world.init_resource::<Messages<crate::creature::Alarm>>();
-    world.init_resource::<Messages<crate::breakable::WallHit>>();
     let mut scripts = Schedule::default();
     scripts.add_systems((events::scan_areas, events::areas, events::resolve, resolve).chain());
     let mut merchant = Schedule::default();
@@ -478,7 +452,7 @@ fn defeat(world: &mut World, scripts: &mut Schedule, index: usize) {
         .find(|(prop, _)| prop.0 == index)
         .unwrap();
     hp.0 = 0.;
-    world.write_message(Trigger::Destroy(index));
+    world.write_message(Trigger::Destroy(index, PlayerId::HOST));
     scripts.run(world);
 }
 
@@ -541,7 +515,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
         .iter()
         .position(|o| o.kind == Kind::Door && o.group == room.objects[terminal].group)
         .unwrap();
-    world.write_message(Trigger::Use(terminal));
+    world.write_message(Trigger::Use(terminal, PlayerId::HOST));
     scripts.run(&mut world);
     assert!(world.resource::<Room>().objects[door].opened);
     assert!(!world.resource::<Journey>().triggers.contains("prob_data"));
@@ -591,6 +565,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
         .unwrap()
         .add_stack(pass, 1);
     world.write_message(ItemTaken {
+        owner: crate::play::PlayerId::HOST,
         id: pass,
         count: 1,
         feet: None,
@@ -650,7 +625,7 @@ fn vendor_lucerne_death_grants_the_named_variant_once_on_report() {
     defeat(&mut world, &mut scripts, lucerne);
     #[cfg(feature = "client")]
     {
-        let notices = &world.resource::<Focus>().notices;
+        let notices = &crate::local::<Focus>(&world).notices;
         assert!(
             notices
                 .iter()
@@ -674,7 +649,7 @@ fn vendor_lucerne_death_grants_the_named_variant_once_on_report() {
     assert_eq!(world.resource::<Journey>().objectives.reputation, 3);
     #[cfg(feature = "client")]
     for (item, message) in [(caps, "info/reward"), (prize, "info/reward2")] {
-        let notices = &world.resource::<Focus>().notices;
+        let notices = &crate::local::<Focus>(&world).notices;
         assert!(
             notices
                 .iter()

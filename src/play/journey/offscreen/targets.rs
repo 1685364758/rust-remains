@@ -32,16 +32,13 @@ impl Contact<'_> {
     }
 
     fn sample(&self, at: Vec2, postmortem: bool) -> (f32, u8, HitEffects, Vec2, Vec2) {
-        let environmental = |raw, kind, periodic| {
-            let mut effects = HitEffects::plain();
-            effects.periodic = periodic;
-            (raw, kind, effects, Vec2::ZERO, Vec2::ZERO)
-        };
+        let environmental =
+            |raw, kind, origin: Periodic| (raw, kind, origin.effects(), Vec2::ZERO, Vec2::ZERO);
         // A thrown box and a body thrown into a wall share the same source.
         // Further damage to remains is always unowned.
-        let thrown = |raw, player: bool| {
-            let origin = (!player || postmortem).then_some(Periodic::Discharge);
-            environmental(raw, 2, origin)
+        let thrown = |raw, player: Option<PlayerId>| {
+            let effects = HitEffects::thrown_by(player.filter(|_| !postmortem));
+            (raw, 2, effects, Vec2::ZERO, Vec2::ZERO)
         };
         match self {
             Self::Resident(r) => (
@@ -69,8 +66,8 @@ impl Contact<'_> {
                     exposure.impulse,
                 )
             }
-            Self::Hazard { raw, kind } => environmental(*raw, *kind, Some(Periodic::Discharge)),
-            Self::Status { raw, kind, origin } => environmental(*raw, *kind, Some(*origin)),
+            Self::Hazard { raw, kind } => environmental(*raw, *kind, Periodic::Discharge),
+            Self::Status { raw, kind, origin } => environmental(*raw, *kind, *origin),
             Self::Wall(wall) => thrown(wall.amount, wall.player_throw),
             Self::Box { raw, player, .. } => thrown(*raw, *player),
         }
@@ -83,7 +80,7 @@ fn a_thrown_box_transfers_momentum_once_even_when_hitting_remains() {
     let impact = Contact::Box {
         raw: 9.,
         impulse,
-        player: true,
+        player: Some(PlayerId(1)),
     };
     for remains in [false, true] {
         let mut brain = Brain::default();
@@ -91,6 +88,9 @@ fn a_thrown_box_transfers_momentum_once_even_when_hitting_remains() {
         let (damage, _, effects, _, extra) = impact.sample(Vec2::ZERO, remains);
         assert_eq!(damage, 9.);
         assert_eq!(effects.credits_player(), !remains);
+        if !remains {
+            assert_eq!(effects.owner, PlayerId(1));
+        }
         assert_eq!(extra, Vec2::ZERO);
         assert!(!impact.transfer_momentum(&mut brain));
         assert_eq!(brain.velocity(), impulse);
@@ -100,14 +100,16 @@ fn a_thrown_box_transfers_momentum_once_even_when_hitting_remains() {
 #[cfg(all(test, feature = "client"))]
 fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome)) {
     world.init_resource::<Messages<CameraImpulse>>();
-    let mut state = bevy::ecs::system::SystemState::<(Effects, Single<&Vitals>)>::new(&mut world);
-    let (mut effects, stats) = state.get_mut(&mut world).unwrap();
+    let mut state = bevy::ecs::system::SystemState::<Effects>::new(&mut world);
+    let mut effects = state.get_mut(&mut world).unwrap();
+    let (_, stats, _) = participant(&effects.players, PlayerId::HOST);
     let out = Outcome {
         triggers: &mut default(),
         material_sounds: &mut default(),
         sounds: &mut Vec::new(),
+        ear_mult: stats.ear_mult(),
+        hardcore: stats.difficulty == 4,
         effects: &mut effects,
-        stats: &stats,
         defeated: &mut Vec::new(),
         chain: &mut Vec::new(),
         tails: &mut Vec::new(),
@@ -115,7 +117,7 @@ fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome
     };
     let targets = Targets {
         drops: &mut [],
-        socks: false,
+        pacified: &|_| false,
         protected: false,
         earshot: Some(Earshot {
             room: [0; 3],
@@ -175,7 +177,7 @@ fn offscreen_shots_stop_at_the_barrel_or_pierce_through_to_the_sample() {
         };
         let mut flights = ranged::Flights::default();
         flights.companion(
-            Entity::PLACEHOLDER,
+            (PlayerId::HOST, Entity::PLACEHOLDER),
             "",
             &spec,
             from,
@@ -192,7 +194,7 @@ fn offscreen_shots_stop_at_the_barrel_or_pierce_through_to_the_sample() {
         assert!(!targets.step_shot(&mut shots[1], 1., &mut blasts, &mut out));
         assert!(matches!(
             targets.motion.pending.last(),
-            Some(Trigger::Use(1))
+            Some(Trigger::Use(1, _))
         ));
     });
 }
@@ -223,6 +225,7 @@ fn offscreen_body_keeps_separate_sources_for_fatal_and_followup_wounds() {
             })
         };
         let mut fire = HitEffects::plain();
+        fire.owner = PlayerId(1);
         fire.incendiary = Some(5.);
         targets.resolve_hit(0, round(30., fire), &mut out);
         assert!(out.triggers.remove("hit"));
@@ -235,14 +238,15 @@ fn offscreen_body_keeps_separate_sources_for_fatal_and_followup_wounds() {
         body.brain
             .ailments
             .tick_damage(false, &out.effects.data, |source, _, kind| {
-                let Periodic::Affliction { rival } = source else {
+                let Periodic::Affliction(owner) = source else {
                     panic!("expected a lingering wound");
                 };
-                ticks.push((kind, rival));
+                ticks.push((kind, owner));
             });
-        assert_eq!(ticks, [(3, false), (13, true)]);
+        assert_eq!(ticks, [(3, Some(PlayerId(1))), (13, None)]);
         assert!(!out.triggers.contains("hit"));
         assert_eq!(out.defeated.len(), 1);
+        assert_eq!(out.defeated[0].2, PlayerId(1));
     });
 }
 
@@ -260,22 +264,24 @@ fn a_remote_kill_defers_the_alarm_and_loot_until_revival_is_impossible() {
     ghoul.actor.as_mut().unwrap().spawn_hp = Some(100.);
     room.objects.push(ghoul);
     test_hits(world, room, |mut targets, mut out| {
-        let contact = |raw| Contact::Status {
+        let contact = |raw, origin| Contact::Status {
             raw,
             kind: 100,
-            origin: Periodic::Discharge,
+            origin,
         };
-        targets.resolve_hit(0, contact(2.), &mut out);
+        let owner = PlayerId(1);
+        targets.resolve_hit(0, contact(2., Periodic::Affliction(Some(owner))), &mut out);
         assert!(targets.corpse(0).unwrap().1.reforming());
         assert!(!out.triggers.contains("hit") && out.defeated.is_empty());
-        targets.resolve_hit(0, contact(1000.), &mut out);
+        targets.resolve_hit(0, contact(1000., Periodic::Discharge), &mut out);
         assert!(out.triggers.remove("hit"));
-        targets.resolve_hit(0, contact(1000.), &mut out);
+        targets.resolve_hit(0, contact(1000., Periodic::Discharge), &mut out);
         assert!(!out.triggers.contains("hit"));
         assert_eq!(out.defeated.len(), 1);
+        assert_eq!(out.defeated[0].2, owner);
         assert!(matches!(
             targets.motion.pending.as_slice(),
-            [Trigger::Destroy(0)]
+            [Trigger::Destroy(0, _)]
         ));
     });
 }
@@ -313,16 +319,19 @@ fn thrown_box_provokes_witnesses_on_a_kill_but_not_on_loss_rounded_to_zero() {
             let thrown = Contact::Box {
                 raw,
                 impulse: Vec2::X,
-                player: true,
+                player: Some(PlayerId::HOST),
             };
             targets.resolve_hit(0, thrown, &mut out);
-            assert_eq!(targets.units[&1].brain.hostility.player(), fatal);
+            assert_eq!(
+                targets.units[&1].brain.hostility.player(PlayerId::HOST),
+                fatal
+            );
             if fatal {
                 assert!(!targets.units.contains_key(&0));
             } else {
                 let victim = &targets.units[&0];
                 assert_eq!(victim.health.0, 100.);
-                assert!(!victim.brain.hostility.player());
+                assert!(!victim.brain.hostility.player(PlayerId::HOST));
             }
         }
     });
@@ -362,14 +371,14 @@ fn blocked_blast_remembers_the_player_without_searching_and_a_blocked_box_does_n
             let thrown = Contact::Box {
                 raw,
                 impulse: Vec2::X,
-                player: true,
+                player: Some(PlayerId::HOST),
             };
             for (contact, hostile, search) in [(blast, true, hurt), (thrown, hurt, false)] {
                 targets.units.clear();
                 targets.resolve_hit(0, contact, &mut out);
                 let unit = &targets.units[&0];
                 assert_eq!(unit.health.0 < 100., hurt);
-                assert_eq!(unit.brain.hostility.player(), hostile);
+                assert_eq!(unit.brain.hostility.player(PlayerId::HOST), hostile);
                 assert_eq!(unit.brain.investigating(), search);
                 assert!(!unit.brain.tracks_player());
             }
@@ -400,7 +409,7 @@ fn blocked_blast_remembers_the_player_without_searching_and_a_blocked_box_does_n
             let brain = &victim.brain;
             assert_eq!(brain.hostility.hostile_to(source), live && generation == 4);
             assert!(!brain.hostility.hostile_to(Offender::Resident(1, 5)));
-            assert!(!brain.hostility.player() && !brain.tracks_player());
+            assert!(!brain.hostility.player(PlayerId::HOST) && !brain.tracks_player());
         }
     });
 }
@@ -451,9 +460,12 @@ impl Targets<'_> {
                 continue;
             };
             match target {
-                burst::Splash::Switch(_) => self.motion.pending.push(Trigger::Use(index)),
+                burst::Splash::Switch(_) => self
+                    .motion
+                    .pending
+                    .push(Trigger::Use(index, hit.effects.owner)),
                 burst::Splash::Container(_) => {
-                    self.container(index, hit.force * exposure.scale, out)
+                    self.container(index, hit.force * exposure.scale, hit.effects.owner, out)
                 }
                 burst::Splash::Unit(_) => {
                     self.resolve_hit(
@@ -496,7 +508,7 @@ impl Targets<'_> {
                 center - Vec2::Y * (obj.size[1] * 0.5 + 1. / TILE),
                 obj.size[0],
             ) {
-                self.defeat(index, center, None, None, None, out);
+                self.defeat(index, center, None, None, HitEffects::default(), out);
             }
         }
     }
@@ -530,7 +542,7 @@ impl Targets<'_> {
             if !obj.combat_target()
                 || !unit.health.alive()
                 || unit.brain.following().is_some()
-                || self.socks && !obj.is_boss() && !unit.brain.hostility.player()
+                || !obj.is_boss() && (self.pacified)(Some(&unit.brain))
             {
                 continue;
             }
@@ -539,7 +551,7 @@ impl Targets<'_> {
             if !stats.fixed
                 && let Some(heard) =
                     unit.brain
-                        .hear((sound, None), (i, obj), stats, feet, out.stats.ear_mult())
+                        .hear((sound, None), (i, obj), stats, feet, out.ear_mult)
             {
                 unit.brain
                     .respond_to_siren(obj, route, route.exit + ear.offset + (heard - at));
@@ -555,7 +567,7 @@ impl Targets<'_> {
             self.room,
             index,
             &out.effects.species,
-            out.stats.difficulty == 4,
+            out.hardcore,
             self.units,
             self.guns,
         );
@@ -708,7 +720,9 @@ impl Targets<'_> {
                                 // Explosive rounds activate switches through splash only.
                                 blasts.push(blast_from_shot(blast));
                             } else {
-                                self.motion.pending.push(Trigger::Use(index));
+                                self.motion
+                                    .pending
+                                    .push(Trigger::Use(index, shot.effects.owner));
                             }
                             return false;
                         }
@@ -873,7 +887,7 @@ impl Targets<'_> {
                 (amount, direction),
                 brain.as_deref_mut(),
                 turret.as_deref_mut(),
-                out.stats,
+                participant(&out.effects.players, effects.owner).1,
             )
         };
         let more = contact.pierce(obj, hit);
@@ -892,10 +906,15 @@ impl Targets<'_> {
             if let Contact::Wall(wall) = &contact {
                 wall.try_stun(b, remaining, obj.full_health());
             }
-            if !hit.react_to_impact(b, obj, hp, remaining) {
+            if hit.react_to_impact(b, obj, hp, remaining) {
+                b.reward_owner = effects.owner;
+                if remaining.alive()
+                    && let Some(Offender::Player(owner)) = threat.offender()
+                {
+                    b.provoke_player(owner);
+                }
+            } else {
                 threat = default();
-            } else if remaining.alive() && threat.offender() == Some(Offender::Player) {
-                b.provoke_player();
             }
             death
         } else if obj.is_turret() {
@@ -928,7 +947,10 @@ impl Targets<'_> {
             if pending {
                 unit.brain
                     .record_health_loss(unit.health, obj, out.triggers);
-                self.finish_defeat(index, at, effects.source_gear, out);
+                // Keep the finishing weapon, but credit loot to whoever downed the ghoul.
+                let mut defeat = effects;
+                defeat.owner = unit.brain.reward_owner;
+                self.finish_defeat(index, at, defeat, out);
             }
             self.room.objects[index].remember_health(0.);
             return more;
@@ -945,7 +967,7 @@ impl Targets<'_> {
                 // An entrance gives a search direction, never a sighting.
                 if threat.alert
                     && hit.amount > 0.
-                    && threat.offender() == Some(Offender::Player)
+                    && matches!(threat.offender(), Some(Offender::Player(_)))
                     && let (Some(source), Some(ear)) = (contact.entrance(), self.earshot)
                     && ear.room == source.to
                 {
@@ -979,19 +1001,12 @@ impl Targets<'_> {
             );
         }
         if !remaining.alive() {
-            self.defeat(
-                index,
-                at,
-                death,
-                contact.entrance(),
-                effects.source_gear,
-                out,
-            );
+            self.defeat(index, at, death, contact.entrance(), effects, out);
         }
         more
     }
 
-    fn container(&mut self, index: usize, force: f32, out: &mut Outcome) {
+    fn container(&mut self, index: usize, force: f32, owner: PlayerId, out: &mut Outcome) {
         if self.room.camp_base() {
             return;
         }
@@ -1003,10 +1018,10 @@ impl Targets<'_> {
             return;
         };
         let center = Vec2::from(obj.center);
-        out.defeated.push((index, center));
+        out.defeated.push((index, center, owner));
         self.motion
             .pending
-            .extend([Trigger::Use(index), Trigger::Destroy(index)]);
+            .extend([Trigger::Use(index, owner), Trigger::Destroy(index, owner)]);
     }
 
     fn break_device(
@@ -1040,7 +1055,7 @@ impl Targets<'_> {
         let obj = &self.room.objects[index];
         let mut pending = std::collections::VecDeque::new();
         if obj.terrain.is_some() {
-            pending.push_back(Trigger::Detonate(index));
+            pending.push_back(Trigger::Detonate(index, PlayerId::HOST));
         } else {
             if obj.all_action == "spawn" {
                 return;
@@ -1059,7 +1074,7 @@ impl Targets<'_> {
                     broadcast(
                         self.room,
                         &out.effects.species,
-                        out.stats.ear_mult(),
+                        out.ear_mult,
                         self.units,
                         self.guns,
                         (alarm, None),
@@ -1071,14 +1086,12 @@ impl Targets<'_> {
         // its source room even if it was triggered by a shot from outside.
         while let Some(event) = pending.pop_front() {
             match event {
-                Trigger::Detonate(i) => {
-                    if let Some(blast) = events::detonate(self.room, i, &mut pending) {
+                Trigger::Detonate(i, owner) => {
+                    if let Some(blast) = events::detonate(self.room, i, owner, &mut pending) {
                         out.chain.push(Blast::local(blast));
-                        if !self.room.objects[i].on_die.is_empty() {
-                            self.motion.pending.push(Trigger::Destroy(i));
-                        }
                     }
                 }
+                Trigger::Destroy(i, _) if self.room.objects[i].on_die.is_empty() => {}
                 link => self.motion.pending.push(link),
             }
         }
@@ -1090,7 +1103,7 @@ impl Targets<'_> {
         at: Vec2,
         death: Option<FatalHit>,
         entrance: Option<Pursuit>,
-        gear: Option<crate::catalog::Id>,
+        hit: HitEffects,
         out: &mut Outcome,
     ) {
         let effects = &mut out.effects;
@@ -1157,16 +1170,10 @@ impl Targets<'_> {
                 }
             }
         }
-        self.finish_defeat(index, at, gear, out);
+        self.finish_defeat(index, at, hit, out);
     }
 
-    fn finish_defeat(
-        &mut self,
-        index: usize,
-        at: Vec2,
-        gear: Option<crate::catalog::Id>,
-        out: &mut Outcome,
-    ) {
+    fn finish_defeat(&mut self, index: usize, at: Vec2, hit: HitEffects, out: &mut Outcome) {
         let obj = &self.room.objects[index];
         // A reforming ghoul releases its cloud only on final defeat.
         if let Some(species) = out.effects.species.entries.get(&obj.id)
@@ -1175,8 +1182,14 @@ impl Targets<'_> {
             out.chain.push(Blast::local(hit));
             out.tails.extend(hit.tail(pulses));
         }
-        out.effects.defeats.award(obj, None, gear);
-        out.defeated.push((index, at));
-        self.motion.pending.push(Trigger::Destroy(index));
+        self.motion.pending.push(Trigger::award_defeat(
+            &mut out.effects.commands,
+            index,
+            obj,
+            hit.owner,
+            None,
+            hit.source_gear,
+        ));
+        out.defeated.push((index, at, hit.owner));
     }
 }

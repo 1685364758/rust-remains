@@ -198,7 +198,7 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
-    pub(super) fn report(self, kind: u8, foot: Vec2, focus: &mut Focus, _commands: &mut Commands) {
+    pub(super) fn report(self, kind: u8, foot: Vec2, focus: &mut Focus) {
         let mut remaining = None;
         let (key, _line) = match (self, kind) {
             (Self::Key, 1) => ("info/unLockKey", None),
@@ -238,7 +238,7 @@ impl Outcome {
             if self == Self::Opened && matches!(kind, 1 | 2) && fastrand::f32() < 0.8 {
                 line = "success";
             }
-            _commands.write_message(crate::hud::Remark(line));
+            focus.remark.get_or_insert(line);
         }
     }
 }
@@ -371,9 +371,6 @@ fn terminal_failures_count_down_once_and_warn_before_blocking() {
     let mut bag = Inventory::default();
     let mut rng = fastrand::Rng::with_seed(1);
     let mut focus = Focus::default();
-    let mut world = World::new();
-    #[cfg(feature = "client")]
-    world.init_resource::<Messages<crate::hud::Remark>>();
     let mut lock = test_lock(2, 5);
     for (before, after, key, count) in [
         (12, 11, "info/unTermLockFail2", None),
@@ -384,8 +381,7 @@ fn terminal_failures_count_down_once_and_warn_before_blocking() {
     ] {
         lock.attempts = before;
         let outcome = unlock(&mut lock, Some(0), &stats, &mut bag, &catalog, &mut rng);
-        outcome.report(lock.kind, Vec2::ZERO, &mut focus, &mut world.commands());
-        world.flush();
+        outcome.report(lock.kind, Vec2::ZERO, &mut focus);
         assert_eq!(lock.attempts, after, "{key}");
         assert_eq!(lock.level == 100, after == 0);
         let notice = focus.notices.pop_front().unwrap();

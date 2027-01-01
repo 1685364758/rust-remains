@@ -27,6 +27,7 @@ pub(crate) fn fall_velocity(speed: f32, field: f32, gravity: f32, terminal: f32,
 }
 
 pub(crate) const CROUCH_RATIO: f32 = 0.5;
+const RAT_SIZE: Vec2 = vec2(30. / TILE, 17. / TILE);
 // Pers.defaultParams sets jumpdy in pixels per source frame.
 pub(crate) const BASE_JUMP: f32 = 12.;
 const WALK_STEP: f32 = 20. / TILE;
@@ -113,6 +114,7 @@ pub struct Strike {
     pub elapsed: f32,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Shelf {
     pub id: Entity,
     pub top: Vec2,
@@ -137,7 +139,9 @@ enum ShelfPass {
     Ignore,
 }
 
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Clone)]
+#[require(Controls)]
+#[cfg_attr(feature = "physics", require(crate::play::PlayerId))]
 pub struct Player {
     pub feet: Vec2,
     pub previous: Vec2,
@@ -153,17 +157,21 @@ pub struct Player {
     metal_touch: Option<Vec2>,
     slope: i8,
     pub ladder: i8,
+    rat: bool,
     pub crouched: bool,
     pub swimming: bool,
     pub(crate) immersed: bool,
     wade_timer: f32,
     pub strike: Option<Strike>,
     pub pose: Pose,
+    // Replaying movement on a client must not roll the next hit or jam.
+    idle_rng: fastrand::Rng,
     pub riding: Option<(Entity, Vec2)>,
     // One drop command moves to the next surface on the same body.
     step_down: Option<Entity>,
     /// Downward tiles/s before the motor clipped this tick's landing.
     pub(crate) landing_speed: f32,
+    pub(crate) thrown_impact: Option<(Vec2, f32)>,
     pub(crate) force_stomp: bool,
     punch_pending: bool,
     jump_time: f32,
@@ -369,7 +377,7 @@ struct Gaze {
 }
 
 impl Gaze {
-    fn update(&mut self, aim: f32, cover: bool, dt: f32) {
+    fn update(&mut self, aim: f32, cover: bool, dt: f32, rng: &mut fastrand::Rng) {
         self.elapsed += dt * REFERENCE_HZ;
         let aim = aim.clamp(-85., 85.);
         while self.elapsed >= 1. {
@@ -386,8 +394,8 @@ impl Gaze {
                 divisor = 6.;
                 self.still += 1.;
                 if self.still >= 100. {
-                    self.still = 100. - fastrand::u8(10..110) as f32;
-                    self.target = fastrand::f32() * 70. - 25.;
+                    self.still = 100. - rng.u8(10..110) as f32;
+                    self.target = rng.f32() * 70. - 25.;
                 }
             }
             let delta = self.target - self.angle;
@@ -408,7 +416,9 @@ impl Player {
             .filter(|p| p.is_finite())
             // Flash uses -(celY - Y). World Y increases upwards here.
             .map_or(self.pose.gaze.aim, |p| (p.y - self.feet.y) * TILE / 10.);
-        self.pose.gaze.update(aim, self.in_cover(), dt);
+        self.pose
+            .gaze
+            .update(aim, self.in_cover(), dt, &mut self.idle_rng);
     }
 }
 
@@ -572,7 +582,15 @@ impl Pose {
         None
     }
 
-    fn sample(&mut self, mut clip: Clip, dy: f32, dt: f32, hovering: bool, compelled: bool) {
+    fn sample(
+        &mut self,
+        mut clip: Clip,
+        dy: f32,
+        dt: f32,
+        hovering: bool,
+        compelled: bool,
+        rng: &mut fastrand::Rng,
+    ) {
         // UnitPlayer.animate uses the extended pose while crawling only
         // after the center has passed the supporting edge.
         if self.balance.is_some_and(|edge| {
@@ -589,9 +607,8 @@ impl Pose {
                 self.idle_phase += dt * REFERENCE_HZ;
                 if self.idle_phase >= 1. {
                     self.idle_phase -= 1.;
-                    if fastrand::f32() < 0.01 {
-                        clip =
-                            [Clip::FreeOne, Clip::FreeTwo, Clip::FreeThree][fastrand::usize(0..3)];
+                    if rng.f32() < 0.01 {
+                        clip = [Clip::FreeOne, Clip::FreeTwo, Clip::FreeThree][rng.usize(0..3)];
                     }
                 }
             }
@@ -615,17 +632,17 @@ impl Pose {
         let frame = self.blink_counter.ceil() as i32;
         if self.eye == 3 {
             self.iris_shift = [0; 2];
-        } else if frame % 10 == 3 && frame != previous.ceil() as i32 && fastrand::f32() < 0.2 {
+        } else if frame % 10 == 3 && frame != previous.ceil() as i32 && rng.f32() < 0.2 {
             let [x, y] = self.iris_shift;
             // Preserve the authored registration of each eye shape. The
             // default iris at x=-13 moves between -20 and -11.
             self.iris_shift = [
-                (x + (fastrand::f32() * 8. - 4.).round() as i8).clamp(-7, 2),
-                (y + (fastrand::f32() * 4. - 2.).round() as i8).clamp(-2, 2),
+                (x + (rng.f32() * 8. - 4.).round() as i8).clamp(-7, 2),
+                (y + (rng.f32() * 4. - 2.).round() as i8).clamp(-2, 2),
             ];
         }
         if self.blink_counter <= -1. {
-            self.blink_counter += 1. + fastrand::u32(50..250) as f32;
+            self.blink_counter += 1. + rng.u32(50..250) as f32;
         }
         let old = self.clip;
         let before = (self.elapsed * REFERENCE_HZ) as u32;
@@ -665,10 +682,6 @@ impl Pose {
 pub enum MotionEvent {
     Strike(Strike),
     AirJump(Vec2),
-    ThrownImpact {
-        at: Vec2,
-        scale: f32,
-    },
     Land {
         x: f32,
         speed: f32,
@@ -726,6 +739,10 @@ impl Player {
     /// Unit.getXmlParam normalizes Littlepip's 50 kg by 50, as for scenery.
     pub const MASS: f32 = 1.;
     pub(crate) const LAND_SPEED: f32 = 5. * SOURCE_SPEED;
+
+    pub(crate) fn audible_landing(&self) -> Option<f32> {
+        (!self.rat && self.landing_speed > Self::LAND_SPEED).then_some(self.landing_speed)
+    }
 
     /// Horizontal blur in source pixels. The dodge window ends before
     /// the visual tail has finished fading.
@@ -885,11 +902,13 @@ impl Player {
             metal_touch: None,
             slope: 0,
             ladder: 0,
+            rat: false,
             crouched: false,
             swimming: false,
             immersed: false,
             wade_timer: 0.,
             strike: None,
+            idle_rng: fastrand::Rng::new(),
             pose: Pose {
                 gaze: Gaze::default(),
                 clip: Clip::Idle,
@@ -908,6 +927,7 @@ impl Player {
             riding: None,
             step_down: None,
             landing_speed: 0.,
+            thrown_impact: None,
             force_stomp: false,
             punch_pending: false,
             jump_time: 0.,
@@ -933,12 +953,47 @@ impl Player {
         }
     }
 
+    pub fn rat_form(&self) -> bool {
+        self.rat
+    }
+
+    pub fn standing_size(&self, room: &Room) -> Vec2 {
+        if self.rat {
+            RAT_SIZE
+        } else {
+            vec2(room.player.width, room.player.height)
+        }
+    }
+
+    pub fn size(&self, room: &Room) -> Vec2 {
+        let mut size = self.standing_size(room);
+        if self.crouched {
+            size.y *= CROUCH_RATIO;
+        }
+        size
+    }
+
+    /// Center and full size in the current stance.
+    pub(crate) fn bounds(&self, room: &Room) -> (Vec2, Vec2) {
+        let size = self.size(room);
+        (self.feet + Vec2::Y * size.y * 0.5, size)
+    }
+
+    pub(crate) fn center(&self, room: &Room) -> Vec2 {
+        self.bounds(room).0
+    }
+
+    pub(crate) fn rect(&self, room: &Room) -> Rect {
+        let (center, size) = self.bounds(room);
+        Rect::from_center_size(center, size)
+    }
+
     pub fn height(&self, room: &Room) -> f32 {
-        room.player.height * if self.crouched { CROUCH_RATIO } else { 1.0 }
+        self.size(room).y
     }
 
     fn try_stand(&mut self, room: &Room) {
-        if self.crouched && room.clear(self.feet, room.player.height) {
+        if self.crouched && room.clear_for(self.feet, self.standing_size(room)) {
             self.crouched = false;
         }
     }
@@ -994,7 +1049,7 @@ impl Player {
             while self.wade_timer < 0. {
                 emit(MotionEvent::Splash {
                     position: self.feet + Vec2::Y * height * 0.25,
-                    width: room.player.width,
+                    width: self.size(room).x,
                     speed: 0.,
                     count: 1,
                 });
@@ -1082,7 +1137,8 @@ impl Player {
     }
 
     #[cfg(feature = "physics")]
-    pub(crate) fn reshape(&mut self, feet: Vec2) {
+    pub(crate) fn reshape(&mut self, feet: Vec2, rat: bool) {
+        self.rat = rat;
         self.teleport(feet);
         self.up_frames = 0.;
         self.crouched = false;
@@ -1090,6 +1146,14 @@ impl Player {
         self.aerial = Aerial::Ready;
         self.kinetic_frames = 0.;
         self.dash_cooldown = 0.;
+    }
+
+    #[cfg(feature = "physics")]
+    pub(crate) fn respawn(&mut self, feet: Vec2) {
+        *self = Player {
+            rat: self.rat,
+            ..Player::new(feet)
+        };
     }
 
     #[cfg(feature = "physics")]
@@ -1112,7 +1176,7 @@ impl Player {
     // Both instant moves and kinetic dashes release levitation without
     // spending an unused air jump or cancelling winged flight.
     #[cfg(any(feature = "physics", test))]
-    fn release_anchors(&mut self) {
+    pub(crate) fn release_anchors(&mut self) {
         self.cover = None;
         self.support = None;
         self.riding = None;
@@ -1145,10 +1209,11 @@ impl Player {
             self.aerial = Aerial::Spent;
         }
         let vertical = passage_dy.unwrap_or_default();
-        if vertical == 0 {
-            self.velocity.x = self.outward.x;
-        } else {
-            self.velocity.y = self.outward.y;
+        // The rim clipped the leader's speed. A teammate still on approach
+        // has no clipped component and carries their own movement across.
+        let axis = usize::from(vertical != 0);
+        if passage_dy.is_none() || self.outward[axis] != 0. {
+            self.velocity[axis] = self.outward[axis];
         }
         // Horizontal passages leave one pixel of clearance above the sill.
         // Resolve the new support before control() can treat a crawl as a fall.
@@ -1159,12 +1224,7 @@ impl Player {
         self.pose.balance = None;
         let mut contact = VerticalContact::free(feet.y);
         if crossing {
-            let hit = room.vertical_contact(
-                feet,
-                vec2(room.player.width, self.height(room)),
-                -1. / TILE,
-                Platforms::All,
-            );
+            let hit = room.vertical_contact(feet, self.size(room), -1. / TILE, Platforms::All);
             if hit.support.is_some() {
                 contact = hit;
             }
@@ -1422,11 +1482,12 @@ impl Player {
     }
 
     fn attach_ladder(&mut self, room: &Room, probe: Vec2, up: bool, side: bool) -> bool {
-        let Some(grip) = room.ladder(probe, up, side, self.facing) else {
+        let size = self.standing_size(room);
+        let Some(grip) = room.ladder_for(probe, up, side, self.facing, size.x) else {
             return false;
         };
         let start = vec2(grip.x, probe.y);
-        if !room.clear(start, room.player.height) {
+        if !room.clear_for(start, size) {
             return false;
         }
         self.feet = start;
@@ -1459,12 +1520,8 @@ impl Player {
         let speed = direction * climb_speed;
         self.velocity.y = speed;
         self.probe_vertical_edge(room, dt);
-        let hit = room.vertical_for(
-            start,
-            vec2(room.player.width, room.player.height),
-            speed * dt,
-            true,
-        );
+        let size = self.standing_size(room);
+        let hit = room.vertical_for(start, size, speed * dt, true);
         self.pose.balance = None;
         self.pose.ground_time = 0.;
         self.place_feet(&hit);
@@ -1493,7 +1550,7 @@ impl Player {
             && hit.y + 1. / TILE >= cap
             && ledge.shelf
             && room.tile(column, cap as i32).ladder == 0
-            && room.clear(vec2(start.x, cap), room.player.height)
+            && room.clear_for(vec2(start.x, cap), size)
         {
             let top = vec2(column as f32 + 0.5, cap);
             self.place_feet(&VerticalContact::shelf(top, 1., ledge.mat));
@@ -1540,6 +1597,7 @@ impl Player {
         self.outward = Vec2::ZERO;
         self.metal_touch = None;
         self.landing_speed = 0.;
+        self.thrown_impact = None;
         // The previous step's final sweep includes the tick of contact. Clear
         // before a moving support can detach or the next jump can start.
         if !self.airborne() {
@@ -1585,7 +1643,7 @@ impl Player {
         }) else {
             return false;
         };
-        let height = self.height(room);
+        let size = self.size(room);
         let delta = shelf.top - last;
         // Fast loose bodies release the rider before ground actions.
         if shelf.previous_top.is_none() && delta.abs().max_element() > 10. * SOURCE_SPEED * dt {
@@ -1593,9 +1651,9 @@ impl Player {
         }
         // A wall can stop the rider without stopping the support. Even a
         // subpixel drift into the bank must not cancel a jump from a crate.
-        let x = room.horizontal_for(self.feet, vec2(room.player.width, height), delta.x);
+        let x = room.horizontal_for(self.feet, size, delta.x);
         let next = vec2(x, shelf.top.y);
-        if !shelf.spans(x, room.player.width) || !room.clear(next, height) {
+        if !shelf.spans(x, size.x) || !room.clear_for(next, size) {
             return false;
         }
         self.feet = next;
@@ -1743,12 +1801,12 @@ impl Player {
 
     // Resolve each axis before clearing that velocity. Only the first
     // sufficiently hard contact spends a throw, even in a corner.
-    fn wall_impact(&mut self, normal: f32, at: Vec2, emit: &mut impl FnMut(MotionEvent)) {
+    fn wall_impact(&mut self, normal: f32, at: Vec2) {
         if self.exertion.thrown
             && let Some(scale) = wall_impact_scale(self.velocity, normal)
         {
             self.exertion.thrown = false;
-            emit(MotionEvent::ThrownImpact { at, scale });
+            self.thrown_impact = Some((at, scale));
         }
     }
 
@@ -1830,7 +1888,7 @@ impl Player {
             .filter(|_| {
                 was_grounded
                     && !self.crouched
-                    && room.standing_size.is_none()
+                    && !self.rat
                     && self.dash_cooldown == 0.
                     && self.exertion.burden == 0
                     && self.stamina > 200.
@@ -1875,10 +1933,8 @@ impl Player {
         // A crystal prevents the upward probe, but leaves an existing
         // grip and descent intact. Down probes precede a double-tap drop.
         let climb_up = up && !self.crystal && self.recoil < 30. && !self.crouched;
-        let can_maneuver = room.standing_size.is_none()
-            && !self.exertion.panic
-            && gait.mobile
-            && self.fetter.is_none();
+        let can_maneuver =
+            !self.rat && !self.exertion.panic && gait.mobile && self.fetter.is_none();
         if can_maneuver
             && !surfaces.strong_quake
             && !self.flying()
@@ -1979,7 +2035,7 @@ impl Player {
                     };
                     let field = Self::gravity_field(
                         self.feet + Vec2::Y * self.height(room) * 0.25,
-                        room.player.width,
+                        self.size(room).x,
                         |p| room.gravity_at(p),
                     );
                     self.apply_gravity(field, gravity, room.player.terminal_speed, dt);
@@ -2061,7 +2117,7 @@ impl Player {
             };
         let can_step =
             !was_climbing && !hovering && !flying && (!self.crouched || pass == ShelfPass::All);
-        let x = self.sweep_sideways(room, surfaces, dt, steer, can_step, &mut emit);
+        let x = self.sweep_sideways(room, surfaces, dt, steer, can_step);
         let hit = self.sweep_feet(room, surfaces, x, self.velocity.y * dt, steer, pass);
         let leave_pose = jump && self.dash_cooldown < 0.5 || fall_through;
         self.land(room, hit, dt, leave_pose, &mut emit);
@@ -2101,7 +2157,6 @@ impl Player {
         dt: f32,
         steer: Steering,
         can_step: bool,
-        emit: &mut impl FnMut(MotionEvent),
     ) -> f32 {
         let Steering {
             axis,
@@ -2112,7 +2167,8 @@ impl Player {
         } = steer;
         let was_grounded = self.support.is_some();
         let dx = self.velocity.x * dt;
-        let half = room.player.width * 0.5;
+        let standing = self.standing_size(room);
+        let half = standing.x * 0.5;
         let next = self.feet.x + dx;
         if (dx < 0. && next < half) || (dx > 0. && next + half >= room.columns as f32) {
             self.outward.x = self.velocity.x;
@@ -2154,23 +2210,18 @@ impl Player {
                 None,
             )
         } else {
-            room.step_for(
-                self.feet,
-                vec2(room.player.width, collision_height),
-                dx,
-                rise,
-            )
+            room.step_for(self.feet, vec2(standing.x, collision_height), dx, rise)
         };
         // Up + movement can tuck into a low opening after the ladder check.
         if horizontal.x != next && up && approaching && !down {
-            let height = if room.standing_size.is_some() {
-                room.player.height
+            let height = if self.rat {
+                standing.y
             } else {
-                room.player.height * CROUCH_RATIO
+                standing.y * CROUCH_RATIO
             };
-            if let Some(at) = room.climb_step(self.feet, dx, height) {
+            if let Some(at) = room.climb_step(self.feet, dx, standing, height) {
                 horizontal = at;
-                self.crouched = !room.clear(at, room.player.height);
+                self.crouched = !room.clear_for(at, standing);
             }
         }
         let height = self.height(room);
@@ -2179,7 +2230,7 @@ impl Player {
         if x != next {
             if self.outward.x == 0. {
                 let at = vec2(x + half * dx.signum(), self.feet.y + height * 0.5);
-                self.wall_impact(self.velocity.x, at, emit);
+                self.wall_impact(self.velocity.x, at);
             }
             self.velocity.x = 0.;
             if matches!(wall, Some((_, 1))) {
@@ -2198,8 +2249,7 @@ impl Player {
         steer: Steering,
         pass: ShelfPass,
     ) -> VerticalContact {
-        let height = self.height(room);
-        let size = vec2(room.player.width, height);
+        let size = self.size(room);
         // A throw passes through beams but may land on a slope or box.
         // A horizontal collision can already have spent the throw.
         let platforms = match pass {
@@ -2211,7 +2261,7 @@ impl Player {
         if follow
             && platforms == Platforms::All
             && (x - self.feet.x) * f32::from(steer.axis) > 0.
-            && let Some(top) = room.beam_step(self.feet, x, height, WALK_STEP)
+            && let Some(top) = room.beam_step(self.feet, x, size, WALK_STEP)
         {
             self.feet.y = top;
         }
@@ -2229,7 +2279,7 @@ impl Player {
             // A real exit transfers at the seam. Over a void, keep falling
             // at the current speed until the body's midpoint crosses it.
             if surfaces.cliff_below {
-                let limit = -height * 0.5;
+                let limit = -size.y * 0.5;
                 hit.y = (self.feet.y + dy).max(limit);
                 if hit.y > limit {
                     self.outward.y = 0.;
@@ -2250,11 +2300,11 @@ impl Player {
                     .previous_top
                     .filter(|_| riding.is_none_or(|(id, _)| id != shelf.id))
                     .unwrap_or(shelf.top.y);
-                if shelf.spans(self.feet.x, room.player.width)
+                if shelf.spans(self.feet.x, size.x)
                     && self.feet.y >= from
                     && hit.y < shelf.top.y
                     && (self.feet.y >= shelf.top.y
-                        || room.clear(vec2(self.feet.x, shelf.top.y), height))
+                        || room.clear_for(vec2(self.feet.x, shelf.top.y), size))
                 {
                     hit = VerticalContact::shelf(shelf.top, shelf.width, shelf.mat);
                     self.riding = Some((shelf.id, shelf.top));
@@ -2288,7 +2338,7 @@ impl Player {
         self.pose.balance = if grounded && hit.slope == 0 {
             Pose::balance_frame(
                 self.feet.x,
-                room.player.width,
+                self.size(room).x,
                 hit.span,
                 self.facing,
                 self.crouched,
@@ -2312,17 +2362,17 @@ impl Player {
                 && hit.slope == 0
             {
                 let at = vec2(self.feet.x, if dy > 0. { hit.y + height } else { hit.y });
-                self.wall_impact(self.velocity.y, at, emit);
+                self.wall_impact(self.velocity.y, at);
             }
             if self.metal_touch.is_none() && hit.mat == 1 && (dy > 0. || !grounded) {
                 self.metal_touch = Some(vec2(0., if dy > 0. { 70. } else { -20. }));
             }
             if grounded && !was_grounded {
                 self.landing_speed = (-self.velocity.y).max(0.);
-                if self.landing_speed > Self::LAND_SPEED {
+                if let Some(speed) = self.audible_landing() {
                     emit(MotionEvent::Land {
                         x: self.feet.x,
-                        speed: self.landing_speed,
+                        speed,
                         mat: hit.mat,
                     });
                 }
@@ -2437,6 +2487,7 @@ impl Player {
             dt,
             hovering,
             self.exertion.panic || self.exertion.forced_attack,
+            &mut self.idle_rng,
         );
         let mut step = |clip, phase| {
             emit(MotionEvent::Step {
@@ -2478,1327 +2529,5 @@ impl Player {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_updraft_catches_a_diagonal_landing_before_the_body_clears_it() {
-        let sample = |p: Vec2| {
-            if (10.0..12.0).contains(&p.x) && (9.0..10.0).contains(&p.y) {
-                -10.
-            } else {
-                1.
-            }
-        };
-        let width = 50. / TILE;
-        let mut p = vec2(11.9, 10.);
-        let mut player = Player::new(Vec2::ZERO);
-        player.velocity = vec2(7., -20.) * SOURCE_SPEED;
-        let dt = 1. / 128.;
-        for _ in 0..24 {
-            let field = Player::gravity_field(p, width, sample);
-            player.apply_gravity(field, GRAVITY, 20. * SOURCE_SPEED, dt);
-            p += player.velocity * dt;
-            assert!(p.y >= 9.);
-        }
-        assert!(p.y > 10. && player.velocity.y > 0.);
-        assert_eq!(
-            Player::gravity_field(vec2(12. + width * 0.5, 9.5), width, sample),
-            1.
-        );
-    }
-
-    fn platform_room() -> Room {
-        let mut room = Room::test_grid(6, 6);
-        room.player.speed = 7. * SOURCE_SPEED;
-        room
-    }
-
-    fn floor_room() -> Room {
-        let mut room = platform_room();
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-        }
-        room
-    }
-
-    #[test]
-    fn burden_caps_both_run_inputs_before_weapon_drag_and_crouch() {
-        use Action::*;
-        let mut room = floor_room();
-        room.player.acceleration = 2. * SOURCE_SPEED * REFERENCE_HZ;
-        let dt = 1. / REFERENCE_HZ;
-        for forced in [false, true] {
-            let mut player = Player::new(vec2(2., 1.));
-            player.support = Some(Support::Ground);
-            player.exertion.battle = true;
-            player.exertion.burden = 1;
-            player.exertion.panic = forced;
-            player.exertion.walk_mult = 0.75;
-            player.exertion.weapon_speed = 0.8;
-            let input = Controls::holding(if forced { &[] } else { &[Right, Run] });
-            for _ in 0..10 {
-                player.advance(&room, &input, dt, |_| {});
-            }
-            // 5.25 walk, 10.5 run capped to 7, then the weapon takes 20%.
-            assert!((player.velocity.x / SOURCE_SPEED - 5.6).abs() < 1e-5);
-            assert_eq!(player.pose.clip, Clip::Trot);
-            assert!(player.stamina < 1000.);
-
-            player.exertion.burden = 2;
-            for _ in 0..3 {
-                player.advance(&room, &input, dt, |_| {});
-            }
-            assert_eq!(player.velocity.x, 3.5 * SOURCE_SPEED);
-            assert_eq!(player.pose.clip, Clip::Walk);
-            player.exertion.panic = false;
-            let crawl = Controls::holding(&[Right, Down]);
-            for _ in 0..4 {
-                player.advance(&room, &crawl, dt, |_| {});
-            }
-            assert_eq!(player.velocity.x, 1.75 * SOURCE_SPEED);
-        }
-    }
-
-    #[test]
-    fn crawl_reaches_over_a_gap_without_stopping_the_player() {
-        for facing in [-1, 1] {
-            let mut p = Player::new(vec2(2., 1.));
-            p.crouched = true;
-            p.walking = true;
-            p.facing = facing;
-            p.support = Some(Support::Ground);
-            p.velocity.x = f32::from(facing) * 3. * SOURCE_SPEED;
-            let speed = p.velocity.x;
-            let span = if facing == 1 {
-                vec2(0., 2.)
-            } else {
-                vec2(2., 4.)
-            };
-            for (x, expected) in [
-                (0., Clip::Crawl),
-                (0.01, Clip::Balance),
-                (0.3, Clip::Balance),
-                (-0.1, Clip::Crawl),
-            ] {
-                p.feet.x = 2. + x * f32::from(facing);
-                p.pose.balance = Pose::balance_frame(p.feet.x, 1., span, facing, true);
-                p.animate(1. / 128., false, false, true, true, &mut |_| {});
-                assert_eq!(p.pose.clip, expected);
-                assert_eq!(p.velocity.x, speed);
-            }
-        }
-    }
-
-    #[test]
-    fn crawling_across_a_sill_keeps_support_only_over_a_real_floor() {
-        for floor in [true, false] {
-            let mut room = platform_room();
-            for tile in &mut room.tiles[12..18] {
-                tile.solid = floor;
-                tile.mat = 1;
-            }
-            let mut p = Player::new(vec2(5., 3.));
-            p.support = Some(Support::Ground);
-            p.support_mat = 2;
-            p.metal_touch = Some(Vec2::X);
-            p.slope = 1;
-            p.crouched = true;
-            p.outward.x = SOURCE_SPEED;
-            p.enter_room(&room, vec2(1., 3. + 1. / TILE), Some(0));
-            assert_eq!(p.feet, p.previous);
-            assert_eq!(p.support_mat, u8::from(floor));
-            assert_eq!(p.metal_touch, None);
-            assert_eq!(p.slope, 0);
-            p.advance(
-                &room,
-                &Controls::holding(&[Action::Right]),
-                1. / 128.,
-                |_| {},
-            );
-            assert_eq!(p.crouched, floor);
-            assert_eq!(p.support.is_some(), floor);
-        }
-    }
-
-    #[test]
-    fn crouched_down_jump_uses_the_floor_and_standing_clearance() {
-        let input = Controls::pressing(&[KeyCode::KeyS, KeyCode::Space]);
-        let dt = 1. / REFERENCE_HZ;
-        for panic in [false, true] {
-            for (support, low) in [
-                (Support::Ground, false),
-                (Support::Ground, true),
-                (Support::Shelf, false),
-            ] {
-                let mut room = platform_room();
-                for tile in &mut room.tiles[12..18] {
-                    tile.solid = support == Support::Ground;
-                    tile.shelf = support == Support::Shelf;
-                }
-                for tile in &mut room.tiles[24..30] {
-                    tile.solid = low;
-                }
-                let mut p = Player::new(vec2(3., 3.));
-                p.support = Some(support);
-                p.crouched = true;
-                p.exertion.panic = panic;
-                p.exertion.battle = true;
-                p.advance(&room, &input, dt, |_| {});
-                assert!(p.grounded_jump_pressed);
-                assert_eq!(p.stamina, 902.); // One jump attempt and one frame of recovery.
-                if support == Support::Shelf {
-                    assert!(p.feet.y < 3. && p.support.is_none());
-                    p.advance(&room, &Controls::holding(&[Action::Down]), dt, |_| {});
-                    assert!(!p.crouched);
-                } else if low {
-                    assert!(p.crouched && p.feet.y == 3.);
-                } else {
-                    assert!(!p.crouched && p.feet.y > 3.);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn forced_run_keeps_steering_and_drop_through_until_the_effect_ends() {
-        use Action::*;
-        let mut room = platform_room();
-        room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        for tile in &mut room.tiles[12..18] {
-            tile.shelf = true;
-        }
-        let mut player = Player::new(vec2(3., 3.));
-        player.support = Some(Support::Shelf);
-        player.exertion.panic = true;
-        let step = |p: &mut Player, keys: &[Action]| {
-            p.advance(&room, &Controls::holding(keys), 1. / 128., |_| {});
-        };
-        step(&mut player, &[]);
-        assert!(player.velocity.x > 0. && player.walking);
-        assert_eq!(player.pose.eye, 2);
-        for _ in 0..3 {
-            step(&mut player, &[Left]);
-        }
-        assert_eq!(player.facing, -1);
-        assert!(player.velocity.x < 0.);
-        step(&mut player, &[Right, Left]);
-        let speed = player.velocity.x;
-        for _ in 0..23 {
-            step(&mut player, &[Down]);
-        }
-        assert!(player.velocity.x < speed && !player.crouched);
-        step(&mut player, &[Down, Jump]);
-        assert!(player.feet.y < 3. && player.support.is_none());
-        player.exertion.disoriented = true;
-        step(&mut player, &[Left]);
-        assert_eq!(player.facing, 1);
-        player.exertion.panic = false;
-        let speed = player.velocity.x;
-        step(&mut player, &[]);
-        assert!(player.velocity.x.abs() < speed.abs() && !player.walking);
-        assert_eq!(player.pose.eye, 1);
-    }
-
-    #[test]
-    fn forced_run_consumes_crouch_and_shares_shift_startup_across_lift() {
-        use Action::*;
-        let mut room = floor_room();
-        let mut player = Player::new(vec2(3., 1.));
-        player.support = Some(Support::Ground);
-        player.exertion.panic = true;
-        let dt = 1. / 128.;
-        let down = Controls::holding(&[Down]);
-        for _ in 0..30 {
-            player.advance(&room, &down, dt, |_| {});
-        }
-        player.exertion.panic = false;
-        for _ in 0..10 {
-            player.advance(&room, &down, dt, |_| {});
-        }
-        assert!(!player.crouched);
-        player.advance(&room, &Controls::default(), dt, |_| {});
-        for _ in 0..5 {
-            player.advance(&room, &down, dt, |_| {});
-        }
-        assert!(player.crouched);
-
-        room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        let mut player = Player::new(vec2(3., 3.));
-        player.exertion.panic = true;
-        player.exertion.lifted = true;
-        let shift = Controls::holding(&[Run]);
-        for _ in 0..4 {
-            player.advance(&room, &shift, 1. / REFERENCE_HZ, |_| {});
-            assert_eq!(player.velocity.x, 0.);
-        }
-        player.exertion.lifted = false;
-        player.advance(&room, &shift, 1. / REFERENCE_HZ, |_| {});
-        assert!(player.velocity.x > 0.);
-    }
-
-    #[test]
-    fn forced_run_does_not_supply_a_jump_direction() {
-        use KeyCode::{KeyA, Space};
-        let mut room = platform_room();
-        room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        let jump = |support, ladder, keys: &[KeyCode]| {
-            let mut p = Player::new(vec2(3., 3.));
-            p.exertion.panic = true;
-            p.support = support;
-            p.ladder = ladder;
-            p.air_jump = 10.;
-            p.advance(&room, &Controls::pressing(keys), 1. / REFERENCE_HZ, |_| {});
-            p.velocity
-        };
-        let ground = jump(Some(Support::Ground), 0, &[Space]);
-        assert!(ground.y > 0.);
-        assert!((ground.x - SOURCE_SPEED).abs() < 1e-5);
-        assert!(jump(None, 1, &[Space]).y <= 0.);
-        assert!(jump(None, 1, &[KeyA, Space]).y > 0.);
-        let air = jump(None, 0, &[Space]);
-        assert!(air.y > 0. && air.x > 0. && air.x < SOURCE_SPEED);
-        assert!(jump(None, 0, &[KeyA, Space]).x <= -5. * SOURCE_SPEED);
-    }
-
-    #[test]
-    fn forced_run_wades_without_swimming_at_fixed_tick_rates() {
-        let mut room = floor_room();
-        room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        for tile in &mut room.tiles[6..12] {
-            tile.water = true;
-        }
-        for hz in [30, 128] {
-            let mut p = Player::new(vec2(2., 1.));
-            let input = Controls::default();
-            let dt = 1. / hz as f32;
-            p.advance(&room, &input, dt, |_| {});
-            assert!(p.immersed && !p.swimming);
-            p.exertion.panic = true;
-            p.velocity.x = 10. * SOURCE_SPEED;
-            for _ in 0..hz {
-                p.advance(&room, &input, dt, |_| {});
-            }
-            assert!((p.velocity.x - 2. * SOURCE_SPEED).abs() < 1e-5);
-            // Stupor and shallow water stack before the 1 px/frame thrust.
-            p.exertion.ground_drag = 0.25;
-            for _ in 0..hz {
-                p.advance(&room, &input, dt, |_| {});
-            }
-            assert!((p.velocity.x - SOURCE_SPEED / (1. - 0.5 * 0.25)).abs() < 1e-5);
-        }
-    }
-
-    #[test]
-    fn swimming_passes_through_shelves_without_standing_on_the_pool_floor() {
-        let mut room = floor_room();
-        for tile in &mut room.tiles[6..12] {
-            tile.shelf = true;
-        }
-        for tile in &mut room.tiles[6..] {
-            tile.water = true;
-        }
-        let mut p = Player::new(vec2(3., 2.25));
-        p.crouched = true;
-        p.exertion.panic = true;
-        for _ in 0..128 {
-            p.advance(&room, &Controls::default(), 1. / 128., |e| {
-                assert!(!matches!(e, MotionEvent::Land { .. }));
-            });
-        }
-        assert!(p.swimming && !p.crouched);
-        assert_eq!((p.feet.y, p.support, p.velocity.y), (1., None, 0.));
-    }
-
-    #[test]
-    fn fetter_pulls_before_jump_and_steering_but_after_drag() {
-        let mut room = platform_room();
-        room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        let radius = 130. / TILE;
-        for rate in [REFERENCE_HZ, crate::SIMULATION_HZ as f32] {
-            let dt = 1. / rate;
-            let mut p = Player::new(vec2(1., 1.));
-            p.exertion.fetter_radius = radius;
-            p.support = Some(Support::Ground);
-            p.bind_fetter(p.feet + Vec2::X * radius);
-            // The chain alone takes us to the walk cap. D must not add
-            // another push, and the jump sets dy despite the low anchor.
-            p.velocity.x = room.player.speed - 6.5 * SOURCE_SPEED * REFERENCE_HZ * dt;
-            p.advance(
-                &room,
-                &Controls::pressing(&[KeyCode::KeyD, KeyCode::Space]),
-                dt,
-                |_| {},
-            );
-            assert!((p.velocity.x - room.player.speed).abs() < 1e-5);
-            assert_eq!(p.velocity.y, p.jump_speed());
-
-            // A vertical chain stretched by 130 pixels pulls at 6.5
-            // pixels per reference frame in both water and levitation.
-            let drag = 0.8_f32.powf(dt * REFERENCE_HZ);
-            let expected = (4. * drag - 6.5 * (1. - drag) / (1. - 0.8)) * SOURCE_SPEED;
-            for swimming in [true, false] {
-                for tile in &mut room.tiles {
-                    tile.water = swimming;
-                }
-                let mut p = Player::new(vec2(3., 3.));
-                p.exertion.fetter_radius = radius;
-                p.exertion.swim_gravity = 0.;
-                p.exertion.lifted = !swimming;
-                p.bind_fetter(vec2(3., 0.5));
-                p.velocity.y = 4. * SOURCE_SPEED;
-                p.advance(&room, &Controls::default(), dt, |_| {});
-                assert!((p.velocity.y - expected).abs() < 1e-5);
-            }
-        }
-    }
-
-    fn cover_room() -> Room {
-        let mut room = floor_room();
-        for tile in &mut room.tiles[6..12] {
-            tile.cover = true;
-        }
-        room
-    }
-
-    #[test]
-    fn armor_shortcut_requires_settled_cover() {
-        use KeyCode::{KeyA, KeyN, KeyW};
-        let room = cover_room();
-        let mut player = Player::new(vec2(3., 1.));
-        let dt = 1. / REFERENCE_HZ;
-        player.advance(&room, &Controls::default(), dt, |_| {});
-        player.try_cover(&room, &Surfaces::default());
-        player.advance(&room, &Controls::pressing(&[KeyN]), dt, |_| {});
-        assert!(!player.armor_requested);
-        for _ in 0..30 {
-            player.advance(&room, &Controls::default(), dt, |_| {});
-        }
-        assert!(player.in_cover());
-        for (keys, toggle) in [
-            (&[KeyA, KeyN][..], false),
-            (&[KeyN][..], true),
-            (&[KeyW, KeyN][..], false),
-        ] {
-            player.advance(&room, &Controls::pressing(keys), dt, |_| {});
-            assert_eq!(player.armor_requested, toggle);
-        }
-    }
-
-    #[test]
-    fn forced_run_releases_ladder_and_respects_cover_turns() {
-        use Action::*;
-        let mut room = cover_room();
-        room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        for tile in &mut room.tiles[6..12] {
-            tile.ladder = 1;
-        }
-        let mut player = Player::new(vec2(3., 1.));
-        let dt = 1. / 128.;
-        let climb = Controls::holding(&[Up]);
-        player.advance(&room, &climb, dt, |_| {});
-        assert_ne!(player.ladder, 0);
-        player.exertion.panic = true;
-        let y = player.feet.y;
-        player.advance(&room, &climb, dt, |_| {});
-        assert_eq!(player.ladder, 0);
-        assert_eq!((player.feet.y, player.velocity.y), (y, 0.));
-        player.exertion.panic = false;
-        player.advance(&room, &climb, dt, |_| {});
-        assert_ne!(player.ladder, 0);
-
-        let mut player = Player::new(vec2(3., 1.));
-        let idle = Controls::default();
-        player.advance(&room, &idle, dt, |_| {});
-        player.exertion.fetter_radius = 130. / TILE;
-        player.bind_fetter(player.feet);
-        player.try_cover(&room, &Surfaces::default());
-        assert!(player.in_cover());
-        player.exertion.panic = true;
-        let turn = Controls::holding(&[Left]);
-        for _ in 0..100 {
-            player.advance(&room, &turn, dt, |_| {});
-        }
-        player.bind_fetter(player.feet);
-        assert!(player.in_cover());
-        assert_eq!(player.facing, -1);
-        assert_eq!(player.feet.x, 3.);
-        player.advance(&room, &idle, dt, |_| {});
-        assert!(player.velocity.x < 0.);
-    }
-
-    #[test]
-    fn ladder_keeps_sideways_momentum_until_release_and_only_stops_at_the_last_rung() {
-        use Action::*;
-        let mut room = platform_room();
-        room.player.acceleration = 3.5 * SOURCE_SPEED * REFERENCE_HZ;
-        for row in [1, 2] {
-            let tile = &mut room.tiles[6 * row + 3];
-            tile.ladder = 1;
-            tile.shelf = true;
-        }
-        let dt = 1. / REFERENCE_HZ;
-        let up = Controls::holding(&[Up]);
-        let mut p = Player::new(vec2(3.3, 1.9));
-        p.advance(&room, &up, dt, |_| {});
-        assert!(p.feet.y > 2. && p.ladder != 0);
-        let anchor = p.feet.x;
-        for rate in [REFERENCE_HZ, crate::SIMULATION_HZ as f32] {
-            let mut jump = Player::new(p.feet);
-            jump.ladder = p.ladder;
-            jump.advance(
-                &room,
-                &Controls::pressing(&[KeyCode::KeyA, KeyCode::Space]),
-                1. / rate,
-                |_| {},
-            );
-            assert!((jump.velocity.x + 4.9 * SOURCE_SPEED).abs() < 1e-5);
-            assert!(jump.velocity.y > 0.);
-        }
-        let lead = Controls::holding(&[Left, Up, Jump]);
-        p.advance(&room, &lead, dt, |_| {});
-        assert_eq!(p.feet.x, anchor);
-        assert!((p.velocity.x + 4.9 * SOURCE_SPEED).abs() < 1e-5);
-        p.advance(&room, &Controls::holding(&[Left, Jump]), dt, |_| {});
-        assert_eq!(p.ladder, 0);
-        assert!(p.velocity.x < 0. && p.velocity.y > 0. && p.feet.x < anchor);
-
-        let mut p = Player::new(vec2(3.3, 2.9));
-        p.advance(&room, &up, dt, |_| {});
-        assert_eq!(p.support, Some(Support::Shelf));
-        p.advance(&room, &up, dt, |_| {});
-        assert!(p.raised());
-
-        let mut p = Player::new(vec2(3.3, 2.1));
-        p.advance(&room, &up, dt, |_| {});
-        p.crystal = true;
-        let y = p.feet.y;
-        p.advance(&room, &up, dt, |_| {});
-        assert_eq!((p.ladder, p.feet.y), (1, y));
-        p.advance(&room, &Controls::holding(&[Down]), dt, |_| {});
-        assert!(p.ladder != 0 && p.feet.y < y);
-        p.exertion.can_fly = true;
-        p.crystal = false;
-        p.advance(&room, &Controls::pressing(&[KeyCode::Space]), dt, |_| {});
-        assert!(p.flying() && p.ladder == 0);
-    }
-
-    #[cfg(feature = "physics")]
-    #[test]
-    fn recoil_interrupts_a_hover_hold_and_prevents_a_shelf_jump_without_erasing_launch() {
-        let dt = 1. / REFERENCE_HZ;
-        let mut room = platform_room();
-        for tile in &mut room.tiles[6..12] {
-            tile.shelf = true;
-        }
-        let jump = Controls::pressing(&[KeyCode::Space]);
-        let mut actor = Player::new(vec2(3., 2.));
-        actor.can_hover = true;
-        actor.advance(&room, &jump, dt, |_| {});
-        assert!(actor.hovering().is_some());
-        assert!(actor.impact(0.4, 0));
-        let mut held = Controls::holding(&[Action::Jump]);
-        actor.release_interrupted_hover(&mut held);
-        assert!(actor.hovering().is_none() && !held.held(Action::Jump));
-        actor.support = Some(Support::Shelf);
-        actor.velocity.y = 3. * SOURCE_SPEED;
-        actor.advance(&room, &jump, dt, |_| {});
-        assert!(actor.velocity.y > 0. && actor.velocity.y < 3. * SOURCE_SPEED);
-        assert_eq!(actor.jump_time, 0.);
-
-        for tile in &mut room.tiles {
-            tile.water = true;
-        }
-        actor.exertion.battle = true;
-        actor.advance(&room, &jump, dt, |_| {});
-        actor.advance(&room, &Controls::holding(&[Action::Jump]), dt, |_| {});
-        assert_eq!(actor.stamina, 904.);
-    }
-
-    #[test]
-    fn strong_quake_drops_ladders_and_passes_beams_until_it_subsides() {
-        let mut room = floor_room();
-        for tile in &mut room.tiles[6..12] {
-            tile.ladder = 1;
-            tile.shelf = true;
-        }
-        let mut actor = Player::new(vec2(3., 1.));
-        let climb = Controls::holding(&[Action::Up]);
-        let dt = 1. / 128.;
-        let quake = Surfaces {
-            strong_quake: true,
-            ..default()
-        };
-        actor.advance(&room, &climb, dt, |_| {});
-        assert_ne!(actor.ladder, 0);
-        actor.step(&room, &climb, dt, &quake, false, |_| {});
-        assert_eq!(actor.ladder, 0);
-        actor.advance(&room, &climb, dt, |_| {});
-        assert_ne!(actor.ladder, 0);
-
-        let mut actor = Player::new(vec2(3., 2.1));
-        actor.velocity.y = -16. * SOURCE_SPEED;
-        for _ in 0..4 {
-            actor.step(
-                &room,
-                &Controls::default(),
-                1. / REFERENCE_HZ,
-                &quake,
-                false,
-                |_| {},
-            );
-        }
-        assert_eq!((actor.feet.y, actor.support), (1., Some(Support::Ground)));
-    }
-
-    #[test]
-    fn hostile_lift_suspends_gravity_and_resists_only_on_a_hover_command() {
-        let room = platform_room();
-        let mut player = Player::new(vec2(3., 2.));
-        player.exertion.lifted = true;
-        player.can_hover = true;
-        player.velocity.y = SOURCE_SPEED;
-        let dt = 1. / 128.;
-        for _ in 0..32 {
-            player.advance(&room, &Controls::default(), dt, |_| {});
-        }
-        assert!((player.velocity.y - SOURCE_SPEED * 0.8_f32.powf(7.5)).abs() < 1e-5);
-        assert!(!player.resisting_lift());
-        // The double jump has exhausted its impulse; the held key now
-        // requests self-levitation on the next control tick.
-        player.aerial = Aerial::Boost;
-        let held = Controls::holding(&[Action::Jump]);
-        player.advance(&room, &held, dt, |_| {});
-        assert!(player.resisting_lift());
-        assert_eq!(player.hovering(), None);
-        player.exertion.lifted = false;
-        player.advance(&room, &held, dt, |_| {});
-        assert_eq!(player.hovering(), Some(false));
-        assert!(!player.resisting_lift());
-    }
-
-    #[test]
-    fn crystal_limits_hover_steering_without_braking_an_external_throw() {
-        let mut room = platform_room();
-        room.player.acceleration = 4. * SOURCE_SPEED * REFERENCE_HZ;
-        let input = Controls::holding(&[Action::Right, Action::Jump]);
-        let cap = room.player.speed * 0.5;
-        for hz in [30, 128] {
-            let dt = 1. / hz as f32;
-            let mut player = Player::new(vec2(1., 2.));
-            player.can_hover = true;
-            player.aerial = Aerial::Boost;
-            player.crystal = true;
-            player.velocity.x = 10. * SOURCE_SPEED;
-            player.advance(&room, &input, dt, |_| {});
-            let inherited = 10. * SOURCE_SPEED * 0.8_f32.powf(dt * REFERENCE_HZ);
-            assert!((player.velocity.x - inherited).abs() < 1e-5);
-            for _ in 0..hz / 3 {
-                player.advance(&room, &input, dt, |_| {});
-            }
-            assert_eq!(player.velocity.x, cap);
-            player.crystal = false;
-            player.advance(&room, &input, dt, |_| {});
-            assert!(player.velocity.x > cap);
-        }
-    }
-
-    #[test]
-    fn grabbed_flyer_keeps_wing_controls_under_levitation_drag() {
-        use Action::{Down, Run, Up};
-        let mut room = platform_room();
-        room.player.acceleration = 4. * SOURCE_SPEED * REFERENCE_HZ;
-        for ratio in [0.25, 0.5] {
-            let mut player = Player::new(vec2(3., 2.));
-            player.exertion.can_fly = true;
-            player.exertion.lifted = true;
-            player.exertion.lift_ratio = ratio;
-            player.toggle_wings();
-            let dt = 1. / REFERENCE_HZ;
-            let thrust = 4. * SOURCE_SPEED * ratio;
-            player.advance(&room, &Controls::holding(&[Up, Run]), dt, |_| {});
-            assert!((player.velocity.y - thrust).abs() < 1e-5);
-            assert!(player.boosting_flight() && !player.resisting_lift());
-            player.advance(&room, &Controls::holding(&[Down]), dt, |_| {});
-            assert!((player.velocity.y - (0.8 * thrust - thrust)).abs() < 1e-5);
-            assert!(player.flying() && !player.boosting_flight());
-        }
-    }
-
-    #[cfg(feature = "physics")]
-    #[test]
-    fn kinetic_dash_caps_the_impulse_and_keeps_close_aim() {
-        let inherited = vec2(1., -2.);
-        for (aim, speed) in [(2., 2.), (200., 20.)] {
-            let mut player = Player::new(Vec2::ZERO);
-            player.velocity = inherited;
-            player.kinetic_dash(Vec2::X * (aim / TILE), 20.);
-            let expected = inherited + Vec2::X * (speed * SOURCE_SPEED);
-            assert!(player.velocity.abs_diff_eq(expected, 1e-5));
-            assert_eq!(player.magic_glow, 1.);
-            assert_eq!(player.dash_blur(), 0.);
-        }
-    }
-
-    #[cfg(feature = "physics")]
-    #[test]
-    fn kinetic_dash_steers_through_the_upper_beam_and_lands_on_the_lower_one() {
-        let mut room = platform_room();
-        room.player.acceleration = SOURCE_SPEED * REFERENCE_HZ;
-        for row in [0, 2] {
-            for tile in &mut room.tiles[row * 6..row * 6 + 6] {
-                tile.shelf = true;
-            }
-        }
-        let input = Controls::holding(&[Action::Left]);
-        for hz in [30, 128] {
-            let mut player = Player::new(vec2(3., 4.1));
-            player.kinetic_dash(Vec2::NEG_Y, 20.);
-            let dt = 1. / hz as f32;
-            while player.kinetic_frames > 3. {
-                player.advance(&room, &input, dt, |_| {});
-                assert_eq!(player.support, None);
-            }
-            assert_eq!(player.facing, -1);
-            assert!(player.velocity.x < 0. && player.feet.y < 3.);
-            assert!((player.velocity.y + 20. * SOURCE_SPEED).abs() < 1e-5);
-            while player.evading() {
-                player.advance(&room, &input, dt, |_| {});
-            }
-            assert_eq!((player.feet.y, player.support), (1., Some(Support::Shelf)));
-        }
-    }
-
-    #[test]
-    fn flight_and_throws_pass_beams_but_preserve_solid_ground() {
-        let mut room = platform_room();
-        room.player.acceleration = 2. * SOURCE_SPEED * REFERENCE_HZ;
-        for tile in &mut room.tiles[..6] {
-            tile.solid = true;
-            tile.mat = 1;
-        }
-        for tile in &mut room.tiles[6..12] {
-            tile.shelf = true;
-        }
-        let dt = 1. / REFERENCE_HZ;
-        for (flying, thrown) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut actor = Player::new(vec2(2., 2.1));
-            actor.exertion.thrown = thrown;
-            actor.velocity.y = -16. * SOURCE_SPEED;
-            if flying {
-                actor.exertion.can_fly = true;
-                actor.aerial = Aerial::Flight {
-                    phase: 0.,
-                    boosting: false,
-                };
-                actor.velocity.x = 20. * SOURCE_SPEED;
-            }
-            actor.advance(&room, &Controls::default(), dt, |_| {});
-            if !flying && !thrown {
-                assert_eq!(actor.support, Some(Support::Shelf));
-                continue;
-            }
-            assert!(actor.feet.y < 2. && actor.support.is_none());
-            if flying {
-                let speed = if thrown { 20. } else { 18. };
-                assert!((actor.velocity.x - speed * SOURCE_SPEED).abs() < 1e-5);
-            }
-            for _ in 0..4 {
-                actor.advance(&room, &Controls::default(), dt, |event| {
-                    if flying {
-                        assert!(!matches!(
-                            event,
-                            MotionEvent::Land { .. } | MotionEvent::ThrownImpact { .. }
-                        ));
-                    }
-                });
-            }
-            assert_eq!((actor.feet.y, actor.velocity.y), (1., 0.));
-            if flying {
-                assert!(actor.flying() && actor.support.is_none());
-                assert_eq!(actor.metal_touch, Some(vec2(0., -20.)));
-                actor.advance(&room, &Controls::holding(&[Action::Up]), dt, |_| {});
-                assert!(actor.feet.y > 1. && actor.flying());
-            } else {
-                assert_eq!(actor.support, Some(Support::Ground));
-            }
-        }
-    }
-
-    #[test]
-    fn thrown_impact_uses_incoming_speed_on_tiles_but_not_box_tops() {
-        let room = floor_room();
-        let mut surfaces = Surfaces::default();
-        surfaces.shelves.push(Shelf {
-            id: Entity::PLACEHOLDER,
-            top: vec2(3., 2.),
-            previous_top: None,
-            width: 2.,
-            mat: 0,
-        });
-        let dt = 1. / 128.;
-        for (start, thrown, hits) in [
-            (2.05, true, false),
-            (1.05, false, false),
-            (1.05, true, true),
-        ] {
-            let mut actor = Player::new(vec2(3., start));
-            actor.exertion.thrown = thrown;
-            actor.velocity.y = -16. * SOURCE_SPEED;
-            let mut impact = None;
-            actor.step(&room, &Controls::default(), dt, &surfaces, false, |event| {
-                if let MotionEvent::ThrownImpact { at, scale } = event {
-                    assert!(impact.replace((at, scale)).is_none());
-                }
-            });
-            assert_eq!(actor.velocity.y, 0.);
-            assert_eq!(impact.is_some(), hits);
-            if let Some((at, scale)) = impact {
-                assert_eq!(at, vec2(3., 1.));
-                let speed = 16. * SOURCE_SPEED + GRAVITY * dt;
-                assert!((scale - speed / (12. * SOURCE_SPEED)).abs() < 1e-5);
-            }
-        }
-    }
-
-    #[test]
-    fn a_side_hit_spends_the_throw_before_the_beam_below_is_tested() {
-        let mut room = platform_room();
-        room.tiles[3].shelf = true;
-        room.tiles[3].mat = 2;
-        room.tiles[6 + 4].solid = true;
-        room.tiles[6 + 4].mat = 1;
-        let mut p = Player::new(vec2(4. - room.player.width * 0.5 - 0.05, 1.05));
-        p.exertion.thrown = true;
-        p.velocity = vec2(16., -16.) * SOURCE_SPEED;
-        let mut impacts = Vec::new();
-        p.advance(&room, &Controls::default(), 1. / 128., |event| {
-            if let MotionEvent::ThrownImpact { at, .. } = event {
-                impacts.push(at);
-            }
-        });
-        assert_eq!(impacts.len(), 1);
-        assert_eq!(impacts[0].x, 4.);
-        assert_eq!(p.feet.y, 1.);
-        assert_eq!(p.support, Some(Support::Shelf));
-        assert_eq!(p.support_mat, 2);
-        assert_eq!(p.velocity, Vec2::ZERO);
-    }
-
-    #[test]
-    fn dropping_one_level_keeps_the_seat_of_the_same_body() {
-        let room = platform_room();
-        let id = Entity::PLACEHOLDER;
-        let shelves = [2.5, 2.].map(|y| Shelf {
-            id,
-            top: vec2(2.5, y),
-            previous_top: None,
-            width: 2.,
-            mat: 1,
-        });
-        let mut player = Player::new(shelves[0].top);
-        player.support = Some(Support::Shelf);
-        player.riding = Some((id, shelves[0].top));
-        let surfaces = Surfaces {
-            shelves: shelves.into(),
-            ..default()
-        };
-        for _ in 0..48 {
-            player.step(
-                &room,
-                &Controls::holding(&[Action::Down, Action::Jump]),
-                1. / 128.,
-                &surfaces,
-                false,
-                |_| {},
-            );
-        }
-        assert_eq!(player.riding, Some((id, vec2(2.5, 2.))));
-        assert_eq!(player.feet.y, 2.);
-    }
-    #[test]
-    fn only_a_void_delays_exit_until_halfway_down() {
-        let room = platform_room();
-        for cliff_below in [false, true] {
-            let mut player = Player::new(vec2(2.5, 0.05));
-            player.velocity.y = -6.;
-            let surfaces = Surfaces {
-                cliff_below,
-                ..default()
-            };
-            for _ in 0..64 {
-                player.step(
-                    &room,
-                    &Controls::holding(&[]),
-                    1. / 128.,
-                    &surfaces,
-                    false,
-                    |_| {},
-                );
-                if player.outward.y < 0. {
-                    break;
-                }
-            }
-            assert!(player.outward.y < 0.);
-            assert_eq!(
-                player.feet.y,
-                if cliff_below {
-                    -player.height(&room) * 0.5
-                } else {
-                    0.
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn sky_jump_returns_through_the_top_but_cannot_bypass_a_roof() {
-        let mut room = platform_room();
-        let top = room.rows as f32;
-        let mut player = Player::new(vec2(2.5, top + 1.));
-        player.velocity.y = -1.;
-        player.probe_vertical_edge(&room, 1. / 128.);
-        assert_eq!(player.outward, Vec2::ZERO);
-        let size = Vec2::ONE;
-        let sweep = |r: &Room, y, dy, sky| {
-            r.sweep_vertical(vec2(2.5, y), size, dy, Platforms::All, sky)
-                .y
-        };
-        assert_eq!(sweep(&room, top - 1., 2., true), top + 1.);
-        assert_eq!(sweep(&room, top + 1., -2., true), top - 1.);
-        assert_eq!(sweep(&room, top - 1., 2., false), top - 1.);
-        room.tiles[((room.rows - 1) * room.columns + 2) as usize].solid = true;
-        assert_eq!(sweep(&room, top - 2., 2., true), top - 2.);
-        assert_eq!(sweep(&room, top + 1., -2., true), top);
-    }
-
-    #[test]
-    fn low_ceiling_preserves_jump_thrust_until_the_wings_take_over() {
-        let mut room = platform_room();
-        room.tiles[3 * 6 + 2].solid = true;
-        let mut actor = Player::new(vec2(3., 1.));
-        actor.support = Some(Support::Ground);
-        actor.velocity.x = room.player.speed;
-        actor.exertion.can_fly = true;
-        let dt = 1. / 128.;
-        let press = Controls::pressing(&[KeyCode::KeyD, KeyCode::Space]);
-        let hold = Controls::holding(&[Action::Right, Action::Jump]);
-        actor.advance(&room, &press, dt, |_| {});
-        for _ in 1..8 {
-            actor.advance(&room, &hold, dt, |_| {});
-        }
-        let lip = 3. - room.player.height;
-        assert_eq!((actor.feet.y, actor.velocity.y), (lip, 0.));
-        for _ in 8..(JUMP_HOLD / dt).ceil() as u32 {
-            actor.advance(&room, &hold, dt, |_| {});
-        }
-        assert!(actor.feet.y > lip && !actor.flying());
-        actor.advance(&room, &hold, dt, |_| {});
-        assert!(actor.flying());
-    }
-
-    #[test]
-    fn winged_flight_coasts_without_hover_and_stops_when_the_effect_expires() {
-        let room = platform_room();
-        let mut player = Player::new(vec2(3., 3.));
-        player.exertion.can_fly = true;
-        assert_eq!(player.wing_frame(), 1.);
-        player.aerial = Aerial::Flight {
-            phase: 0.,
-            boosting: true,
-        };
-        assert_eq!(player.wing_frame(), 2.);
-        player.velocity.x = SOURCE_SPEED;
-        let dt = 1. / REFERENCE_HZ;
-        let controls = Controls::default();
-        player.advance(&room, &controls, dt, |_| {});
-        assert!(player.flying() && !player.boosting_flight());
-        assert_eq!(player.wing_frame(), 3.);
-        assert_eq!(player.hovering(), None);
-        assert!((player.velocity.x - 0.9 * SOURCE_SPEED).abs() < 1e-5);
-        assert!(player.velocity.y.abs() < GRAVITY * dt);
-        player.exertion.can_fly = false;
-        player.advance(&room, &controls, dt, |_| {});
-        assert!(!player.flying());
-        assert_eq!(player.wing_frame(), 0.);
-        assert!(player.velocity.y <= -GRAVITY * dt);
-
-        let mut player = Player::new(vec2(3., 3.));
-        player.exertion.can_fly = true;
-        player.exertion.battle = true;
-        player.exertion.torso.stamina_recovery = 0.;
-        player.jumping = true;
-        player.advance(&room, &Controls::holding(&[Action::Jump]), dt, |_| {});
-        assert!(player.flying());
-        assert_eq!(player.stamina, 1000.);
-        for (flying, stamina) in [(false, 900.), (true, 800.)] {
-            player.advance(&room, &controls, dt, |_| {});
-            player.advance(&room, &Controls::pressing(&[KeyCode::Space]), dt, |_| {});
-            assert_eq!(player.flying(), flying);
-            assert_eq!(player.stamina, stamina);
-        }
-    }
-
-    #[test]
-    fn crawling_steps_over_a_low_sill_only_with_clearance() {
-        use Action::*;
-        // A cut floor leads into a one-tile passage.
-        for (cut, keys, sealed, enters) in [
-            (1, &[Right][..], false, true),
-            (2, &[Right, Down], false, true),
-            (3, &[Right, Down], false, false),
-            (1, &[Right], true, false),
-            (0, &[Right, Up], false, true),
-            (2, &[Right, Up], false, true),
-            (3, &[Right, Up], false, true),
-            (1, &[Right, Up], true, false),
-        ] {
-            let mut room = platform_room();
-            for x in 0..6 {
-                room.tiles[2 * 6 + x].solid = true;
-                room.tiles[2 * 6 + x].cut = if x < 3 { cut } else { 0 };
-                room.tiles[4 * 6 + x].solid = x >= 3;
-            }
-            room.tiles[3 * 6 + 3].solid = sealed;
-            let start = vec2(3. - room.player.width * 0.5, 3. - f32::from(cut) * 0.25);
-            let mut player = Player::new(start);
-            player.support = Some(Support::Ground);
-            player.crouched = true;
-            player.velocity.x = room.player.speed * 0.5;
-            player.advance(&room, &Controls::holding(keys), 1. / 128., |_| {});
-            if enters {
-                assert!(player.feet.x > start.x && player.crouched);
-                assert_eq!(player.feet.y, 3.);
-            } else {
-                assert_eq!(player.feet, start);
-            }
-        }
-    }
-
-    #[test]
-    fn crawl_from_crate_to_beam_accepts_a_quarter_tile_lip() {
-        let mut room = platform_room();
-        room.player.acceleration = 3.5 * SOURCE_SPEED * REFERENCE_HZ;
-        for x in 3..6 {
-            room.tiles[2 * 6 + x].shelf = true;
-            room.tiles[4 * 6 + x].solid = true;
-        }
-        let top = vec2(2., 2.75);
-        let shelf = Shelf {
-            id: Entity::PLACEHOLDER,
-            top,
-            previous_top: None,
-            width: 1.5,
-            mat: 1,
-        };
-        let mut player = Player::new(vec2(3. - room.player.width * 0.5, top.y));
-        player.crouched = true;
-        player.support = Some(Support::Shelf);
-        player.riding = Some((shelf.id, top));
-        let surfaces = Surfaces {
-            shelves: vec![shelf],
-            ..default()
-        };
-        let crawl = Controls::holding(&[Action::Right, Action::Down]);
-        for _ in 0..128 {
-            player.step(&room, &crawl, 1. / 128., &surfaces, false, |_| {});
-        }
-        assert!(player.feet.x > 3.5 && player.crouched, "{:?}", player.feet);
-        assert_eq!(player.feet.y, 3.);
-        assert_eq!(player.support, Some(Support::Shelf));
-        assert!(player.riding.is_none());
-    }
-
-    #[test]
-    fn coasting_crouched_rider_can_cross_a_flush_seam_but_not_a_step() {
-        let mut room = platform_room();
-        room.tiles[2 * 6 + 3].solid = true;
-        room.tiles[4 * 6 + 3].solid = true;
-        let edge = 3. - room.player.width * 0.5;
-        let margin = 1. / TILE;
-        for gap in [margin / 2., 0.25] {
-            let top = vec2(edge, 3. - gap);
-            let shelf = Shelf {
-                id: Entity::PLACEHOLDER,
-                top,
-                previous_top: None,
-                width: 32. / TILE,
-                mat: 1,
-            };
-            let mut player = Player::new(top);
-            player.crouched = true;
-            player.support = Some(Support::Shelf);
-            player.riding = Some((shelf.id, top));
-            player.velocity.x = room.player.speed * 0.5;
-            let surfaces = Surfaces {
-                shelves: vec![shelf],
-                contact_tolerance: margin,
-                ..default()
-            };
-            player.step(
-                &room,
-                &Controls::default(),
-                1. / 128.,
-                &surfaces,
-                false,
-                |_| {},
-            );
-            if gap < margin {
-                assert!(player.feet.x > edge && player.crouched);
-                assert_eq!(player.feet.y, 3.);
-                assert_eq!(player.support, Some(Support::Ground));
-                assert!(player.riding.is_none());
-            } else {
-                assert_eq!(player.feet, top);
-                assert!(player.riding.is_some());
-            }
-        }
-    }
-
-    #[test]
-    fn hoof_attacks_need_dry_support_and_crouching_limits_the_stroke() {
-        let forward = Controls::pressing(&[KeyCode::KeyF]);
-        let back = Controls::pressing(&[KeyCode::ShiftLeft, KeyCode::KeyF]);
-        for (grounded, swimming, crouched) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            let mut player = Player::new(vec2(3., 3.));
-            player.support = grounded.then_some(Support::Ground);
-            player.swimming = swimming;
-            player.crouched = crouched;
-            player.start_strike(&back, false);
-            assert!(player.strike.is_none() && !player.punch_pending);
-            player.start_strike(&forward, false);
-            assert_eq!(
-                player.strike.map(|hit| hit.stroke),
-                crouched.then_some(HoofStroke::Crouched)
-            );
-            assert!(!player.punch_pending);
-        }
-    }
-
-    #[test]
-    fn a_displaced_or_lifted_crate_releases_the_rider_before_a_kick() {
-        let room = platform_room();
-        let start = vec2(3., 3.);
-        let input = Controls::pressing(&[KeyCode::ShiftLeft, KeyCode::KeyF]);
-        for dt in [1. / REFERENCE_HZ, 1. / 128.] {
-            for (velocity, carried) in [
-                (Some(vec2(10., -10.)), true),
-                (Some(vec2(11., 0.)), false),
-                (Some(vec2(0., -11.)), false),
-                (None, false),
-            ] {
-                let id = Entity::PLACEHOLDER;
-                let mut player = Player::new(start);
-                player.riding = Some((id, start));
-                player.support = Some(Support::Shelf);
-                let mut surfaces = Surfaces::default();
-                let top = start + velocity.unwrap_or_default() * SOURCE_SPEED * dt;
-                if velocity.is_some() {
-                    surfaces.shelves.push(Shelf {
-                        id,
-                        top,
-                        previous_top: None,
-                        width: 2.,
-                        mat: 1,
-                    });
-                }
-                player.begin_step(&room, &input, dt, &surfaces, false);
-                assert_eq!(player.feet, if carried { top } else { start });
-                assert_eq!(player.support.is_some(), carried);
-                assert_eq!(player.strike.is_some(), carried);
-            }
-        }
-    }
-
-    #[test]
-    fn rising_platform_catches_feet_and_releases_under_a_ceiling() {
-        let room = platform_room();
-        let mut player = Player::new(vec2(3., 4.));
-        let mut surfaces = Surfaces::default();
-        surfaces.shelves.push(Shelf {
-            id: Entity::PLACEHOLDER,
-            top: player.feet - Vec2::Y / TILE,
-            previous_top: None,
-            width: 3.,
-            mat: 1,
-        });
-        for y in [4.025, 4.05, 4.025, 4.125, 4.25, 4.275] {
-            let shelf = &mut surfaces.shelves[0];
-            shelf.previous_top = Some(shelf.top.y);
-            shelf.top.y = y;
-            player.step(
-                &room,
-                &Controls::default(),
-                1. / 128.,
-                &surfaces,
-                false,
-                |_| {},
-            );
-            assert!(room.clear(player.feet, room.player.height));
-            if y <= 4.25 {
-                assert_eq!(player.feet.y, y);
-                assert!(player.riding.is_some());
-            }
-        }
-        assert!(player.riding.is_none());
-        assert!(player.feet.y < 4.25);
-    }
-
-    #[test]
-    fn forced_stomp_needs_a_fresh_air_press_and_includes_the_landing_step() {
-        let room = floor_room();
-        let dt = 1. / 128.;
-        let press = Controls::pressing(&[KeyCode::KeyF]);
-        let idle = Controls::default();
-        for armed in [false, true] {
-            let mut actor = Player::new(vec2(3., 3.));
-            actor.velocity.y = -8. * SOURCE_SPEED;
-            actor.advance(&room, if armed { &press } else { &idle }, dt, |_| {});
-            assert_eq!(actor.force_stomp, armed);
-            for _ in 0..128 {
-                actor.advance(&room, &idle, dt, |_| {});
-                assert_eq!(actor.force_stomp, armed);
-                assert!(actor.strike.is_none());
-                if actor.support.is_some() {
-                    break;
-                }
-            }
-            assert_eq!(actor.support, Some(Support::Ground));
-            assert!(actor.landing_speed > 5. * SOURCE_SPEED);
-            actor.advance(&room, &Controls::holding(&[Action::Punch]), dt, |_| {});
-            assert!(!actor.force_stomp && actor.strike.is_none());
-            actor.advance(&room, &press, dt, |_| {});
-            assert!(!actor.force_stomp && actor.strike.is_some());
-        }
-    }
-
-    #[test]
-    fn kick_samples_the_turn_at_contact_even_when_jump_takes_the_pose() {
-        let room = floor_room();
-        let mut player = Player::new(vec2(3., 1.));
-        player.support = Some(Support::Ground);
-        let dt = 1. / 128.;
-        let kick = Controls::pressing(&[KeyCode::ShiftLeft, KeyCode::KeyF]);
-        let idle = Controls::default();
-        let mut hits = Vec::new();
-        let mut collect = |event| {
-            if let MotionEvent::Strike(hit) = event {
-                hits.push((hit.rear(), hit.facing));
-            }
-        };
-        player.advance(&room, &kick, dt, &mut collect);
-        while player.strike.unwrap().elapsed + dt < KICK_HIT {
-            player.advance(&room, &idle, dt, &mut collect);
-        }
-        assert_eq!(player.pose.clip, Clip::Kick);
-        let turn = Controls::pressing(&[KeyCode::KeyA, KeyCode::Space]);
-        player.advance(&room, &turn, dt, collect);
-        assert_eq!(hits, [(true, -1)]);
-        assert_eq!(player.pose.clip, Clip::Jump);
-        assert!(player.strike.is_some());
-    }
-
-    #[cfg(feature = "client")]
-    #[test]
-    fn display_looks_back_across_strides_but_not_timeline_jumps() {
-        let mut pose = Player::new(Vec2::ZERO).pose;
-        let down = Vec2::NEG_Y;
-        // The simulation just wrapped; the displayed feet are still one step behind.
-        for (clip, length, end, start) in [
-            (Clip::Run, 8, 7, 0),
-            (Clip::Walk, 25, 24, 1),
-            (Clip::Climb, 13, 1, 12),
-        ] {
-            pose.clip = clip;
-            pose.elapsed = length as f32 / REFERENCE_HZ;
-            pose.climb_frame = 12;
-            let (from, to, t) = pose.display_frames(down, -1, length, 0.);
-            assert_eq!((from, to), (end, start));
-            assert_eq!(t, 1. - REFERENCE_HZ / crate::SIMULATION_HZ as f32);
-            assert_eq!(pose.frame(down, -1, length), start);
-        }
-        pose.clip = Clip::Fall;
-        pose.sample(
-            Clip::Levitate,
-            0.,
-            1. / crate::SIMULATION_HZ as f32,
-            true,
-            false,
-        );
-        let (from, _, t) = pose.display_frames(Vec2::ZERO, 1, 75, 0.);
-        assert_eq!((from, t), (50, 0.));
-        for clip in [
-            Clip::Punch,
-            Clip::CrouchPunch,
-            Clip::Kick,
-            Clip::Roll,
-            Clip::CoverEdge,
-        ] {
-            pose.clip = clip;
-            for phase in [0.25, 0.5, 0.75] {
-                pose.elapsed = (4. + phase) / REFERENCE_HZ;
-                let (a, b, f) = pose.display_frames(Vec2::ZERO, 1, 13, 1.);
-                assert_eq!((a, b), (4, 5));
-                assert!((f - phase).abs() < 1e-5);
-            }
-        }
-    }
-
-    #[test]
-    fn ground_cadence_survives_incline_and_gait_changes_between_beats() {
-        let dt = 1. / 128.;
-        let mut player = Player::new(Vec2::ZERO);
-        player.support = Some(Support::Ground);
-        player.animate(dt, false, false, true, false, &mut |_| {});
-        player.velocity.x = 3. * SOURCE_SPEED;
-        player.animate(dt, false, false, true, false, &mut |_| {
-            panic!("uncommanded step")
-        });
-        assert_eq!(player.pose.clip, Clip::Idle);
-        player.walking = true;
-        let mut phases = Vec::new();
-        for tick in 0..32 {
-            player.slope = match tick {
-                20..=23 => 1,
-                29.. => -1,
-                _ => 0,
-            };
-            let run = (24..29).contains(&tick);
-            player.animate(dt, run, false, true, false, &mut |event| {
-                if let MotionEvent::Step { clip, phase, .. } = event {
-                    phases.push((tick, clip, phase));
-                }
-            });
-            if tick == 20 {
-                assert_eq!((player.pose.clip, player.pose.elapsed), (Clip::TrotUp, 0.));
-            }
-        }
-        assert_eq!(phases.len(), 8);
-        assert_eq!(
-            &phases[5..],
-            &[(22, Clip::Trot, 5), (26, Clip::Run, 6), (30, Clip::Trot, 7)]
-        );
-    }
-}
-
-#[test]
-fn head_tracks_aim_and_settles_in_cover() {
-    let mut p = Player::new(Vec2::ZERO);
-    p.look_at(Some(-Vec2::Y * 30.), 1. / REFERENCE_HZ);
-    assert_eq!(p.pose.pitch(), -28);
-    p.look_at(None, 0.25);
-    assert_eq!(p.pose.pitch(), -35);
-    p.look_at(Some(Vec2::Y * 30.), 0.5);
-    assert_eq!(p.pose.pitch(), 55);
-    // An unchanged target keeps the slower easing used by UnitPlayer.animate.
-    p.look_at(Some(Vec2::ZERO), 1. / REFERENCE_HZ);
-    assert_eq!(p.pose.pitch(), 37);
-    p.look_at(Some(Vec2::Y * 0.25), 1. / REFERENCE_HZ);
-    assert_eq!(p.pose.pitch(), 31);
-    p.pose.gaze.update(0., true, 0.5);
-    assert_eq!(p.pose.pitch(), 25);
-}
+#[path = "../tests/unit/motor.rs"]
+mod tests;

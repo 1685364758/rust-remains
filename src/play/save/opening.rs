@@ -28,7 +28,10 @@ impl Opening {
     }
 }
 
-pub(super) fn pending_death(opening: Res<Opening>, stats: Single<&Vitals, With<Player>>) -> bool {
+pub(super) fn pending_death(
+    opening: Res<Opening>,
+    stats: crate::LocalActor<&Vitals, With<Player>>,
+) -> bool {
     !opening.active && stats.health <= 0. && stats.progress.rules.hardcore.is_some()
 }
 
@@ -300,8 +303,13 @@ impl Session<'_, '_> {
         // simulation step, so publish the room and its initial sight together.
         let mut vision = vision::Vision::default();
         vision.enter(&room, journey.at, &actor);
-        self.reset_actor(commands, &room, actor, bag, stats);
-        self.install_world(commands, (journey, room, vision, Vec::new()), story);
+        let destination = self.reset_actor(commands, &room, actor, bag, stats);
+        self.install_world(
+            commands,
+            destination,
+            (journey, room, vision, Vec::new()),
+            story,
+        );
         Ok(slot)
     }
 

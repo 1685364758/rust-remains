@@ -60,16 +60,19 @@ pub(in crate::play) fn prepare(
     mut commands: Commands,
     time: Res<Time<Fixed>>,
     room: Res<Room>,
-    focus: Res<Focus>,
-    aim: LiftAim,
+    players: Query<(&Focus, LiftAim)>,
     mut pickups: Query<Pickup>,
 ) {
     let frames = time.delta_secs() * REFERENCE_HZ;
-    let cursor = aim.point();
     let free = Layer::Pickup.layers();
+    let grips = players
+        .iter()
+        .filter_map(|(focus, aim)| Some((focus.carried?, focus, aim.point())))
+        .collect::<smallvec::SmallVec<[_; 2]>>();
     for mut body in &mut pickups {
         let item = &mut body.item;
-        let held = focus.carried == Some(body.entity);
+        let grip = grips.iter().find(|(id, ..)| *id == body.entity);
+        let held = grip.is_some();
         let attracted = item.attraction > 0.;
         let guided = held || attracted;
         if body.sleeping && !guided && *body.layers == free {
@@ -90,19 +93,14 @@ pub(in crate::play) fn prepare(
             item.grounded = false;
         }
         let mut velocity = body.velocity.0;
-        if held {
+        if let Some((_, focus, aim)) = grip {
             let at = body.position.0;
             let drag = 0.8 + (0.7 - 0.8) * wet;
             let limit = vec2(room.columns as f32, room.rows as f32);
             let centers = Drop::center_limits(item.limits(), limit);
-            focus.guide.carry_within(
-                &mut velocity,
-                at,
-                cursor.unwrap_or(at),
-                centers,
-                frames,
-                drag,
-            );
+            focus
+                .guide
+                .carry_within(&mut velocity, at, aim.unwrap_or(at), centers, frames, drag);
             body.spin.0 = focus.turn_rate(body.entity);
         } else if attracted {
             // Inventory attraction requests a velocity before this system.
@@ -159,17 +157,18 @@ impl PickupItem<'_, '_> {
 pub(in crate::play) fn finish(
     mut commands: Commands,
     room: Res<Room>,
-    focus: Res<Focus>,
+    players: Query<&Focus>,
     contacts: Collisions,
     mut pickups: Query<Pickup>,
     mut sounds: MessageWriter<SpatialCue>,
     mut motion: MessageWriter<MotionEvent>,
 ) {
+    let grips = crate::play::Focus::held_entities(players);
     for mut body in &mut pickups {
         if body.sleeping && !body.item.in_motion() {
             continue;
         }
-        let free = focus.carried != Some(body.entity) && body.item.attraction == 0.;
+        let free = body.item.attraction == 0. && !grips.contains(&body.entity);
         let splash = body.sync_pose(&room, &contacts, &mut sounds, free);
         let (feet, speed) = (body.item.feet, body.item.velocity);
         if body.item.limit_to_room(&room, free) {
@@ -198,20 +197,21 @@ pub(in crate::play) fn pit_receipts(
     mut commands: Commands,
     mut receipts: Receipts,
     (data, catalog, mut rolls): (Res<PipData>, Res<Catalog>, ResMut<LootRolls>),
-    mut player: Single<(&Player, &mut Inventory, &Vitals)>,
+    room: Res<Room>,
+    mut players: Recipients,
     fallen: Query<(Entity, &Drop), With<FellIntoPit>>,
 ) {
-    let (actor, bag, stats) = &mut *player;
-    let mut collector = Collector {
-        rolls: &mut rolls,
-        data: &data,
-        catalog: &catalog,
-        stats,
-        feet: actor.feet,
-    };
     for (entity, drop) in &fallen {
-        receipts.recover_drop(drop, &mut collector, bag);
-        receipts.focus.forget(entity);
+        let (mut collector, recipient) = recover_at(
+            &mut players,
+            Some((&room, drop.center())),
+            |id| drop.requested(id),
+            (&mut rolls, &data, &catalog),
+        );
+        receipts.recover_drop(drop, &mut collector, recipient);
+        for mut p in &mut players {
+            p.focus.forget(entity);
+        }
         commands.entity(entity).despawn();
     }
 }
@@ -417,10 +417,6 @@ fn pickups_cross_grates_but_stop_at_adjacent_masonry() {
 fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
     let mut app = crate::physics::test_app();
     app.insert_resource(Room::test_grid(8, 6))
-        .init_resource::<Pointer>()
-        .init_resource::<Focus>()
-        .init_resource::<sats::Sats>()
-        .init_resource::<Controls>()
         .add_message::<SpatialCue>()
         .add_message::<MotionEvent>()
         .add_observer(stack_drop)
@@ -432,6 +428,7 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
     app.finish();
     app.cleanup();
     let world = app.world_mut();
+    let actor = world.spawn((PlayerId::HOST, Controls::default())).id();
     world.spawn((
         Layer::solid(Collider::rectangle(8., 1.)),
         Position::from_xy(4., 0.5),
@@ -459,10 +456,10 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
     let item = world.get::<Drop>(id).unwrap();
     assert!(turned && item.grounded && (item.feet.y - 2.).abs() < 0.02);
     assert!(world.get::<Sleeping>(id).is_some());
-    world.resource_mut::<Focus>().carried = Some(id);
+    world.get_mut::<Focus>(actor).unwrap().carried = Some(id);
     // A psychic command steers the pickup while the cursor stays below it.
-    world.resource_mut::<Pointer>().0 = Some(vec2(4., 1.));
-    world.resource_mut::<Controls>().compulsion = Some(crate::input::Compulsion {
+    world.get_mut::<Pointer>(actor).unwrap().0 = Some(vec2(4., 1.));
+    world.get_mut::<Controls>(actor).unwrap().compulsion = Some(crate::input::Compulsion {
         aim: vec2(4., 4.),
         active: false,
     });
@@ -473,8 +470,8 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
         Layer::held_pickup()
     );
     assert!(world.get::<Drop>(id).unwrap().velocity.y > 0.);
-    world.resource_mut::<Controls>().compulsion = None;
-    world.resource_mut::<Focus>().carried = None;
+    world.get_mut::<Controls>(actor).unwrap().compulsion = None;
+    world.get_mut::<Focus>(actor).unwrap().carried = None;
     world.get_mut::<LinearVelocity>(id).unwrap().0 = Vec2::NEG_Y * 6.;
     app.update();
     assert_eq!(
@@ -499,8 +496,8 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
 
     // A cursor beyond the top right must not pull an item through the
     // walls or make its motor keep accelerating against the boundary.
-    app.world_mut().resource_mut::<Focus>().carried = Some(id);
-    app.world_mut().resource_mut::<Pointer>().0 = Some(vec2(20., 12.));
+    app.world_mut().get_mut::<Focus>(actor).unwrap().carried = Some(id);
+    app.world_mut().get_mut::<Pointer>(actor).unwrap().0 = Some(vec2(20., 12.));
     for _ in 0..2 * crate::SIMULATION_HZ {
         app.update();
     }
@@ -511,7 +508,7 @@ fn pickup_tumbles_sleeps_and_wakes_for_a_throw() {
 
     // The speed ceiling limits gravity alone, not an externally applied throw.
     let world = app.world_mut();
-    world.resource_mut::<Focus>().carried = None;
+    world.get_mut::<Focus>(actor).unwrap().carried = None;
     world.get_mut::<LinearVelocity>(id).unwrap().0 = Vec2::NEG_Y * (28. * SPEED_UNIT);
     app.update();
     assert!(app.world().get::<Drop>(id).unwrap().velocity.y < -20. * SPEED_UNIT);

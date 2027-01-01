@@ -55,10 +55,36 @@ impl Plugin for BodyPhysics {
     }
 }
 
+/// An actor controlled by a second input stream. Physics still sees every body.
+#[derive(Component)]
+pub struct RemotePlayer;
+
+/// Local presentation, menus and campaign management follow one seat.
+/// Simulation systems that operate on everyone use ordinary Queries.
+pub type LocalActor<'w, 's, D, F = ()> = Single<'w, 's, D, (Without<RemotePlayer>, F)>;
+
+#[cfg(test)]
+fn local<T: Component>(world: &World) -> &T {
+    world.try_query::<&T>().unwrap().single(world).unwrap()
+}
+
+#[cfg(test)]
+fn local_mut<T: Component<Mutability = bevy::ecs::component::Mutable>>(
+    world: &mut World,
+) -> Mut<'_, T> {
+    world.query::<&mut T>().single_mut(world).unwrap()
+}
+
 pub struct SimulationPlugin;
 
-// Small systems cost less than a worker handoff. The render thread and
-// parallel work inside individual systems stay independent.
+/// Most per-frame queries are too small to amortize a worker handoff.
+/// Room painting, asset loading and the render thread stay independent.
+pub fn frame_tasks() -> bevy::app::TaskPoolPlugin {
+    let mut tasks = bevy::app::TaskPoolPlugin::default();
+    tasks.task_pool_options.compute.max_threads = 1;
+    tasks
+}
+
 fn serial_executor(schedule: &mut Schedule) {
     schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
 }

@@ -279,6 +279,7 @@ fn crossing_a_sighting_does_not_reverse_a_chase_or_freeze_a_swing() {
 
     let player = Player::new(vec2(7., 1.));
     let mut view = Perception {
+        population: &mut default(),
         player: &player,
         bonuses: &default(),
         senses: &mut default(),

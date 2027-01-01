@@ -122,19 +122,21 @@ pub(super) fn update(
     mut commands: Commands,
     mut events: MessageReader<StoryCommand>,
     (time, room): (Res<Time<Fixed>>, Res<Room>),
-    (mut journey, mut focus): (ResMut<Journey>, ResMut<Focus>),
-    player: Single<(&Player, &mut Vitals)>,
+    mut journey: ResMut<Journey>,
+    mut players: Query<(&PlayerId, &Player, &mut Vitals, &mut Focus)>,
     supports: Query<(&Prop, &Position, Option<&LinearVelocity>)>,
     mut birds: Query<(Entity, &mut Wild, &Health)>,
 ) {
-    let (player, mut stats) = player.into_inner();
     let tame = events.read().find_map(|cmd| match cmd {
         StoryCommand::Tame(owner) => Some(owner.as_str()),
         _ => None,
     });
     // The script can resume after the old room and its perch were unloaded.
     // Only the first spawn position depends on the original bird.
-    if let Some(owner) = tame {
+    if let Some(owner) = tame
+        && let Some((_, _, mut stats, mut focus)) =
+            players.iter_mut().find(|p| *p.0 == PlayerId::HOST)
+    {
         stats.call_pet(pet::Kind::Phoenix, &room, &mut focus);
         if stats.pets.selected == Some(pet::Kind::Phoenix) {
             stats.pets.tame_at = birds
@@ -149,7 +151,11 @@ pub(super) fn update(
             // The last bird is the owner of the pending conversation.
             continue;
         }
-        if focus.selected == Some(entity) {
+        if let Some((_, player, _, focus)) = players
+            .iter()
+            .filter(|p| p.3.selected == Some(entity))
+            .min_by_key(|p| (p.3.working.is_none(), *p.0))
+        {
             bird.observe(&mut commands, &mut journey);
             if focus.working.is_some() {
                 bird.facing = if player.feet.x < bird.feet.x { -1 } else { 1 };
@@ -179,11 +185,8 @@ pub(super) fn update(
         {
             continue;
         }
-        if focus.selected == Some(entity) {
-            focus.selected = None;
-        }
-        if focus.working.is_some_and(|w| w.entity == entity) {
-            focus.working = None;
+        for (.., mut focus) in &mut players {
+            focus.forget(entity);
         }
         if !feeding && !journey.triggers.contains(&bird.owner) {
             journey.defeats.entry("phoenix".into()).or_default();
@@ -216,7 +219,6 @@ fn five_feedings_open_one_conversation_and_award_the_quest_once() {
         .insert_resource(catalog)
         .insert_resource(Room::test_grid(6, 5))
         .init_resource::<Journey>()
-        .init_resource::<Focus>()
         .init_resource::<Time<Real>>()
         .init_resource::<Time<Fixed>>()
         .add_message::<StoryCommand>()
@@ -234,7 +236,7 @@ fn five_feedings_open_one_conversation_and_award_the_quest_once() {
                       mut journey: ResMut<Journey>,
                       data: Res<PipData>,
                       catalog: Res<Catalog>,
-                      mut bag: Single<&mut Inventory>| {
+                      mut bag: crate::LocalActor<&mut Inventory>| {
                     let bird = Wild {
                         feet: Vec2::ZERO,
                         facing: 1,

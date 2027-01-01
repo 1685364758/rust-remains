@@ -6,7 +6,7 @@ use vello::peniko::Brush;
 
 // Animation state is part of the rendered-pose cache key, never part of
 // the character's saved appearance or its outfit preview.
-#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ActorStyle {
     pub appearance: Appearance,
     pub outfit: u8,
@@ -19,7 +19,7 @@ pub(crate) struct ActorStyle {
 
 /// The collection stand traverses the portrait to find the clothing
 /// layers, leaving the character and free-standing details invisible.
-#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BodyView {
     #[default]
     Character,

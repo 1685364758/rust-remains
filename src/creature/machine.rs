@@ -85,7 +85,7 @@ impl Brain {
             self.velocity = Vec2::ZERO;
             self.decision = 0;
             self.mode = Mode::Idle;
-            let target = player.feet + Vec2::Y * player.height(room) * 0.5;
+            let target = player.center(room);
             let facing = self.facing;
             self.tracking = room.line_open(center, target);
             if self.tracking {
@@ -520,6 +520,7 @@ fn spritebot_keeps_alert_vision_after_losing_sight() {
             sprite,
             &body,
             &mut Perception {
+                population: &mut default(),
                 player: &Player::new(vec2(x, 1.)),
                 bonuses: &default(),
                 senses: &mut senses,
@@ -578,6 +579,7 @@ fn roller_remembers_the_scan_until_it_can_start_rolling() {
             &data.entries["roller"],
             &body,
             &mut Perception {
+                population: &mut default(),
                 player: &Player::new(vec2(1.5, 1.)),
                 bonuses: &default(),
                 senses: &mut senses,

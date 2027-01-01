@@ -87,7 +87,12 @@ impl Targets<'_, '_> {
             gun.wall_damage(data, obj),
         ) {
             body.fall.through_ledges = 0.;
-            strike::support_hit(commands, body.entity, body.position.0, damage, 2);
+            HitEffects::thrown_by(body.fall.lifter.and_then(Lifter::player)).wall_impact(
+                commands,
+                body.entity,
+                body.position.0,
+                damage,
+            );
         }
     }
 
@@ -97,20 +102,24 @@ impl Targets<'_, '_> {
         room: &Room,
         data: &CreatureData,
         contacts: &Collisions,
-        (speed2, now, owner): (f32, f64, &mut Option<i32>),
+        (speed2, now, owner): (f32, f64, &mut Option<Lifter>),
         commands: &mut Commands,
     ) {
         let source = &room.objects[body.object.0];
         let mass = source.mass;
-        let faction = *owner;
+        let faction = owner.map(Lifter::faction);
         let origin = body.position.0;
         let contact =
             |at, size| source.body_contact(|| body.collider, origin, *body.rotation, at, size);
         self.recovering.retain(|&(_, until)| now < until);
-        let mut wound = |recovering: &mut Vec<_>, entity, center, damage| {
-            recovering.push((entity, now + 20. / f64::from(REFERENCE_HZ)));
-            Periodic::Discharge.damage(commands, entity, center, damage, 2);
-        };
+        let mut wound =
+            |recovering: &mut Vec<_>, entity, center, damage, owner: Option<PlayerId>| {
+                recovering.push((entity, now + 20. / f64::from(REFERENCE_HZ)));
+                // Preserve the fixed collision damage even when the throw earns loot.
+                let mut impact = Periodic::Discharge.effects();
+                impact.owner = owner.unwrap_or_default();
+                impact.silent_damage(commands, entity, center, damage, 2);
+            };
         for (entity, prop, pos, hp, mut gun, physical, barrel) in &mut self.devices {
             let unit = &room.objects[prop.0];
             if entity == body.entity
@@ -176,17 +185,20 @@ impl Targets<'_, '_> {
                 }
             };
             if raw > 0. {
-                if owner.take() == Some(100)
+                let thrower = owner.take().and_then(Lifter::player);
+                if let Some(player) = thrower
                     && side.is_some()
                     && let Some(gun) = gun.as_deref_mut()
                 {
-                    gun.provoke_player();
+                    gun.provoke_player(player);
                 }
                 body.fall.finish_impact();
-                wound(&mut self.recovering, entity, pos.0, raw);
+                wound(&mut self.recovering, entity, pos.0, raw, thrower);
             }
         }
-        if faction == Some(100) || speed2 <= crate::creature::BOX_DAMAGE_SPEED2 {
+        if faction == Some(hazards::proximity::PLAYER)
+            || speed2 <= crate::creature::BOX_DAMAGE_SPEED2
+        {
             return;
         }
         for (entity, hp, mut mine) in &mut self.charges {
@@ -196,7 +208,7 @@ impl Targets<'_, '_> {
                 && !self.recovering.iter().any(|&(id, _)| id == entity)
             {
                 let raw = mine.box_contact(mass, speed2, &mut body.velocity.0);
-                wound(&mut self.recovering, entity, bounds.center(), raw);
+                wound(&mut self.recovering, entity, bounds.center(), raw, None);
             }
         }
     }
@@ -231,12 +243,13 @@ fn training_targets_use_solved_contacts_for_fixed_and_free_bodies() {
                         continue;
                     }
                     let speed2 = body.velocity.length_squared() / SPEED_UNIT.powi(2);
+                    let mut owner = body.fall.lifter;
                     targets.hit(
                         &mut body,
                         &room,
                         &data,
                         &contacts,
-                        (speed2, 0., &mut None),
+                        (speed2, 0., &mut owner),
                         &mut commands,
                     );
                 }
@@ -289,6 +302,7 @@ fn training_targets_use_solved_contacts_for_fixed_and_free_bodies() {
             Prop(index),
             Falling {
                 approach: speed,
+                lifter: Some(Lifter::Player(PlayerId(1))),
                 ..default()
             },
             Position(center - Vec2::X * 2.),
@@ -307,6 +321,10 @@ fn training_targets_use_solved_contacts_for_fixed_and_free_bodies() {
     let world = app.world_mut();
     let hits: Vec<_> = world.resource_mut::<Messages<Blow>>().drain().collect();
     assert_eq!(hits.len(), expected.len());
+    assert!(
+        hits.iter().all(|hit| hit.effects.owner == PlayerId(1)
+            && hit.effects.periodic == Some(Periodic::Discharge))
+    );
     for (target, before, free) in expected {
         assert!(
             hits.iter().any(
@@ -374,6 +392,7 @@ fn thrown_ceiling_mount_hits_a_solid_wall_once() {
     ));
     let fall = Falling {
         approach: velocity,
+        lifter: Some(Lifter::Player(PlayerId(1))),
         through_ledges: 45. / REFERENCE_HZ,
         ..default()
     };
@@ -399,5 +418,6 @@ fn thrown_ceiling_mount_hits_a_solid_wall_once() {
         .drain()
         .collect();
     assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].effects.owner, PlayerId(1));
     assert!((hits[0].damage - expected).abs() < 0.001);
 }

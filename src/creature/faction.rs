@@ -1,7 +1,10 @@
 //! Fixed species policy. Personal allegiances are read from the live object
 //! so that a terminal, escort script or summon can override a prototype.
 use super::Stats;
-use crate::room::{Kind, Object, Room, WaveOrigin};
+use crate::{
+    play::PlayerId,
+    room::{Kind, Object, Room, WaveOrigin},
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +27,7 @@ impl Relation {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Offender {
-    Player,
+    Player(PlayerId),
     // A room slot survives the despawn/respawn of its ECS entity.
     Resident(usize, u32),
     Companion(bevy::prelude::Entity),
@@ -44,7 +47,6 @@ impl Offender {
 
 #[derive(Default, Clone)]
 pub(crate) struct Hostility {
-    player: bool,
     pub(super) actors: Vec<Offender>,
     pub(super) reports: Vec<Offender>,
 }
@@ -67,10 +69,7 @@ impl Object {
 
 impl Hostility {
     pub(crate) fn hostile_to(&self, who: Offender) -> bool {
-        match who {
-            Offender::Player => self.player,
-            _ => self.actors.contains(&who),
-        }
+        self.actors.contains(&who)
     }
 
     pub(super) fn leave_room(&mut self) {
@@ -79,17 +78,14 @@ impl Hostility {
         self.reports.clear();
     }
 
-    pub(crate) fn player(&self) -> bool {
-        self.player
+    pub(crate) fn player(&self, id: PlayerId) -> bool {
+        self.hostile_to(Offender::Player(id))
     }
     pub(crate) fn remember(&mut self, offender: Offender, direct: bool) {
         if self.hostile_to(offender) {
             return;
         }
-        match offender {
-            Offender::Player => self.player = true,
-            other => self.actors.push(other),
-        }
+        self.actors.push(offender);
         if direct {
             self.reports.push(offender);
         }
@@ -105,10 +101,12 @@ fn provocation_overrides_neutrality_but_never_alliance_or_species_identity() {
     assert_eq!(Allied.effective(false, true), Allied);
     let mut memory = Hostility::default();
     memory.remember(Offender::Resident(3, 0), false);
-    assert!(!memory.player() && memory.reports.is_empty());
-    memory.remember(Offender::Player, true);
-    memory.remember(Offender::Player, true);
-    assert_eq!(memory.reports, [Offender::Player]);
+    assert!(!memory.player(PlayerId::HOST) && memory.reports.is_empty());
+    let attacker = Offender::Player(PlayerId(1));
+    memory.remember(attacker, true);
+    memory.remember(attacker, true);
+    assert_eq!(memory.reports, [attacker]);
+    assert!(memory.player(PlayerId(1)) && !memory.player(PlayerId::HOST));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

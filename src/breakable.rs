@@ -75,7 +75,7 @@ pub(crate) struct DoorBreak {
 /// One roll per destroyed solid cell. Door parts and repeated impacts on
 /// rubble do not count as excavation.
 #[derive(Message)]
-pub(crate) struct Excavated(pub u32);
+pub(crate) struct Excavated(pub Vec2);
 
 pub struct BreakablePlugin;
 
@@ -329,11 +329,12 @@ fn damage(
     mut changes: ResMut<WallChanges>,
     mut room: ResMut<Room>,
     mut walls: ResMut<Walls>,
+    mut excavated: MessageWriter<Excavated>,
     mut commands: Commands,
     props: Query<(Entity, &Prop)>,
     #[cfg(feature = "client")] mut effects: MessageWriter<visual::Impact>,
 ) {
-    let mut destroyed_tiles = 0;
+    let mut rebuild = false;
     for hit in hits.drain() {
         changes.strike(&mut room, hit);
     }
@@ -357,7 +358,7 @@ fn damage(
             size: door.size.into(),
             material: door.mat,
         });
-        commands.write_message(Trigger::Destroy(index));
+        commands.write_message(Trigger::Destroy(index, crate::play::PlayerId::HOST));
     }
     for WallChange {
         hit,
@@ -412,7 +413,10 @@ fn damage(
                 }
             }
         }
-        destroyed_tiles += u32::from(destroyed);
+        if destroyed {
+            excavated.write(Excavated(hit.cell.as_vec2() + Vec2::splat(0.5)));
+            rebuild = true;
+        }
         #[cfg(feature = "client")]
         {
             let soft = before.hp <= after.hp;
@@ -444,8 +448,7 @@ fn damage(
             }
         }
     }
-    if destroyed_tiles > 0 {
-        commands.write_message(Excavated(destroyed_tiles));
+    if rebuild {
         walls.rebuild(&room, &mut commands);
     }
 }

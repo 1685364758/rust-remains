@@ -758,7 +758,9 @@ fn play(
     }
     if let Some(mut levels) = levels {
         for level in levels.read() {
-            state.message("levelUp", false, Some(level.0));
+            if level.owner == crate::play::PlayerId::HOST {
+                state.message("levelUp", false, Some(level.level));
+            }
         }
     }
     if state.running.is_none()
@@ -1175,6 +1177,7 @@ mod tests {
     fn timed_opening_then_single_lines_and_terminal_clicks() {
         use MouseButton::{Left, Right};
         let mut app = App::new();
+        app.world_mut().spawn(Controls::default());
         app.add_plugins((MinimalPlugins, ControlsPlugin))
             .insert_resource(StoryState::tutorial())
             .add_message::<StoryRequest>()
@@ -1245,7 +1248,7 @@ mod tests {
         assert_eq!(advance(&mut app, 1, Some(Left)), Some(1));
         assert_eq!(advance(&mut app, 1, Some(Right)), None);
         assert!(app.world().resource::<StoryState>().control);
-        assert!(app.world().resource::<Controls>().edges().is_empty());
+        assert!(crate::local::<Controls>(app.world()).edges().is_empty());
 
         // A right click advances one scripted line. The two-second quest
         // reward then runs before the information panel opens.

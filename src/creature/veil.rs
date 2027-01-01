@@ -135,11 +135,7 @@ impl Brain {
         }
         let speed = self.velocity.abs().max_element() / SPEED;
         if *shine < 150 && speed > 2. && self.decision % 10 == 5 {
-            let eye = actor.feet
-                + vec2(
-                    room.player.width * f32::from(actor.facing) * 0.25,
-                    actor.height(room) * 0.75,
-                );
+            let eye = actor.feet + actor.size(room) * vec2(f32::from(actor.facing) * 0.25, 0.75);
             let point = body.feet + Vec2::Y * body.size.y * 0.6;
             if eye.distance_squared(point) <= (1000. / TILE).powi(2) && room.line_open(eye, point) {
                 *shine += if speed > 10. { 15 } else { 5 };
@@ -162,7 +158,7 @@ impl Brain {
     pub(super) fn stepped_on(&self, body: &Body, actor: &Player) -> bool {
         self.notice_delay == 0
             && actor.support.is_some()
-            && (actor.feet.x - body.feet.x).abs() * 2. < body.size.x + body.room.player.width
+            && (actor.feet.x - body.feet.x).abs() * 2. < body.size.x + actor.size(body.room).x
             && actor.feet.y + 1. / TILE >= body.feet.y
             && actor.feet.y <= body.feet.y + body.size.y * 0.5
     }

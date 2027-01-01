@@ -33,7 +33,11 @@ pub(in crate::play) enum WorkAction {
 pub(super) enum Subject<'a> {
     Feed(&'a summon::wild::Wild),
     Object(usize, Vec2, Vec2),
-    Placed { foot: Vec2, skill: i32 },
+    Placed {
+        foot: Vec2,
+        skill: i32,
+        trap: crate::room::Trap,
+    },
 }
 
 fn pick_time(stats: &Vitals, level: i32, skill: Option<i32>) -> f32 {
@@ -43,6 +47,23 @@ fn pick_time(stats: &Vitals, level: i32, skill: Option<i32>) -> f32 {
 }
 
 impl Work {
+    pub(super) fn new(
+        entity: Entity,
+        started: std::time::Duration,
+        duration: f32,
+        action: WorkAction,
+        sound: Option<&'static str>,
+    ) -> Self {
+        Self {
+            entity,
+            started,
+            duration,
+            remaining: duration,
+            action,
+            sound,
+        }
+    }
+
     pub(super) fn disarm(
         entity: Entity,
         started: std::time::Duration,
@@ -53,14 +74,13 @@ impl Work {
         // Even an alarm uses remine for timing and signal for the outcome.
         let timing = stats.bonuses.value("remine", 1.) as i32;
         let duration = delay + pick_time(stats, i32::from(trap.level), Some(timing));
-        Self {
+        Self::new(
             entity,
             started,
             duration,
-            remaining: duration,
-            action: WorkAction::Trap(trap.skill(stats)),
-            sound: Some("rem_act"),
-        }
+            WorkAction::Trap(trap.skill(stats)),
+            Some("rem_act"),
+        )
     }
 
     pub(in crate::play) fn begin(
@@ -107,14 +127,7 @@ impl Work {
                 (obj.kind == Kind::Mine).then_some("rem_act"),
             ),
         };
-        Some(Self {
-            entity,
-            started,
-            duration,
-            remaining: duration,
-            action,
-            sound,
-        })
+        Some(Self::new(entity, started, duration, action, sound))
     }
 
     /// Keep the original subject while holding the button. A destroyed,
@@ -136,9 +149,9 @@ impl Work {
         if let WorkAction::Trap(skill) = self.action
             && let Ok((_, charge, hp)) = loose.flying.get(self.entity)
         {
-            charge.mechanism(hp)?;
+            let trap = charge.mechanism(hp)?;
             let foot = charge.foot();
-            return in_reach(foot).then_some(Subject::Placed { foot, skill });
+            return in_reach(foot).then_some(Subject::Placed { foot, skill, trap });
         }
         let (_, body, _) = props.get(self.entity).ok()?;
         let obj = &room.objects[body.prop.0];
@@ -280,8 +293,6 @@ impl Recovery {
         for item in self.drops(foot, &mut tick.rolls.0) {
             commands.spawn(item);
         }
-        tick.focus.selected = None;
-        tick.focus.can_use = false;
         sound_at(&mut tick.spatial, foot, "mine_dem", 1.);
     }
 }

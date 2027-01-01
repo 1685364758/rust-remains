@@ -166,16 +166,26 @@ pub struct GameOptions {
     #[serde(skip)]
     pub frame_rate: FrameRate,
     pub show_errors: bool,
-    pub(crate) disabled_pickups: u16,
+    pub pickups: PickupFilter,
 }
 
-impl GameOptions {
-    pub fn auto_take(&self, rule: PickupRule) -> bool {
-        self.disabled_pickups & (1 << rule as u8) == 0
+/// The local profile supplies this value to its own player's input stream.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PickupFilter(u16);
+
+impl PickupFilter {
+    pub fn enabled(self, rule: PickupRule) -> bool {
+        self.0 & (1 << rule as u8) == 0
     }
 
-    pub fn toggle_auto_take(&mut self, rule: PickupRule) {
-        self.disabled_pickups ^= 1 << rule as u8;
+    pub fn toggle(&mut self, rule: PickupRule) {
+        self.0 ^= 1 << rule as u8;
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn valid(self) -> bool {
+        self.0 >> PickupRule::ALL.len() == 0
     }
 }
 
@@ -193,7 +203,7 @@ impl Default for GameOptions {
             zoom: Zoom::default(),
             frame_rate: FrameRate::default(),
             show_errors: false,
-            disabled_pickups: 0,
+            pickups: PickupFilter::default(),
         }
     }
 }

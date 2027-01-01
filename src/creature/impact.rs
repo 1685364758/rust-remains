@@ -1,7 +1,7 @@
 //! Unit.damageWall and Unit.udarBox. Contact and wall damage bypass
 //! player attacks and critical hits, but still award normal kill credit.
 use super::*;
-use crate::play::Wound;
+use crate::play::{PlayerId, Wound};
 
 impl Brain {
     // Box, wall and spike damage is an unarmed physical impact. The contact
@@ -362,7 +362,7 @@ pub(crate) fn box_contact(
 }
 
 pub(crate) struct WallContact {
-    pub(crate) player_throw: bool,
+    pub(crate) player_throw: Option<PlayerId>,
     pub(super) face: Vec2,
     pub(crate) amount: f32,
 }
@@ -382,7 +382,7 @@ impl WallContact {
     pub(super) fn new(velocity: Vec2, axis: Vec2, damwall: f32) -> Option<Self> {
         let normal = velocity.dot(axis);
         Some(Self {
-            player_throw: false,
+            player_throw: None,
             face: axis * normal.signum(),
             amount: crate::motor::thrown_unit_damage(velocity, normal, damwall)?,
         })
@@ -428,24 +428,30 @@ impl ImpactTarget<'_> {
 
     // Witnesses see a physical attack only if it took health, even when
     // the first impact killed the victim before it could warn its allies.
-    fn report_impact(&self, commands: &mut Commands) {
+    fn report_impact(&self, commands: &mut Commands, owner: PlayerId) {
         if let Some(hit) = Provocation::new(
             self.prop,
             self.object,
             self.center,
-            Some((Offender::Player, Group::Player)),
+            Some((Offender::Player(owner), Group::Player)),
         ) {
             commands.trigger(hit);
         }
     }
 
-    fn thrown_impact(&mut self, commands: &mut Commands, now: f64, raw: f32, player_throw: bool) {
-        let injured = self.damage(commands, now, raw, 2);
-        if player_throw && injured {
+    fn thrown_impact(
+        &mut self,
+        commands: &mut Commands,
+        now: f64,
+        raw: f32,
+        player_throw: Option<PlayerId>,
+    ) {
+        let injured = self.damage(commands, now, raw, 2, player_throw);
+        if injured && let Some(owner) = player_throw {
             if self.health.alive() {
-                self.brain.provoke_player();
+                self.brain.provoke_player(owner);
             }
-            self.report_impact(commands);
+            self.report_impact(commands, owner);
         }
     }
 
@@ -458,23 +464,23 @@ impl ImpactTarget<'_> {
         jaws: &mut crate::play::hazards::Jaws,
     ) {
         let raw = self.brain.snap_jaws(jaws, &self.species.stats);
-        self.damage(commands, now, raw, jaws.kind);
+        self.damage(commands, now, raw, jaws.kind, None);
         let feet = self.center - Vec2::Y * self.object.size[1] * 0.5;
         // damage already emitted the target's blood or metal burst.
         contact_feedback(
             commands,
             (feet, self.center, jaws.center),
             DirectHit::new(raw, jaws.kind),
-            0.,
+            None,
             false,
         );
     }
 
-    pub(crate) fn stomp(mut self, commands: &mut Commands, now: f64, raw: f32) {
+    pub(crate) fn stomp(mut self, commands: &mut Commands, now: f64, raw: f32, owner: PlayerId) {
         // Crossing the top is an edge event, independent of box and spike cooldowns.
-        self.brain.provoke_player();
-        if self.damage(commands, now, raw, 2) {
-            self.report_impact(commands);
+        self.brain.provoke_player(owner);
+        if self.damage(commands, now, raw, 2, Some(owner)) {
+            self.report_impact(commands, owner);
         }
         commands.write_message(SpatialCue(
             Cue(self.species.stats.body_impact().into(), 1.),
@@ -486,7 +492,7 @@ impl ImpactTarget<'_> {
         mut self,
         commands: &mut Commands,
         now: f64,
-        (mass, speed2, player_throw): (f32, f32, bool),
+        (mass, speed2, player_throw): (f32, f32, Option<PlayerId>),
         velocity: &mut Vec2,
     ) {
         self.brain.contact_immunity = Self::CONTACT_IMMUNITY;
@@ -527,7 +533,14 @@ impl ImpactTarget<'_> {
     }
 
     // Report actual health loss, including a fatal hit that allies can see.
-    pub(super) fn damage(&mut self, commands: &mut Commands, now: f64, raw: f32, kind: u8) -> bool {
+    pub(super) fn damage(
+        &mut self,
+        commands: &mut Commands,
+        now: f64,
+        raw: f32,
+        kind: u8,
+        owner: Option<PlayerId>,
+    ) -> bool {
         if !self.health.alive() {
             // Remains accumulate damage through the same postmortem path
             // as attacks, without repeating the original kill or its loot.
@@ -549,10 +562,13 @@ impl ImpactTarget<'_> {
                 now,
             ));
         }
-        if amount == 0.
-            || self
-                .brain
-                .defer_collapse(commands, *self.health, amount, self.center)
+        if amount == 0. {
+            return false;
+        }
+        self.brain.reward_owner = owner.unwrap_or_default();
+        if self
+            .brain
+            .defer_collapse(commands, *self.health, amount, self.center)
         {
             return false;
         }
@@ -580,7 +596,13 @@ impl ImpactTarget<'_> {
                 self.brain,
                 self.weapons,
             ) {
-                defeat(commands, self.prop, obj, Some(feet));
+                defeat(
+                    commands,
+                    self.prop,
+                    obj,
+                    self.brain.reward_owner,
+                    Some(feet),
+                );
             }
         }
         injured
@@ -588,20 +610,16 @@ impl ImpactTarget<'_> {
 }
 
 // A fall or thrown box can finish a trial even when the victim has no
-// death script of its own. An off-screen kill awards XP above the player.
+// death script of its own.
 pub(super) fn defeat(
     commands: &mut Commands,
     prop: usize,
     obj: &crate::room::Object,
+    owner: PlayerId,
     center: Option<Vec2>,
 ) {
-    if let Some(record) = crate::play::QuestChange::bestiary(obj) {
-        commands.write_message(record);
-    }
-    if let Some(reward) = crate::play::Experience::defeat(obj, center) {
-        commands.write_message(reward);
-    }
-    commands.write_message(crate::play::Trigger::Destroy(prop));
+    let trigger = crate::play::Trigger::award_defeat(commands, prop, obj, owner, center, None);
+    commands.write_message(trigger);
 }
 
 #[test]

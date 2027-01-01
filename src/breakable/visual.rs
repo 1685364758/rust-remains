@@ -569,7 +569,7 @@ fn rapid_round_trip_restores_background_breaches_without_replaying_chips() {
     world.init_resource::<Messages<Impact>>();
     world.init_resource::<Messages<DoorBreak>>();
     world.insert_resource(super::tests::wall());
-    world.insert_resource(RoomVisit);
+    world.init_resource::<RoomVisit>();
     let mut draw = Schedule::default();
     draw.add_systems(effects);
     let shot = |cell| Impact {
@@ -592,10 +592,10 @@ fn rapid_round_trip_restores_background_breaches_without_replaying_chips() {
     // damaged tile breaks. The renderer never sees the intervening room.
     world.write_message(shot(IVec2::ZERO));
     invalidate(&mut world);
-    world.insert_resource(RoomVisit);
+    world.resource_mut::<RoomVisit>().0 += 1;
     world.resource_mut::<Room>().open_breach(1);
     invalidate(&mut world);
-    world.insert_resource(RoomVisit);
+    world.resource_mut::<RoomVisit>().0 += 1;
     draw.run(&mut world);
     let marks = &world.resource::<View>().marks["wall"];
     assert_eq!(marks.len(), 2);
@@ -609,7 +609,7 @@ fn rapid_round_trip_restores_background_breaches_without_replaying_chips() {
     reset_marks(&mut world);
     invalidate(&mut world);
     world.insert_resource(super::tests::wall());
-    world.insert_resource(RoomVisit);
+    world.resource_mut::<RoomVisit>().0 += 1;
     world.write_message(shot(IVec2::ONE));
     draw.run(&mut world);
     let marks = &world.resource::<View>().marks["wall"];

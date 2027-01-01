@@ -2,7 +2,7 @@
 //! world at the original throw position while the object moves away.
 use super::{HoverInfo, rect};
 use crate::{
-    client::{FlashFill, Projected},
+    client::{FlashFill, Projected, ViewOf},
     play::{TeleThrow, Terrain, ThrowAim, throw_aim},
     room::{HudArt, REFERENCE_HZ, TILE},
     vector::Artwork,
@@ -22,17 +22,17 @@ pub struct ThrowTrail {
 }
 
 pub(super) fn install(app: &mut App) {
-    app.add_systems(Startup, setup)
-        .add_systems(PostUpdate, (arrow, port_marker).in_set(Projected))
+    app.add_systems(PostUpdate, (arrow, port_marker).in_set(Projected))
         .add_systems(FixedPostUpdate, release.run_if(on_message::<TeleThrow>))
         .add_systems(Update, animate.run_if(any_with_component::<ThrowTrail>));
 }
 
-fn setup(
-    mut commands: Commands,
-    hud: Res<HudArt>,
-    assets: Res<Artwork>,
-    mut fills: ResMut<Assets<FlashFill>>,
+pub(super) fn setup(
+    commands: &mut Commands,
+    camera: Entity,
+    hud: &HudArt,
+    assets: &Artwork,
+    fills: &mut Assets<FlashFill>,
 ) {
     let [x, y, w, h] = hud.0["port"];
     // GUI.showPortCel selects the original three drawings without a glow.
@@ -44,6 +44,8 @@ fn setup(
         })
     });
     commands.spawn((
+        ViewOf(camera),
+        UiTargetCamera(camera),
         rect(x, y, w, h),
         LayoutConfig {
             use_rounding: false,
@@ -55,6 +57,8 @@ fn setup(
     let [x, y, w, h] = hud.0["throw_arrow"];
     let frames = std::array::from_fn(|i| assets.load(format!("hud/throw_arrow/{}", i + 1)));
     commands.spawn((
+        ViewOf(camera),
+        UiTargetCamera(camera),
         rect(x, y, w, h),
         Visibility::Hidden,
         ImageNode {
@@ -65,11 +69,12 @@ fn setup(
     ));
 }
 
-fn project(info: &HoverInfo) -> Option<(Vec2, ThrowAim)> {
-    let entity = info.focus.carried?;
-    let mass = info.focus.carried_mass;
+fn project(info: &HoverInfo, view: &ViewOf) -> Option<(Vec2, ThrowAim)> {
+    let (viewer, camera, transform) = info.viewer(view)?;
+    let entity = viewer.focus.carried?;
+    let mass = viewer.focus.carried_mass;
     // GUI.tharrow omits loads up to five kilograms.
-    if mass <= 0.1 || !info.targets_visible() {
+    if mass <= 0.1 {
         return None;
     }
     let center = if let Ok((_, position)) = info.drops.get(entity) {
@@ -78,9 +83,7 @@ fn project(info: &HoverInfo) -> Option<(Vec2, ThrowAim)> {
         let body = info.props.get(entity).ok()?;
         body.pose(&info.room.objects[body.prop.0])?.center
     };
-    let (_, stats, actor, _) = *info.player;
-    let aim = throw_aim(actor, stats, &info.room, center, mass)?;
-    let (camera, transform) = *info.camera;
+    let aim = throw_aim(viewer.actor, viewer.stats, &info.room, center, mass)?;
     let point = camera
         .world_to_viewport(transform, (center + info.motion_offset(entity)).extend(0.))
         .ok()?;
@@ -89,36 +92,31 @@ fn project(info: &HoverInfo) -> Option<(Vec2, ThrowAim)> {
 
 fn port_marker(
     info: HoverInfo,
-    widget: Single<(
+    mut widgets: Query<(
+        &ViewOf,
         &PortMarker,
         &mut Visibility,
         &mut UiTransform,
         &mut MaterialNode<FlashFill>,
     )>,
 ) {
-    let (frames, mut vis, mut transform, mut image) = widget.into_inner();
-    let Some((origin, state)) = info
-        .player
-        .1
-        .spells
-        .port_marker
-        .filter(|_| info.targets_visible())
-    else {
-        vis.set_if_neq(Visibility::Hidden);
-        return;
-    };
-    let (camera, tr) = *info.camera;
-    let Ok(pos) = camera.world_to_viewport(tr, origin.extend(0.)) else {
-        vis.set_if_neq(Visibility::Hidden);
-        return;
-    };
-    vis.set_if_neq(Visibility::Inherited);
-    // Camera.setKoord follows the projected center. Keep the marker at
-    // least native size in compact windows, and follow the HUD above HD.
-    let dpi = camera.target_scaling_factor().unwrap_or(1.);
-    transform.set_if_neq(port_transform(pos, info.ui.0, dpi));
-    if image.0 != frames.0[state] {
-        image.0.clone_from(&frames.0[state]);
+    for (view, frames, mut vis, mut transform, mut image) in &mut widgets {
+        let projected = info.viewer(view).and_then(|(player, camera, tr)| {
+            let (origin, state) = player.stats.spells.port_marker?;
+            let pos = camera.world_to_viewport(tr, origin.extend(0.)).ok()?;
+            Some((pos, state, camera.target_scaling_factor().unwrap_or(1.)))
+        });
+        let Some((pos, state, dpi)) = projected else {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        vis.set_if_neq(Visibility::Inherited);
+        // Camera.setKoord follows the projected center. Keep the marker at
+        // least native size in compact windows, and follow the HUD above HD.
+        transform.set_if_neq(port_transform(pos, info.ui.0, dpi));
+        if image.0 != frames.0[state] {
+            image.0.clone_from(&frames.0[state]);
+        }
     }
 }
 
@@ -160,30 +158,32 @@ fn port_marker_keeps_the_stage_size_and_projected_center() {
 
 fn arrow(
     info: HoverInfo,
-    widget: Single<(
+    mut widgets: Query<(
+        &ViewOf,
         &ThrowArrow,
         &mut Visibility,
         &mut UiTransform,
         &mut ImageNode,
     )>,
 ) {
-    let (frames, mut visibility, mut transform, mut image) = widget.into_inner();
-    let Some((point, aim)) = project(&info) else {
-        visibility.set_if_neq(Visibility::Hidden);
-        return;
-    };
-    visibility.set_if_neq(Visibility::Inherited);
-    transform.set_if_neq(UiTransform {
-        translation: Val2::px(point.x, point.y),
-        rotation: Rot2::radians(-aim.direction.to_angle()),
-        ..default()
-    });
-    let frame = &frames.0[usize::from(aim.ratio < 0.99)];
-    if image.image != *frame {
-        image.image.clone_from(frame);
-    }
-    if image.color.alpha() != aim.ratio {
-        image.color.set_alpha(aim.ratio);
+    for (view, frames, mut visibility, mut transform, mut image) in &mut widgets {
+        let Some((point, aim)) = project(&info, view) else {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        visibility.set_if_neq(Visibility::Inherited);
+        transform.set_if_neq(UiTransform {
+            translation: Val2::px(point.x, point.y),
+            rotation: Rot2::radians(-aim.direction.to_angle()),
+            ..default()
+        });
+        let frame = &frames.0[usize::from(aim.ratio < 0.99)];
+        if image.image != *frame {
+            image.image.clone_from(frame);
+        }
+        if image.color.alpha() != aim.ratio {
+            image.color.set_alpha(aim.ratio);
+        }
     }
 }
 

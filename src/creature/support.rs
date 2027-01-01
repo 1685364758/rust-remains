@@ -175,10 +175,10 @@ impl dyn ShelfSource + '_ {
 }
 
 impl Shelves<'_, '_> {
-    pub(crate) fn sample(&mut self, room: &Room, carried: Option<Entity>) {
+    pub(crate) fn sample(&mut self, room: &Room, carried: impl Fn(Entity) -> bool) {
         self.boards.clear();
         for (id, prop, center, rotation, travel) in &self.sources {
-            if Some(id) == carried {
+            if carried(id) {
                 continue;
             }
             let obj = &room.objects[prop.0];
@@ -431,7 +431,7 @@ fn shelf_transmitter_rides_a_slow_crate_then_falls_when_it_is_lifted() {
             lifted: false,
         };
         let mut shelves = state.get_mut(world).unwrap();
-        shelves.sample(&room, carried);
+        shelves.sample(&room, |id| carried == Some(id));
         let at = shelves
             .advance(&mut brain, stats, body, 1. / crate::SIMULATION_HZ as f32)
             .0;

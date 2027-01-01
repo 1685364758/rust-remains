@@ -31,7 +31,6 @@ struct Cycle {
     aim: IVec2,
     sounded: bool,
     wall_hit: bool,
-    player_checked: bool,
     checked: Vec<Entity>,
 }
 
@@ -67,9 +66,9 @@ impl Hit {
         &self,
         attack: &Attack,
         (_hit, wound): (DirectHit, Wound),
-        player: &mut Player,
-        stats: &mut Vitals,
+        (player, stats, _room): (&mut Player, &mut Vitals, &Room),
         (data, protection): (&PipData, Protection),
+        focus: &mut Focus,
         out: &mut Output,
     ) {
         // Unit.udarBullet uses its own dodge and damage roll. A blade
@@ -89,6 +88,7 @@ impl Hit {
         #[cfg(feature = "client")]
         HitFx::projectile(
             &mut out.commands,
+            HitFx::body(player, stats, _room),
             attack.origin,
             self.direction,
             _hit,
@@ -99,14 +99,14 @@ impl Hit {
         }
         if self.bleed > 0. && stats.bonuses.vulnerability(13) > 0.1 {
             if stats.bleeding <= 0. {
-                out.focus.notify("info/cut");
+                focus.notify("info/cut");
             }
             stats.bleeding += self.bleed;
         }
         if let Some((effect, power)) = self.effect
             && let Some(message) = stats.ranged_effect(data, &protection, effect, power)
         {
-            out.focus.notify(message);
+            focus.notify(message);
         }
     }
 }
@@ -302,20 +302,28 @@ impl Brain {
                 cycle.sounded = true;
             }
             let pose = (contact_grip + offset, blade_dir);
-            if let Some((entity, point, direction)) =
-                cycle.contact_box(spec, pose, contact_grip, body.room, ctx.guard, ctx.carried)
-            {
+            for held in &mut *ctx.targets.carried {
+                let Some((point, direction)) = cycle.contact_box(
+                    spec,
+                    pose,
+                    contact_grip,
+                    body.room,
+                    &ctx.targets.guard,
+                    held.body,
+                ) else {
+                    continue;
+                };
                 if !spec.hit_sound.is_empty() {
                     ctx.commands
                         .write_message(SpatialCue(Cue(spec.hit_sound.clone(), 1.), point));
                 }
-                if let Some(mat) = ctx.guard.block(
+                if let Some((mat, impulse)) = ctx.targets.guard.block(
                     body.room,
-                    entity,
+                    held.body,
                     vec2(side, 0.2),
                     spec.knock * cycle.power,
-                    ctx.vitals,
                 ) {
+                    held.recoil += impulse;
                     sweep_contact(
                         ctx.commands,
                         point,
@@ -329,34 +337,20 @@ impl Brain {
                 }
             }
             let group = stats.current_group(self.allegiance);
-            let player = if group.rival(Group::Player) {
-                let size = vec2(body.room.player.width, ctx.actor.height(body.room));
-                Rect::from_center_size(ctx.actor.feet + Vec2::Y * size.y * 0.5, size)
-            } else {
-                Rect::EMPTY
-            };
-            let rivals = ctx.senses.population.melee_targets(group, self.rival);
+            let rivals = ctx.population.melee_targets(group, self.rival);
             let damage_scale = stats.skill * self.level.skill() * self.level.weapon();
             let power = cycle.power;
-            cycle.trace(
-                spec,
-                pose,
-                contact_grip,
-                body.room,
-                player,
-                rivals,
-                |contact| {
-                    contact.resolve(
-                        self.shooter_id,
-                        spec,
-                        side,
-                        damage_scale,
-                        power,
-                        self.level.value,
-                        ctx.commands,
-                    );
-                },
-            );
+            cycle.trace(spec, pose, contact_grip, body.room, rivals, |contact| {
+                contact.resolve(
+                    self.shooter_id,
+                    spec,
+                    side,
+                    damage_scale,
+                    power,
+                    self.level.value,
+                    ctx.commands,
+                );
+            });
         }
         cycle.left -= 1;
         if cycle.left == 0 {
@@ -409,7 +403,6 @@ impl Club {
             aim: target.floor().as_ivec2(),
             sounded: false,
             wall_hit: false,
-            player_checked: false,
             checked: Vec::new(),
         });
         true
@@ -418,7 +411,7 @@ impl Club {
 
 enum Strike {
     Wall(Vec2, u8, Vec2),
-    Player(Vec2, Vec2),
+    Player(Entity, Vec2, Vec2),
     Rival(Entity, Vec2, Vec2),
 }
 
@@ -432,9 +425,8 @@ impl Cycle {
         grip: Vec2,
         room: &Room,
         guard: &crate::play::TeleGuard,
-        carried: Option<Entity>,
-    ) -> Option<(Entity, Vec2, Vec2)> {
-        let entity = carried?;
+        entity: Entity,
+    ) -> Option<(Vec2, Vec2)> {
         if self.checked.contains(&entity) {
             return None;
         }
@@ -446,7 +438,7 @@ impl Cycle {
                     .then(|| (point, (b - a).normalize_or_zero()))
             })?;
         self.checked.push(entity);
-        Some((entity, point, direction))
+        Some((point, direction))
     }
 
     fn trace(
@@ -455,7 +447,6 @@ impl Cycle {
         pose: (Vec2, Vec2),
         grip: Vec2,
         room: &Room,
-        player: Rect,
         targets: impl IntoIterator<Item = (Entity, opponents::MeleeTarget)>,
         mut contact: impl FnMut(Strike),
     ) {
@@ -473,7 +464,7 @@ impl Cycle {
                     && !self.checked.contains(id)
             })
             .collect::<Vec<_>>();
-        if self.wall_hit && self.player_checked && targets.is_empty() {
+        if self.wall_hit && targets.is_empty() {
             return;
         }
         for (a, b) in swing::segments(spec, previous, pose) {
@@ -491,21 +482,20 @@ impl Cycle {
                     }
                 } else {
                     // Bullet.udar records each reachable body once per stroke.
-                    if !self.player_checked && player.contains(point) && step.visible() {
-                        self.player_checked = true;
-                        contact(Strike::Player(point, dir));
-                    }
                     targets.retain(|&(entity, target)| {
                         let Some(at) = step.contact(|from, to| target.contact(room, from, to))
                         else {
                             return true;
                         };
                         self.checked.push(entity);
-                        contact(Strike::Rival(entity, at, dir));
+                        contact(match target {
+                            opponents::MeleeTarget::Player(_) => Strike::Player(entity, at, dir),
+                            _ => Strike::Rival(entity, at, dir),
+                        });
                         false
                     });
                 }
-                if self.wall_hit && self.player_checked && targets.is_empty() {
+                if self.wall_hit && targets.is_empty() {
                     return;
                 }
             }
@@ -572,7 +562,7 @@ impl Strike {
                     effects,
                 );
             }
-            Self::Player(point, direction) => {
+            Self::Player(target, point, direction) => {
                 let bleed = if spec.bleed_chance > 0. && fastrand::f32() < spec.bleed_chance {
                     spec.bleed
                 } else {
@@ -584,14 +574,17 @@ impl Strike {
                     .map(|e| (e, spec.power));
                 commands.write_message(Attack {
                     origin: point,
-                    source: Source::Club(Hit {
-                        direction,
-                        impulse: vec2(side, 0.2) * spec.knock * power,
-                        decal: spec.decal,
-                        flare: spec.flare,
-                        bleed,
-                        effect,
-                    }),
+                    source: Source::Club(
+                        target,
+                        Hit {
+                            direction,
+                            impulse: vec2(side, 0.2) * spec.knock * power,
+                            decal: spec.decal,
+                            flare: spec.flare,
+                            bleed,
+                            effect,
+                        },
+                    ),
                     damage: ballistics::damage_roll(damage),
                     penetration: spec.penetration,
                     critical: Critical::weapon(spec.crit, spec.crit_damage, level),
@@ -656,7 +649,6 @@ fn a_stroke_hits_overlapping_opponents_and_a_fallen_ally_but_spares_living_allie
             pose,
             club.grip,
             &room,
-            Rect::EMPTY,
             population.melee_targets(Group::Rodents, Some(first)),
             |contact| match contact {
                 Strike::Rival(id, ..) => hits.push(id),
@@ -689,7 +681,6 @@ fn a_stroke_hits_overlapping_opponents_and_a_fallen_ally_but_spares_living_allie
             pose(to),
             grip,
             room,
-            Rect::EMPTY,
             [(Entity::PLACEHOLDER, barrel)],
             |hit| {
                 if let Strike::Rival(_, point, _) = hit {
@@ -729,30 +720,39 @@ fn a_raider_thrust_traces_the_tip_and_stops_at_a_wall() {
     assert_eq!(cycle.duration, spec.rapid);
     let (offset, dir) = swing::pose(spec.motion, 1., Vec2::X, 0.5);
     let pose = (club.grip + offset, dir);
-    let trace = |room: &Room, center, rival| {
+    let avatar = World::new().spawn_empty().id();
+    let trace = |room: &Room, center, rival: Option<(Entity, opponents::MeleeTarget)>| {
         let mut cycle = cycle.clone();
         let mut hits = Vec::new();
         let player = Rect::from_center_size(center, Vec2::ONE);
         // Sweep back through the same points in the same attack.
         for sample in [pose, cycle.previous] {
-            cycle.trace(spec, sample, club.grip, room, player, rival, |hit| {
-                hits.push(hit)
-            });
+            let targets =
+                std::iter::once((avatar, opponents::MeleeTarget::Player(player))).chain(rival);
+            cycle.trace(spec, sample, club.grip, room, targets, |hit| hits.push(hit));
         }
         hits
     };
     assert!(matches!(
         trace(&room, target, None).as_slice(),
-        [Strike::Player(_, dir)] if dir.x > 0.
+        [Strike::Player(_, _, dir)] if dir.x > 0.
     ));
     assert!(trace(&room, vec2(1.5, 2.5), None).is_empty());
+    let guest = Some((
+        Entity::PLACEHOLDER,
+        opponents::MeleeTarget::Player(Rect::from_center_size(target, Vec2::ONE)),
+    ));
+    assert!(matches!(
+        trace(&room, target, guest).as_slice(),
+        [Strike::Player(a, ..), Strike::Player(b, ..)] if a != b
+    ));
     let rival = Some((
         Entity::PLACEHOLDER,
         opponents::MeleeTarget::Body(Rect::from_center_size(target, Vec2::ONE)),
     ));
     assert!(matches!(
         trace(&room, target, rival).as_slice(),
-        [Strike::Player(_, _), Strike::Rival(..)]
+        [Strike::Player(..), Strike::Rival(..)]
     ));
     assert!(matches!(
         trace(&room, vec2(1.5, 2.5), rival).as_slice(),
@@ -761,7 +761,7 @@ fn a_raider_thrust_traces_the_tip_and_stops_at_a_wall() {
     room.tiles[2 * 8 + 4].solid = true;
     assert!(matches!(
         trace(&room, vec2(3.5, 2.5), rival).as_slice(),
-        [Strike::Player(_, _), Strike::Wall(..)]
+        [Strike::Player(..), Strike::Wall(..)]
     ));
     assert!(matches!(
         trace(&room, target, None).as_slice(),
@@ -793,13 +793,11 @@ fn a_raider_thrust_traces_the_tip_and_stops_at_a_wall() {
     world
         .run_system_once(move |guard: crate::play::TeleGuard, data: Res<PipData>| {
             let spec = &data.swings["spear"][0];
-            let mut check =
-                |room: &Room, carried| cycle.contact_box(spec, pose, grip, room, &guard, carried);
-            assert!(check(&room, Some(entity)).is_none());
+            let mut check = |room: &Room| cycle.contact_box(spec, pose, grip, room, &guard, entity);
+            assert!(check(&room).is_none());
             room.tiles[wall].solid = false;
-            assert!(check(&room, None).is_none());
-            assert!(check(&room, Some(entity)).is_some());
-            assert!(check(&room, Some(entity)).is_none());
+            assert!(check(&room).is_some());
+            assert!(check(&room).is_none());
         })
         .unwrap();
 }

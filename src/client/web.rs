@@ -37,8 +37,8 @@ impl Plugin for HostPlugin {
         app.add_systems(
             Last,
             (reveal, super::revisit::prepare_land)
-                .run_if(resource_exists::<super::title::Title>)
-                .run_if(title_ready),
+                .run_if(entry_ready)
+                .after(check_entry),
         );
     }
 
@@ -139,18 +139,24 @@ fn check_entry(
     input.streaming = room.entering || !panels.is_empty();
 }
 
-/// The browser covers the canvas while packs and title textures load.
-fn title_ready(
+/// The factory session enters the room directly, without a title screen.
+fn entry_ready(
     mut shown: Local<bool>,
+    title: Option<Res<super::title::Title>>,
+    input: Res<crate::input::UiCapture>,
     art: Res<crate::vector::Artwork>,
     assets: Res<AssetServer>,
 ) -> bool {
     if *shown {
         return false;
     }
-    *shown = ["title/sky", "title/city", "title/logo"]
-        .into_iter()
-        .all(|id| assets.is_loaded_with_dependencies(art.load(id).id()));
+    *shown = if title.is_some() {
+        ["title/sky", "title/city", "title/logo"]
+            .into_iter()
+            .all(|id| assets.is_loaded_with_dependencies(art.load(id).id()))
+    } else {
+        !input.streaming
+    };
     *shown
 }
 

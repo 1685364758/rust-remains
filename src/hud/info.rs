@@ -1,13 +1,7 @@
 //! The right-aligned GUI.infoText history and its shared countdown.
 use super::*;
-use crate::{pip_data::PipData, play::Notice};
+use crate::{client::GuestView, pip_data::PipData, play::Notice};
 use std::collections::VecDeque;
-
-#[derive(Component)]
-pub(super) struct Panel;
-
-#[derive(Component)]
-pub(super) struct Ink;
 
 const FEED_LINE_HEIGHT: bevy::text::LineHeight = bevy::text::LineHeight::Px(16.);
 
@@ -64,7 +58,7 @@ impl Line {
     }
 }
 
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub(crate) struct History(pub Vec<Line>);
 
 // Completed attempts are discrete results, even when the next roll is identical.
@@ -112,6 +106,7 @@ fn recorded(key: &str) -> bool {
             | "noDrop2"
             | "noMana"
             | "noOutLoc"
+            | "partyExit"
             | "noPetCall"
             | "noPoss"
             | "noSpells"
@@ -129,6 +124,7 @@ fn recorded(key: &str) -> bool {
     )
 }
 
+#[derive(Component)]
 pub(super) struct Feed {
     lines: VecDeque<Line>,
     previous_info: Option<usize>,
@@ -211,27 +207,40 @@ fn effect_warnings_share_text_without_repeating_action_errors() {
     assert!(feed.push(line(), false));
 }
 
-pub(super) fn setup(mut commands: Commands, data: Res<PipData>, font: Res<UiFont>) {
+pub(super) fn setup(
+    mut commands: Commands,
+    data: Res<PipData>,
+    font: Res<UiFont>,
+    cameras: Query<(Entity, Option<&GuestView>), Added<Camera2d>>,
+) {
     let field = &data.fields["hud_info"];
     let [x, y, width, _] = field.rect;
-    commands.spawn((
-        Panel,
-        GlobalZIndex(101),
-        Node {
-            position_type: PositionType::Absolute,
-            right: px(20. - x - width),
-            top: px(y),
-            max_width: px(width),
-            ..default()
-        },
-        Text::default(),
-        TextLayout::justify(Justify::Right),
-        font.text(field.size),
-        // Crafting and pickup notices share this feed. Keep their rows
-        // evenly spaced even when the same recipe completes repeatedly.
-        FEED_LINE_HEIGHT,
-        crate::client::InkOutline,
-    ));
+    for (camera, guest) in &cameras {
+        let mut panel = commands.spawn((
+            ViewOf(camera),
+            UiTargetCamera(camera),
+            Feed::default(),
+            History::default(),
+            GlobalZIndex(101),
+            Node {
+                position_type: PositionType::Absolute,
+                right: px(20. - x - width),
+                top: px(y),
+                max_width: px(width),
+                ..default()
+            },
+            Text::default(),
+            TextLayout::justify(Justify::Right),
+            font.text(field.size),
+            // Crafting and pickup notices share this feed. Keep their rows
+            // evenly spaced even when the same recipe completes repeatedly.
+            FEED_LINE_HEIGHT,
+            crate::client::InkOutline,
+        ));
+        if let Some(&guest) = guest {
+            panel.insert(guest);
+        }
+    }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -239,7 +248,6 @@ pub(super) struct Screen<'w> {
     title: Option<Res<'w, crate::client::title::Title>>,
     lang: Res<'w, Language>,
     catalog: Res<'w, Catalog>,
-    sight: Res<'w, Sightline>,
     menu: Res<'w, crate::pip::Menu>,
     story: Res<'w, StoryState>,
     time: Res<'w, Time<Real>>,
@@ -249,95 +257,108 @@ pub(super) struct Screen<'w> {
 pub(super) fn update(
     (mut commands, mut feedback): (Commands, MessageWriter<pickup::Response>),
     screen: Screen,
-    mut focus: ResMut<Focus>,
-    mut feed: Local<Feed>,
-    mut history: ResMut<History>,
+    views: Query<(&PlayerView, &Sightline)>,
+    mut players: Query<(&crate::play::PlayerId, &mut Focus)>,
     mut loaded: MessageReader<crate::play::save::Loaded>,
     new_player: Query<(), Added<Player>>,
-    panel: Single<(Entity, &TextFont, &mut Visibility), With<Panel>>,
-    mut ink: Query<&mut TextColor, With<Ink>>,
+    mut panels: Query<(
+        Entity,
+        &UiTargetCamera,
+        &TextFont,
+        &mut Visibility,
+        &mut Feed,
+        &mut History,
+        Option<&Children>,
+    )>,
+    mut ink: Query<&mut TextColor>,
 ) {
-    let (root, font, mut visible) = panel.into_inner();
-    let mut changed = loaded.read().count() > 0;
-    if changed {
-        *feed = default();
-        // World.loadGame clears the log. Changing lands only clears the HUD.
-        if !new_player.is_empty() {
-            history.0.clear();
-        }
-    }
-    let frames = screen.time.delta_secs() * REFERENCE_HZ;
-    // GUI.step still runs over the Pip-Buck while simulation is paused.
-    let hidden =
-        screen.title.is_some() || screen.menu.covers_gameplay_hud() || screen.story.speaking();
-    if !hidden && !screen.lessons.active() && !screen.menu.unfocused {
-        changed |= feed.tick(frames);
-    }
-    while let Some(notice) = focus.notices.pop_front() {
-        let at = notice.at;
-        let record = recorded(&notice.key);
-        let repeatable = notice.key.starts_with("eff_start/") || attempt_result(&notice.key);
-        if let Some(line) = Line::resolve(notice, &screen.lang, &screen.catalog) {
-            if let Some(feet) = at {
-                feedback.write(pickup::Response {
-                    feet,
-                    text: line.text.clone(),
-                    color: line.color,
-                });
+    let reset = loaded.read().count() > 0;
+    for (root, camera, font, mut visible, mut feed, mut history, children) in &mut panels {
+        let (actors, sight) = views.get(camera.entity()).unwrap();
+        let Ok((&seat, mut focus)) = players.get_mut(actors.owner) else {
+            continue;
+        };
+        let mut changed = reset;
+        if reset {
+            *feed = default();
+            // World.loadGame clears the log. Changing lands only clears the HUD.
+            if !new_player.is_empty() {
+                history.0.clear();
             }
-            if feed.push(line, repeatable) {
-                changed = true;
-                if record && let Some(line) = feed.lines.back() {
-                    history.0.push(line.clone());
+        }
+        let frames = screen.time.delta_secs() * REFERENCE_HZ;
+        // GUI.step still runs over the Pip-Buck while simulation is paused.
+        let hidden =
+            screen.title.is_some() || screen.menu.covers_gameplay_hud() || screen.story.speaking();
+        if !hidden && !screen.lessons.active() && !screen.menu.unfocused {
+            changed |= feed.tick(frames);
+        }
+        while let Some(notice) = focus.notices.pop_front() {
+            let at = notice.at;
+            let record = recorded(&notice.key);
+            let repeatable = notice.key.starts_with("eff_start/") || attempt_result(&notice.key);
+            if let Some(line) = Line::resolve(notice, &screen.lang, &screen.catalog) {
+                if let Some(feet) = at {
+                    feedback.write(pickup::Response {
+                        owner: seat,
+                        feet,
+                        text: line.text.clone(),
+                        color: line.color,
+                    });
+                }
+                if feed.push(line, repeatable) {
+                    changed = true;
+                    if record && let Some(line) = feed.lines.back() {
+                        history.0.push(line.clone());
+                    }
                 }
             }
         }
-    }
-    visible.set_if_neq(if hidden || feed.lines.is_empty() {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    });
-    // Ctr.onMouseMove1 fades the panel so it never masks the target.
-    let right = screen.sight.screen.x;
-    let alpha = screen
-        .sight
-        .opacity(Rect::new(right - 400., 0., right, 100.), feed.alpha);
-    if alpha != feed.alpha || changed {
-        feed.alpha = alpha;
-        for mut color in &mut ink {
-            color.0.set_alpha(alpha);
-        }
-    }
-    if !changed {
-        return;
-    }
-    commands
-        .entity(root)
-        .despawn_children()
-        .with_children(|parent| {
-            for (index, line) in feed.lines.iter().enumerate() {
-                let mut parts = line.parts();
-                let before = format!("{}{}", if index == 0 { "" } else { "\n" }, parts[0].0);
-                parts[0].0 = &before;
-                for (part, bold) in parts {
-                    if part.is_empty() {
-                        continue;
-                    }
-                    let mut style = font.clone();
-                    if bold {
-                        style.weight = FontWeight::BOLD;
-                    }
-                    parent.spawn((
-                        Ink,
-                        TextSpan::new(part),
-                        style,
-                        FEED_LINE_HEIGHT,
-                        TextColor(line.color.with_alpha(alpha)),
-                    ));
-                }
-            }
+        visible.set_if_neq(if hidden || feed.lines.is_empty() {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
         });
+        // Ctr.onMouseMove1 fades the panel so it never masks the target.
+        let right = sight.screen.x;
+        let alpha = sight.opacity(Rect::new(right - 400., 0., right, 100.), feed.alpha);
+        if feed.alpha != alpha {
+            feed.alpha = alpha;
+            if !changed && let Some(children) = children {
+                for child in children.iter() {
+                    ink.get_mut(child).unwrap().0.set_alpha(alpha);
+                }
+            }
+        }
+        if !changed {
+            continue;
+        }
+        commands
+            .entity(root)
+            .despawn_children()
+            .with_children(|parent| {
+                for (index, line) in feed.lines.iter().enumerate() {
+                    let mut parts = line.parts();
+                    let before = format!("{}{}", if index == 0 { "" } else { "\n" }, parts[0].0);
+                    parts[0].0 = &before;
+                    for (part, bold) in parts {
+                        if part.is_empty() {
+                            continue;
+                        }
+                        let mut style = font.clone();
+                        if bold {
+                            style.weight = FontWeight::BOLD;
+                        }
+                        parent.spawn((
+                            TextSpan::new(part),
+                            style,
+                            FEED_LINE_HEIGHT,
+                            TextColor(line.color.with_alpha(alpha)),
+                        ));
+                    }
+                }
+            });
+    }
 }
 
 #[test]

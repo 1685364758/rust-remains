@@ -1,14 +1,67 @@
 //! Camera projection uses logical pixels. Native size is defined in physical pixels.
 //! The room's Y axis points up in Bevy and the pointer's Y axis points down.
 use super::*;
-use crate::{input::Pending, options::Zoom, play::sats::Planner};
+use crate::{input::ViewButtons, options::Zoom, play::sats::Planner};
 use bevy::{
-    camera::{CameraUpdateSystems, visibility::VisibilitySystems},
+    camera::{
+        CameraUpdateSystems, RenderTarget,
+        visibility::{RenderLayers, VisibilitySystems},
+    },
     transform::TransformSystems,
     ui::UiSystems,
+    window::WindowRef,
 };
 
 pub(super) struct CameraPlugin;
+
+/// Attach to a secondary Window. Its camera follows this player's seat.
+#[derive(Component, Clone, Copy)]
+pub struct GuestView(pub PlayerId);
+
+impl GuestView {
+    pub(crate) fn seat(view: Option<&Self>) -> PlayerId {
+        view.map_or(PlayerId::HOST, |v| v.0)
+    }
+}
+
+pub(crate) fn view_layer(guest: bool) -> RenderLayers {
+    RenderLayers::layer(if guest { 2 } else { 1 })
+}
+
+/// The window keeps its seat when loading replaces the player entity.
+#[derive(Component, Clone, Copy, PartialEq)]
+pub(crate) struct PlayerView {
+    pub owner: Entity,
+}
+
+/// Campaign panels and the single speaker mix use the primary view.
+pub(crate) type MainCamera = (With<Camera2d>, Without<GuestView>);
+
+/// Both windows sample the same world sprites. Rasterize once, at the
+/// largest scale needed by a viewer, without rounding their registration.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct WorldViews<'w, 's> {
+    views: Query<'w, 's, (&'static ViewOf, &'static Projection), With<Camera2d>>,
+    windows: Query<'w, 's, &'static Window>,
+}
+
+impl WorldViews<'_, '_> {
+    pub(crate) fn density(&self, samples: u32) -> u32 {
+        self.views
+            .iter()
+            .filter_map(|(source, projection)| {
+                let Projection::Orthographic(view) = projection else {
+                    return None;
+                };
+                let dpi = self.windows.get(source.0).ok()?.scale_factor();
+                (view.scale > 0.)
+                    .then(|| (samples as f32 * dpi / (view.scale * TILE)).ceil() as u32)
+            })
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 4 * samples)
+    }
+}
 
 /// Project annotations with the same camera as the current rendered world.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,17 +69,21 @@ pub(crate) struct Projected;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, |mut commands: Commands| {
-            commands.spawn((Camera2d, Tracking::default()));
-            for edge in [Border::Left, Border::Right, Border::Floor, Border::Ceiling] {
-                commands.spawn((
-                    edge,
-                    Sprite::from_color(Color::BLACK, Vec2::ONE),
-                    Visibility::Hidden,
-                ));
-            }
-            commands.spawn((Sky::default(), Sprite::default(), Visibility::Hidden));
-        })
+        app.init_resource::<Quake>().add_systems(
+            Startup,
+            |mut commands: Commands, window: Single<Entity, With<PrimaryWindow>>| {
+                spawn_camera(&mut commands, *window, None);
+            },
+        )
+        .add_systems(
+            PreUpdate,
+            |mut commands: Commands,
+             windows: Query<(Entity, &GuestView), (With<Window>, Added<GuestView>)>| {
+                for (window, &owner) in &windows {
+                    spawn_camera(&mut commands, window, Some(owner));
+                }
+            },
+        )
         .add_systems(
             FixedFirst,
             track_aim.run_if(resource_exists::<crate::play::RoomVisit>),
@@ -58,6 +115,44 @@ impl Plugin for CameraPlugin {
     }
 }
 
+fn spawn_camera(commands: &mut Commands, window: Entity, guest: Option<GuestView>) {
+    // Terrain, actors and effects stay on shared layer 0. The sky, border
+    // and exploration mask each cover exactly one viewer's projection.
+    commands.entity(window).insert(ViewButtons::default());
+    let layer = view_layer(guest.is_some());
+    let mut camera = commands.spawn((
+        ViewOf(window),
+        Camera2d,
+        Tracking::default(),
+        PlayerView {
+            owner: Entity::PLACEHOLDER,
+        },
+        layer.clone().with(0),
+    ));
+    if let Some(guest) = guest {
+        camera.insert((guest, RenderTarget::Window(WindowRef::Entity(window))));
+    } else {
+        camera.insert(IsDefaultUiCamera);
+    }
+    let owner = camera.id();
+    for edge in [Border::Left, Border::Right, Border::Floor, Border::Ceiling] {
+        commands.spawn((
+            ViewOf(owner),
+            layer.clone(),
+            edge,
+            Sprite::from_color(Color::BLACK, Vec2::ONE),
+            Visibility::Hidden,
+        ));
+    }
+    commands.spawn((
+        ViewOf(owner),
+        layer,
+        Sky::default(),
+        Sprite::default(),
+        Visibility::Hidden,
+    ));
+}
+
 // Mask the world once, including sprites crossing an exit and the player
 // falling below a cliff. The HUD stays in the separate UI pass.
 #[derive(Component)]
@@ -69,18 +164,19 @@ enum Border {
 }
 
 fn room_borders(
-    window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Projection, &Transform), With<Tracking>>,
+    windows: Query<&Window>,
+    cameras: Query<(&ViewOf, &Projection, &Transform), With<Tracking>>,
     room: Res<Room>,
-    mut bars: Query<(&Border, &mut Transform, &mut Visibility), Without<Tracking>>,
+    mut bars: Query<(&ViewOf, &Border, &mut Transform, &mut Visibility), Without<Tracking>>,
 ) {
-    let (projection, camera) = camera.into_inner();
-    let Projection::Orthographic(view) = projection else {
-        return;
-    };
-    let view = Rect::from_center_size(camera.translation.truncate(), window.size() * view.scale);
-    for (edge, mut pose, mut visibility) in &mut bars {
-        let mut bar = view;
+    for (owner, edge, mut pose, mut visibility) in &mut bars {
+        let (source, projection, camera) = cameras.get(owner.0).unwrap();
+        let window = windows.get(source.0).unwrap();
+        let Projection::Orthographic(view) = projection else {
+            continue;
+        };
+        let mut bar =
+            Rect::from_center_size(camera.translation.truncate(), window.size() * view.scale);
         match edge {
             Border::Left => bar.max.x = 0.,
             Border::Right => bar.min.x = room.columns as f32,
@@ -103,72 +199,83 @@ fn room_borders(
 pub(super) struct Sky(pub(super) String);
 
 fn sky(
-    window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Projection, &Transform), With<Tracking>>,
-    layer: Single<(&mut Sky, &mut Sprite, &mut Transform, &mut Visibility), Without<Tracking>>,
+    windows: Query<&Window>,
+    cameras: Query<(&ViewOf, &Projection, &Transform), With<Tracking>>,
+    mut layers: Query<
+        (
+            &ViewOf,
+            &mut Sky,
+            &mut Sprite,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        Without<Tracking>,
+    >,
     journey: Res<Journey>,
     room: Res<Room>,
     server: Res<crate::vector::Artwork>,
     images: Res<Assets<Image>>,
 ) {
-    let (mut sky, mut sprite, mut pose, mut visibility) = layer.into_inner();
-    let Some(backdrop) = journey.region.skies.get(&journey.at) else {
-        if !sky.0.is_empty() {
-            sky.0.clear();
-            sprite.image = default();
+    for (owner, mut sky, mut sprite, mut pose, mut visibility) in &mut layers {
+        let Some(backdrop) = journey.region.skies.get(&journey.at) else {
+            if !sky.0.is_empty() {
+                sky.0.clear();
+                sprite.image = default();
+                *visibility = Visibility::Hidden;
+            }
+            continue;
+        };
+        // Two adjacent rooms can share an image but have different filters.
+        let [r, g, b] = backdrop.tint;
+        let tint = Color::srgb(r, g, b);
+        if sprite.color != tint {
+            sprite.color = tint;
+        }
+        let name = &backdrop.image;
+        if sky.0 != *name {
+            sky.0.clone_from(name);
+            sprite.image = server.load(format!("skies/{name}"));
             *visibility = Visibility::Hidden;
         }
-        return;
-    };
-    // Two adjacent rooms can share an image but have different filters.
-    let [r, g, b] = backdrop.tint;
-    let tint = Color::srgb(r, g, b);
-    if sprite.color != tint {
-        sprite.color = tint;
+        let (source, projection, camera) = cameras.get(owner.0).unwrap();
+        let window = windows.get(source.0).unwrap();
+        let (Projection::Orthographic(projection), Some(image)) =
+            (projection, images.get(&sprite.image))
+        else {
+            continue;
+        };
+        let screen = window.size();
+        if screen.min_element() <= 0. {
+            continue;
+        }
+        let room = vec2(room.columns as f32, room.rows as f32);
+        let view = screen * projection.scale;
+        // Tracking centers the room on every axis where it fits. Clip the sky
+        // to this same intersection so the black bars never contain clouds.
+        let visible = view.min(room);
+        let rect = if view.cmpge(room).all() {
+            // Grafon.setFonSize stretches the complete image onto the native room.
+            None
+        } else {
+            // Otherwise the sky covers the window from its top left, independent
+            // of scrolling. The room mask trims both sides of each letterboxed axis.
+            let scale = (view / image.size_f32()).max_element();
+            Some(Rect::from_center_size(view * 0.5 / scale, visible / scale))
+        };
+        if sprite.rect != rect || sprite.custom_size != Some(visible) {
+            sprite.rect = rect;
+            sprite.custom_size = Some(visible);
+        }
+        pose.set_if_neq(Transform::from_translation(
+            camera.translation.truncate().extend(-1.),
+        ));
+        visibility.set_if_neq(Visibility::Inherited);
     }
-    let name = &backdrop.image;
-    if sky.0 != *name {
-        sky.0.clone_from(name);
-        sprite.image = server.load(format!("skies/{name}"));
-        *visibility = Visibility::Hidden;
-    }
-    let (projection, camera) = camera.into_inner();
-    let (Projection::Orthographic(projection), Some(image)) =
-        (projection, images.get(&sprite.image))
-    else {
-        return;
-    };
-    let screen = window.size();
-    if screen.min_element() <= 0. {
-        return;
-    }
-    let room = vec2(room.columns as f32, room.rows as f32);
-    let view = screen * projection.scale;
-    // Tracking centers the room on every axis where it fits. Clip the sky
-    // to this same intersection so the black bars never contain clouds.
-    let visible = view.min(room);
-    let rect = if view.cmpge(room).all() {
-        // Grafon.setFonSize stretches the complete image onto the native room.
-        None
-    } else {
-        // Otherwise the sky covers the window from its top left, independent
-        // of scrolling. The room mask trims both sides of each letterboxed axis.
-        let scale = (view / image.size_f32()).max_element();
-        Some(Rect::from_center_size(view * 0.5 / scale, visible / scale))
-    };
-    if sprite.rect != rect || sprite.custom_size != Some(visible) {
-        sprite.rect = rect;
-        sprite.custom_size = Some(visible);
-    }
-    pose.set_if_neq(Transform::from_translation(
-        camera.translation.truncate().extend(-1.),
-    ));
-    visibility.set_if_neq(Visibility::Inherited);
 }
 
 // The planning cursor can stay still while the view underneath it moves.
 // Clicks are already resolved in First using the view the player clicked on.
-fn retarget(input: Res<Pending>, mut planner: Planner) {
+fn retarget(input: Single<&ViewButtons, With<PrimaryWindow>>, mut planner: Planner) {
     if planner.active() {
         planner.cursor(input.cursor);
     }
@@ -189,18 +296,23 @@ impl Zoom {
 
 #[derive(Component, Default, Clone, Copy)]
 struct Tracking {
+    zoom: Option<Zoom>,
     look: f32,
     last_y: Option<f32>,
     last_tile: f32,
     lag: f32,
-    shake: Vec2,
-    shake_frames: f32,
+}
+
+#[derive(Resource, Default)]
+struct Quake {
+    offset: Vec2,
+    frames: f32,
 }
 
 // World.quake adds a screen-pixel impulse, then Camera.calc changes each
 // axis independently once per source frame. Pause keeps the current sample.
 fn shake(
-    mut camera: Single<&mut Tracking>,
+    mut quake: ResMut<Quake>,
     visit: Res<crate::play::RoomVisit>,
     room: Res<Room>,
     options: Res<crate::options::GameOptions>,
@@ -212,12 +324,9 @@ fn shake(
     ),
 ) {
     // Retire only the old room's shake, then apply the current step's impulses.
-    if visit.is_changed() {
-        camera.last_y = None;
-    }
     if visit.is_changed() || !options.camera_shake {
-        camera.shake = Vec2::ZERO;
-        camera.shake_frames = 0.;
+        quake.offset = Vec2::ZERO;
+        quake.frames = 0.;
     }
     if !options.camera_shake {
         effects.clear();
@@ -234,26 +343,26 @@ fn shake(
         matches!(pulse, crate::pulse::PulseFx::Quake(_)).then_some(vec2(12., 3.))
     });
     for impulse in traps.chain(quakes).chain(impulses.read().map(|q| q.0)) {
-        camera.shake = (camera.shake + impulse).clamp(Vec2::splat(-20.), Vec2::splat(20.));
-        camera.shake_frames = 0.;
+        quake.offset = (quake.offset + impulse).clamp(Vec2::splat(-20.), Vec2::splat(20.));
+        quake.frames = 0.;
         // Present the full impulse once before the first 30 Hz decay.
         frames = 0.;
     }
     if room.tremor > 0 {
         // Location.trus injects (n / 2, n) once per reference frame,
         // independently of display FPS and the one-shot explosion impulses.
-        let ticks = (camera.shake_frames + frames).floor();
+        let ticks = (quake.frames + frames).floor();
         let impulse = vec2(0.5, 1.) * f32::from(room.tremor) * ticks;
-        camera.shake = (camera.shake + impulse).min(Vec2::splat(20.));
+        quake.offset = (quake.offset + impulse).min(Vec2::splat(20.));
     }
-    if room.tremor == 0 && camera.shake == Vec2::ZERO {
+    if room.tremor == 0 && quake.offset == Vec2::ZERO {
         return;
     }
-    camera.shake_frames += frames;
-    while camera.shake_frames >= 1. {
-        camera.shake_frames -= 1.;
+    quake.frames += frames;
+    while quake.frames >= 1. {
+        quake.frames -= 1.;
         for axis in 0..2 {
-            let offset = &mut camera.shake[axis];
+            let offset = &mut quake.offset[axis];
             if *offset != 0. && fastrand::f32() > 0.2 {
                 *offset *= -(0.5 + fastrand::f32() * 0.3);
             }
@@ -287,7 +396,7 @@ impl Tracking {
     fn center(
         &mut self,
         feet: Vec2,
-        input: Option<&Pending>,
+        look: Option<(bool, Option<Vec2>)>,
         screen: Vec2,
         room: Vec2,
         tile: f32,
@@ -299,19 +408,19 @@ impl Tracking {
         }
         let half = screen * 0.5;
         let mut target = feet * tile;
-        if input.is_none() {
+        if look.is_none() {
             self.look = 0.;
-        } else if input.is_some_and(Pending::looking) {
+        } else if look.is_some_and(|(active, _)| active) {
             self.look = (self.look + 0.05 * frames).min(1.);
         } else {
             self.look = (self.look - 0.2 * frames).max(0.);
         }
-        if let Some(point) = input.and_then(|pending| pending.cursor) {
+        if let Some((_, Some(point))) = look {
             target += (point - half) * vec2(1., -1.) * self.look;
         }
         // Leave a hundred screen pixels below the midpoint for the feet.
         // Manual look and story focus are not player motion.
-        if self.look > 0. || input.is_none() {
+        if self.look > 0. || look.is_none() {
             self.last_y = None;
             self.lag = 0.;
         } else {
@@ -320,15 +429,24 @@ impl Tracking {
         target.y += 100.;
         let center = room * tile * 0.5;
         let travel = (center - half).max(Vec2::ZERO);
-        (target.clamp(center - travel, center + travel) + self.shake * vec2(-1., 1.)) / tile
+        target.clamp(center - travel, center + travel) / tile
     }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct ViewTarget<'w, 's> {
-    window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
-    player: Single<'w, 's, &'static Player>,
-    input: Res<'w, Pending>,
+    windows: Query<'w, 's, (&'static Window, &'static ViewButtons)>,
+    players: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static PlayerId,
+            &'static Player,
+            Option<&'static LocalMotion>,
+        ),
+    >,
+    quake: Res<'w, Quake>,
     room: Res<'w, Room>,
     story: Res<'w, StoryState>,
     props: Query<
@@ -345,6 +463,13 @@ struct ViewTarget<'w, 's> {
 }
 
 impl ViewTarget<'_, '_> {
+    fn owner(&self, guest: Option<&GuestView>) -> Option<Entity> {
+        let seat = GuestView::seat(guest);
+        self.players
+            .iter()
+            .find_map(|(entity, &id, ..)| (id == seat).then_some(entity))
+    }
+
     fn subject(&self, fraction: f32) -> Option<Vec2> {
         let target = self.story.camera_target()?;
         self.props
@@ -359,37 +484,63 @@ impl ViewTarget<'_, '_> {
     fn project(
         &self,
         camera: &mut Tracking,
+        source: Entity,
+        owner: Entity,
         zoom: Zoom,
         fraction: f32,
         seconds: f32,
-    ) -> (Vec2, f32) {
+    ) -> Option<(Vec2, f32)> {
+        let (window, buttons) = self.windows.get(source).unwrap();
+        if window.size().min_element() <= 0. {
+            return None;
+        }
+        let (_, _, player, motion) = self.players.get(owner).ok()?;
         let extent = vec2(self.room.columns as f32, self.room.rows as f32);
-        let tile = zoom.tile(&self.window, extent, self.room.open_sky);
+        let look = (buttons.looking(), buttons.cursor);
+        let tile = camera
+            .zoom
+            .unwrap_or(zoom)
+            .tile(window, extent, self.room.open_sky);
         let subject = self.subject(fraction);
-        let feet = subject.unwrap_or_else(|| self.player.previous.lerp(self.player.feet, fraction));
+        let feet = subject.unwrap_or_else(|| LocalMotion::feet_at(player, motion, fraction));
         let center = camera.center(
             feet,
-            subject.is_none().then_some(&*self.input),
-            self.window.size(),
+            subject.is_none().then_some(look),
+            window.size(),
             extent,
             tile,
             seconds * REFERENCE_HZ,
         );
-        (center, tile)
+        Some((center + self.quake.offset * vec2(-1., 1.) / tile, tile))
     }
 }
 
 fn change_zoom(
     target: ViewTarget,
     mut options: ResMut<crate::options::GameOptions>,
-    mut focus: ResMut<Focus>,
+    mut views: Query<(&ViewOf, Option<&GuestView>, &mut Tracking)>,
+    mut players: Query<(&mut Focus, Has<crate::input::Streamed>)>,
 ) {
-    if target.input.zooms() == 0 || target.room.open_sky || target.subject(1.).is_some() {
-        return;
-    }
-    for _ in 0..target.input.zooms() {
-        options.zoom = options.zoom.step(crate::options::Step::Next);
-        focus.notify(format!("info/{}", options.zoom.key()));
+    for (source, guest, mut tracking) in &mut views {
+        let (_, buttons) = target.windows.get(source.0).unwrap();
+        let steps = buttons.zooms;
+        if steps == 0 || target.room.open_sky || target.subject(1.).is_some() {
+            continue;
+        }
+        let Some(owner) = target.owner(guest) else {
+            continue;
+        };
+        let (mut focus, streamed) = players.get_mut(owner).unwrap();
+        // Only the campaign writes the persistent preference.
+        let zoom = if streamed {
+            tracking.zoom.get_or_insert(options.zoom)
+        } else {
+            &mut options.zoom
+        };
+        for _ in 0..steps {
+            *zoom = zoom.step(crate::options::Step::Next);
+            focus.notify(format!("info/{}", zoom.key()));
+        }
     }
 }
 
@@ -397,62 +548,173 @@ fn change_zoom(
 // Keep held aim relative to the view at the start of each step.
 // Presses retain the displayed world point captured in input::collect.
 fn track_aim(
-    mut camera: Single<&mut Tracking>,
+    mut cameras: Query<(&ViewOf, Option<&GuestView>, &mut Tracking)>,
     options: Res<crate::options::GameOptions>,
     target: ViewTarget,
     visit: Res<crate::play::RoomVisit>,
     fixed: Res<Time<Fixed>>,
-    mut pointer: ResMut<crate::play::Pointer>,
+    mut pointer: Query<&mut crate::play::Pointer, Without<crate::input::Streamed>>,
 ) {
-    let screen = target.window.size();
-    if visit.is_changed() {
-        camera.last_y = None;
+    for (source, guest, mut camera) in &mut cameras {
+        if visit.is_changed() {
+            camera.last_y = None;
+        }
+        let Some(owner) = target.owner(guest) else {
+            continue;
+        };
+        if let Some((center, tile)) = target.project(
+            &mut camera,
+            source.0,
+            owner,
+            options.zoom,
+            1.,
+            fixed.delta_secs(),
+        ) && guest.is_none()
+            && let Ok(mut pointer) = pointer.single_mut()
+        {
+            let (window, buttons) = target.windows.get(source.0).unwrap();
+            pointer.0 = buttons
+                .cursor
+                .map(|p| center + (p - window.size() * 0.5) * vec2(1., -1.) / tile);
+        }
     }
-    if screen.min_element() <= 0. {
-        return;
-    }
-    let (center, tile) = target.project(&mut camera, options.zoom, 1., fixed.delta_secs());
-    pointer.0 = target
-        .input
-        .cursor
-        .map(|cursor| center + (cursor - screen * 0.5) * vec2(1., -1.) / tile);
 }
 
 fn follow(
     options: Res<crate::options::GameOptions>,
-    camera: Single<(&mut Tracking, &mut Projection, &mut Transform)>,
     target: ViewTarget,
     menu: Res<crate::pip::Menu>,
+    mut cameras: Query<(
+        &ViewOf,
+        Option<&GuestView>,
+        &mut PlayerView,
+        &mut Tracking,
+        &mut Projection,
+        &mut Transform,
+    )>,
+    visit: Res<crate::play::RoomVisit>,
     (fixed, time, sats): (
         Res<Time<Fixed>>,
         Res<Time<Real>>,
-        Res<crate::play::sats::Sats>,
+        crate::LocalActor<&crate::play::sats::Sats>,
     ),
 ) {
-    if target.window.size().min_element() <= 0. {
-        return;
+    for (source, guest, mut player, mut tracking, mut projection, mut transform) in &mut cameras {
+        let owner = target.owner(guest).unwrap_or(Entity::PLACEHOLDER);
+        if player.set_if_neq(PlayerView { owner }) || visit.is_changed() {
+            tracking.last_y = None;
+        }
+        // Paused targeting still pans. Ordinary display frames sample the
+        // intervening fraction without advancing the fixed tracking state.
+        let mut sample = *tracking;
+        let (view, seconds) = if sats.planning() && !menu.open && !menu.unfocused {
+            (&mut *tracking, time.delta_secs())
+        } else {
+            (&mut sample, fixed.overstep().as_secs_f32())
+        };
+        let Some((center, tile)) = target.project(
+            view,
+            source.0,
+            owner,
+            options.zoom,
+            fixed.overstep_fraction(),
+            seconds,
+        ) else {
+            continue;
+        };
+        let scale = tile.recip();
+        if let Projection::Orthographic(current) = &*projection
+            && current.scale != scale
+        {
+            *projection = Projection::Orthographic(OrthographicProjection {
+                scale,
+                ..OrthographicProjection::default_2d()
+            });
+        }
+        if transform.translation.truncate() != center {
+            transform.translation = center.extend(transform.translation.z);
+        }
     }
-    let (mut tracking, mut projection, mut transform) = camera.into_inner();
-    // Only S.A.T.S. lets the player pan while simulation is stopped.
-    let mut sample = *tracking;
-    let (view, seconds) = if sats.planning() && !menu.open && !menu.unfocused {
-        (&mut *tracking, time.delta_secs())
-    } else {
-        (&mut sample, fixed.overstep().as_secs_f32())
+}
+
+#[test]
+fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut app = App::new();
+    app.add_plugins(CameraPlugin)
+        .init_resource::<StoryState>()
+        .init_resource::<crate::pip::Menu>()
+        .init_resource::<crate::play::RoomVisit>()
+        .init_resource::<crate::options::GameOptions>()
+        .init_resource::<Time<Virtual>>()
+        .init_resource::<Time<Fixed>>()
+        .init_resource::<Time<Real>>();
+    let world = app.world_mut();
+    world.resource_mut::<crate::options::GameOptions>().zoom = Zoom::Native;
+    world.insert_resource(Room::test_grid(48, 25));
+    world.spawn((Window::default(), PrimaryWindow));
+    let guest = world
+        .spawn((Window::default(), GuestView(PlayerId(1))))
+        .id();
+    // The confirmed positions are deliberately opposite each seat's prediction.
+    let prediction = |x| LocalMotion {
+        previous: vec2(x, 1.),
+        feet: vec2(x, 1.),
     };
-    let (center, tile) = target.project(view, options.zoom, fixed.overstep_fraction(), seconds);
-    let scale = tile.recip();
-    if let Projection::Orthographic(current) = &*projection
-        && current.scale != scale
-    {
-        *projection = Projection::Orthographic(OrthographicProjection {
-            scale,
-            ..OrthographicProjection::default_2d()
-        });
-    }
-    if transform.translation.truncate() != center {
-        transform.translation = center.extend(transform.translation.z);
-    }
+    let main = world
+        .spawn((Player::new(vec2(47., 1.)), prediction(1.)))
+        .id();
+    world.spawn((
+        crate::RemotePlayer,
+        PlayerId(1),
+        Player::new(vec2(1., 1.)),
+        prediction(47.),
+    ));
+    world.run_schedule(Startup);
+    world.run_schedule(PreUpdate);
+    world.run_system_once(follow).unwrap();
+    world.run_system_once(room_borders).unwrap();
+    let (host_x, host_layers) = world
+        .query_filtered::<(&Transform, &RenderLayers), MainCamera>()
+        .single(world)
+        .map(|(t, layers)| (t.translation.x, layers.clone()))
+        .unwrap();
+    let (other, pose, layers) = world
+        .query_filtered::<(Entity, &Transform, &RenderLayers), (With<Camera2d>, With<GuestView>)>()
+        .single(world)
+        .unwrap();
+    assert!(host_x < pose.translation.x);
+    assert!(layers.intersects(&host_layers));
+    assert!(!layers.clone().without(0).intersects(&host_layers));
+    world.entity_mut(main).insert(crate::play::Downed);
+    world.run_system_once(follow).unwrap();
+    let (players, transform) = world
+        .query_filtered::<(&PlayerView, &Transform), MainCamera>()
+        .single(world)
+        .unwrap();
+    assert_eq!(players.owner, main);
+    assert_eq!(transform.translation.x, host_x);
+    // Loading a new game replaces the actor while the window survives.
+    world.despawn(main);
+    let replacement = world.spawn(Player::new(vec2(1., 1.))).id();
+    world.run_system_once(follow).unwrap();
+    let players = world
+        .query_filtered::<&PlayerView, MainCamera>()
+        .single(world)
+        .unwrap();
+    assert_eq!(players.owner, replacement);
+    // Shared vector poses must stay sharp when only the guest zooms in.
+    let density = |views: WorldViews| views.density(2);
+    let mut projection = world.get_mut::<Projection>(other).unwrap();
+    let Projection::Orthographic(view) = &mut *projection else {
+        unreachable!()
+    };
+    view.scale *= 0.5;
+    assert_eq!(world.run_system_once(density).unwrap(), 4);
+    world.despawn(guest);
+    assert_eq!(world.run_system_once(density).unwrap(), 2);
+    assert!(world.get_entity(other).is_err());
+    assert_eq!(world.query::<&Border>().iter(world).count(), 4);
 }
 
 #[test]
@@ -461,37 +723,40 @@ fn entering_a_scrolled_room_reprojects_the_pointer_before_the_next_shot() {
     let mut world = World::new();
     let mut schedule = Schedule::default();
     schedule.add_systems(track_aim);
-    world.spawn((
-        Window {
-            resolution: (1920, 1080).into(),
-            ..default()
-        },
-        PrimaryWindow,
-    ));
-    world.spawn(Tracking::default());
+    world.init_resource::<Quake>();
+    let window = world
+        .spawn((
+            Window {
+                resolution: (1920, 1080).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ))
+        .id();
+    world.spawn((Tracking::default(), ViewOf(window)));
     let actor = world.spawn(Player::new(vec2(1., 4.))).id();
     world.insert_resource(Room::test_grid(48, 25));
-    world.insert_resource(crate::play::RoomVisit);
+    world.init_resource::<crate::play::RoomVisit>();
     world.init_resource::<StoryState>();
     let mut clock = Time::<Fixed>::from_hz(f64::from(crate::SIMULATION_HZ));
     clock.advance_by(clock.timestep());
     world.insert_resource(clock);
-    world.init_resource::<Pending>();
-    world.resource_mut::<Pending>().cursor = Some(vec2(60., 540.));
-    world.insert_resource(Pointer(Some(vec2(17., 4.))));
+    world.entity_mut(window).insert(ViewButtons::default());
+    world.get_mut::<ViewButtons>(window).unwrap().cursor = Some(vec2(60., 540.));
+    *crate::local_mut::<Pointer>(&mut world) = Pointer(Some(vec2(17., 4.)));
     world.init_resource::<GameOptions>();
     for (mode, x) in [(Zoom::Magnified, 1.), (Zoom::Fit, 1.5)] {
         world.resource_mut::<GameOptions>().zoom = mode;
         schedule.run(&mut world);
-        assert!((world.resource::<Pointer>().0.unwrap().x - x).abs() < 0.001);
+        assert!((crate::local::<Pointer>(&world).0.unwrap().x - x).abs() < 0.001);
     }
     // Same cursor sample, multiple simulation steps in a scrolling view.
     world.resource_mut::<GameOptions>().zoom = Zoom::Magnified;
-    world.resource_mut::<Pending>().cursor = Some(vec2(1020., 540.));
+    world.get_mut::<ViewButtons>(window).unwrap().cursor = Some(vec2(1020., 540.));
     for x in [20., 20.05, 20.1, 20.15] {
         world.get_mut::<Player>(actor).unwrap().feet.x = x;
         schedule.run(&mut world);
-        assert!((world.resource::<Pointer>().0.unwrap().x - x - 1.).abs() < 0.001);
+        assert!((crate::local::<Pointer>(&world).0.unwrap().x - x - 1.).abs() < 0.001);
     }
 }
 

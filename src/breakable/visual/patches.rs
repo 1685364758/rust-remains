@@ -2,7 +2,7 @@
 //! current room images, so this cache cannot pin an entire map.
 use super::*;
 use crate::client::{ArtKey, TERRAIN_Z};
-use bevy::tasks::ComputeTaskPool;
+use bevy::tasks::AsyncComputeTaskPool;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -173,7 +173,7 @@ impl Prepared {
             (area, group, pair)
         };
         let painted = if pending.len() > 1
-            && let Some(pool) = ComputeTaskPool::try_get()
+            && let Some(pool) = AsyncComputeTaskPool::try_get()
             && pool.thread_num() > 1
         {
             pool.scope(|scope| {

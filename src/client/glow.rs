@@ -1,7 +1,7 @@
 //! Local sprite effects. Self-levitation can coincide with lifting an object,
 //! while defeat replaces the actor glow. A dash only filters the actor body.
 use super::{
-    Avatar, Drop, Focus, StoryState, TILE, View,
+    Avatar, AvatarView, Drop, Focus, StoryState, TILE, View, ViewOf,
     screen::{FlashBlend, SpriteSource, SpriteSourceItem},
 };
 use crate::{
@@ -27,6 +27,9 @@ use bevy::{
 
 pub(super) struct GlowPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FollowSprites;
+
 impl Plugin for GlowPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "glow.wesl");
@@ -44,6 +47,7 @@ impl Plugin for GlowPlugin {
                 follow,
             )
                 .chain()
+                .in_set(FollowSprites)
                 .before(TransformSystems::Propagate)
                 .before(VisibilitySystems::VisibilityPropagate)
                 .before(AssetEventSystems),
@@ -193,21 +197,8 @@ impl Material2d for Aura {
     }
 }
 
-fn setup(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<Aura>>,
-) {
-    let quad = meshes.add(Rectangle::new(1., 1.));
-    commands.insert_resource(GlowQuad(quad.clone()));
-    for layer in [Layer::Actor, Layer::Carried, Layer::Equipped] {
-        commands.spawn((
-            layer,
-            Mesh2d(quad.clone()),
-            MeshMaterial2d(materials.add(Aura::default())),
-            Visibility::Hidden,
-        ));
-    }
+fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
+    commands.insert_resource(GlowQuad(meshes.add(Rectangle::new(1., 1.))));
 }
 
 // The original GlowFilter follows each rendered frame, including the
@@ -240,21 +231,30 @@ fn add_filters(
     mut commands: Commands,
     quad: Res<GlowQuad>,
     mut materials: ResMut<Assets<Aura>>,
+    players: Query<Entity, Added<AvatarView>>,
     parts: Query<Entity, Added<PictureFilter>>,
     lifted: Query<(), (Added<EnemyLift>, Without<crate::motor::Player>)>,
     props: Query<(Entity, &View)>,
     layers: Query<&Layer>,
 ) {
-    let mut spawn = |layer: Layer| {
-        commands.spawn((
+    let mut spawn = |layer: Layer, owner: Option<Entity>| {
+        let mut overlay = commands.spawn((
             layer,
             Mesh2d(quad.0.clone()),
             MeshMaterial2d(materials.add(Aura::default())),
             Visibility::Hidden,
         ));
+        if let Some(owner) = owner {
+            overlay.insert(ViewOf(owner));
+        }
     };
+    for owner in &players {
+        for layer in [Layer::Actor, Layer::Carried, Layer::Equipped] {
+            spawn(layer, Some(owner));
+        }
+    }
     for entity in &parts {
-        spawn(Layer::Form(entity));
+        spawn(Layer::Form(entity), None);
     }
     // Resolve all newly lifted props in one pass. The overlay follows the
     // visible sprite directly, even when another caster takes over the lift.
@@ -266,7 +266,7 @@ fn add_filters(
                     .iter()
                     .any(|layer| matches!(layer, Layer::EnemyLift(id) if *id == entity))
             {
-                spawn(Layer::EnemyLift(entity));
+                spawn(Layer::EnemyLift(entity), None);
             }
         }
     }
@@ -282,7 +282,7 @@ struct Sources<'w, 's> {
     units: Query<'w, 's, (&'static Picture, SpriteSource)>,
     loose: Query<'w, 's, SpriteSource, LooseItem>,
     lifted: Query<'w, 's, &'static EnemyLift>,
-    actor: Query<'w, 's, (&'static Avatar, SpriteSource)>,
+    actor: Query<'w, 's, SpriteSource, With<Avatar>>,
     held: Query<'w, 's, (&'static LevitationMask, SpriteSource, &'static Visibility)>,
     images: Res<'w, Assets<Image>>,
     flash: Res<'w, Assets<FlashBlend>>,
@@ -309,8 +309,8 @@ impl Sources<'_, '_> {
         self.glow(source, Effect::Grab)
     }
 
-    fn equipped(&self) -> Option<(Aura, Transform)> {
-        let (mask, source, visibility) = self.held.single().ok()?;
+    fn equipped(&self, weapon: Entity) -> Option<(Aura, Transform)> {
+        let (mask, source, visibility) = self.held.get(weapon).ok()?;
         if *visibility == Visibility::Hidden {
             return None;
         }
@@ -324,6 +324,7 @@ impl Sources<'_, '_> {
 
     fn actor_glow(
         &self,
+        body: Entity,
         story: &StoryState,
         strength: f32,
         lift: Option<&EnemyLift>,
@@ -339,11 +340,7 @@ impl Sources<'_, '_> {
         } else {
             return None;
         };
-        let (_, source) = self
-            .actor
-            .iter()
-            .find(|(view, ..)| matches!(view, Avatar::Body))?;
-        self.glow(source, effect)
+        self.glow(self.actor.get(body).ok()?, effect)
     }
 
     fn glow(&self, source: SpriteSourceItem<'_, '_>, effect: Effect) -> Option<(Aura, Transform)> {
@@ -459,6 +456,7 @@ impl Sources<'_, '_> {
 
 type GlowOverlay = (
     Entity,
+    Option<&'static ViewOf>,
     &'static Layer,
     &'static MeshMaterial2d<Aura>,
     &'static mut Transform,
@@ -498,9 +496,10 @@ fn grab_keeps_the_elite_color_when_two_creatures_share_an_atlas() {
 
 fn follow(
     mut commands: Commands,
-    focus: Res<Focus>,
     story: Res<StoryState>,
-    player: Single<(
+    players: Query<(
+        &AvatarView,
+        &Focus,
         &crate::motor::Player,
         Option<&crate::creature::Senses>,
         &crate::play::Vitals,
@@ -510,26 +509,25 @@ fn follow(
     mut materials: ResMut<Assets<Aura>>,
     mut overlays: Query<GlowOverlay, Without<Sprite>>,
 ) {
-    let (player, senses, stats, lifted) = *player;
-    let shielded = stats.effects.iter().any(|active| active.id == "bloodinv");
-    let cloaked = senses.is_some_and(crate::creature::Senses::cloaked);
-    let magic = stats.appearance.colors[4];
-    let [_, r, g, b] = magic.to_be_bytes();
-    let color = Color::srgb_u8(r, g, b).to_linear().to_vec3();
-    let grab_scale = Vec3::ONE + Vec3::from(crate::room::Appearance::multipliers(magic)) * 0.5;
-    for (entity, layer, handle, mut transform, mut visibility) in &mut overlays {
-        let mut player_magic = matches!(layer, Layer::Actor | Layer::Carried | Layer::Equipped);
+    for (entity, view, layer, handle, mut transform, mut visibility) in &mut overlays {
+        let mut caster = view.map(|owner| players.get(owner.0).unwrap());
         let effect = match layer {
             Layer::Actor => {
+                let (avatar, _, player, _, stats, lifted) = caster.unwrap();
+                let shielded = stats.effects.iter().any(|active| active.id == "bloodinv");
                 let strength = if shielded { 1. } else { player.magic_glow };
                 sources
-                    .actor_glow(&story, strength, lifted)
+                    .actor_glow(avatar.body, &story, strength, lifted)
                     .map(|(mut aura, pose)| {
                         aura.blood_shield = f32::from(shielded);
                         (aura, pose)
                     })
             }
-            Layer::Carried => focus.carried.and_then(|entity| sources.grab(entity)),
+            Layer::Carried => caster
+                .unwrap()
+                .1
+                .carried
+                .and_then(|entity| sources.grab(entity)),
             Layer::EnemyLift(part) => {
                 if let Ok((view, source, visible)) = sources.props.get(*part)
                     && let Ok(lift) = sources.lifted.get(view.source)
@@ -544,7 +542,7 @@ fn follow(
                     continue;
                 }
             }
-            Layer::Equipped => sources.equipped(),
+            Layer::Equipped => sources.equipped(caster.unwrap().0.weapon),
             Layer::Form(part) => {
                 let Ok((shape, source)) = sources.forms.get(*part) else {
                     commands.entity(entity).despawn();
@@ -555,8 +553,8 @@ fn follow(
                     | PictureFilter::Shadow(0.)
                     | PictureFilter::Phase { alpha: 0., .. }
                     | PictureFilter::Ghost(0.) => None,
-                    PictureFilter::Grab => {
-                        player_magic = true;
+                    PictureFilter::Grab(owner) => {
+                        caster = players.get(owner).ok();
                         Some(Effect::Grab)
                     }
                     PictureFilter::Weapon(color) => {
@@ -596,13 +594,18 @@ fn follow(
             }
             continue;
         };
-        if player_magic && aura.death.x <= 0. {
+        if let Some((_, _, _, senses, stats, lifted)) = caster
+            && aura.death.x <= 0.
+        {
             // An alicorn's hold has the caster's colour even on the player.
             if !matches!(layer, Layer::Actor) || lifted.is_none() {
-                aura.magic_color = color;
-                aura.grab_scale = grab_scale;
+                let magic = stats.appearance.colors[4];
+                let [_, r, g, b] = magic.to_be_bytes();
+                aura.magic_color = Color::srgb_u8(r, g, b).to_linear().to_vec3();
+                aura.grab_scale =
+                    Vec3::ONE + Vec3::from(crate::room::Appearance::multipliers(magic)) * 0.5;
             }
-            if cloaked {
+            if senses.is_some_and(crate::creature::Senses::cloaked) {
                 aura.magic_gain = super::CLOAK_OPACITY;
             }
         }

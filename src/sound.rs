@@ -1,8 +1,8 @@
 //! One-shot effects follow simulation events, independent of render cadence.
 use crate::{
     client::title::Title,
-    motor::MotionEvent,
-    play::{Cue, Journey, save::Loaded},
+    motor::{MotionEvent, Player},
+    play::{Cue, Focus, Journey, Kick, PlayerId, save::Loaded},
     room::{Clip, REFERENCE_HZ, TILE},
     story::StoryCommand,
 };
@@ -296,6 +296,7 @@ fn levels(
 
 #[derive(Component, PartialEq, Eq)]
 struct ActionSound {
+    owner: PlayerId,
     target: Entity,
     name: &'static str,
     started: std::time::Duration,
@@ -305,32 +306,38 @@ fn work_sound(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut sounds: ResMut<Sounds>,
-    focus: Res<crate::play::Focus>,
+    players: Query<(&PlayerId, &Focus)>,
     playing: Query<(Entity, &ActionSound)>,
     (camera, positions): (
-        Single<&Transform, With<Camera2d>>,
+        Single<&Transform, crate::client::MainCamera>,
         Query<&avian2d::prelude::Position>,
     ),
     mut variation: Local<Variation>,
 ) {
     // Pausing freezes work without starting a new attempt on resume.
-    let requested = focus.working.and_then(|work| {
-        Some(ActionSound {
-            target: work.entity,
-            name: work.sound?,
-            started: work.started,
+    let mut requested = players
+        .iter()
+        .filter_map(|(&owner, focus)| {
+            let work = focus.working?;
+            Some(ActionSound {
+                owner,
+                target: work.entity,
+                name: work.sound?,
+                started: work.started,
+            })
         })
-    });
+        .collect::<smallvec::SmallVec<[_; 2]>>();
     for (id, track) in &playing {
-        if requested.as_ref() == Some(track) {
-            return;
+        if let Some(index) = requested.iter().position(|r| r == track) {
+            requested.swap_remove(index);
+        } else {
+            commands.entity(id).despawn();
         }
-        commands.entity(id).despawn();
     }
-    if let Some(track) = requested
-        && let Ok(pos) = positions.get(track.target)
-    {
-        // Snd.actionCh is a single sample stopped by release or completion.
+    for track in requested {
+        let Ok(pos) = positions.get(track.target) else {
+            continue;
+        };
         commands.spawn((
             pan::Pending::new(
                 sounds.effect(&server, track.name),
@@ -345,7 +352,7 @@ fn work_sound(
 
 type Sample = Handle<AudioSource>;
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct Sounds {
     floor: [[Sample; 2]; 4],
     metal: [[Sample; 2]; 4],
@@ -432,12 +439,14 @@ fn effect_gain(level: f32, noise: &mut Variation) -> f32 {
 
 fn play(
     mut commands: Commands,
-    (mut motions, mut cues): (MessageReader<MotionEvent>, MessageReader<Cue>),
-    mix: Res<Mix>,
-    (player, camera): (
-        Single<&crate::motor::Player>,
-        Single<&Transform, With<Camera2d>>,
+    (mut motions, mut kicks, mut cues): (
+        MessageReader<MotionEvent>,
+        MessageReader<Kick>,
+        MessageReader<Cue>,
     ),
+    mix: Res<Mix>,
+    players: Query<&Player>,
+    camera: Single<&Transform, crate::client::MainCamera>,
     server: Res<AssetServer>,
     mut sounds: ResMut<Sounds>,
     mut variation: Local<Variation>,
@@ -445,6 +454,7 @@ fn play(
     const HOOF: f32 = 0.2;
     if mix.effects == 0 {
         motions.clear();
+        kicks.clear();
         cues.clear();
         return;
     }
@@ -518,21 +528,24 @@ fn play(
                 let speed = vy.abs() * TILE / REFERENCE_HZ;
                 emit(x, Channel::Effects, splash, speed / 10.0, &mut variation);
             }
-            MotionEvent::Strike(strike) => {
-                let key = if strike.rear() { "m_big" } else { "m_med" };
-                let volume = 0.1 + variation.unit() * 0.2;
-                emit(
-                    player.feet.x,
-                    Channel::Effects,
-                    sounds.effect(&server, key),
-                    volume,
-                    &mut variation,
-                );
-            }
+            MotionEvent::Strike(_) => {} // Routed through Kick with its owner.
             MotionEvent::AirJump(_) => {} // The original emits only a visual ripple.
-            MotionEvent::ThrownImpact { .. } => {} // Resolved with wall damage.
             MotionEvent::Splash { .. } => {} // Sound is driven by the velocity event.
         }
+    }
+    for &Kick(owner, strike) in kicks.read() {
+        let Ok(player) = players.get(owner) else {
+            continue;
+        };
+        let key = if strike.rear() { "m_big" } else { "m_med" };
+        let volume = 0.1 + variation.unit() * 0.2;
+        emit(
+            player.feet.x,
+            Channel::Effects,
+            sounds.effect(&server, key),
+            volume,
+            &mut variation,
+        );
     }
     for Cue(key, volume) in cues.read() {
         if !key.is_empty() && volume.is_finite() && *volume > 0. {

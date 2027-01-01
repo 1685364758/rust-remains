@@ -20,7 +20,8 @@ pub(super) fn elite_names(root: &Node, entries: &mut Entries) -> Result<props::N
     Ok(pools)
 }
 
-const WARNINGS: &str = "noReturnBase noReturnHere saveRecovery travelFailed settingsWriteFailed";
+const WARNINGS: &str =
+    "partyExit noReturnBase noReturnHere saveRecovery travelFailed settingsWriteFailed";
 fn native() -> HashMap<Key, (&'static str, usize)> {
     let mut map = HashMap::new();
     for (kind, names) in [

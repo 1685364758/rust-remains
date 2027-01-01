@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::ViewOf;
 use crate::vector::{Artwork, PoseCanvas};
 
 pub(super) fn blast(commands: &mut Commands, origin: Vec2) {
@@ -10,8 +11,10 @@ pub(super) fn blast(commands: &mut Commands, origin: Vec2) {
 }
 
 pub(in crate::play) fn install(app: &mut App) {
-    app.add_systems(Startup, setup)
-        .add_systems(Update, draw.run_if(resource_exists::<Artwork>));
+    app.add_systems(
+        Update,
+        (setup, draw).chain().run_if(resource_exists::<Artwork>),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -42,24 +45,41 @@ impl Overlay {
     }
 }
 
-fn setup(mut commands: Commands, flash: Option<Res<crate::client::FlashSprites>>) {
-    if let Some(flash) = flash {
-        for (pass, handle) in flash.hard_light.iter().enumerate() {
+#[derive(Component, Default)]
+struct ShieldArt(Option<PoseCanvas>);
+
+fn setup(
+    mut commands: Commands,
+    flash: Option<Res<crate::client::FlashSprites>>,
+    players: Query<Entity, Added<Player>>,
+) {
+    for owner in &players {
+        commands.entity(owner).insert(ShieldArt::default());
+        if let Some(flash) = &flash {
+            for (pass, handle) in flash.hard_light.iter().enumerate() {
+                commands.spawn((
+                    ViewOf(owner),
+                    Overlay::new(Kind::Shield { dark: pass == 0 }),
+                    Sprite::default(),
+                    SpriteMaterial(handle.clone()),
+                    Visibility::Hidden,
+                ));
+            }
+        }
+        for kind in [Kind::Crystal, Kind::Inhibitor, Kind::Fetter] {
             commands.spawn((
-                Overlay::new(Kind::Shield { dark: pass == 0 }),
+                ViewOf(owner),
+                Overlay::new(kind),
                 Sprite::default(),
-                SpriteMaterial(handle.clone()),
                 Visibility::Hidden,
             ));
         }
-    }
-    for kind in [Kind::Crystal, Kind::Inhibitor, Kind::Fetter] {
-        commands.spawn((Overlay::new(kind), Sprite::default(), Visibility::Hidden));
     }
 }
 
 type Layer<'a> = (
     Entity,
+    Option<&'a ViewOf>,
     &'a mut Overlay,
     &'a mut Sprite,
     &'a mut Transform,
@@ -72,73 +92,81 @@ fn draw(
     art: Res<Artwork>,
     data: Res<crate::pip_data::PipData>,
     story: Res<StoryState>,
-    owner: Single<(&Player, &Vitals)>,
+    mut players: Query<(&Player, &Vitals, &crate::play::PlayerId, &mut ShieldArt)>,
     mut layers: Query<Layer>,
-    mut shield_canvas: Local<Option<PoseCanvas>>,
 ) {
-    let (actor, stats) = *owner;
     let t = fixed.overstep_fraction();
-    let feet = actor.previous.lerp(actor.feet, t);
-    let center = feet + Vec2::Y * (40. / TILE);
-    let shield = &stats.spells;
-    let avatar = crate::client::AvatarLayers::new(actor, &story);
-    // The field plays once and stops at frame 30. Use the effect's own
-    // lifetime so refreshing, pausing and restoring it keep the same phase.
-    let inhibitor = stats
-        .effects
-        .iter()
-        .find(|a| a.id == "inhibitor")
-        .map_or(0., |a| {
-            let elapsed = data.timed_effects["inhibitor"].seconds - a.seconds;
-            crate::motion::control_phase(elapsed * REFERENCE_HZ, t).clamp(0., 29.) + 1.
-        });
-    for (entity, mut layer, mut sprite, mut pose, mut visible) in &mut layers {
+    for (entity, owner, mut layer, mut sprite, mut pose, mut visible) in &mut layers {
         let age = layer.age;
-        let (clip, frame, origin, scale) = match layer.kind {
-            Kind::Blast { origin } => {
-                if age >= 7. {
-                    commands.entity(entity).despawn();
+        let mut shield_canvas = None;
+        let (clip, frame, origin, scale, z) = if let Kind::Blast { origin } = layer.kind {
+            if age >= 7. {
+                commands.entity(entity).despawn();
+                continue;
+            }
+            ("blast", age.min(6.) + 1., origin, 1., 7.1)
+        } else {
+            let (actor, stats, &id, drawing) = players.get_mut(owner.unwrap().0).unwrap();
+            let feet = actor.previous.lerp(actor.feet, t);
+            let center = feet + Vec2::Y * (40. / TILE);
+            let avatar = crate::client::AvatarLayers::new(actor, &story, id);
+            let shield = &stats.spells;
+            // VisualPlayer draws the inhibitor behind the body. The other
+            // attached effects follow the horn in a stable display order.
+            match layer.kind {
+                Kind::Shield { dark } if shield.shield > 0. => {
+                    shield_canvas = Some(&mut drawing.into_inner().0);
+                    sprite.flip_x = actor.facing < 0;
+                    (
+                        "shield",
+                        age.min(19.) + 1.,
+                        center,
+                        0.5,
+                        avatar.shield(dark),
+                    )
+                }
+                Kind::Fetter if let Some(pin) = actor.fetter => {
+                    let start = feet + Vec2::Y * (30. / TILE);
+                    let delta = pin - start;
+                    pose.rotation = Quat::from_rotation_z(delta.to_angle());
+                    pose.scale.x = delta.length() * TILE / 100.;
+                    ("fetter", 1., start, 0.5, avatar.fetter())
+                }
+                Kind::Inhibitor
+                    if let Some(effect) =
+                        stats.effects.iter().find(|effect| effect.id == "inhibitor") =>
+                {
+                    // Follow the effect's lifetime through a refresh or reload.
+                    let elapsed = data.timed_effects["inhibitor"].seconds - effect.seconds;
+                    let frame =
+                        crate::motion::control_phase(elapsed * REFERENCE_HZ, t).clamp(0., 29.) + 1.;
+                    (
+                        "inhibitor",
+                        frame,
+                        feet + vec2(-1., 32.5) / TILE,
+                        1.54 * 0.5,
+                        avatar.inhibitor(),
+                    )
+                }
+                Kind::Crystal if shield.crystal > 0. => {
+                    let remaining = shield.crystal * REFERENCE_HZ;
+                    // UnitPlayer.actions starts the release on t_cryst == 4.
+                    let frame = if remaining <= 4. {
+                        14. - remaining.ceil()
+                    } else {
+                        age.floor().min(4.) + 1.
+                    };
+                    sprite.flip_x = actor.facing < 0;
+                    ("crystal", frame, center, 0.5, avatar.crystal())
+                }
+                _ => {
+                    visible.set_if_neq(Visibility::Hidden);
+                    layer.age = 0.;
                     continue;
                 }
-                ("blast", age.min(6.) + 1., origin, 1.)
-            }
-            Kind::Shield { .. } if shield.shield > 0. => ("shield", age.min(19.) + 1., center, 0.5),
-            Kind::Fetter if actor.fetter.is_some() => {
-                let pin = actor.fetter.unwrap();
-                let start = feet + Vec2::Y * (30. / TILE);
-                let delta = pin - start;
-                pose.rotation = Quat::from_rotation_z(delta.to_angle());
-                pose.scale.x = delta.length() * TILE / 100.;
-                ("fetter", 1., start, 0.5)
-            }
-            Kind::Inhibitor if inhibitor > 0. => (
-                "inhibitor",
-                inhibitor,
-                feet + vec2(-1., 32.5) / TILE,
-                1.54 * 0.5,
-            ),
-            Kind::Crystal if shield.crystal > 0. => {
-                let remaining = shield.crystal * REFERENCE_HZ;
-                // UnitPlayer.actions starts the release on t_cryst == 4.
-                let frame = if remaining <= 4. {
-                    14. - remaining.ceil()
-                } else {
-                    age.floor().min(4.) + 1.
-                };
-                ("crystal", frame, center, 0.5)
-            }
-            _ => {
-                visible.set_if_neq(Visibility::Hidden);
-                layer.age = 0.;
-                continue;
             }
         };
         layer.age += clock.delta_secs() * REFERENCE_HZ;
-        if matches!(layer.kind, Kind::Crystal | Kind::Shield { .. }) {
-            // Both clips inherit visualPlayer.scaleX. The crystal's Normal
-            // blend uses only the alpha baked into its facets and strokes.
-            sprite.flip_x = actor.facing < 0;
-        }
         if layer.frame != frame {
             let key = format!("spells/{clip}/{}", frame as u8);
             let pixels = art.canvas_size(&key).expect("compiled spell frame");
@@ -146,7 +174,7 @@ fn draw(
             // Both Hard Light passes use the same drawing. Only moving
             // placements need a canvas; crystal facets swap on whole keys.
             let canvas = match layer.kind {
-                Kind::Shield { .. } => Some(&mut *shield_canvas),
+                Kind::Shield { .. } => shield_canvas,
                 Kind::Inhibitor | Kind::Blast { .. } => Some(&mut layer.canvas),
                 _ => None,
             };
@@ -163,16 +191,6 @@ fn draw(
             }
             layer.frame = frame;
         }
-        // VisualPlayer puts the inhibitor behind the body. Its shield,
-        // tether and crystal follow the horn in a stable display order.
-        let z = match layer.kind {
-            Kind::Inhibitor => avatar.inhibitor(),
-            // visualPlayer.shit uses SWF blend mode 14 (Hard Light).
-            Kind::Shield { dark } => avatar.shield(dark),
-            Kind::Fetter => avatar.fetter(),
-            Kind::Crystal => avatar.crystal(),
-            Kind::Blast { .. } => 7.1,
-        };
         pose.translation = origin.extend(z);
         visible.set_if_neq(Visibility::Inherited);
     }

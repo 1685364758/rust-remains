@@ -120,7 +120,7 @@ pub(in crate::play) fn creatures(
     mut commands: Commands,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
-    mut focus: ResMut<Focus>,
+    mut players: Query<&mut Focus, With<Player>>,
     mut actors: Query<(&Prop, &Health, &Position, Option<&Remains>, Controller)>,
 ) {
     let from = journey.at;
@@ -153,7 +153,9 @@ pub(in crate::play) fn creatures(
             controller.retire(*position, *hp),
             remains.copied(),
         );
-        focus.forget(entity);
+        for mut focus in &mut players {
+            focus.forget(entity);
+        }
         commands.entity(entity).despawn();
     }
     journey.traffic.departing = requests;

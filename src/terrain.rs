@@ -92,7 +92,7 @@ impl Room {
     /// Small gaps beside a ladder belong to that exit. A clear route wide
     /// enough for a standing player is an open fall even beside a ladder.
     pub(crate) fn guarded_exits(&self) -> impl Iterator<Item = VerticalContact> + '_ {
-        let width = self.standing_size.map_or(self.player.width, |size| size[0]);
+        let width = self.player.width;
         let supported = |t: &Tile| t.shaft() && (t.shelf || t.ladder != 0);
         let mut x = 0.;
         self.tiles[..self.columns as usize]
@@ -176,11 +176,7 @@ impl Room {
         None
     }
 
-    pub fn clear(&self, feet: Vec2, height: f32) -> bool {
-        self.clear_for(feet, vec2(self.player.width, height))
-    }
-
-    pub(crate) fn clear_for(&self, feet: Vec2, size: Vec2) -> bool {
+    pub fn clear_for(&self, feet: Vec2, size: Vec2) -> bool {
         body_columns(feet.x, size.x).all(|x| self.solid_column(x, feet.y, size.y).next().is_none())
     }
 
@@ -245,10 +241,17 @@ impl Room {
 
     /// Keep Unit.run's standing reach, but take the lowest opening that
     /// fits. Probing only the head row mistakes a low tunnel for a wall.
-    pub(crate) fn climb_step(&self, feet: Vec2, dx: f32, crouch_height: f32) -> Option<Vec2> {
+    pub(crate) fn climb_step(
+        &self,
+        feet: Vec2,
+        dx: f32,
+        standing: Vec2,
+        crouch_height: f32,
+    ) -> Option<Vec2> {
         let next = feet.x + dx;
-        let column = leading_column(next, self.player.width, dx > 0.);
-        let head = feet.y + self.player.height;
+        let column = leading_column(next, standing.x, dx > 0.);
+        let head = feet.y + standing.y;
+        let crouch = vec2(standing.x, crouch_height);
         for row in feet.y.ceil() as i32 - 1..head.ceil() as i32 {
             let step = self.tile(column, row);
             let top = step.surface_y(row);
@@ -256,7 +259,9 @@ impl Room {
                 continue;
             }
             let target = vec2(next, top);
-            if self.clear(feet, top - feet.y + crouch_height) && self.clear(target, crouch_height) {
+            if self.clear_for(feet, crouch + Vec2::Y * (top - feet.y))
+                && self.clear_for(target, crouch)
+            {
                 return Some(target);
             }
         }
@@ -265,8 +270,8 @@ impl Room {
 
     // A one-way beam does not stop a horizontal sweep. Probe its leading
     // edge separately so a grounded step can still reach the top face.
-    pub(crate) fn beam_step(&self, feet: Vec2, next_x: f32, height: f32, rise: f32) -> Option<f32> {
-        let column = leading_column(next_x, self.player.width, next_x > feet.x);
+    pub(crate) fn beam_step(&self, feet: Vec2, next_x: f32, size: Vec2, rise: f32) -> Option<f32> {
+        let column = leading_column(next_x, size.x, next_x > feet.x);
         let row = feet.y.floor() as i32;
         let tile = self.tile(column, row);
         let top = tile.surface_y(row);
@@ -274,7 +279,7 @@ impl Room {
             && !tile.solid
             && top > feet.y
             && top - feet.y <= rise
-            && self.clear(vec2(next_x, top), height))
+            && self.clear_for(vec2(next_x, top), size))
         .then_some(top)
     }
 

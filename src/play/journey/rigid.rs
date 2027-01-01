@@ -339,7 +339,7 @@ impl Contacts<'_, '_> {
             fall.grounded &= !held;
             fall.placing &= !held;
             fall.riders = default();
-            fall.touching_player = false;
+            fall.touching_players.clear();
             fall.approach = Vec2::ZERO;
             fall.approach_spin = 0.;
             (held, held || impulse)
@@ -657,7 +657,7 @@ fn cached_shapes_follow_detachment_and_snare_recoil_without_reviving_broken_jaws
             SleepingCreature::new(&room, &victim, world.resource::<CreatureData>(), false);
         unit.position = Position(trap.center.into());
         unit.brain = Brain::default();
-        unit.brain.telekinetic_blast(Vec2::X * 3., 0, false);
+        unit.brain.telekinetic_blast(Vec2::X * 3., 0, None);
         old.creatures.insert(index + 1, unit);
         room.objects.extend([trap, victim]);
     }

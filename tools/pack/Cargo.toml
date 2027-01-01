@@ -9,16 +9,11 @@ debug-saves = ["rust-remains/client"]
 
 [dependencies]
 rust-remains = { path = "../..", default-features = false, features = ["physics"] }
-bevy = { version = "0.20.1", default-features = false }
+bevy.workspace = true
 crc32fast = "1"
 csv = "1.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
-postcard = { version = "1.2", default-features = false, features = ["alloc"] }
-serde = { version = "1", features = ["derive"] }
+image.workspace = true
+postcard.workspace = true
+serde.workspace = true
 serde_json = "1"
-avian2d = { version = "0.8.0", default-features = false, features = [
-    "2d",
-    "parry-f32",
-    "parallel",
-    "xpbd_joints",
-] }
+avian2d.workspace = true
