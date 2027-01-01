@@ -99,7 +99,7 @@ fn camp_keeps_doors_and_claims_but_rebuilds_trial_interiors() {
     room.objects[training].angle = 0.75;
     room.objects[training].center[0] += 2.;
     // Leave one challenge claimed and save while its arena is active.
-    journey.triggers.insert("prob_w_raiders".into());
+    journey.campaign.triggers.insert("prob_w_raiders".into());
     let arena = journey
         .region
         .trial_destination(lobby, "w_raiders")
@@ -109,7 +109,7 @@ fn camp_keeps_doors_and_claims_but_rebuilds_trial_interiors() {
     journey.loot_level = 3;
     let snapshot = JourneySave::snapshot(&base, &journey, &room, None, [], []).unwrap();
     let (restored, active, ..) = disk_copy(&snapshot).restore(camp(), catalog, pip).unwrap();
-    assert_eq!(restored.at, base.start);
+    assert_eq!(restored.scene.at, base.start);
     assert!(!active.objects[door].broken && active.objects[door].hp > 0.);
     let furniture = &active.objects[station];
     assert_eq!(furniture.center, authored);
@@ -119,7 +119,7 @@ fn camp_keeps_doors_and_claims_but_rebuilds_trial_interiors() {
     assert_eq!((dummy.center, dummy.angle), (start, 0.));
     assert_eq!(restored.region.scaled_level, Some(16));
     assert_eq!(restored.loot_level, 3);
-    assert!(restored.triggers.contains("prob_w_raiders"));
+    assert!(restored.campaign.triggers.contains("prob_w_raiders"));
     let challenge = &restored.region.rooms[&arena];
     assert!(!challenge.trial.as_ref().unwrap().closed);
     assert!(challenge.objects.iter().any(|o| o.prize));
@@ -377,7 +377,11 @@ fn fixed_map_rebuilds_terrain_and_both_spent_and_disarmed_charges() {
     resident.hp *= 0.5;
     let mut sight = Vision::default();
     sight.enter(&journey.region.rooms[&site], site, &Player::new(Vec2::ONE));
-    sight.enter(&home, journey.at, &Player::new(home.spawn_point().unwrap()));
+    sight.enter(
+        &home,
+        journey.scene.at,
+        &Player::new(home.spawn_point().unwrap()),
+    );
     let save = JourneySave::snapshot_on_entry(&base, &journey, &home, &sight).unwrap();
     let (visiting, _, sight, _) = save
         .clone()
@@ -404,7 +408,7 @@ fn fixed_map_rebuilds_terrain_and_both_spent_and_disarmed_charges() {
         assert!(!charge.broken && charge.enabled && charge.interactive);
     }
     assert!(loaded.region.rooms[&site].tiles[hole].solid);
-    assert_eq!(loaded.at, base.start);
+    assert_eq!(loaded.scene.at, base.start);
     let resident = &mut loaded.region.rooms.get_mut(&at).unwrap().objects[index];
 
     assert_eq!(resident.hp, full);
@@ -503,10 +507,10 @@ fn room_edges_and_fallen_boxes_keep_a_valid_checkpoint() {
     let (catalog, pip) = crate::content::test_game().test_inventory();
     let base = tutorial_region();
     let (mut journey, home) = Journey::enter(tutorial_region(), None).unwrap();
-    journey.region.rooms.insert(journey.at, home);
+    journey.region.rooms.insert(journey.scene.at, home);
     let at = [2, 1, 0];
-    journey.at = at;
-    assert!(journey.region.shafts.contains(&journey.at));
+    journey.scene.at = at;
+    assert!(journey.region.shafts.contains(&journey.scene.at));
     let mut room = journey.region.rooms.remove(&at).unwrap();
     let index = room.objects.iter().position(|o| o.body).unwrap();
     let object = &mut room.objects[index];
@@ -710,7 +714,7 @@ fn expedition_keeps_wall_damage_and_openings_during_a_live_visit() {
     let hit = here.tiles[crack].threshold.ceil().max(1.);
     assert!(!strike(&mut here, crack, hit));
     let hp = here.tiles[crack].hp;
-    assert_eq!(hp, base.rooms[&journey.at].tiles[crack].hp - hit);
+    assert_eq!(hp, base.rooms[&journey.scene.at].tiles[crack].hp - hit);
     assert!(strike(&mut here, hole, 1e6));
 
     // A door can be opened with one of its cells already weakened.
@@ -850,7 +854,7 @@ fn factory_return_keeps_checkpoint_and_defeated_residents() {
         .unwrap();
     shoe.opened = true;
     let collected = shoe.code.clone();
-    journey.spotted(None);
+    journey.spotted(PlayerId::HOST, None);
     let checkpoint = journey.checkpoint.unwrap();
     let (at, index) = find_object(&journey.region, |o| o.kind == Kind::Creature && o.hp > 0.);
     let mut floor = journey.take_floor();
@@ -899,8 +903,8 @@ fn wall_turrets_keep_detachment_power_and_death_across_native_saves() {
     let (base, catalog, pip) = staged_land("art");
     let (mut journey, home) = Journey::enter(base(), None).unwrap();
     let key = [7, 0, 0];
-    journey.region.rooms.insert(journey.at, home);
-    journey.at = key;
+    journey.region.rooms.insert(journey.scene.at, home);
+    journey.scene.at = key;
     let mut room = journey.region.rooms.remove(&key).unwrap();
     let slots = |id: &str| -> [usize; 3] {
         room.objects
@@ -1246,7 +1250,9 @@ fn raiders_devices_and_rolled_equipment_survive_reload() {
     room.objects.push(unit.clone());
     room.objects[origin.1].placement = BodyPlacement::Fallen;
     room.objects[origin.1].enabled = false;
-    let visitor = journey.traffic.install(&mut home, journey.at, origin, unit);
+    let visitor = journey
+        .traffic
+        .install(&mut home, journey.scene.at, origin, unit);
     let original = base();
     let save = entry_save(&original, &journey, &home);
     let save = disk_copy(&save);
@@ -1442,7 +1448,7 @@ fn completed_encounter_stays_absent_on_regeneration_and_reload() {
     assert!(base.rooms[&at].objects[index].spawns_entity());
     let flags = ["cold_death".to_owned(), "mbase_visited".to_owned()].into();
     let (mut journey, home) = Journey::enter_with_triggers(build(), None, &flags).unwrap();
-    journey.triggers = flags;
+    journey.campaign.triggers = flags;
     assert!(!journey.region.rooms[&at].objects[index].spawns_entity());
     let save = entry_save(&base, &journey, &home);
     let (loaded, ..) = save.restore(base, catalog, pip).unwrap();
@@ -1493,7 +1499,7 @@ fn nio_boss_loot_and_key_survive_reload() {
         .iter_mut()
         .find(|o| o.lock_key == key.id && o.lock.level > 0)
         .unwrap();
-    assert!(!door.unlock_with_key(&bag, catalog));
+    assert!(!door.unlock_with_key(&bag, catalog, &loaded));
     bag.take_drop(
         catalog,
         id,
@@ -1503,7 +1509,7 @@ fn nio_boss_loot_and_key_survive_reload() {
         Default::default(),
     )
     .unwrap();
-    assert!(door.unlock_with_key(&bag, catalog));
+    assert!(door.unlock_with_key(&bag, catalog, &loaded));
     let code = door.code.clone();
     assert_eq!(bag.quantity(id), 1);
     let objective = pip
@@ -1594,7 +1600,7 @@ fn checkpoint_keeps_the_room_left_behind() {
     missing.checkpoint.as_mut().unwrap().1 = "unavailable".into();
     let entrance = base.start;
     let recovered = missing.restore(tutorial_region(), catalog, pip).unwrap().0;
-    assert_eq!(recovered.at, entrance);
+    assert_eq!(recovered.scene.at, entrance);
     assert!(recovered.checkpoint.is_none());
     assert!(
         JourneySave::snapshot(
@@ -1609,7 +1615,7 @@ fn checkpoint_keeps_the_room_left_behind() {
     );
     let saved = disk_copy(&save);
     let (loaded, _, vision, here) = saved.restore(base, catalog, pip).unwrap();
-    assert_eq!(loaded.at, cp);
+    assert_eq!(loaded.scene.at, cp);
     assert_eq!(loaded.checkpoint, journey.checkpoint);
     assert!(here.is_empty() && vision.snapshot(at).is_none());
     let objects = &loaded.region.rooms[&at].objects;
@@ -1674,7 +1680,7 @@ fn trial_revisit_resolves_each_split_from_its_dead_parent_once() {
     }
     let goals = arena.trial.as_ref().unwrap().goals.clone();
     journey.region.rooms.insert(key, arena);
-    journey.region.rooms.insert(journey.at, home);
+    journey.region.rooms.insert(journey.scene.at, home);
     let save = JourneySave::snapshot_dormant(&camp(), &journey, &Vision::default()).unwrap();
     let (loaded, ..) = save.resume_visit(camp(), catalog, pip).unwrap();
     let arena = &loaded.region.rooms[&key];
@@ -1709,7 +1715,7 @@ fn an_elite_brood_follows_its_spent_container_after_the_mother_crosses_rooms() {
     house.objects[origin.1].placement = BodyPlacement::Fallen;
     house.objects[origin.1].enabled = false;
     mother.hp = 0.;
-    let at = journey.at;
+    let at = journey.scene.at;
     let visitor = journey.traffic.install(&mut away, at, origin, mother);
     let mut child = journey.region.encounters["bloat0"].clone();
     child.code = format!("{}/bloat0/3", away.objects[visitor].code);
@@ -1758,8 +1764,8 @@ fn fridge_ambush_survives_reload_only_until_its_drop() {
     let surface = || crate::content::test_land("surf");
     let at = [2, 1, 0];
     let (mut journey, start) = Journey::enter(surface(), None).unwrap();
-    journey.region.rooms.insert(journey.at, start);
-    journey.at = at;
+    journey.region.rooms.insert(journey.scene.at, start);
+    journey.scene.at = at;
     let room = journey.region.rooms.remove(&at).unwrap();
     let authored = room.objects.len();
     let fridge = room

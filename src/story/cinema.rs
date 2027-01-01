@@ -47,6 +47,7 @@ impl StoryState {
             hud: false,
             black: 1.,
             running: Some(Running {
+                origin: None,
                 script: "gameover".into(),
                 owner: String::new(),
                 next: 0,
@@ -114,6 +115,7 @@ fn epilogue_transfer_preserves_the_hud_before_the_scene() {
         let mut state = StoryState {
             hud,
             running: Some(Running {
+                origin: None,
                 script: "endgame".into(),
                 owner: String::new(),
                 next: 0,

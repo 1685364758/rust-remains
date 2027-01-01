@@ -222,7 +222,10 @@ fn reconnect_restores_the_same_character_and_follows_the_party_across_exits() {
     assert!(coop::resume(world, GUEST));
     let (_, bag, stats, guest) = players.iter_mut(world).find(|p| *p.0 == GUEST).unwrap();
     assert_eq!(bag.quantity(potion), left);
-    assert!(stats.health > 0.);
+    assert_eq!(
+        stats.health, 0.,
+        "a new room must not skip the revive timer"
+    );
     assert_eq!(guest.state().visit.0, arrived);
     assert!(coop::suspend(world, GUEST));
     assert!(coop::leave(world, GUEST));
@@ -231,7 +234,7 @@ fn reconnect_restores_the_same_character_and_follows_the_party_across_exits() {
 
 #[test]
 #[ignore = "requires the factory pack"]
-fn local_party_keeps_surviving_inputs_and_ends_on_the_last_defeat() {
+fn local_party_keeps_input_identity_after_a_departure() {
     let mut app = scene(Some(vec2(45., 9.)), coop::local_players(8));
     let world = app.world_mut();
     let mut clients = world.query::<&mut Client>();
@@ -263,114 +266,139 @@ fn local_party_keeps_surviving_inputs_and_ends_on_the_last_defeat() {
         );
         assert!(client.state().tick + 4 > state.tick);
     }
-    // A downed guest can cross with the host once the stragglers have left.
-    let world = app.world_mut();
-    for (client, mut stats) in world.query::<(&mut Client, &mut Vitals)>().iter_mut(world) {
-        match client.seat() {
-            HOST => client
-                .into_inner()
-                .button(Key(KeyCode::KeyD), Pressed, None),
-            PlayerId(7) => stats.health = 0.,
-            _ => (),
-        }
-    }
-    for _ in 0..80 {
-        app.update();
-    }
-    assert_eq!(coop::snapshot(app.world_mut()).visit, state.visit);
-    for i in 2..7 {
-        assert!(coop::leave(app.world_mut(), PlayerId(i)));
-    }
-    for _ in 0..80 {
-        app.update();
-    }
-    for client in clients.iter(app.world()) {
-        assert_ne!(client.state().visit, state.visit);
-        assert!(client.avatar().health > 0.);
-    }
-    assert!(coop::leave(app.world_mut(), PlayerId(7)));
-    let world = app.world_mut();
-    world
-        .query::<&mut Vitals>()
-        .single_mut(world)
-        .unwrap()
-        .health = 0.;
-    app.update();
-    assert!(coop::snapshot(app.world_mut()).ended);
 }
 
 #[test]
 #[ignore = "requires the factory pack"]
-fn party_waits_for_living_members_and_rejects_old_commands_after_return() {
-    use KeyCode::{KeyA, KeyD, KeyZ};
-    use rust_remains::input::{Action, Controls};
-    let (mut app, mut clients) = factory::<2>(Some(vec2(45., 9.)));
-    clients[1].bindings.0.insert(Key(KeyZ), Action::Hover);
-    clients[1].button(Key(KeyZ), Pressed, None);
-    let entrance = clients[0].state().at;
-    let mut old = None;
-
-    // Walk through the east exit and immediately back. Skip one send and
-    // deliver queued steps in reverse order to exercise the authority's inbox.
-    for key in [KeyD, KeyA] {
-        let visit = clients[0].state().visit;
-        // Leave one player behind on the way out. Down the lead player
-        // on the return leg so the survivor can cross without waiting.
-        if key == KeyA {
-            let world = app.world_mut();
-            for (&id, mut stats) in world.query::<(&PlayerId, &mut Vitals)>().iter_mut(world) {
-                if id == HOST {
-                    stats.health = 0.;
-                }
-            }
-        }
-        clients[0].button(Key(key), Pressed, None);
-        let join = if key == KeyD { 84 } else { 1 };
-        for step in 1..=160 {
-            if step == join {
-                clients[1].button(Key(key), Pressed, None);
-            }
-            for c in &mut clients {
-                let seat = c.seat();
-                let cmd = c.advance(None);
-                if old.is_none() {
-                    old = Some(cmd.clone());
-                }
-                if step % 2 == 0 && step != 6 {
-                    for cmd in c.unconfirmed().rev() {
-                        coop::submit(app.world_mut(), seat, cmd);
-                    }
-                }
-            }
-            app.update();
-            if key == KeyA && step <= 2 {
-                // The first batch after crossing arrives one tick late.
-                // Holding hover must survive the gap without a fresh press.
-                let world = app.world_mut();
-                let mut keys = world.query::<(&PlayerId, &Controls)>();
-                let (_, input) = keys.iter(world).find(|(id, _)| **id == GUEST).unwrap();
-                assert!(input.held(Action::Hover) && !input.pressed(Action::Hover));
-            }
-            let crossed = *app.world().resource::<rust_remains::play::RoomVisit>() != visit;
-            if step % 4 == 0 || crossed {
-                let state = coop::snapshot(app.world_mut());
+fn one_player_can_leave_and_return_while_the_other_keeps_their_input_stream() {
+    use KeyCode::{KeyA, KeyD};
+    for traveller in [GUEST, HOST] {
+        let (mut app, mut clients) = factory::<2>(Some(vec2(45., 9.)));
+        let idx = traveller.0 as usize;
+        let entrance = clients[0].state().at;
+        let mut old = None;
+        for key in [KeyD, KeyA] {
+            clients[idx].button(Key(key), Pressed, None);
+            let departing = clients[idx].state().at;
+            for _ in 0..180 {
                 for c in &mut clients {
-                    c.receive(state.clone());
+                    let seat = c.seat();
+                    let cmd = c.advance(None);
+                    if seat == traveller {
+                        old.get_or_insert_with(|| cmd.clone());
+                    }
+                    assert!(
+                        coop::submit(app.world_mut(), seat, cmd),
+                        "seat {seat:?} on tick {} while {traveller:?} presses {key:?}",
+                        coop::tick(app.world())
+                    );
+                }
+                app.update();
+                for c in &mut clients {
+                    let snapshot = coop::snapshot_for(app.world_mut(), c.seat()).unwrap();
+                    c.receive(snapshot);
+                }
+                assert_eq!(clients[1 - idx].state().at, entrance);
+                if clients[idx].state().at != departing {
+                    break;
                 }
             }
-            if crossed {
-                assert!(step >= join);
-                break;
+            assert_ne!(clients[idx].state().at, departing);
+            assert!(!coop::submit(
+                app.world_mut(),
+                traveller,
+                old.as_ref().unwrap()
+            ));
+            clients[idx].button(Key(key), Released, None);
+            if key == KeyD {
+                assert!(clients[0].state().actor(GUEST).is_none());
+                assert!(clients[1].state().actor(HOST).is_none());
             }
         }
-        for c in &mut clients {
-            assert!(c.state().actor(HOST).unwrap().health > 0.);
-            assert_ne!(c.state().visit, visit);
-            assert_eq!(c.unconfirmed().count(), 0);
-            assert_eq!(c.player().feet, c.avatar().player().feet);
-            c.button(Key(key), Released, None);
+        assert_eq!(clients[idx].state().at, entrance);
+        assert!(clients[0].state().actor(GUEST).is_some());
+        assert!(clients[1].state().actor(HOST).is_some());
+    }
+}
+
+#[test]
+#[ignore = "requires the factory pack"]
+fn divided_party_runs_once_per_tick_and_shares_each_reward_once() {
+    use rust_remains::play::Experience;
+    let mut app = scene(None, CoopPlugin { players: 8 });
+    let world = app.world_mut();
+    assert_eq!(coop::position_party(world).unwrap(), 8);
+    let ids = std::array::from_fn::<_, 8, _>(|i| PlayerId(i as u32));
+    let xp = |world: &mut World| {
+        ids.map(|id| {
+            coop::with_player(world, id, |w, e| w.get::<Vitals>(e).unwrap().progress.xp).unwrap()
+        })
+    };
+    let before = xp(world);
+    for id in [HOST, GUEST, PlayerId(7)] {
+        coop::with_player(world, id, |w, _| {
+            w.write_message(Experience {
+                amount: 10,
+                center: None,
+            });
+        })
+        .unwrap();
+    }
+    for _ in 0..8 {
+        app.update();
+    }
+    let world = app.world_mut();
+    let earned = xp(world);
+    assert_eq!(earned, before.map(|old| old + 30));
+    let mut active = std::collections::BTreeSet::new();
+    for id in ids {
+        let state = coop::snapshot_for(world, id).unwrap();
+        assert!(active.insert(state.at));
+        assert_eq!(state.tick, coop::tick(world));
+        assert!(state.actor(id).is_some());
+    }
+    assert!(coop::suspend(world, GUEST));
+    assert!(coop::snapshot_for(world, GUEST).is_none());
+    assert!(coop::resume(world, GUEST));
+    assert_eq!(xp(world), earned);
+}
+
+#[test]
+#[ignore = "requires the factory pack"]
+fn crossing_does_not_cancel_a_teammates_reload_or_revive_them() {
+    let (mut app, mut clients) = factory::<3>(Some(vec2(45., 9.)));
+    let origin = clients[0].state().at;
+    let aim = vec2(48., 10.);
+    advance(&mut app, &mut clients, aim, 144);
+    for state in [Pressed, Released] {
+        clients[1].button(Key(KeyCode::KeyR), state, None);
+    }
+    let down = PlayerId(2);
+    coop::with_player(app.world_mut(), down, |w, e| {
+        w.get_mut::<Vitals>(e).unwrap().health = 0.
+    })
+    .unwrap();
+    clients[0].button(Key(KeyCode::KeyD), Pressed, None);
+    for _ in 0..108 {
+        advance(&mut app, &mut clients, aim, 1);
+        let snapshot = coop::snapshot(app.world_mut());
+        if snapshot.at != origin {
+            break;
         }
     }
-    assert_eq!(clients[0].state().at, entrance);
-    assert!(!coop::submit(app.world_mut(), HOST, old.as_ref().unwrap()));
+    clients[0].button(Key(KeyCode::KeyD), Released, None);
+    assert_ne!(coop::snapshot(app.world_mut()).at, origin);
+    for _ in 0..170 {
+        app.update();
+    }
+    let room = coop::snapshot_for(app.world_mut(), GUEST).unwrap();
+    assert_eq!(room.at, origin);
+    assert!(room.actor(GUEST).unwrap().loaded > 0);
+    assert_eq!(room.actor(down).unwrap().health, 0.);
+    for _ in 0..690 {
+        app.update();
+    }
+    let room = coop::snapshot_for(app.world_mut(), down).unwrap();
+    assert_eq!(room.at, origin);
+    assert!(room.actor(down).unwrap().health > 0.);
 }

@@ -48,11 +48,11 @@ pub(super) fn draw(
     mut labels: Query<(&ViewOf, &mut Layout, &mut Node)>,
 ) {
     for (view, mut previous, mut node) in &mut labels {
-        let owner = cameras.get(view.0).unwrap().owner;
-        let Ok((bag, slot, stats)) = players.get(owner) else {
+        let actors = cameras.get(view.0).unwrap();
+        let Ok((bag, slot, stats)) = players.get(actors.owner) else {
             continue;
         };
-        let visible = hud.visible(stats);
+        let visible = hud.visible(actors.seat, stats);
         let item = slot.visible(ui.clock.elapsed_secs_f64()).and_then(|index| {
             let count = bag.quantity(slot.selected(&ui.items)?);
             (count > 0 && visible).then_some((index, count))

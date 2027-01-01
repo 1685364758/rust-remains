@@ -2,18 +2,19 @@
 //! caps and goods. Restocking follows world events, never opening the page.
 use super::*;
 pub(super) use crate::play::TaskState;
-use crate::{catalog::Role, pip_data::VendorOffer};
+use crate::{catalog::Role, pip_data::VendorOffer, play::PlayerId};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 mod flash;
 mod menu;
 mod repair;
+mod session;
 mod tasks;
 pub(super) use tasks::Task;
 
 #[derive(Message, Clone, Copy)]
-pub(crate) struct OpenTrade(pub Entity, pub Shop);
+pub(crate) struct OpenTrade(pub Entity, pub Shop, pub PlayerId);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shop {
@@ -101,7 +102,7 @@ impl VendorOffer {
     // displayed offer depends on the campaign's inventory rules.
     fn unlocked(&self, limited_weight: bool, journey: &Journey) -> bool {
         (!self.limited_weight || limited_weight)
-            && (self.trigger.is_empty() || journey.triggers.contains(&self.trigger))
+            && (self.trigger.is_empty() || journey.campaign.triggers.contains(&self.trigger))
     }
 
     fn lot(&self) -> Lot {
@@ -262,11 +263,71 @@ impl Quote {
         }
     }
 
+    fn sale(entry: &Entry, count: u32) -> Option<Self> {
+        (count > 0 && entry.sell > 0. && entry.id != "money")
+            .then(|| Self::new(count, f64::from(entry.sell), 1.))
+    }
+
     pub fn shown_price(&self, gear: bool) -> f64 {
         // PipPageVend.setStatItem rounds gear to whole caps on the row.
         // Checkout always uses the unrounded quote.
         let scale = if gear { 1. } else { 10. };
         (self.price as f64 * scale / CAP as f64).round() / scale
+    }
+}
+
+impl ItemData<'_> {
+    fn lot_key(&self, id: Id) -> (Kind, String, u8) {
+        let item = self.catalog.get(id);
+        (item.role.kind(), item.name.to_string(), item.variant)
+    }
+}
+
+impl Lot {
+    fn quote(
+        &self,
+        vendor: &str,
+        id: Id,
+        c: &ItemData,
+        bag: &Inventory,
+        stats: &Vitals,
+    ) -> Option<Quote> {
+        if self.count == 0
+            || self.level > stats.progress.level
+            || self.barter > stats.bonuses.value("barterLvl", 0.) as u8
+        {
+            return None;
+        }
+        let available = self.count.min(bag.purchase_limit(&c.catalog, &c.data, id));
+        if available == 0 {
+            return None;
+        }
+        let item = c.entry(id);
+        let variant = c.catalog.get(id).variant;
+        let offer = c.data.vendors.iter().find(|o| {
+            o.vendor == vendor && o.kind == item.kind && o.id == item.id && o.variant == variant
+        });
+        if offer.is_some_and(|o| !o.unlocked(stats.progress.rules.limited_weight, &c.journey)) {
+            return None;
+        }
+        // A merchant can resell goods received from the player only when
+        // the item definition includes a purchase price.
+        let base = offer.map_or(f64::from(item.price), |o| o.price);
+        if base <= 0. {
+            return None;
+        }
+        let factor = if offer.is_some_and(|o| o.fixed) {
+            1.
+        } else {
+            let floor = if item.price > 0. && item.sell > 0. {
+                f64::from(item.sell) / f64::from(item.price)
+            } else {
+                0.1
+            };
+            (barter_rate(stats) as f64 / CAP as f64).max(floor)
+        };
+        let price = base * f64::from(self.condition) * factor;
+        Some(Quote::new(available, price, self.condition))
     }
 }
 
@@ -308,17 +369,20 @@ impl Selection {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Trade {
-    pub vendor: String,
+/// One visit owns its quotes and stock. Guests never publish their copy.
+#[derive(Component, Default)]
+pub struct Trade {
+    owner: PlayerId,
+    pub(crate) source: Option<Entity>,
+    pub(super) vendor: String,
     offers_key: String,
     stock_key: String,
-    pub tab: Tab,
+    pub(super) tab: Tab,
     retail: Tabs,
-    pub tasks: Vec<Task>,
-    pub quotes: BTreeMap<Id, Quote>,
-    pub basket: BTreeMap<Id, u32>,
-    pub short: u32,
+    pub(super) tasks: Vec<Task>,
+    pub(super) quotes: BTreeMap<Id, Quote>,
+    pub(super) basket: BTreeMap<Id, u32>,
+    pub(super) short: u32,
     valuables: bool,
     stock: Stock,
 }
@@ -353,7 +417,7 @@ fn local_vendor(vendor: &str) -> bool {
 }
 
 impl Trade {
-    pub fn treating(&self) -> bool {
+    pub(super) fn treating(&self) -> bool {
         matches!(self.tab, Tab::Clinic(_))
     }
 
@@ -370,20 +434,21 @@ impl Trade {
         }
     }
 
-    pub fn open(
+    pub(super) fn open(
         &mut self,
         actor: &crate::room::Object,
         Shop {
             initial: tab,
             retail,
         }: Shop,
-        c: &Content,
-        stats: &Vitals,
+        c: &ItemData,
+        (owner, host_barter): (PlayerId, f32),
         commands: &mut Commands,
     ) -> bool {
         let vendor = actor.id.as_str();
         if retail.is_empty() {
             *self = Self {
+                owner,
                 vendor: vendor.into(),
                 tab,
                 ..default()
@@ -392,18 +457,18 @@ impl Trade {
         }
         // An unnamed NPC has a private stock for this placement. Generated
         // room names include the run seed and coordinates, even on repeats.
+        let (room, journey, data) = (&c.room, &c.journey, &c.data);
         let local = local_vendor(vendor);
         let (offers_key, stock_key, difficulty) = if local {
             (
-                format!("{}/{vendor}", c.room.region),
-                format!("{}/{}", c.room.name, actor.code),
-                c.journey.room_difficulty(&c.room, &c.data).floor(),
+                format!("{}/{vendor}", room.region),
+                format!("{}/{}", room.name, actor.code),
+                journey.room_difficulty(room, data).floor(),
             )
         } else {
             (vendor.to_owned(), vendor.to_owned(), 100.)
         };
-        let offers: Vec<_> = c
-            .data
+        let offers: Vec<_> = data
             .vendors
             .iter()
             .filter(|o| o.vendor == offers_key && o.min_difficulty <= difficulty)
@@ -411,20 +476,19 @@ impl Trade {
         if offers.is_empty() {
             return false;
         }
-        let ledger = &c.journey.vendors;
+        let ledger = &journey.campaign.vendors;
         let saved = ledger.shops.get(&stock_key);
         let mut stock = saved.cloned().unwrap_or_default();
         if local {
             if saved.is_none() {
                 let doctor = vendor == "doctor";
-                let budget =
-                    (5. + 3. * stats.bonuses.value("barterLvl", 0.)) * if doctor { 1. } else { 2. };
+                let budget = (5. + 3. * host_barter) * if doctor { 1. } else { 2. };
                 stock.randomize(&offers, budget, difficulty, doctor);
             }
         } else {
             stock.supply(&offers, None);
         }
-        if !c.room.base && stock.till.is_none() {
+        if !room.base && stock.till.is_none() {
             let caps = (fastrand::f32() * 450. + 50.).round() as u32;
             stock.till = Some(if fastrand::f32() < 0.2 {
                 caps * 2
@@ -433,6 +497,7 @@ impl Trade {
             });
         }
         *self = Self {
+            owner,
             vendor: vendor.into(),
             offers_key,
             stock_key,
@@ -446,25 +511,34 @@ impl Trade {
     }
 
     fn persist(&self, commands: &mut Commands) {
+        if self.owner != PlayerId::HOST {
+            return;
+        }
         let vendor = self.stock_key.clone();
         let stock = self.stock.clone();
         commands.queue(move |world: &mut World| {
             world
                 .resource_mut::<Journey>()
+                .campaign
                 .vendors
                 .shops
                 .insert(vendor, stock);
         });
     }
 
-    pub fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.basket.clear();
         self.short = 0;
     }
 
-    pub fn refresh(&mut self, c: &Content, bag: &Inventory, stats: &Vitals, rows: &mut Vec<Id>) {
-        self.quotes.clear();
-        self.valuables = false;
+    pub(super) fn refresh(
+        &mut self,
+        c: &Content,
+        bag: &Inventory,
+        stats: &Vitals,
+        rows: &mut Vec<Id>,
+    ) {
+        self.quote(self.tab, c, bag, stats);
         if self.treating() {
             return;
         }
@@ -476,64 +550,6 @@ impl Trade {
             self.repair_rows(c, bag, stats, rows);
             return;
         }
-        if self.tab == Tab::Sell {
-            for (id, available) in bag.stacks() {
-                let entry = c.entry(id);
-                if entry.sell > 0. && entry.id != "money" {
-                    self.valuables |= entry.category == "valuables";
-                    self.quotes
-                        .insert(id, Quote::new(available, f64::from(entry.sell), 1.));
-                }
-            }
-        } else {
-            let discount = barter_rate(stats) as f64 / CAP as f64;
-            let rank = stats.bonuses.value("barterLvl", 0.) as u8;
-            for ((kind, name, variant), lot) in &self.stock.goods {
-                if lot.count == 0 || lot.level > stats.progress.level || lot.barter > rank {
-                    continue;
-                }
-                let Some(id) = c.catalog.find(*kind, name, *variant) else {
-                    continue;
-                };
-                let limit = bag.purchase_limit(&c.catalog, &c.data, id);
-                if limit == 0 {
-                    continue;
-                }
-                let entry = c.entry(id);
-                let offer = c.data.vendors.iter().find(|o| {
-                    o.vendor == self.offers_key
-                        && o.kind == *kind
-                        && o.id == *name
-                        && o.variant == *variant
-                });
-                if offer
-                    .is_some_and(|o| !o.unlocked(stats.progress.rules.limited_weight, &c.journey))
-                {
-                    continue;
-                }
-                // A merchant can resell goods received from the player only
-                // when the item definition includes a purchase price.
-                let base = offer.map_or(f64::from(entry.price), |o| o.price);
-                if base <= 0. {
-                    continue;
-                }
-                let floor = if entry.price > 0. && entry.sell > 0. {
-                    f64::from(entry.sell) / f64::from(entry.price)
-                } else {
-                    0.1
-                };
-                let factor = if offer.is_some_and(|o| o.fixed) {
-                    1.
-                } else {
-                    discount.max(floor)
-                };
-                let price = base * f64::from(lot.condition) * factor;
-                self.quotes
-                    .insert(id, Quote::new(lot.count.min(limit), price, lot.condition));
-            }
-        }
-        self.basket
-            .retain(|id, n| self.quotes.get(id).is_some_and(|q| *n <= q.available));
         rows.extend(self.quotes.keys().copied());
         rows.sort_by(|&a, &b| {
             let key = |id| {
@@ -550,6 +566,33 @@ impl Trade {
         });
     }
 
+    fn quote(&mut self, tab: Tab, c: &ItemData, bag: &Inventory, stats: &Vitals) {
+        self.quotes.clear();
+        self.valuables = false;
+        if !matches!(tab, Tab::Buy | Tab::Sell) {
+            return;
+        }
+        if tab == Tab::Sell {
+            for (id, available) in bag.stacks() {
+                let entry = c.entry(id);
+                if let Some(q) = Quote::sale(entry, available) {
+                    self.valuables |= entry.category == "valuables";
+                    self.quotes.insert(id, q);
+                }
+            }
+        } else {
+            for ((kind, name, variant), lot) in &self.stock.goods {
+                if let Some(id) = c.catalog.find(*kind, name, *variant)
+                    && let Some(q) = lot.quote(&self.offers_key, id, c, bag, stats)
+                {
+                    self.quotes.insert(id, q);
+                }
+            }
+        }
+        self.basket
+            .retain(|id, n| self.quotes.get(id).is_some_and(|q| *n <= q.available));
+    }
+
     fn subtotal(&self) -> u64 {
         self.basket
             .iter()
@@ -557,13 +600,13 @@ impl Trade {
             .fold(0, u64::saturating_add)
     }
 
-    pub fn total(&self) -> u64 {
+    pub(super) fn total(&self) -> u64 {
         self.tab.round_total(self.subtotal())
     }
 
     // Inventory owns one slot per (kind, name). Variants of the same
     // equipment replace that slot, while equally named stacks stay separate.
-    pub fn conflicts(&self, catalog: &Catalog, id: Id) -> bool {
+    pub(super) fn conflicts(&self, catalog: &Catalog, id: Id) -> bool {
         catalog.get(id).role.kind() != Kind::Item
             && self
                 .basket
@@ -579,7 +622,7 @@ impl Trade {
         })
     }
 
-    fn select(&mut self, catalog: &Catalog, id: Id, change: Selection, caps: u32) {
+    fn select(&mut self, tab: Tab, catalog: &Catalog, id: Id, change: Selection, caps: u32) {
         use Selection::*;
         let Some(q) = self.quotes.get(&id) else {
             return;
@@ -590,7 +633,7 @@ impl Trade {
             Remove(n) => current.saturating_sub(n),
             Add(n) => current.saturating_add(n).min(q.available),
         };
-        if count > current && self.tab == Tab::Buy {
+        if count > current && tab == Tab::Buy {
             if self.conflicts(catalog, id) {
                 return;
             }
@@ -610,34 +653,33 @@ impl Trade {
 
     pub(super) fn transact(
         &mut self,
-        c: &Content,
+        tab: Tab,
+        c: &ItemData,
         bag: &mut Inventory,
         stats: &Vitals,
         now: Duration,
         commands: &mut Commands,
         received: &mut Vec<(Id, u32)>,
         focus: &mut Focus,
-    ) -> Result<(), &'static str> {
-        if self.basket.is_empty() || !self.valid_order(&c.catalog) {
-            return Ok(());
+    ) -> Result<bool, &'static str> {
+        let (catalog, data) = (&*c.catalog, &*c.data);
+        if self.basket.is_empty() || !self.valid_order(catalog) {
+            return Ok(false);
         }
-        let money = c
-            .catalog
-            .find(Kind::Item, "money", 0)
-            .expect("camp currency");
+        let money = catalog.find(Kind::Item, "money", 0).expect("camp currency");
         let subtotal = self.subtotal();
-        let Ok(total) = u32::try_from(self.tab.round_total(subtotal)) else {
-            return Ok(());
+        let Ok(total) = u32::try_from(tab.round_total(subtotal)) else {
+            return Ok(false);
         };
-        if self.tab == Tab::Sell {
+        if tab == Tab::Sell {
             if total > bag.stack_space(money)
                 || self.basket.iter().any(|(&id, &n)| bag.quantity(id) < n)
             {
-                return Ok(());
+                return Ok(false);
             }
             self.stock.pay_sale(subtotal)?;
             for (&id, &n) in &self.basket {
-                let name = c.entry(id).id.clone();
+                let name = data.entry(catalog.get(id)).id.clone();
                 let lot = self
                     .stock
                     .goods
@@ -655,23 +697,22 @@ impl Trade {
         } else {
             if total > bag.quantity(money)
                 || self.basket.iter().any(|(&id, &n)| {
-                    n > bag.purchase_limit(&c.catalog, &c.data, id) || n > bag.stack_space(id)
+                    n > bag.purchase_limit(catalog, data, id) || n > bag.stack_space(id)
                 })
             {
-                return Ok(());
+                return Ok(false);
             }
             for (&id, &n) in &self.basket {
-                let item = c.entry(id);
-                let key = (item.kind, item.id.clone(), c.catalog.get(id).variant);
+                let key = c.lot_key(id);
                 let lot = self.stock.goods.get_mut(&key).expect("quoted lot");
                 crate::play::ItemTaken {
-                    owner: crate::play::PlayerId::HOST,
+                    owner: self.owner,
                     id,
                     count: n,
                     feet: None,
                 }
                 .acquire(
-                    (&c.catalog, &c.data),
+                    (catalog, data),
                     (stats, bag),
                     now,
                     focus,
@@ -688,7 +729,7 @@ impl Trade {
         }
         self.persist(commands);
         self.clear();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -717,7 +758,7 @@ mod tests {
             actor.all_action = "vr".into();
             actor.code = format!("shop{count}");
             let key = format!("{}/{}", room.name, actor.code);
-            let stock = journey.vendors.shops.entry(key).or_default();
+            let stock = journey.campaign.vendors.shops.entry(key).or_default();
             stock.till = Some(100 * count);
             for name in ["pot1", "p32", "s_hsword"] {
                 let lot = Lot {
@@ -741,10 +782,8 @@ mod tests {
             .add_message::<crate::story::StoryRequest>()
             .add_message::<crate::play::VendorQuest>()
             .add_message::<crate::play::AcceptAllQuests>()
-            .add_message::<OpenStation>()
+            .add_message::<OpenPanel>()
             .add_message::<OpenTrade>()
-            .add_message::<OpenMap>()
-            .add_message::<OpenStand>()
             .add_message::<OpenReturnRune>()
             .add_systems(Update, scripted_page);
         let world = app.world_mut();
@@ -752,7 +791,11 @@ mod tests {
         world.spawn((Inventory::default(), stats, Selector::default()));
         let vendors = [0, 1].map(|index| {
             let shop = world.resource::<Room>().objects[index].shop().unwrap();
-            OpenTrade(world.spawn(crate::play::Prop(index)).id(), shop)
+            OpenTrade(
+                world.spawn(crate::play::Prop(index)).id(),
+                shop,
+                PlayerId::HOST,
+            )
         });
         (app, vendors)
     }
@@ -775,6 +818,78 @@ mod tests {
         world.despawn(first.0);
         world.run_schedule(Update);
         assert!(!world.resource::<Menu>().open);
+    }
+
+    #[test]
+    #[ignore = "requires compiled field shops"]
+    fn guest_checks_out_against_personal_stock_until_reopening() {
+        let (mut app, [vendor, _]) = field_market();
+        let world = app.world_mut();
+        world.init_resource::<Time<Real>>();
+        world.init_resource::<Messages<crate::play::ItemTaken>>();
+        world.init_resource::<Messages<crate::play::Trigger>>();
+        let [money, potion, ammo] =
+            ["money", "pot1", "p32"].map(|id| world.resource::<Catalog>().grant_id(id).unwrap());
+        let stock_key = "random_plant/market/shop2";
+        world
+            .resource_mut::<Journey>()
+            .campaign
+            .vendors
+            .shops
+            .get_mut(stock_key)
+            .unwrap()
+            .goods
+            .get_mut(&(Kind::Item, "p32".into(), 0))
+            .unwrap()
+            .level = 2;
+        let [host, guest] = [PlayerId::HOST, PlayerId(1)].map(|owner| {
+            let mut bag = Inventory::default();
+            bag.add_stack(money, 10_000);
+            let mut stats = Vitals::new(world.resource::<PipData>().physiology);
+            if owner != PlayerId::HOST {
+                stats.progress.gain(5000);
+            }
+            world.spawn((owner, bag, stats)).id()
+        });
+        assert!(Trade::visit(world, guest, vendor.0, 0.));
+        assert_eq!(world.get::<Trade>(guest).unwrap().available(ammo), 2);
+        // A teammate may hand over the weapon while the shop is open.
+        let plan = world.resource::<Catalog>().grant_id("s_hsword").unwrap();
+        assert_eq!(world.get::<Trade>(guest).unwrap().available(plan), 1);
+        world.resource_scope(|world, catalog: Mut<Catalog>| {
+            let sword = catalog.grant_id("hsword").unwrap();
+            world
+                .get_mut::<Inventory>(guest)
+                .unwrap()
+                .take(&catalog, sword, default())
+                .unwrap();
+        });
+        assert_eq!(Trade::buy(world, guest, plan, 1), Ok(0));
+        assert_eq!(world.get::<Trade>(guest).unwrap().available(plan), 0);
+        assert_eq!(Trade::buy(world, guest, potion, 3), Ok(2));
+        assert_eq!(Trade::buy(world, guest, potion, 1), Ok(0));
+        assert_eq!(Trade::sell(world, guest, potion, 1), Ok(1));
+        assert_eq!(world.get::<Inventory>(guest).unwrap().quantity(potion), 1);
+        assert_eq!(
+            world.resource::<Journey>().campaign.vendors.shops[stock_key].till,
+            Some(200)
+        );
+        assert!(Trade::visit(world, host, vendor.0, 0.));
+        assert_eq!(world.get::<Trade>(host).unwrap().available(ammo), 0);
+        assert_eq!(world.get::<Trade>(host).unwrap().available(potion), 2);
+        assert_eq!(Trade::buy(world, host, potion, 2), Ok(2));
+        assert_eq!(world.get::<Trade>(guest).unwrap().available(potion), 1);
+        Trade::close(world, guest);
+        assert!(Trade::visit(world, guest, vendor.0, 0.));
+        assert_eq!(world.get::<Trade>(guest).unwrap().available(potion), 0);
+        assert!(!world.resource::<Time<Virtual>>().is_paused());
+        let items = world.resource::<Messages<crate::play::ItemTaken>>();
+        let owners = items
+            .get_cursor()
+            .read(items)
+            .map(|i| i.owner)
+            .collect::<Vec<_>>();
+        assert_eq!(owners, [PlayerId(1), PlayerId::HOST]);
     }
 
     #[test]
@@ -836,6 +951,7 @@ mod tests {
             let mut received = Vec::new();
             trade
                 .transact(
+                    trade.tab,
                     &c,
                     bag,
                     stats,
@@ -859,7 +975,7 @@ mod tests {
         // A plan is sold singly even if the shop holds several copies.
         // Receiving its weapon after selecting it invalidates the whole order.
         trade.clear();
-        trade.select(&c.catalog, plan, Selection::Add(u32::MAX), caps);
+        trade.select(trade.tab, &c.catalog, plan, Selection::Add(u32::MAX), caps);
         assert_eq!(trade.basket[&plan], 1);
         trade.basket.insert(ammo, 1);
         bag.take(&c.catalog, sword, default()).unwrap();
@@ -1000,7 +1116,8 @@ mod tests {
             let mut trade = Trade { tab, ..default() };
             trade.quotes.insert(ammo, Quote::new(150, 1., 1.));
             let mut click = |button, ctrl, shift| {
-                trade.select(&catalog, ammo, Selection::click(button, ctrl, shift), 125);
+                let change = Selection::click(button, ctrl, shift);
+                trade.select(tab, &catalog, ammo, change, 125);
                 trade.basket.get(&ammo).copied()
             };
             use MouseButton::{Left, Right};
@@ -1040,16 +1157,16 @@ mod tests {
                 trade.quotes.insert(id, Quote::new(1, 5., 1.));
             }
             trade.quotes.insert(stack, Quote::new(10, 0.7, 1.));
-            trade.select(&catalog, first, Selection::Add(1), 12);
-            trade.select(&catalog, other, Selection::Add(u32::MAX), 12);
+            trade.select(Tab::Buy, &catalog, first, Selection::Add(1), 12);
+            trade.select(Tab::Buy, &catalog, other, Selection::Add(u32::MAX), 12);
             assert!(!trade.basket.contains_key(&other));
-            trade.select(&catalog, stack, Selection::Add(u32::MAX), 12);
+            trade.select(Tab::Buy, &catalog, stack, Selection::Add(u32::MAX), 12);
             assert_eq!(trade.total(), 12);
             assert!(trade.valid_order(&catalog));
             // The checkout guard also rejects a stale or malformed selection.
             trade.basket.insert(other, 1);
             assert!(!trade.valid_order(&catalog));
-            trade.select(&catalog, first, Selection::Remove(1), 12);
+            trade.select(Tab::Buy, &catalog, first, Selection::Remove(1), 12);
             assert!(trade.valid_order(&catalog));
         }
     }

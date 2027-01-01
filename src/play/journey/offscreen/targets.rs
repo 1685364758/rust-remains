@@ -887,7 +887,11 @@ impl Targets<'_> {
                 (amount, direction),
                 brain.as_deref_mut(),
                 turret.as_deref_mut(),
-                participant(&out.effects.players, effects.owner).1,
+                out.effects
+                    .players
+                    .iter()
+                    .find(|p| *p.id == effects.owner)
+                    .map(|p| p.stats),
             )
         };
         let more = contact.pierce(obj, hit);

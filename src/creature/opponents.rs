@@ -714,7 +714,7 @@ impl Perception<'_> {
             };
         }
         if center.is_some() {
-            self.journey.spotted(track);
+            self.journey.spotted(brain.quarry, track);
         }
         Sighting {
             center,

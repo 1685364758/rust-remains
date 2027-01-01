@@ -2,11 +2,79 @@
 //! combines the updated character with the guest's own campaign again.
 use super::*;
 use crate::catalog::Id;
+use bevy::ecs::system::SystemState;
 use std::borrow::Cow;
+
+/// Install the campaign atlas and `coop::campaign` first. After startup the
+/// host selects the world. Guests supply only their own characters.
+pub enum CoopStart<'a> {
+    New(NewGame),
+    File(&'a Path),
+}
+
+impl CoopStart<'_> {
+    pub fn host(self, world: &mut World) -> Result<(), String> {
+        if world.contains_resource::<coop::Session>() {
+            return Err("already in multiplayer".into());
+        }
+        world.init_resource::<Storage>();
+        let mut state = SystemState::<(Session, Commands, ResMut<Storage>)>::new(world);
+        let (mut session, mut commands, mut storage) = state.get_mut(world).unwrap();
+        match self {
+            Self::New(setup) => {
+                session.new_game(&mut commands, &mut storage, setup, true)?;
+            }
+            Self::File(path) => {
+                let save = session.resources().read(path).map_err(|e| e.to_string())?;
+                save.campaign.allow_coop()?;
+                session.restore(&mut commands, &mut storage, save)?;
+            }
+        }
+        state.apply(world);
+        coop::host(world);
+        Ok(())
+    }
+
+    pub fn join(self, world: &mut World) -> Result<PlayerId, String> {
+        let host = world.resource::<coop::Session>().seats[0].unwrap();
+        let difficulty = world.get::<Vitals>(host).unwrap().difficulty;
+        let guest = match self {
+            Self::New(setup) => GuestSave::new(world, setup, difficulty),
+            Self::File(path) => GuestSave::load(world, path, difficulty),
+        }?;
+        coop::attach(world, guest)
+    }
+}
+
+/// Export on the authority. A separate room has no slot directory of its own.
+pub fn export_player(world: &mut World, id: PlayerId, path: &Path) -> Result<(), String> {
+    if world.resource::<Storage>().numbered_slot(path).is_some() {
+        return Err("multiplayer export requires a separate file".into());
+    }
+    if id != PlayerId::HOST {
+        return coop::with_player(world, id, |room, entity| {
+            GuestSave::export(room, entity, path)
+        })
+        .ok_or("player is unavailable")?;
+    }
+    let mut state = SystemState::<(
+        Session,
+        Res<Storage>,
+        Res<Messages<Trigger>>,
+        Res<Messages<StoryRequest>>,
+    )>::new(world);
+    let (session, storage, triggers, requests) = state.get_mut(world).unwrap();
+    if !can_export(&session.actor.2, &session.story, &triggers, &requests) {
+        return Err("cannot save now".into());
+    }
+    session
+        .resources()
+        .write(path, &session.snapshot(&storage)?, None)
+}
 
 /// Keep this component with the actor when moving between rooms.
 #[derive(Component)]
-pub struct GuestSave {
+pub(in crate::play) struct GuestSave {
     world: JourneySave,
     memory: Memory,
     defeats: BTreeMap<String, u32>,
@@ -32,7 +100,7 @@ impl<'a> SaveData<'a> {
 
 impl GuestSave {
     /// Read either save format without installing its world or claiming a slot.
-    pub fn load(
+    fn load(
         world: &World,
         path: &Path,
         difficulty: u8,
@@ -58,7 +126,7 @@ impl GuestSave {
     }
 
     /// Start a new character at camp, with a real single-player world to export.
-    pub fn new(
+    fn new(
         world: &World,
         setup: NewGame,
         difficulty: u8,
@@ -127,22 +195,32 @@ impl GuestSave {
         let catalog = resources.catalog;
         let alicorn = self.world.triggers.contains("alicorn");
         let mut bag = Cow::Borrowed(live);
-        // The five finale weapons may remain in a bag even after the form ends.
+        // Leaving the finale disarms the character but leaves the borrowed
+        // weapons in the bag. Restore empty slots even after a full round trip.
+        let mut finale = alicorn || live.alicorn();
         for (id, _) in live.gear() {
             if catalog.get(id).alicorn_only && !self.story_weapons.contains(&id) {
+                finale = true;
                 bag.to_mut().hand_over(catalog, resources.data, id);
             }
         }
+        if !finale {
+            return bag;
+        }
         if alicorn != live.alicorn() {
-            let bag = bag.to_mut();
-            bag.set_alicorn(catalog, alicorn);
-            if let Some(id) = self.armor.and_then(|id| bag.owned_variant(id)) {
-                bag.toggle_armor(catalog, id);
-            }
-            bag.stow();
-            if let Some(id) = self.weapon.and_then(|id| bag.owned_variant(id)) {
-                let _ = bag.select(catalog, id, default());
-            }
+            bag.to_mut().set_alicorn(catalog, alicorn);
+            bag.to_mut().stow();
+        }
+        if !alicorn
+            && bag.worn().is_none()
+            && let Some(id) = self.armor.and_then(|id| bag.owned_variant(id))
+        {
+            bag.to_mut().toggle_armor(catalog, id);
+        }
+        if bag.selected().is_none()
+            && let Some(id) = self.weapon.and_then(|id| bag.owned_variant(id))
+        {
+            let _ = bag.to_mut().select(catalog, id, default());
         }
         bag
     }
@@ -181,13 +259,7 @@ impl GuestSave {
         })
     }
 
-    pub fn export(world: &World, player: Entity, path: &Path) -> Result<(), String> {
-        if world
-            .get_resource::<Storage>()
-            .is_some_and(|s| s.numbered_slot(path).is_some())
-        {
-            return Err("multiplayer export requires a separate file".into());
-        }
+    fn export(world: &World, player: Entity, path: &Path) -> Result<(), String> {
         let (guest, stats, bag) = world
             .get_entity(player)
             .map_err(|e| e.to_string())?
@@ -201,6 +273,9 @@ impl GuestSave {
         resources.write(path, &save, None)
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(in crate::play) use tests::campaign_app;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../../tests/unit/play/save/guest.rs"]

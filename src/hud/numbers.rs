@@ -348,7 +348,7 @@ pub(super) fn draw(
                 number.point(now),
                 number.offset,
                 view.ui.0,
-                view.menu.open,
+                actors.seat == crate::play::PlayerId::HOST && view.menu.open,
             );
             true
         });

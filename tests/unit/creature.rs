@@ -49,15 +49,31 @@ fn aiming_follows_player_stance_and_facing_unless_a_boss_targets_the_pet() {
     let pet = vec2(2., 2.);
     let mut journey = crate::play::Journey::default();
     assert_eq!(
-        boss_target(&room, &player, Some(pet), 1., &mut journey, None),
+        boss_target(
+            &room,
+            (PlayerId(2), &player),
+            Some(pet),
+            1.,
+            &mut journey,
+            None
+        ),
         (pet, true)
     );
     assert!(!journey.in_battle());
     assert_eq!(
-        boss_target(&room, &player, Some(pet), 0., &mut journey, None),
+        boss_target(
+            &room,
+            (PlayerId(2), &player),
+            Some(pet),
+            0.,
+            &mut journey,
+            None
+        ),
         (crouching, false)
     );
     assert!(journey.in_battle());
+    assert!(journey.in_combat(PlayerId(2)));
+    assert!(!journey.in_combat(PlayerId::HOST));
 }
 
 #[test]

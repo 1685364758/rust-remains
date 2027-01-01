@@ -1,6 +1,6 @@
 //! The authored region is the baseline. Location.saveObjs keys state by
 //! object code, including repeated instances of the same kind of container.
-use super::{Journey, ResidentsAtRest};
+use super::{CampaignState, Journey, ResidentsAtRest, RoomState};
 use crate::play::save::recovery;
 use crate::play::{ActiveProp, spawn_room_props};
 use crate::room::BodyPlacement;
@@ -395,13 +395,77 @@ impl From<&Object> for PropState {
     }
 }
 
-/// Only the room owned by ECS needs a live projection. An evacuated land
-/// stores every placement and floor item in its Journey, including the room
-/// at the player's last coordinates.
+/// A playable room keeps its bodies and floor items in ECS. Its authored
+/// objects still supply the interaction and script state.
 struct LiveRoom<'a> {
     room: &'a Room,
     props: Vec<Option<PropState>>,
-    floor: Vec<DropSave>,
+    floor: Vec<&'a Drop>,
+}
+
+impl<'a> LiveRoom<'a> {
+    fn from_world(current: &'a Room, world: &'a World) -> Result<Self, &'static str> {
+        let mut props = world
+            .try_query::<ActiveProp>()
+            .ok_or("missing live room query")?;
+        let mut drops = world.try_query::<&Drop>();
+        Self::capture(
+            current,
+            props.iter(world),
+            drops.iter_mut().flat_map(|q| q.iter(world)),
+        )
+    }
+
+    fn capture<'p, 's>(
+        current: &'a Room,
+        props: impl IntoIterator<Item = ActivePropItem<'p, 's>>,
+        drops: impl IntoIterator<Item = &'a Drop>,
+    ) -> Result<Self, &'static str> {
+        let mut live = vec![None; current.objects.len()];
+        for ActivePropItem {
+            prop,
+            position,
+            rotation,
+            depth,
+            health,
+            remains,
+            ..
+        } in props
+        {
+            let slot = live.get_mut(prop.0).ok_or("unknown live object")?;
+            let object = &current.objects[prop.0];
+            if object.has_health() != health.is_some()
+                || health.is_some_and(|hp| !hp.0.is_finite() || hp.0 < 0.)
+            {
+                return Err("invalid live object health");
+            }
+            if slot
+                .replace(PropState {
+                    center: if object.body || object.path.is_some() {
+                        position.0.to_array()
+                    } else {
+                        object.center
+                    },
+                    angle: rotation.map_or(object.angle, |r| r.as_radians()),
+                    raised_rank: depth.map(|d| d.0),
+                    hp: object.progress_hp(health, remains),
+                })
+                .is_some()
+            {
+                return Err("duplicate live object");
+            }
+        }
+        let mut items: Vec<_> = drops
+            .into_iter()
+            .filter(|drop| current.keeps_drop(drop))
+            .collect();
+        items.sort_unstable_by_key(|drop| drop.stack);
+        Ok(Self {
+            room: current,
+            props: live,
+            floor: items,
+        })
+    }
 }
 
 impl ActorSpec {
@@ -987,6 +1051,7 @@ impl Journey {
             .chain(self.drops.values_mut().flatten())
             .map(|drop| (&drop.id, &mut drop.origin));
         let past = self
+            .campaign
             .visited
             .values_mut()
             .flat_map(|land| {
@@ -1009,7 +1074,7 @@ impl Journey {
             }
             *counts.entry(name.clone()).or_default() += 1;
         }
-        self.book_drops = counts;
+        self.campaign.book_drops = counts;
     }
 }
 
@@ -1075,7 +1140,7 @@ impl JourneySave {
             current,
             Some(vision),
             world.query::<ActiveProp>().iter(&world),
-            journey.drops.get(&journey.at).into_iter().flatten(),
+            journey.drops.get(&journey.scene.at).into_iter().flatten(),
         )
     }
 
@@ -1083,59 +1148,70 @@ impl JourneySave {
     pub(in crate::play) fn snapshot<'a, 's>(
         base: &Region,
         journey: &Journey,
-        current: &Room,
+        current: &'a Room,
         vision: Option<&Vision>,
         props: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
         drops: impl IntoIterator<Item = &'a Drop>,
     ) -> Result<Self, &'static str> {
-        if vision.is_none() && current.trial.is_some() {
-            return Self::capture_rooms(base, journey, None, None);
-        }
-        let mut live = vec![None; current.objects.len()];
-        for ActivePropItem {
-            prop,
-            position,
-            rotation,
-            depth,
-            health,
-            remains,
-            ..
-        } in props
-        {
-            let slot = live.get_mut(prop.0).ok_or("unknown live object")?;
-            let object = &current.objects[prop.0];
-            if object.has_health() != health.is_some()
-                || health.is_some_and(|hp| !hp.0.is_finite() || hp.0 < 0.)
-            {
-                return Err("invalid live object health");
-            }
-            if slot
-                .replace(PropState {
-                    center: if object.body || object.path.is_some() {
-                        position.0.to_array()
-                    } else {
-                        object.center
-                    },
-                    angle: rotation.map_or(object.angle, |r| r.as_radians()),
-                    raised_rank: depth.map(|d| d.0),
-                    hp: object.progress_hp(health, remains),
-                })
-                .is_some()
-            {
-                return Err("duplicate live object");
-            }
-        }
-        let mut items: Vec<_> = drops
-            .into_iter()
-            .filter(|drop| current.keeps_drop(drop))
-            .collect();
-        items.sort_unstable_by_key(|drop| drop.stack);
-        let current = LiveRoom {
-            room: current,
-            props: live,
-            floor: items.into_iter().map(DropSave::snapshot).collect(),
+        Self::snapshot_with_guests(base, journey, current, vision, props, drops, None)
+    }
+
+    pub(in crate::play) fn snapshot_with_guests<'a, 's>(
+        base: &Region,
+        journey: &Journey,
+        current: &'a Room,
+        vision: Option<&Vision>,
+        props: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
+        drops: impl IntoIterator<Item = &'a Drop>,
+        occupants: Option<&super::active::Rooms>,
+    ) -> Result<Self, &'static str> {
+        let current = if vision.is_none() && current.trial.is_some() {
+            None
+        } else {
+            Some(LiveRoom::capture(current, props, drops)?)
         };
-        Self::capture_rooms(base, journey, vision, Some(current))
+        Self::capture_live(base, journey, vision, current, occupants)
+    }
+
+    pub(in crate::play) fn snapshot_camp(
+        base: &Region,
+        world: &World,
+        vision: Option<&Vision>,
+    ) -> Result<Self, &'static str> {
+        let current = LiveRoom::from_world(world.resource(), world)?;
+        let mut save = Self::capture_live(
+            base,
+            world.resource(),
+            vision,
+            Some(current),
+            world.get_resource(),
+        )?;
+        save.clear_campaign_flags();
+        Ok(save)
+    }
+
+    // The region holds every guest room's authored data. Live ECS bodies
+    // and uncollected items still belong to that room's simulation.
+    fn capture_live<'a>(
+        base: &Region,
+        journey: &'a Journey,
+        vision: Option<&Vision>,
+        current: Option<LiveRoom<'a>>,
+        occupants: Option<&'a super::active::Rooms>,
+    ) -> Result<Self, &'static str> {
+        let mut live = BTreeMap::new();
+        if let Some(current) = current {
+            live.insert(journey.scene.at, current);
+        }
+        if let Some(occupants) = occupants {
+            for (&at, world) in &occupants.live {
+                let room = &journey.region.rooms[&at];
+                if vision.is_some() || room.trial.is_none() {
+                    live.insert(at, LiveRoom::from_world(room, world)?);
+                }
+            }
+        }
+        Self::capture_rooms(base, journey, vision, live)
     }
 
     pub(in crate::play) fn snapshot_dormant(
@@ -1143,7 +1219,7 @@ impl JourneySave {
         journey: &Journey,
         vision: &Vision,
     ) -> Result<Self, &'static str> {
-        Self::capture_rooms(base, journey, Some(vision), None)
+        Self::capture_rooms(base, journey, Some(vision), BTreeMap::new())
     }
 
     /// Flash records have no live physics or exploration. The area may be
@@ -1154,20 +1230,24 @@ impl JourneySave {
         current: Room,
         pending: Vec<(RoomKey, Drop)>,
     ) -> Result<Self, &'static str> {
-        journey.region.rooms.insert(journey.at, current);
+        journey.region.rooms.insert(journey.scene.at, current);
         for (at, drop) in pending {
             journey.drops.entry(at).or_default().push(drop);
         }
-        Self::capture_rooms(base, &journey, None, None)
+        Self::capture_rooms(base, &journey, None, BTreeMap::new())
     }
 
     fn capture_rooms(
         base: &Region,
         journey: &Journey,
         vision: Option<&Vision>,
-        mut current: Option<LiveRoom<'_>>,
+        live: BTreeMap<RoomKey, LiveRoom<'_>>,
     ) -> Result<Self, &'static str> {
-        let region = &base.rooms.get(&journey.at).ok_or("unknown room")?.region;
+        let region = &base
+            .rooms
+            .get(&journey.scene.at)
+            .ok_or("unknown room")?
+            .region;
         let mut rooms = Vec::new();
         let mut pits = BTreeSet::new();
         let mut checkpoint = None;
@@ -1175,8 +1255,7 @@ impl JourneySave {
         // Cached bodies live outside the actor table. Project outstanding
         // encounters in their current slot before resolving any transfers.
         let reforming: BTreeSet<_> = journey.reforming_slots().collect();
-        let mut live_floor = current.as_mut().map(|live| std::mem::take(&mut live.floor));
-        let live_at = |at| current.as_ref().filter(|_| at == journey.at);
+        let live_at = |at| live.get(&at);
         let room_at = |at| {
             live_at(at)
                 .map(|live| live.room)
@@ -1232,7 +1311,9 @@ impl JourneySave {
                 continue;
             }
             let room = room_at(at).ok_or("missing inactive room")?;
-            let mut floor = live_floor.take_if(|_| at == journey.at).unwrap_or_else(|| {
+            let mut floor: Vec<_> = if let Some(live) = live_at(at) {
+                live.floor.iter().map(|d| DropSave::snapshot(d)).collect()
+            } else {
                 journey
                     .drops
                     .get(&at)
@@ -1240,7 +1321,7 @@ impl JourneySave {
                     .flatten()
                     .map(DropSave::snapshot)
                     .collect()
-            });
+            };
             if &room.region != region
                 || room.region != original.region
                 || room.name != original.name
@@ -1432,7 +1513,7 @@ impl JourneySave {
             session_rooms: Arc::new(session_rooms),
             region: region.clone(),
             checkpoint,
-            triggers: journey.triggers.clone(),
+            triggers: journey.campaign.triggers.clone(),
             loot_level: journey.loot_level,
             scaled_level: journey.region.scaled_level,
             rooms,
@@ -1869,12 +1950,18 @@ impl JourneySave {
         let room = region.rooms.remove(&at).ok_or("unknown return room")?;
         let floor = drops.remove(&at).unwrap_or_default();
         let journey = Journey {
-            at,
+            scene: RoomState {
+                at,
+                ..Default::default()
+            },
             region_id: room.region.clone(),
             loot_level: self.loot_level,
             region,
             checkpoint,
-            triggers: self.triggers,
+            campaign: CampaignState {
+                triggers: self.triggers,
+                ..Default::default()
+            },
             rooms,
             drops,
             ..Journey::default()

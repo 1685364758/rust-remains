@@ -770,11 +770,8 @@ impl Plugin for PlayPlugin {
                         electrical::conduct
                             .run_if(|room: Res<Room>| !room.power_sources.is_empty()),
                         journey::transfer::collect_exits,
-                        journey::offscreen::step.run_if(journey::offscreen::active),
-                        quests::resolve,
                         journey::track_encounter,
                         journey::cross.in_set(RoomTransition),
-                        health::award,
                     )
                         .chain(),
                     trials::shutter_sounds
@@ -783,6 +780,31 @@ impl Plugin for PlayPlugin {
                     (health::feedback, vision::update, hazards::reveal).after(journey::cross),
                 ),
             );
+
+        // A room runs its own encounter. An entire map schedules its sleeping
+        // rooms. Only the authority resolves campaign changes and rewards.
+        use journey::active::Secondary;
+        let background = journey::offscreen::step
+            .after(journey::transfer::collect_exits)
+            .before(journey::track_encounter)
+            .run_if(journey::offscreen::active);
+        if app.world().contains_resource::<Secondary>() {
+            app.add_systems(
+                FixedLast,
+                background.run_if(resource_exists::<journey::active::Rooms>),
+            );
+        } else {
+            app.add_systems(FixedLast, background);
+            app.add_systems(
+                FixedLast,
+                (
+                    quests::resolve
+                        .after(journey::offscreen::step)
+                        .before(journey::track_encounter),
+                    health::award.after(journey::cross),
+                ),
+            );
+        }
     }
 }
 
@@ -810,7 +832,7 @@ fn starter(
     loadout: &Loadout,
 ) -> (Inventory, Vitals) {
     let mut stats = Vitals::new(pip.physiology);
-    stats.medical = journey.base.as_deref() == Some(room.region.as_str());
+    stats.medical = journey.campaign.base.as_deref() == Some(room.region.as_str());
     let trained = matches!(loadout, Loadout::SkipTraining);
     if trained {
         stats.progress.perks.insert("levitation".into(), 1);
@@ -830,12 +852,18 @@ fn spawn_actor(
 }
 
 fn player_body(room: &Room, actor: Player, bag: Inventory, stats: Vitals) -> impl Bundle {
-    let (center, size) = actor.bounds(room);
     (
+        player_physics(room, &actor),
         sats::Sats::full(&stats),
         actor,
         bag,
         stats,
+    )
+}
+
+fn player_physics(room: &Room, actor: &Player) -> impl Bundle + use<> {
+    let (center, size) = actor.bounds(room);
+    (
         Layer::actor(Collider::rectangle(size.x, size.y)),
         Position(center),
     )
@@ -1043,7 +1071,14 @@ fn spawn_prop(
     if obj.kind == Kind::Creature
         && let Some(unit) = returning.creatures.remove(&index)
     {
-        restore_arrival(&mut unit.spawn(commands, Prop(index)));
+        let mut entity = unit.spawn(commands, Prop(index));
+        restore_arrival(&mut entity);
+        if returning.handoff.as_ref().and_then(|visit| visit.boss) == Some(index) {
+            let boss = entity.id();
+            commands.queue(move |world: &mut World| {
+                world.resource_mut::<Journey>().scene.boss = Some(boss)
+            });
+        }
         return;
     }
     let mut entity = if obj.is_turret()
@@ -1080,7 +1115,11 @@ fn spawn_prop(
     if room.trial.is_some() && obj.kind == Kind::Backtrack {
         entity.insert(trials::Shutter(obj.enabled));
     }
-    if obj.kind == Kind::Door
+    if let Some(visit) = &mut returning.handoff {
+        if let Some(clock) = visit.closing.remove(&index) {
+            entity.insert(clock);
+        }
+    } else if obj.kind == Kind::Door
         && obj.opened
         && !obj.broken
         && !obj.pushed_open
@@ -1095,7 +1134,11 @@ fn spawn_prop(
         entity.insert(switch);
     }
     if obj.kind == Kind::Training {
-        entity.insert(crate::creature::Ailments::default());
+        let status = returning
+            .handoff
+            .as_mut()
+            .and_then(|visit| visit.training.remove(&index));
+        entity.insert(status.unwrap_or_default());
     }
     #[cfg(feature = "client")]
     if !obj.opened
@@ -1115,10 +1158,17 @@ fn spawn_prop(
     }
     if let Some(hazard) = obj.hazard.as_ref() {
         if let Some(pulse) = hazard.pulse {
-            entity.insert(electrical::Emitter::new(pulse));
+            let clock = returning
+                .handoff
+                .as_mut()
+                .and_then(|visit| visit.emitters.remove(&index));
+            entity.insert(clock.unwrap_or_else(|| electrical::Emitter::new(pulse)));
         } else {
-            let clock = returning.motion.sensors.remove(&index);
-            entity.insert(clock.map(hazards::Clock::for_return).unwrap_or_default());
+            let mut clock = returning.motion.sensors.remove(&index);
+            if returning.handoff.is_none() {
+                clock = clock.map(hazards::Clock::for_return);
+            }
+            entity.insert(clock.unwrap_or_default());
         }
     }
     attach_body(&mut entity, room, index, center, &mut returning.motion);
@@ -1293,6 +1343,7 @@ type Board<'a> = (
 
 type DrivenPlayer<'a> = (
     Entity,
+    &'a PlayerId,
     &'a mut Controls,
     &'a Surfaces,
     &'a mut Player,
@@ -1362,15 +1413,15 @@ fn prepare_control(
         Entity,
     )>,
 ) {
-    let [x, y, z] = journey.at;
+    let [x, y, z] = journey.scene.at;
     let sky_above = journey
         .region
         .skies
-        .get(&journey.at)
+        .get(&journey.scene.at)
         .is_some_and(|sky| sky.outdoor)
         && !room.open_sky
         && (room.trial.is_some() || !journey.region.rooms.contains_key(&[x, y - 1, z]));
-    let strong_quake = quakes.iter().any(|q| q.unseats(journey.at));
+    let strong_quake = quakes.iter().any(|q| q.unseats(journey.scene.at));
     for (mut actor, inventory, vitals, focus, mut controls, mut surfaces, mut waiting, entity) in
         &mut players
     {
@@ -1482,6 +1533,7 @@ fn drive(
 ) {
     for (
         entity,
+        &owner,
         mut controls,
         surfaces,
         mut actor,
@@ -1494,12 +1546,15 @@ fn drive(
     ) in &mut players
     {
         actor.crystal = vitals.spells.crystal > 0.;
-        actor.exertion = vitals.exertion(journey.in_battle());
+        actor.exertion = vitals.exertion(journey.in_combat(owner));
         actor.exertion.lifted = lifted;
-        actor.exertion.thrown = thrown.is_some_and(|flight| flight.active_in(journey.at));
+        actor.exertion.thrown = thrown.is_some_and(|flight| flight.active_in(journey.scene.at));
         // controlOff also bypasses involuntary movement. Empty key input
         // alone would let a burning character run through a cutscene.
-        actor.exertion.panic &= vitals.health > 0. && !story.input_blocked();
+        actor.exertion.panic &= vitals.health > 0.
+            && !story
+                .for_actor(owner)
+                .is_some_and(StoryState::input_blocked);
         if let Some(id) = inventory.held() {
             let def = catalog.get(id);
             let item = data.entry(def);

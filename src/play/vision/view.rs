@@ -166,7 +166,7 @@ fn upload(
         let stride = image.width() as usize;
         let pixels = image.data.as_mut().expect("CPU visibility samples");
         let columns = vision.size.x as usize;
-        for (j, row) in vision.field.chunks_exact(columns).enumerate().skip(1) {
+        for (j, row) in vision.visible().chunks_exact(columns).enumerate().skip(1) {
             let offset = (j + 1) * stride;
             for (i, sample) in row.iter().enumerate().skip(1) {
                 pixels[offset + i] = 255 - ((1. - sample.level) * 255.).floor() as u8;
@@ -190,7 +190,14 @@ fn opposite_players_upload_independent_exploration_masks() {
         let mut vision = Vision::default();
         vision.enter(&room, [0; 3], &crate::motor::Player::new(vec2(x, 4.)));
         let owner = world.spawn((id, vision, Vitals::new(default()))).id();
-        let mut camera = world.spawn((Camera2d, PlayerView { owner }));
+        let mut camera = world.spawn((
+            Camera2d,
+            PlayerView {
+                seat: id,
+                operator: owner,
+                owner,
+            },
+        ));
         if id != PlayerId::HOST {
             camera.insert(GuestView(id));
         }

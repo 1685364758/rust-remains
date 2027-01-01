@@ -142,7 +142,7 @@ pub(in crate::play) fn room_edges(
                 &mut room,
                 prop.0,
                 scale,
-                &mut journey.book_drops,
+                &mut journey.campaign.book_drops,
                 &mut collector,
                 recipient,
             );

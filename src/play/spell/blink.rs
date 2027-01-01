@@ -41,7 +41,7 @@ pub(in crate::play) fn blink<const ALICORN: bool>(
         Res<Catalog>,
         Res<crate::pip_data::PipData>,
     ),
-    mut gestures: Query<(Entity, &mut Controls, &mut Vitals)>,
+    mut gestures: Query<(Entity, &PlayerId, &mut Controls, &mut Vitals)>,
     mut players: Query<(
         &mut Focus,
         &vision::Vision,
@@ -54,7 +54,7 @@ pub(in crate::play) fn blink<const ALICORN: bool>(
     #[cfg(feature = "client")] mut particles: MessageWriter<crate::creature::view::Fleck>,
 ) {
     use Action::{Attack, Interact, Punch, Telekinesis};
-    for (entity, mut input, mut stats) in &mut gestures {
+    for (entity, &id, mut input, mut stats) in &mut gestures {
         if stats.alicorn != ALICORN {
             continue;
         }
@@ -73,7 +73,7 @@ pub(in crate::play) fn blink<const ALICORN: bool>(
             players.get_mut(entity).unwrap();
         let pointer = tap.or(portal.pointer.0);
         let frames = stats.spells.take_port_charge();
-        if stats.health <= 0. || stats.rat_form() || story.control_locked() {
+        if stats.health <= 0. || stats.rat_form() || story.controls(id) {
             continue;
         }
         let size = actor.standing_size(&room);

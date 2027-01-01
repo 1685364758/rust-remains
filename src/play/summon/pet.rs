@@ -70,6 +70,14 @@ pub(crate) struct Pet {
 }
 
 impl Pet {
+    pub(in crate::play) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
+        self.order = match self.order {
+            Order::Attack(old) => target(old).map(Order::Attack).unwrap_or_default(),
+            Order::Automatic(old) => target(old).map(Order::Automatic).unwrap_or_default(),
+            order => order,
+        };
+    }
+
     pub(super) fn spinning(&self) -> bool {
         self.fighting || !matches!(self.rush, Rush::Idle)
     }
@@ -324,12 +332,13 @@ pub(super) fn sync(
         // Conversation requirements in NPC.as read currentPet, including when
         // the pet is temporarily unable to follow the player into a room.
         if owner == PlayerId::HOST
-            && journey.triggers.contains("pet/phoenix") != (selected == Some(Kind::Phoenix))
+            && journey.campaign.triggers.contains("pet/phoenix")
+                != (selected == Some(Kind::Phoenix))
         {
             if selected == Some(Kind::Phoenix) {
-                journey.triggers.insert("pet/phoenix".into());
+                journey.campaign.triggers.insert("pet/phoenix".into());
             } else {
-                journey.triggers.remove("pet/phoenix");
+                journey.campaign.triggers.remove("pet/phoenix");
             }
         }
         let live = selected.filter(|&k| stats.pets.active(k) && stats.health > 0.);
@@ -355,7 +364,7 @@ pub(super) fn sync(
         let feet = perch.unwrap_or(actor.feet + Vec2::Y * (20. / TILE));
         let half = Vec2::splat(19. / TILE);
         let center = feet + Vec2::Y * half.y;
-        let mut pet = Pet::new(kind, (!room.pet_off).then_some(journey.at), center);
+        let mut pet = Pet::new(kind, (!room.pet_off).then_some(journey.scene.at), center);
         if perch.is_some() {
             pet.age = 60.;
             pet.takeoff = Some(pet.age);
@@ -384,7 +393,7 @@ pub(super) fn enter(
     mut owners: Query<(&PlayerId, &Player, &mut Focus)>,
     mut pets: Query<(&mut Pet, &mut Shield)>,
 ) {
-    let destination = (!room.pet_off).then_some(journey.at);
+    let destination = (!room.pet_off).then_some(journey.scene.at);
     for (mut pet, mut body) in &mut pets {
         let Some((_, owner, mut focus)) = owners.iter_mut().find(|(id, ..)| **id == body.owner)
         else {
@@ -492,7 +501,7 @@ pub(super) fn advance(
         }
         // The entrance fade only inhibits autonomous acquisition. Following
         // the player and attacking an explicitly selected unit remain live.
-        let battle = journey.in_battle();
+        let battle = journey.in_combat(id);
         if pet.age >= 60.
             && pet.order.destination().is_none()
             && !pet.rush.attacking()
@@ -680,7 +689,9 @@ fn moon_acquires_on_battle_and_reaches_the_far_side_of_its_attack_range() {
                 },
             ))
             .id();
-        world.resource_mut::<Journey>().spotted(None);
+        world
+            .resource_mut::<Journey>()
+            .spotted(PlayerId::HOST, None);
         world.init_resource::<StoryState>();
         world
             .resource_mut::<Time<Fixed>>()

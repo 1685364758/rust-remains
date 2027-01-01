@@ -246,15 +246,15 @@ fn fixed_entrance_checkpoints_offer_return_after_activation() {
             .unwrap();
         assert!(point.checkpoint_destination(&journey).is_none());
         point.opened = true;
-        journey.checkpoint = Some((journey.at, point.checkpoint_feet()));
+        journey.checkpoint = Some((journey.scene.at, point.checkpoint_feet()));
         assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
 
         // A regular save point gains the same return action as soon as the map clears.
         point.teleporter = false;
         assert!(!point.offers_action(&journey));
-        journey.triggers.insert(format!("passed_{id}"));
+        journey.campaign.triggers.insert(format!("passed_{id}"));
         assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
-        journey.triggers.insert("noreturn".into());
+        journey.campaign.triggers.insert("noreturn".into());
         assert!(!point.offers_action(&journey));
     }
 }
@@ -270,7 +270,7 @@ impl SaveData<'_> {
             .for_campaign(campaign.difficulty);
         let (mut journey, room) = Journey::enter(region, None)?;
         if skip {
-            journey.triggers.insert("dial_dialCalam2".into());
+            journey.campaign.triggers.insert("dial_dialCalam2".into());
         }
         let (player, down) = arrival(&journey, &room, false)?;
         let mut stats = Vitals::new(self.data.physiology);
@@ -283,7 +283,7 @@ impl SaveData<'_> {
         let bag = Inventory::new_game(self.catalog, skip);
         // The title pauses fixed time. Rendering can precede the first step.
         let mut vision = vision::Vision::default();
-        vision.enter(&room, journey.at, &player);
+        vision.enter(&room, journey.scene.at, &player);
         Ok(Prepared {
             journey,
             room,
@@ -298,15 +298,16 @@ impl SaveData<'_> {
 }
 
 impl Session<'_, '_> {
-    fn new_game(
+    pub(super) fn new_game(
         &mut self,
         commands: &mut Commands,
         storage: &mut Storage,
         setup: NewGame,
+        multiplayer: bool,
     ) -> Result<Option<usize>, String> {
-        let skip = self.coop.is_some() || setup.options[0];
+        let skip = multiplayer || setup.options[0];
         let campaign = setup.campaign()?;
-        if self.coop.is_some() {
+        if multiplayer {
             campaign.allow_coop()?;
         }
         let slot = campaign.rules.hardcore.map(usize::from);
@@ -350,7 +351,7 @@ impl Session<'_, '_> {
         request: Start,
     ) -> Result<(), String> {
         let slot = match request {
-            Start::New(setup) => self.new_game(commands, storage, setup)?,
+            Start::New(setup) => self.new_game(commands, storage, setup, self.coop.is_some())?,
             Start::Load(source) => {
                 let (path, slot) = match source {
                     SaveTarget::Slot(i) if i <= 10 => (storage.path(i), Some(i)),

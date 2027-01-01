@@ -381,7 +381,7 @@ impl Brain {
                     flight::Volley::primary(species, shooter).launch(
                         &mut self.demask,
                         context.commands,
-                        context.journey.at,
+                        context.journey.scene.at,
                         origin,
                         (self.target - origin).normalize_or(Vec2::X * self.facing),
                         true,

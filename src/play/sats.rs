@@ -1,5 +1,5 @@
-//! Sats, SatsCel and UnitPlayer.run. Planning reserves action points while
-//! the simulation is paused. The ordinary attack systems settle each use.
+//! Sats, SatsCel and UnitPlayer.run. Planning reserves action points.
+//! The ordinary attack systems settle each use.
 use super::*;
 use crate::{
     catalog::Id,
@@ -8,7 +8,6 @@ use crate::{
 };
 use std::collections::VecDeque;
 
-#[cfg(feature = "client")]
 mod input;
 #[cfg(feature = "client")]
 mod view;
@@ -43,7 +42,6 @@ pub(super) fn trap_visibility(object: &crate::room::Object) -> f32 {
     }
 }
 
-#[cfg(any(feature = "client", test))]
 fn ranged_look(
     room: &Room,
     player: &Player,
@@ -104,6 +102,13 @@ struct Order {
     started: bool,
 }
 
+impl SatsSpec {
+    fn reservation(&self, confidence: f32) -> Option<f32> {
+        let cost = self.cost / confidence;
+        (self.shots > 0 && cost.is_finite() && cost > 0.).then_some(cost)
+    }
+}
+
 // SatsCel.run tracks the current body center. A crouching actor retains
 // its standing sprite anchor even though its hittable center has moved.
 type Subject<'a> = (&'a Prop, (&'a Position, Option<&'a LowProfile>), &'a Health);
@@ -117,7 +122,6 @@ pub struct Sats {
     recovering: bool,
     settle: f32,
     revision: u64,
-    #[cfg(feature = "client")]
     screen: input::Screen,
 }
 
@@ -131,13 +135,27 @@ impl Default for Sats {
             recovering: false,
             settle: 0.,
             revision: 0,
-            #[cfg(feature = "client")]
             screen: default(),
         }
     }
 }
 
 impl Sats {
+    pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
+        // None means an intentional point shot. A lost lock must be refunded
+        // unless the shot is already in progress.
+        let remap = |old| target(old).unwrap_or(Entity::PLACEHOLDER);
+        for order in &mut self.orders {
+            order.target = order.target.map(remap);
+        }
+        if self.planning {
+            for item in &mut self.screen.candidates {
+                item.entity = remap(item.entity);
+            }
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(super) fn full(stats: &Vitals) -> Self {
         Self {
             available: stats.bonuses.value("maxOd", SATS_MAX_OD),
@@ -211,13 +229,10 @@ impl Sats {
         spec: &SatsSpec,
         confidence: f32,
     ) -> bool {
-        let cost = spec.cost / confidence;
-        if !self.planning
-            || spec.shots == 0
-            || !cost.is_finite()
-            || cost <= 0.
-            || cost > self.available()
-        {
+        let Some(cost) = spec.reservation(confidence) else {
+            return false;
+        };
+        if !self.planning || cost > self.available() {
             return false;
         }
         self.revision = self.revision.wrapping_add(1);
@@ -278,6 +293,10 @@ impl Sats {
     /// An exit carries the stroke or timed burst in progress, never the
     /// next trigger pull. The old target belongs to the room we left.
     pub(super) fn cross_room(&mut self, delta: Vec2, burst: Option<(OrderId, u8)>) {
+        if self.planning {
+            self.clear();
+            return;
+        }
         let Some(mut order) = self.orders.pop_front() else {
             return;
         };
@@ -379,9 +398,18 @@ fn unavailable(
     None
 }
 
-#[cfg(feature = "client")]
 fn permitted(room: &Room, stats: &Vitals) -> bool {
     !room.base && !stats.alicorn
+}
+
+pub(super) fn install(app: &mut App) {
+    app.add_systems(
+        FixedUpdate,
+        input::streamed
+            .in_set(ApplyControls)
+            .after(crate::input::ReadButtons)
+            .before(health::compulsion),
+    );
 }
 
 pub(super) fn step(

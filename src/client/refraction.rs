@@ -74,9 +74,9 @@ struct Projection {
 fn project(
     mut commands: Commands,
     title: Option<Res<Title>>,
-    sats: crate::LocalActor<&Sats>,
+    sats: Query<&Sats>,
     story: Res<crate::story::StoryState>,
-    players: Query<(&Senses, &Player, &AvatarView)>,
+    players: Query<(&Senses, &Player, &AvatarView, &super::PlayerId)>,
     avatars: Query<(&Sprite, &GlobalTransform, &Visibility)>,
     creatures: Query<(
         &crate::creature::view::Picture,
@@ -86,14 +86,22 @@ fn project(
     )>,
     enemies: Query<(&crate::creature::Brain, &crate::play::Health)>,
     images: Res<Assets<Image>>,
-    cameras: Query<(Entity, &Camera, &GlobalTransform, Has<Field>), With<Camera2d>>,
+    cameras: Query<
+        (
+            Entity,
+            &Camera,
+            &GlobalTransform,
+            Has<Field>,
+            &super::PlayerView,
+        ),
+        With<Camera2d>,
+    >,
 ) {
-    let enabled = title.is_none() && !sats.planning();
     // A screen-space pass would stamp the hidden silhouette on top of the
     // cabinet. Recesses leave the player in front of the scenery.
     use crate::room::CoverKind;
 
-    for (entity, camera, camera_pose, active) in &cameras {
+    for (entity, camera, camera_pose, active, view) in &cameras {
         let project_mask = |sprite: &Sprite, pose: &GlobalTransform, strength: f32, atlas: bool| {
             let mut uv_rect = vec4(0., 0., 1., 1.);
             let scale = camera.target_scaling_factor()?;
@@ -144,7 +152,7 @@ fn project(
             })
         };
         let mut masks = Vec::new();
-        if enabled {
+        if title.is_none() && !sats.get(view.operator).is_ok_and(Sats::planning) {
             for (picture, sprite, pose, visible) in &creatures {
                 if *visible != Visibility::Hidden
                     && let Ok((brain, hp)) = enemies.get(picture.0)
@@ -155,10 +163,10 @@ fn project(
                     masks.push(mask);
                 }
             }
-            for (senses, actor, avatar) in &players {
+            for (senses, actor, avatar, &id) in &players {
                 if senses.cloaked()
                     && !matches!(
-                        AvatarLayers::cover(actor, &story),
+                        AvatarLayers::cover(actor, &story, id),
                         Some(CoverKind::Edge | CoverKind::Center)
                     )
                     && let Ok((sprite, pose, visible)) = avatars.get(avatar.body)

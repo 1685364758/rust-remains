@@ -239,7 +239,7 @@ impl Moon {
         }
         flight::cast(
             battle.commands,
-            battle.journey.at,
+            battle.journey.scene.at,
             origin,
             self.cast_direction,
             (variant, species),
@@ -377,7 +377,7 @@ impl Brain {
             };
             (self.target, self.aimed_at_pet) = boss_target(
                 body.room,
-                battle.player,
+                (self.quarry, battle.player),
                 battle.pet,
                 chance,
                 battle.journey,

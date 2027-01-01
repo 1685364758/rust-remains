@@ -1,65 +1,53 @@
-//! Temporarily remove the guest's body from combat. The transport owns
-//! the reconnect deadline and authenticates the new connection.
+//! Disconnected seats retain the same portable components as a room crossing.
 use super::*;
+use journey::active::{self, PassengerBody};
 
 pub(super) struct Away {
-    visit: RoomVisit,
-    actor: Player,
-    bag: Inventory,
-    stats: Vitals,
-    sats: sats::Sats,
-    local: Option<(Bindings, crate::options::PickupFilter)>,
+    origin: Option<RoomVisit>,
+    body: PassengerBody,
+    observing: bool,
 }
 
-fn detach(
+pub(in crate::play) fn disengage(
     In(id): In<PlayerId>,
-    mut session: ResMut<Session>,
     mut journey: ResMut<Journey>,
     mut residents: journey::Residents,
-) -> Option<Entity> {
-    if id == PlayerId::HOST {
-        return None;
-    }
-    let entity = session.seats.get_mut(id.0 as usize)?.take()?;
+) {
     residents.forget_player(&mut journey, id);
-    Some(entity)
 }
 
-/// Retire an active or disconnected guest between simulation steps.
 pub fn leave(world: &mut World, id: PlayerId) -> bool {
-    match world.run_system_cached_with(detach, id).unwrap() {
-        Some(entity) => world.despawn(entity),
-        None => world.resource_mut::<Session>().away.remove(&id).is_some(),
-    }
+    suspend(world, id);
+    world.resource_mut::<Session>().away.remove(&id).is_some()
 }
 
 pub fn suspend(world: &mut World, id: PlayerId) -> bool {
-    let Some(entity) = world.run_system_cached_with(detach, id).unwrap() else {
+    if id == PlayerId::HOST {
+        return false;
+    }
+    let Some(away) = active::for_seat(world, id, |room| {
+        room.run_system_cached_with(disengage, id).unwrap();
+        let origin =
+            (!room.contains_resource::<active::Secondary>()).then(|| *room.resource::<RoomVisit>());
+        let mut body = PassengerBody::take(room, id);
+        let mut game = room.resource_mut::<Session>();
+        let observing = game.observing(id) != id;
+        game.set_spectating(id, false);
+        body.release_scene();
+        Away {
+            origin,
+            body,
+            observing,
+        }
+    }) else {
         return false;
     };
-    let visit = *world.resource::<RoomVisit>();
-    let mut guest = world.entity_mut(entity);
-    let local = guest.take::<Client>().map(|c| (c.bindings, c.pickups));
-    let (actor, bag, stats, mut sats) = guest
-        .take::<(Player, Inventory, Vitals, sats::Sats)>()
-        .unwrap();
-    sats.clear();
-    guest.despawn();
-    world.resource_mut::<Session>().away.insert(
-        id,
-        Away {
-            visit,
-            actor,
-            bag,
-            stats,
-            sats,
-            local,
-        },
-    );
+    world.resource_mut::<Session>().away.insert(id, away);
+    active::retire_empty(world);
     true
 }
 
-/// Restore from the authority's retained components, never from a client save.
+/// Rejoin the host if the session has moved on. Travelling never revives a player.
 pub fn resume(world: &mut World, id: PlayerId) -> bool {
     let mut players = world.query::<(&PlayerId, &Player, &Vitals)>();
     let game = world.resource::<Session>();
@@ -67,14 +55,15 @@ pub fn resume(world: &mut World, id: PlayerId) -> bool {
         return false;
     };
     let room = world.resource::<Room>();
-    let crossed = away.visit != game.visit;
+    let crossed = away.origin != Some(game.visit);
+    let actor = &away.body.player.actor;
     let size = if crossed {
-        away.actor.standing_size(room)
+        actor.standing_size(room)
     } else {
-        away.actor.size(room)
+        actor.size(room)
     };
-    let feet = if !crossed && room.clear_for(away.actor.feet, size) {
-        away.actor.feet
+    let feet = if !crossed && room.clear_for(actor.feet, size) {
+        actor.feet
     } else {
         let alive = players
             .iter(world)
@@ -90,51 +79,51 @@ pub fn resume(world: &mut World, id: PlayerId) -> bool {
             .collect::<Vec<_>>();
         room.beside_entry(at, size, &occupied)
     };
+    let host = world.get::<Vitals>(game.seats[0].unwrap()).unwrap();
+    let (finale, difficulty) = (host.alicorn, host.difficulty);
     let Away {
-        mut actor,
-        bag,
-        mut stats,
-        sats,
-        local,
+        mut body,
+        observing,
         ..
     } = world.resource_mut::<Session>().away.remove(&id).unwrap();
-    let down = stats.health <= 0.;
-    actor.teleport(feet);
-    actor.velocity = Vec2::ZERO;
-    actor.strike = None;
+    let player = &mut body.player;
+    if player.stats.difficulty != difficulty {
+        player.stats.difficulty = difficulty;
+        player.stats.recalculate(world.resource());
+    }
+    finale::sync_form(
+        finale,
+        &mut player.stats,
+        &mut player.bag,
+        world.resource(),
+        world.resource(),
+    );
+    if observing && !finale {
+        player.stats.resurrect();
+        player.sats.refill_for_transition(&player.stats);
+    }
+    player.actor.teleport(feet);
+    player.actor.velocity = Vec2::ZERO;
+    player.actor.strike = None;
+    player.inbox.restart();
     if crossed {
-        actor.enter_room(world.resource::<Room>(), feet, None);
-        stats.enter_room();
+        player
+            .actor
+            .enter_room(world.resource::<Room>(), feet, None);
+        player.stats.enter_room();
     }
-    let body = player_body(world.resource::<Room>(), actor, bag, stats);
-    let mut guest = world.spawn((id, crate::RemotePlayer, Inbox::default(), body));
-    guest.insert(sats);
-    let entity = guest.id();
-    if down && crossed {
-        world
-            .run_system_cached_with(revive, (entity, feet))
-            .unwrap();
-    } else if down {
-        guest.insert(Downed);
-    }
-    world.resource_mut::<Session>().seats[id.0 as usize] = Some(entity);
-    if let Some((bindings, pickups)) = local {
+    let entity = body.put(world, None);
+    if let Some(local) = world.entity_mut(entity).take::<Client>() {
         let mut client = Client::new(id, snapshot(world));
-        client.bindings = bindings;
-        client.pickups = pickups;
+        client.bindings = local.bindings;
+        client.pickups = local.pickups;
         world.entity_mut(entity).insert(client);
     }
+    if observing && finale {
+        world.resource_mut::<Session>().set_spectating(id, true);
+        world
+            .entity_mut(entity)
+            .insert((bevy::ecs::entity_disabling::Disabled, ColliderDisabled));
+    }
     true
-}
-
-fn revive(
-    In((entity, at)): In<(Entity, Vec2)>,
-    mut players: Query<journey::Passenger>,
-    room: Res<Room>,
-    pip: Res<crate::pip_data::PipData>,
-    mut sounds: MessageWriter<Cue>,
-) {
-    let mut player = players.get_mut(entity).unwrap();
-    player.rejoin(&room, at);
-    player.revive(&pip, &mut sounds);
 }

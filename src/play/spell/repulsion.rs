@@ -108,7 +108,7 @@ pub(in crate::play) fn repel(
                 actor.ladder = 0;
                 commands
                     .entity(entity)
-                    .insert(crate::creature::Thrown::repelled(journey.at));
+                    .insert(crate::creature::Thrown::repelled(journey.scene.at));
             }
         }
     }

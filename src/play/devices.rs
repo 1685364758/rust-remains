@@ -714,8 +714,9 @@ pub(super) fn step(
     mut out: Feedback,
 ) {
     let frames = time.delta_secs() * REFERENCE_HZ;
-    let can_trip = !out.contact.story.control_locked()
-        && players.iter().any(|(_, _, stats, _)| stats.health > 0.);
+    let can_trip = players
+        .iter()
+        .any(|(&id, _, stats, _)| stats.health > 0. && !out.contact.story.controls(id));
     for (prop, pos, hp, mut clock) in &mut devices {
         let index = prop.0;
         let obj = &room.objects[index];
@@ -741,8 +742,9 @@ pub(super) fn step(
         let nearest = |room: &Room, area: Option<Rect>| {
             players
                 .iter()
-                .filter(|(_, actor, stats, _)| {
+                .filter(|(id, actor, stats, _)| {
                     stats.health > 0.
+                        && !out.contact.story.controls(**id)
                         && area.is_none_or(|area| {
                             let (middle, size) = actor.bounds(room);
                             let tier = stats.trap_tier();
@@ -774,7 +776,7 @@ pub(super) fn step(
             let shot = clock.discharge(
                 &mut room.objects[index],
                 frames,
-                out.contact.story.control,
+                out.contact.story.control || can_trip,
                 &out.contact.data,
                 &out.contact.catalog,
                 |drop| {

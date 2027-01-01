@@ -38,9 +38,7 @@ pub(super) fn strike(commands: &mut Commands, hit: WallHit) {
 
 impl Brain {
     pub(super) fn breach_target(&self) -> bool {
-        self.tracking
-            || self.retaliation.is_some()
-            || self.following().is_some_and(|trail| trail.follows_player())
+        self.tracking || self.retaliation.is_some() || self.pursuing_player().is_some()
     }
 
     pub(super) fn door_force(&self, stats: &Stats, obj: &Object) -> f32 {

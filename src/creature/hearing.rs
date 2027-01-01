@@ -918,10 +918,7 @@ pub(super) fn alarms(
             Some(hostility),
         )
     };
-    let difficulty = players
-        .iter()
-        .find(|p| *p.0 == PlayerId::HOST)
-        .map_or(1., |(_, p, ..)| p.exertion.ear_mult);
+    let difficulty = players.first().map_or(1., |(_, p, ..)| p.exertion.ear_mult);
     for &event in events.read() {
         calls.broadcast(event);
     }

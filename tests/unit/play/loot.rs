@@ -299,6 +299,84 @@ fn pickup_world(journey: Journey, room: Room) -> World {
 
 #[test]
 #[ignore = "requires compiled inventory"]
+fn guests_deliver_world_items_and_borrow_keys_only_from_the_host() {
+    use bevy::ecs::system::RunSystemOnce;
+    let room = Room::test_grid(8, 5);
+    let feet = vec2(1., room.player.height * 0.5 - 0.125);
+    let mut world = pickup_world(Journey::default(), room);
+    world.init_resource::<Messages<HostPickup>>();
+    world.init_resource::<Time<Real>>();
+    let physiology = world.resource::<PipData>().physiology;
+    let [imported, found, trial, potion] = ["key_raiders", "key_sewer", "tool_calipers", "potHP"]
+        .map(|name| {
+            world
+                .resource::<Catalog>()
+                .find(GoodKind::Item, name, 0)
+                .unwrap()
+        });
+    let mut bag = Inventory::default();
+    bag.add_stack(imported, 1);
+    let guest = world
+        .spawn((
+            crate::RemotePlayer,
+            coop::GUEST,
+            Player::new(Vec2::X),
+            Vitals::new(physiology),
+            bag,
+        ))
+        .id();
+    let request = |name, origin| {
+        let mut spec = LootSpec::test_item(name, [0.25; 2]);
+        spec.origin = origin;
+        let mut drop = Drop::placed(spec, feet, PickupPolicy::Manual);
+        drop.take(coop::GUEST);
+        drop
+    };
+    world.spawn(request("key_sewer", LootOrigin::Ordinary));
+    world.spawn(request("potHP", LootOrigin::Important("cache".into())));
+    world.run_system_once(collect).unwrap();
+    world.spawn((
+        request("tool_calipers", LootOrigin::TrialDelivery),
+        physics::FellIntoPit,
+    ));
+    world.run_system_once(pit_receipts).unwrap();
+    let host = world
+        .spawn((
+            PlayerId::HOST,
+            Player::new(Vec2::ZERO),
+            Vitals::new(physiology),
+            Inventory::default(),
+        ))
+        .id();
+    world.run_system_once(give_host_pickups).unwrap();
+    world.run_system_once(share_keys).unwrap();
+    let visitor = world.get::<Inventory>(guest).unwrap();
+    let owner = world.get::<Inventory>(host).unwrap();
+    assert_eq!(
+        [imported, found, trial, potion].map(|id| visitor.quantity(id)),
+        [1, 0, 0, 1]
+    );
+    assert_eq!(
+        [imported, found, trial, potion].map(|id| owner.quantity(id)),
+        [0, 1, 1, 0]
+    );
+    let catalog = world.resource::<Catalog>();
+    let journey = world.resource::<Journey>();
+    let mut door = crate::content::test_land("nio")
+        .rooms
+        .into_values()
+        .flat_map(|room| room.objects)
+        .find(|obj| obj.lock_key == "key_sewer" && obj.lock.level > 0)
+        .unwrap();
+    assert!(door.unlock_with_key(visitor, catalog, journey));
+    door.lock.level = 1;
+    door.lock_key = "key_raiders".into();
+    assert!(!door.unlock_with_key(owner, catalog, journey));
+    assert!(door.unlock_with_key(visitor, catalog, journey));
+}
+
+#[test]
+#[ignore = "requires compiled inventory"]
 fn a_pickup_has_one_recipient_by_request_then_reach_then_distance_then_id() {
     use bevy::ecs::system::RunSystemOnce;
     let room = Room::test_grid(8, 5);
@@ -460,10 +538,11 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
     assert!(world.get::<Drop>(item).unwrap().available_for_lift());
     assert!(world.resource::<Messages<Trigger>>().is_empty());
 
-    // Even an eligible stack stays on the floor until the team can leave.
-    world.init_resource::<coop::Session>();
+    // The host exits with the party. The nearest eligible guest can
+    // collect loose supplies without standing right at the exit.
     world.get_mut::<Player>(host).unwrap().feet = door;
-    let stats = Vitals::new(world.resource::<PipData>().physiology);
+    let mut stats = Vitals::new(world.resource::<PipData>().physiology);
+    stats.progress.rules.limited_weight = true;
     let guest = world
         .spawn((
             PlayerId(1),
@@ -480,8 +559,11 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
         ))
         .id();
     world.run_system_once(collect).unwrap();
-    assert!(world.get::<Drop>(spare).is_some());
-    world.get_mut::<Player>(guest).unwrap().feet = door;
-    world.run_system_once(collect).unwrap();
     assert!(world.get::<Drop>(spare).is_none());
+    let potion = world
+        .resource::<Catalog>()
+        .find(GoodKind::Item, "potHP", 0)
+        .unwrap();
+    assert_eq!(world.get::<Inventory>(guest).unwrap().quantity(potion), 1);
+    assert!(world.get::<Drop>(item).is_some());
 }

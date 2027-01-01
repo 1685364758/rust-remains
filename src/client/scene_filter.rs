@@ -56,12 +56,14 @@ fn toggle(
         &Camera,
         &Projection,
         &BlastPreview,
+        Option<&super::GuestView>,
         Option<&SceneFilter>,
     )>,
     mut commands: Commands,
 ) {
-    for (entity, camera, projection, blast, current) in &cameras {
-        let filter = if let Some(matrix) = story.scene_color {
+    for (entity, camera, projection, blast, guest, current) in &cameras {
+        let script = story.for_actor(super::GuestView::seat(guest));
+        let filter = if let Some(matrix) = script.and_then(|s| s.scene_color) {
             Some(SceneFilter::Color(matrix))
         } else if let Some(ring) = blast.0 {
             let blur = match projection {

@@ -8,6 +8,7 @@ use crate::{
 use bevy::ecs::{change_detection::Tick, system::SystemChangeTick};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod active;
 mod alarm;
 #[cfg(feature = "client")]
 mod difficulty;
@@ -42,6 +43,20 @@ pub(super) struct ResidentsAtRest {
     pub arrivals: BTreeMap<usize, Emergence>,
     pub motion: RoomMotion,
     pub(super) after: offscreen::Window,
+    pub(super) handoff: Option<Box<Handoff>>,
+}
+
+// An occupied room can change ECS worlds when the host crosses a seam.
+// These clocks belong to the current visit only, never to a sleeping room.
+#[derive(Default)]
+pub(super) struct Handoff {
+    score: CombatScore,
+    last_spotted: Option<RoomKey>,
+    ambush: bool,
+    pub(super) boss: Option<usize>,
+    pub(super) closing: BTreeMap<usize, events::AutoClose>,
+    pub(super) emitters: BTreeMap<usize, electrical::Emitter>,
+    pub(super) training: BTreeMap<usize, crate::creature::Ailments>,
 }
 
 impl ResidentsAtRest {
@@ -131,12 +146,13 @@ impl RoomMotion {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Boundary {
-    Passage(crate::room::RoomKey, Vec2),
+    Passage(RoomKey, Vec2),
     Fall,
 }
 
-struct Passage {
-    to: crate::room::RoomKey,
+#[derive(Clone, Copy)]
+pub(super) struct Passage {
+    to: RoomKey,
     feet: Vec2,
     arrival: Arrival,
 }
@@ -255,8 +271,8 @@ impl Lock {
 /// re-enters the existing land. Neither one implies taking the next floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LandEntry {
-    Transfer(Option<crate::room::RoomKey>),
-    Exit(Option<crate::room::RoomKey>),
+    Transfer(Option<RoomKey>),
+    Exit(Option<RoomKey>),
     Encounter {
         flag: String,
         passed: bool,
@@ -269,15 +285,49 @@ pub(crate) enum LandEntry {
     NextFloor,
 }
 
+/// One land and its ongoing simulation. Checkpoints, sleeping residents and
+/// pending crossings stay here when the active room or the campaign moves.
 #[derive(Default, Resource)]
 pub struct Journey {
-    pub at: crate::room::RoomKey,
+    pub campaign: CampaignState,
+    pub scene: RoomState,
     pub region: Region,
     // The active room is removed from Region. A single-room land can
     // therefore have no remaining room from which to infer its name.
     region_id: String,
+    /// Land level for limited drops stays constant across visits.
+    pub(super) loot_level: u32,
+    pub(crate) travel: Option<(String, LandEntry)>,
+    // Keep the local respawn available until a transfer to the clinic commits.
+    pub(super) respawn_pending: bool,
+    cliff_rescue: Option<(RoomKey, Vec2)>,
+    pub checkpoint: Option<(RoomKey, Vec2)>,
+    // Land.aliAlarm outlives the current room but not a new land instance.
+    pub(crate) alicorn_alarm: bool,
+    drops: BTreeMap<RoomKey, Vec<Drop>>,
+    // Only this expedition retains motion and fuses. A regenerated land
+    // and a disk restore both start with a fresh Journey.
+    rooms: BTreeMap<RoomKey, ResidentsAtRest>,
+    // Reuse the initialized Avian schedules of the room just entered.
+    // No live body or contact survives a return to the pool.
+    idle_physics: Option<Box<rigid::Scene>>,
+    schedule: scheduler::RoomSchedule,
+    #[cfg(feature = "client")]
+    evacuation: Option<Box<evacuation::Evacuation>>,
+    traffic: transfer::Traffic,
+    transits: Vec<active::Transit>,
+    pub(super) survey: vision::Survey,
+    bosses: BTreeMap<RoomKey, BTreeMap<usize, SleepingCreature>>,
+}
+
+/// Shared by the expedition and occupied camps. The save format remains a
+/// separate projection of the persistent parts of this state.
+#[derive(Default)]
+pub struct CampaignState {
     /// Persistent story flags, including quest starts and one-shot item lessons.
     pub triggers: BTreeSet<String>,
+    /// Borrowed for one multiplayer step. Never part of either actor's save.
+    pub(super) host_keys: Vec<crate::catalog::Id>,
     pub notes: Vec<String>,
     /// A recorded zero also reveals the entry for a rescued phoenix.
     pub defeats: BTreeMap<String, u32>,
@@ -285,12 +335,7 @@ pub struct Journey {
     /// Current session reservations, including unclaimed rolls on the floor.
     /// Permanent pickup counts live in the corresponding trigger.
     pub(crate) book_drops: BTreeMap<String, u32>,
-    /// Land level for limited drops stays constant across visits.
-    pub(super) loot_level: u32,
-    pub(crate) travel: Option<(String, LandEntry)>,
-    // Keep the local respawn available until a transfer to the clinic commits.
-    pub(super) respawn_pending: bool,
-    cliff_rescue: Option<(RoomKey, Vec2)>,
+    pub(super) guest_travel: Vec<(PlayerId, String, LandEntry)>,
     /// Unlocked floors loaded without a live expedition. Once entered, the
     /// running floor owns its progress until the next save.
     #[cfg(feature = "client")]
@@ -302,33 +347,24 @@ pub struct Journey {
     pub(crate) expedition: Option<String>,
     #[cfg(feature = "client")]
     pub(crate) vendors: crate::pip::VendorLedger,
-    passage: Option<Passage>,
     #[cfg(feature = "client")]
     pub(crate) visited: BTreeMap<String, JourneySave>,
-    pub checkpoint: Option<(crate::room::RoomKey, Vec2)>,
-    battle: f32,
+}
+
+/// Runtime state of one occupied room. Entity IDs never leave its world.
+#[derive(Default)]
+pub struct RoomState {
+    pub at: RoomKey,
+    passage: Option<Passage>,
+    battle: smallvec::SmallVec<[f32; 2]>,
     pub(crate) boss: Option<Entity>,
     surface_ambush: bool,
     pub(super) material_sounds: strike::MaterialSounds,
-    last_spotted: Option<crate::room::RoomKey>,
+    last_spotted: Option<RoomKey>,
     pub(crate) score: CombatScore,
     pub(super) alert: encounters::Alert,
-    // Land.aliAlarm outlives the current room but not a new land instance.
-    pub(crate) alicorn_alarm: bool,
-    drops: BTreeMap<crate::room::RoomKey, Vec<Drop>>,
-    // Only this expedition retains motion and fuses. A regenerated land
-    // and a disk restore both start with a fresh Journey.
-    rooms: BTreeMap<RoomKey, ResidentsAtRest>,
     // Terrain and velocity writeback observed by the active room's solver.
     last_solve: Option<(u32, Tick)>,
-    // Reuse the initialized Avian schedules of the room just entered.
-    // No live body or contact survives a return to the pool.
-    idle_physics: Option<Box<rigid::Scene>>,
-    schedule: scheduler::RoomSchedule,
-    #[cfg(feature = "client")]
-    evacuation: Option<Box<evacuation::Evacuation>>,
-    traffic: transfer::Traffic,
-    bosses: BTreeMap<crate::room::RoomKey, BTreeMap<usize, SleepingCreature>>,
 }
 
 impl Object {
@@ -509,7 +545,7 @@ impl Room {
             // Unit.addVisual checks @trig once on entry. A script may change
             // the flag during the encounter without removing its living actor.
             if obj.kind == Kind::Creature && !obj.condition.is_empty() {
-                obj.enabled = journey.triggers.contains(&obj.condition);
+                obj.enabled = journey.campaign.triggers.contains(&obj.condition);
             } else if !returning && obj.is_bystander() {
                 // UnitPonPon.setNull keeps the crowd on an immediate round trip.
                 obj.enabled = fastrand::f32() < 0.4;
@@ -601,6 +637,11 @@ pub(super) fn record_limited_pickup(flags: &mut BTreeSet<String>, name: &str) {
 }
 
 impl Journey {
+    #[cfg(feature = "client")]
+    pub(super) fn swap_campaign(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.campaign, &mut other.campaign);
+    }
+
     fn reforming_slots(&self) -> impl Iterator<Item = transfer::Slot> {
         self.rooms.iter().flat_map(|(&at, cache)| {
             cache
@@ -612,11 +653,11 @@ impl Journey {
     }
 
     pub(crate) fn trigger_value(&self, key: &str) -> i32 {
-        trigger_value(&self.triggers, key)
+        trigger_value(&self.campaign.triggers, key)
     }
 
     pub(crate) fn set_trigger(&mut self, key: &str, value: &str) {
-        set_trigger(&mut self.triggers, key, value);
+        set_trigger(&mut self.campaign.triggers, key, value);
     }
 
     // Game.prepare assigns baseId once. Other settlements have main
@@ -625,40 +666,57 @@ impl Journey {
 
     #[cfg(feature = "client")]
     pub(crate) fn unlocked_stage(&self, id: &str) -> Option<u8> {
-        self.runs
+        self.campaign
+            .runs
             .get(id)
             .map(crate::room::expedition::Run::unlocked_stage)
-            .or_else(|| self.stages.get(id).copied())
+            .or_else(|| self.campaign.stages.get(id).copied())
     }
 
     /// Flash records a visit independently of whether the floor can be restored.
     #[cfg(feature = "client")]
     pub(crate) fn visited_land(&self, id: &str) -> bool {
-        self.visited.contains_key(id)
+        self.campaign.visited.contains_key(id)
             || self.unlocked_stage(id).is_some()
-            || self.triggers.contains(&format!("{id}_visited"))
+            || self.campaign.triggers.contains(&format!("{id}_visited"))
     }
 
     /// The world map tracks the whole location, independent of individual floor exits.
     pub(crate) fn land_cleared(&self, id: &str) -> bool {
-        self.triggers.contains(&format!("passed_{id}"))
+        self.campaign.triggers.contains(&format!("passed_{id}"))
     }
 
     pub(super) fn current_land_cleared(&self) -> bool {
         self.land_cleared(&self.region_id)
     }
 
+    pub(super) fn depart(
+        &mut self,
+        owner: PlayerId,
+        destination: String,
+        via: LandEntry,
+        story: &mut StoryState,
+    ) {
+        if owner == PlayerId::HOST {
+            self.travel = Some((destination, via));
+            story.depart();
+        } else {
+            self.campaign.guest_travel.push((owner, destination, via));
+        }
+    }
+
     pub(super) fn reach_home(&mut self) {
-        self.base = Some(Self::HOME.into());
-        self.triggers.insert("rbl_visited".into());
-        self.triggers.remove("noreturn");
-        self.triggers.remove("nomed");
+        self.campaign.base = Some(Self::HOME.into());
+        self.campaign.triggers.insert("rbl_visited".into());
+        self.campaign.triggers.remove("noreturn");
+        self.campaign.triggers.remove("nomed");
     }
 
     #[cfg(feature = "client")]
     fn emergency_base(&self, room: &Room, atlas: Option<&super::save::Atlas>) -> Option<&str> {
-        let id = self.base.as_deref()?;
-        (room.region != id && self.visited.contains_key(id) && atlas?.includes(id)).then_some(id)
+        let id = self.campaign.base.as_deref()?;
+        (room.region != id && self.campaign.visited.contains_key(id) && atlas?.includes(id))
+            .then_some(id)
     }
 
     /// Titles show the floor being entered. The world map shows the
@@ -666,67 +724,97 @@ impl Journey {
     #[cfg(feature = "client")]
     pub(crate) fn floor(&self, region: &str) -> Option<u32> {
         self.region.exit?;
-        self.runs.get(region).map(|run| u32::from(run.stage) + 1)
+        self.campaign
+            .runs
+            .get(region)
+            .map(|run| u32::from(run.stage) + 1)
     }
 
     pub(crate) fn exit_blocked(&self) -> bool {
-        self.in_battle() || self.alert.active()
+        self.in_battle() || self.scene.alert.active()
     }
 
     pub(crate) fn room_locked(&self) -> bool {
-        self.boss_fight() || self.surface_ambush
+        self.boss_fight() || self.scene.surface_ambush
     }
 
     pub(crate) fn boss_fight(&self) -> bool {
-        self.boss.is_some()
+        self.scene.boss.is_some()
     }
 
     pub(crate) fn in_battle(&self) -> bool {
-        self.battle > 0. || self.boss_fight()
+        self.boss_fight() || self.scene.battle.iter().any(|&left| left > 0.)
+    }
+
+    pub(crate) fn in_combat(&self, id: PlayerId) -> bool {
+        self.boss_fight()
+            || self
+                .scene
+                .battle
+                .get(id.0 as usize)
+                .is_some_and(|&left| left > 0.)
+    }
+
+    pub(crate) fn take_combat(&mut self, id: PlayerId) -> f32 {
+        self.scene
+            .battle
+            .get_mut(id.0 as usize)
+            .map_or(0., std::mem::take)
+    }
+
+    pub(crate) fn resume_combat(&mut self, id: PlayerId, left: f32) {
+        let seat = id.0 as usize;
+        if seat >= self.scene.battle.len() {
+            if left == 0. {
+                return;
+            }
+            self.scene.battle.resize(seat + 1, 0.);
+        }
+        self.scene.battle[seat] = left;
     }
 
     /// A pursuit or remembered target can sustain combat without a new
     /// sighting. In particular it must not spend another room's bonus.
-    pub(crate) fn engage(&mut self, music: Option<&crate::creature::CombatTrack>) {
+    pub(crate) fn engage(&mut self, id: PlayerId, music: Option<&crate::creature::CombatTrack>) {
         if self.cliff_rescue.is_some() {
             return;
         }
-        self.battle = 120.;
+        self.resume_combat(id, 120.);
         if let Some(track) = music {
-            self.score.sighted(track);
+            self.scene.score.sighted(track);
         }
     }
 
     /// Record the room where contact was confirmed, independent of the
     /// observer's spawn room. An actual boss engagement also counts.
-    pub(crate) fn spotted(&mut self, music: Option<&crate::creature::CombatTrack>) {
+    pub(crate) fn spotted(&mut self, id: PlayerId, music: Option<&crate::creature::CombatTrack>) {
         if self.cliff_rescue.is_some() {
             return;
         }
-        self.engage(music);
-        if self.last_spotted != Some(self.at) {
-            self.last_spotted = Some(self.at);
-            self.triggers
-                .insert(Self::discovery_key(&self.region_id, self.at));
+        self.engage(id, music);
+        if self.scene.last_spotted != Some(self.scene.at) {
+            self.scene.last_spotted = Some(self.scene.at);
+            self.campaign
+                .triggers
+                .insert(Self::discovery_key(&self.region_id, self.scene.at));
         }
     }
 
     // Room contact and its music end here. Pursuit can keep the battle
     // timer alive across an exit.
     fn clear_encounter(&mut self) {
-        self.boss = None;
-        self.last_spotted = None;
-        self.score = default();
+        self.scene.boss = None;
+        self.scene.last_spotted = None;
+        self.scene.score = default();
     }
 
-    pub(crate) fn enemy_died(&mut self) {
-        self.battle = self.battle.min(30.);
+    pub(crate) fn enemy_died(&mut self, id: PlayerId) {
+        if let Some(left) = self.scene.battle.get_mut(id.0 as usize) {
+            *left = (*left).min(30.);
+        }
     }
 
-    pub fn enter(
-        region: Region,
-        start: Option<crate::room::RoomKey>,
-    ) -> Result<(Self, Room), &'static str> {
+    pub fn enter(region: Region, start: Option<RoomKey>) -> Result<(Self, Room), &'static str> {
         Self::enter_with_triggers(region, start, &BTreeSet::new())
     }
 
@@ -818,7 +906,7 @@ impl Journey {
 
     pub(super) fn enter_with_triggers(
         mut region: Region,
-        start: Option<crate::room::RoomKey>,
+        start: Option<RoomKey>,
         triggers: &BTreeSet<String>,
     ) -> Result<(Self, Room), &'static str> {
         // A direct start in a level-scaled land (including a skipped
@@ -873,20 +961,23 @@ impl Journey {
             .into_iter()
             .collect();
         let mut journey = Self {
-            at,
+            scene: RoomState { at, ..default() },
+            campaign: CampaignState {
+                #[cfg(feature = "client")]
+                trial_plans: region
+                    .exit
+                    .is_some()
+                    .then(|| (room.region.clone(), plan))
+                    .into_iter()
+                    .collect(),
+                runs,
+                expedition: procedural.then(|| room.region.clone()),
+                ..default()
+            },
             checkpoint,
             region_id: room.region.clone(),
             loot_level: region.scaled_level.unwrap_or(0),
-            #[cfg(feature = "client")]
-            trial_plans: region
-                .exit
-                .is_some()
-                .then(|| (room.region.clone(), plan))
-                .into_iter()
-                .collect(),
-            runs,
             drops,
-            expedition: procedural.then(|| room.region.clone()),
             region,
             ..default()
         };
@@ -909,7 +1000,7 @@ impl Journey {
         if chance <= 0. {
             return;
         }
-        let Some(run) = self.runs.get(&active.region) else {
+        let Some(run) = self.campaign.runs.get(&active.region) else {
             return;
         };
         let mut rng = fastrand::Rng::new();
@@ -917,7 +1008,7 @@ impl Journey {
             .region
             .rooms
             .iter()
-            .chain(std::iter::once((&self.at, active)))
+            .chain(std::iter::once((&self.scene.at, active)))
         {
             if rng.f32() >= chance {
                 continue;
@@ -931,7 +1022,7 @@ impl Journey {
 
     /// The active room transfers its floor items to ECS exactly once.
     pub(super) fn take_floor(&mut self) -> Vec<Drop> {
-        self.drops.remove(&self.at).unwrap_or_default()
+        self.drops.remove(&self.scene.at).unwrap_or_default()
     }
 
     pub(super) fn take_residents(&mut self, at: RoomKey) -> ResidentsAtRest {
@@ -940,17 +1031,17 @@ impl Journey {
 
     #[cfg(feature = "client")]
     pub(super) fn reset_visit(&mut self, id: &str, color: Option<String>) {
-        let at = self.at;
+        let at = self.scene.at;
         self.rooms.remove(&at);
         self.bosses.remove(&at);
         self.drops.remove(&at);
-        self.passage = None;
+        self.scene.passage = None;
         self.checkpoint = self.checkpoint.filter(|(key, _)| *key != at);
         self.clear_encounter();
-        self.triggers.remove(&Self::discovery_key(id, at));
-        self.alert = default();
-        self.battle = 0.;
-        self.surface_ambush = false;
+        self.campaign.triggers.remove(&Self::discovery_key(id, at));
+        self.scene.alert = default();
+        self.scene.battle.clear();
+        self.scene.surface_ambush = false;
         self.region.colors.remove(&at);
         if let Some(color) = color {
             self.region.colors.insert(at, color);
@@ -981,24 +1072,30 @@ impl Journey {
 
     pub(super) fn set_power(&mut self, room: &mut Room, power: crate::room::GridPower) {
         room.set_power(power);
-        self.region.colors.insert(self.at, power.color().into());
+        self.region
+            .colors
+            .insert(self.scene.at, power.color().into());
     }
 
     #[cfg(feature = "client")]
     pub fn tint(&self) -> Color {
-        let [r, g, b] =
-            crate::room::tint_rgb(self.region.colors.get(&self.at).map_or("", String::as_str));
+        let [r, g, b] = crate::room::tint_rgb(
+            self.region
+                .colors
+                .get(&self.scene.at)
+                .map_or("", String::as_str),
+        );
         Color::srgb(r, g, b)
     }
 
     pub(crate) fn other_floor(&self) -> RoomKey {
-        let [x, y, z] = self.at;
+        let [x, y, z] = self.scene.at;
         [x, y, 1 - z]
     }
 
     fn gate_destination(&self, door: &Object) -> Option<RoomKey> {
         match door.kind {
-            Kind::Trial => self.region.trial_destination(self.at, &door.label),
+            Kind::Trial => self.region.trial_destination(self.scene.at, &door.label),
             Kind::StageGate => self.region.exit,
             _ => None,
         }
@@ -1024,13 +1121,13 @@ impl Journey {
         size: Vec2,
     ) -> bool {
         let door = &room.objects[slot];
-        if self.passage.is_some() {
+        if self.scene.passage.is_some() {
             return true;
         }
         let Some((to, feet)) = self.door_entry(room, door, size) else {
             return false;
         };
-        self.passage = Some(Passage {
+        self.scene.passage = Some(Passage {
             to,
             feet,
             arrival: Arrival::Door {
@@ -1063,9 +1160,9 @@ impl Journey {
         }
         let trial = room.trial.as_ref().map(|t| t.id.as_str());
         let to = match door.kind {
-            Kind::Backtrack if trial.is_some() => *self.region.trial_origins.get(&self.at)?,
-            Kind::Backtrack => self.runs.get(&room.region)?.entrance?,
-            Kind::StageGate if !self.runs.contains_key(&room.region) => return None,
+            Kind::Backtrack if trial.is_some() => *self.region.trial_origins.get(&self.scene.at)?,
+            Kind::Backtrack => self.campaign.runs.get(&room.region)?.entrance?,
+            Kind::StageGate if !self.campaign.runs.contains_key(&room.region) => return None,
             _ => self.gate_destination(door)?,
         };
         let dest = self.region.rooms.get(&to)?;
@@ -1085,14 +1182,14 @@ impl Journey {
 
     #[cfg(feature = "client")]
     pub(super) fn debug_passage(&mut self, to: RoomKey, feet: Vec2) -> bool {
-        if self.passage.is_some()
-            || to == self.at
+        if self.scene.passage.is_some()
+            || to == self.scene.at
             || !self.region.rooms.contains_key(&to)
             || self.boss_fight() && self.region_id != super::debug::QUEST_HALL
         {
             return false;
         }
-        self.passage = Some(Passage {
+        self.scene.passage = Some(Passage {
             to,
             feet,
             arrival: Arrival::Recall,
@@ -1107,7 +1204,7 @@ impl Journey {
         let Some(feet) = self.region.rooms.get(&to).and_then(Room::spawn_point) else {
             return false;
         };
-        self.passage = Some(Passage {
+        self.scene.passage = Some(Passage {
             to,
             feet,
             arrival: Arrival::Script,
@@ -1115,31 +1212,12 @@ impl Journey {
         true
     }
 
-    pub(super) fn sweeping_prizes(
-        &self,
-        room: &Room,
-        players: &loot::Recipients,
-        party: bool,
-    ) -> bool {
-        let Some(passage) = &self.passage else {
-            return false;
-        };
-        if !room.cleared_trial() {
-            return false;
-        }
-        if !party {
-            return true;
-        }
-        // A request at a trial door is not yet a departure. Don't vacuum
-        // remote loot while the rest of the party is still in the room.
-        passage
-            .door_owner()
-            .is_none_or(|id| players.iter().any(|p| *p.id == id))
-            && players.iter().all(|p| {
-                passage
-                    .accompany(room, self, *p.id, p.actor, p.stats, p.focus)
-                    .is_some()
-            })
+    pub(super) fn sweeping_prizes(&self, room: &Room) -> bool {
+        room.cleared_trial()
+            && self
+                .scene
+                .passage
+                .is_some_and(|p| p.owner() == PlayerId::HOST)
     }
 
     // An explicit land coordinate takes priority over the current checkpoint
@@ -1147,11 +1225,11 @@ impl Journey {
     #[cfg(any(feature = "client", test))]
     pub(super) fn arrive_at(
         &mut self,
-        at: crate::room::RoomKey,
+        at: RoomKey,
         room: &mut Room,
         floor: &mut Vec<Drop>,
     ) -> Result<(), &'static str> {
-        if at != self.at {
+        if at != self.scene.at {
             let next = self
                 .region
                 .rooms
@@ -1159,33 +1237,33 @@ impl Journey {
                 .ok_or("unknown arrival room")?;
             self.region
                 .rooms
-                .insert(self.at, std::mem::replace(room, next));
+                .insert(self.scene.at, std::mem::replace(room, next));
             let next = self.drops.remove(&at).unwrap_or_default();
             let previous = std::mem::replace(floor, next);
             if !previous.is_empty() {
-                self.drops.insert(self.at, previous);
+                self.drops.insert(self.scene.at, previous);
             }
-            self.at = at;
+            self.scene.at = at;
         }
         Ok(())
     }
 
     pub(super) fn cliff_below(&self, room: &Room) -> bool {
-        let [x, y, z] = self.at;
+        let [x, y, z] = self.scene.at;
         !room.open_sky
             && (!self.boss_fight() || room.camp_challenge())
             && (room.trial.is_some() || !self.region.rooms.contains_key(&[x, y + 1, z]))
             && self.recall_point(room).is_some()
     }
 
-    fn recall_point(&self, room: &Room) -> Option<(crate::room::RoomKey, Vec2)> {
+    fn recall_point(&self, room: &Room) -> Option<(RoomKey, Vec2)> {
         self.checkpoint
             .filter(|(key, _)| {
                 !room.camp_challenge() || !self.region.trial_origins.contains_key(key)
             })
             .or_else(|| {
                 let start = self.region.start;
-                let entrance = if start == self.at {
+                let entrance = if start == self.scene.at {
                     room
                 } else {
                     self.region.rooms.get(&start)?
@@ -1232,7 +1310,7 @@ impl Journey {
         outward: Vec2,
     ) -> Option<Boundary> {
         let half = size.x * 0.5;
-        let [x, y, z] = self.at;
+        let [x, y, z] = self.scene.at;
         // Land.gotoLoc treats each trial as a separate map. Its entrance
         // coordinates must never connect two unrelated trial interiors.
         let neighbor = |key| self.region.rooms.get(&key).filter(|_| room.trial.is_none());
@@ -1361,7 +1439,7 @@ pub(super) fn init_transfer(world: &mut World) {
 }
 
 pub(super) fn record_solve(room: Res<Room>, mut journey: ResMut<Journey>, tick: SystemChangeTick) {
-    journey.last_solve = Some((room.sight.revision, tick.this_run()));
+    journey.scene.last_solve = Some((room.sight.revision, tick.this_run()));
 }
 
 #[derive(QueryData)]
@@ -1375,13 +1453,16 @@ pub(super) struct Controller {
 impl ControllerItem<'_, '_> {
     // Both a resident crossing a seam and a player leaving the room retire
     // the entity. Capture any pursuit before clearing its local targets.
-    fn retire(self, position: Position, health: Health) -> SleepingCreature {
-        let mut brain = std::mem::take(self.brain.into_inner());
-        brain.forget_lift();
+    fn retire(mut self, position: Position, health: Health) -> SleepingCreature {
+        self.brain.forget_lift();
+        self.capture(position, health)
+    }
+
+    fn capture(self, position: Position, health: Health) -> SleepingCreature {
         SleepingCreature {
             position,
             health,
-            brain,
+            brain: std::mem::take(self.brain.into_inner()),
             resistance: self.resistance.clone(),
             exposure: self.exposure.copied(),
         }
@@ -1397,6 +1478,9 @@ struct LeavingProp {
     travel: Option<&'static platforms::Travel>,
     sensor: Option<&'static hazards::Clock>,
     device: Option<&'static devices::Clock>,
+    closing: Option<&'static events::AutoClose>,
+    emitter: Option<&'static electrical::Emitter>,
+    training: Option<&'static crate::creature::Ailments>,
     body: Option<rigid::Body>,
 }
 
@@ -1432,8 +1516,8 @@ impl Residents<'_, '_> {
     }
 
     pub(super) fn forget_player(&mut self, journey: &mut Journey, id: PlayerId) {
-        if journey.passage.as_ref().and_then(Passage::door_owner) == Some(id) {
-            journey.passage = None;
+        if journey.scene.passage.as_ref().and_then(Passage::door_owner) == Some(id) {
+            journey.scene.passage = None;
         }
         for prop in &mut self.props {
             if let Some(mut unit) = prop.creature {
@@ -1460,12 +1544,28 @@ fn park(
     trail: Option<Pursuit>,
     held: &[Entity],
 ) {
-    let from = journey.at;
+    let from = journey.scene.at;
+    let live = journey.schedule.occupied(from);
     let mut leaving = ResidentsAtRest::default();
+    if live {
+        leaving.handoff = Some(Box::new(Handoff {
+            score: std::mem::take(&mut journey.scene.score),
+            last_spotted: journey.scene.last_spotted,
+            ambush: journey.scene.surface_ambush,
+            boss: journey
+                .scene
+                .boss
+                .and_then(|id| residents.contacts.props.get(id).ok())
+                .map(|p| p.0),
+            ..default()
+        }));
+    }
+    let training = !live && room.train;
+    let trial = room.trial.as_ref().filter(|_| !live);
     let motion = &mut leaving.motion;
-    if !room.train {
+    if !training {
         for (item, hp) in &residents.projectiles {
-            if (room.trial.is_none() || hp.is_some())
+            if (trial.is_none() || hp.is_some())
                 && let Some(item) = item.for_departure()
             {
                 motion.add_projectile(item, hp.copied(), None);
@@ -1474,21 +1574,22 @@ fn park(
     }
     // Location.reactivate forces a reset inside unfinished trials even
     // after an immediate round trip. Killed residents remain dead.
-    let stacking = room.stacking_trial();
-    let reset_trial = room.trial.as_ref().is_some_and(|trial| !trial.closed);
+    let stacking = trial.is_some() && room.stacking_trial();
+    let reset_trial = trial.is_some_and(|trial| !trial.closed);
     let flights = std::mem::take(&mut *residents.flights);
-    let free = !room.train && room.trial.is_none();
+    let free = !training && trial.is_none();
     let trail = trail.filter(|_| free);
     if free {
         leaving.after = offscreen::Window::depart(residents);
         flights.park(&mut leaving.after.shots);
-        leaving.after.alert = std::mem::take(&mut journey.alert);
+        leaving.after.alert = std::mem::take(&mut journey.scene.alert);
     }
     // A fracture after landing invalidates support for the next step. Its
     // impulse updates Avian velocities before Sleeping is removed, so only
     // carry writes newer than the solve, never residual sleeping drift.
     let now = residents.tick.this_run();
     let (revision, since) = journey
+        .scene
         .last_solve
         .take()
         .unwrap_or((room.sight.revision, now));
@@ -1504,24 +1605,44 @@ fn park(
         .then_some((velocity.0, spin.0))
     };
     let base = room.base;
-    let reset_ring = room
-        .objects
-        .iter()
-        .any(|actor| actor.is_blood_moon() && !actor.keeps_boss_wounds(base));
-    for prop in &mut residents.props {
+    let reset_ring = !live
+        && room
+            .objects
+            .iter()
+            .any(|actor| actor.is_blood_moon() && !actor.keeps_boss_wounds(base));
+    for mut prop in &mut residents.props {
         let active = prop.active;
         let entity = active.entity;
         let index = active.prop.0;
         let pos = *active.position;
-        let reset_pose =
-            room.resets_furniture(index) && !journey.traffic.origins.contains_key(&(from, index));
+        let reset_pose = !live
+            && room.resets_furniture(index)
+            && !journey.traffic.origins.contains_key(&(from, index));
+        if let Some(visit) = &mut leaving.handoff {
+            if let Some(clock) = prop.closing {
+                visit
+                    .closing
+                    .insert(index, events::AutoClose(clock.0, clock.1));
+            }
+            if let Some(clock) = prop.emitter {
+                visit.emitters.insert(index, *clock);
+            }
+            if let Some(status) = prop.training {
+                visit.training.insert(index, status.clone());
+            }
+            if let Some(controller) = &mut prop.creature {
+                controller
+                    .brain
+                    .relocate_target(room, &residents.contacts.props);
+            }
+        }
         let obj = &mut room.objects[index];
-        if room.train && (obj.body || obj.kind == Kind::Training)
+        if training && (obj.body || obj.kind == Kind::Training)
             || stacking && matches!(obj.kind, Kind::Movable | Kind::Platform | Kind::Button)
         {
             continue;
         }
-        if obj.in_wave() {
+        if !live && obj.in_wave() {
             // The wave is removed during room deactivation. Its slots must
             // not supply dormant actors when a new attempt reuses them.
             continue;
@@ -1537,7 +1658,14 @@ fn park(
             && let Some(timer) = active.emergence
             && alive.is_some()
         {
-            leaving.arrivals.insert(index, timer.for_return());
+            leaving.arrivals.insert(
+                index,
+                if live {
+                    timer.clone()
+                } else {
+                    timer.for_return()
+                },
+            );
         }
         if obj.is_turret()
             && let Some(health) = alive
@@ -1551,7 +1679,11 @@ fn park(
                 index,
                 SleepingTurret {
                     position: pos,
-                    mount: mount.for_return(),
+                    mount: if live {
+                        mount.handoff()
+                    } else {
+                        mount.for_return()
+                    },
                     resistance: resistance.clone(),
                     travel: prop.travel.cloned(),
                 },
@@ -1567,6 +1699,13 @@ fn park(
             && let Some(mut controller) = prop.creature
         {
             if let Some(health) = alive {
+                if live {
+                    obj.remember_health(health.0);
+                    leaving
+                        .creatures
+                        .insert(index, controller.capture(pos, health));
+                    continue;
+                }
                 let displaced = journey.respawn_pending || controller.brain.home().is_some();
                 if displaced {
                     obj.remember_health(health.0);
@@ -1659,23 +1798,25 @@ fn park(
         }
     }
     journey.rooms.insert(from, leaving);
-    if room.cleared_trial() {
-        trials::retire_prizes(room);
+    if !live {
+        if room.cleared_trial() {
+            trials::retire_prizes(room);
+        }
+        room.reset_stack();
+        events::clear_transient_switches(room);
+        trials::waves::reset(room);
     }
-    room.reset_stack();
-    events::clear_transient_switches(room);
-    trials::waves::reset(room);
     if !drops.is_empty() {
         let floor = journey.drops.entry(from).or_default();
         floor.extend(
             drops
                 .iter_mut()
-                .filter(|(_, drop)| room.keeps_drop(drop))
+                .filter(|(_, drop)| live || room.keeps_drop(drop))
                 .map(|(entity, mut drop)| {
                     if let Some((velocity, spin)) = impulse(entity) {
                         drop.read_impulse(velocity, spin);
                     }
-                    drop.retire(held.contains(&entity))
+                    drop.retire(held.contains(&entity), live)
                 }),
         );
         floor.sort_unstable_by_key(|drop| drop.stack);
@@ -1695,19 +1836,19 @@ pub(super) fn track_encounter(
     // The surface ambush ends on the last defeat, even when the raiders
     // lose sight of the player or Calamity lands behind cover.
     let ambush = room.region == "surf"
-        && !journey.triggers.contains("passed_surf")
+        && !journey.campaign.triggers.contains("passed_surf")
         && room.objects.iter().any(|o| o.uid == "surfCalam");
-    journey.surface_ambush = false;
+    journey.scene.surface_ambush = false;
     let mut first = None;
-    let mut engaged =
-        journey.boss_fight() || journey.last_spotted == Some(journey.at) && journey.battle > 0.;
+    let mut engaged = journey.boss_fight()
+        || journey.scene.last_spotted == Some(journey.scene.at) && journey.in_battle();
     for (entity, prop, brain, hp) in &units {
         if !hp.alive() {
             continue;
         }
         if ambush {
             let obj = &room.objects[prop.0];
-            journey.surface_ambush |= obj.kind == Kind::Creature
+            journey.scene.surface_ambush |= obj.kind == Kind::Creature
                 && obj.combat_target()
                 && Group::of(obj).is_some_and(|g| g.rival(Group::Player));
         }
@@ -1716,28 +1857,29 @@ pub(super) fn track_encounter(
         }
         // Some scripted attacks track a player before the next sight
         // check. A fight between residents must not break player stealth.
-        if !engaged && brain.tracks_player() {
-            journey.spotted(None);
+        if !engaged && let Some(id) = brain.tracked_player() {
+            journey.spotted(id, None);
             engaged = true;
         }
         if first.is_none_or(|(index, _)| prop.0 < index) {
             first = Some((prop.0, entity));
         }
     }
-    journey.boss = first.filter(|_| engaged).map(|(_, entity)| entity);
+    journey.scene.boss = first.filter(|_| engaged).map(|(_, entity)| entity);
 }
 
-// Solo defeat has a scene clock. In a party the world keeps running, so
-// remember which players have already left combat until the next crossing.
-#[derive(Component)]
-pub(crate) struct Downed;
+// A multiplayer death advances without taking over the story clock.
+#[derive(Component, Default)]
+pub(crate) struct Downed {
+    elapsed: f32,
+}
 
 #[derive(QueryData)]
 #[query_data(mutable)]
 pub(super) struct Passenger {
     entity: Entity,
     id: &'static PlayerId,
-    downed: Has<Downed>,
+    downed: Option<&'static mut Downed>,
     actor: &'static mut Player,
     position: &'static mut Position,
     stats: &'static mut Vitals,
@@ -1759,81 +1901,87 @@ impl Object {
 }
 
 impl Passage {
+    fn dispatch(
+        self,
+        journey: &mut Journey,
+        id: PlayerId,
+        multiplayer: bool,
+        commands: &mut Commands,
+    ) {
+        if multiplayer {
+            journey.transits.push(active::Transit {
+                from: journey.scene.at,
+                id,
+                passage: self,
+            });
+        } else {
+            commands.queue(move |world: &mut World| {
+                world.run_system_cached_with(enter_primary, self).unwrap();
+            });
+        }
+    }
+
+    fn owner(&self) -> PlayerId {
+        self.door_owner().unwrap_or(PlayerId::HOST)
+    }
+
     fn door_owner(&self) -> Option<PlayerId> {
         match self.arrival {
             Arrival::Door { owner, .. } => Some(owner),
             _ => None,
         }
     }
+}
 
-    // The first outward step is the request. Recheck everyone else's
-    // clearance on that step, never latch votes when someone walks away.
-    fn accompany(
-        &self,
-        room: &Room,
-        journey: &Journey,
-        id: PlayerId,
-        actor: &Player,
-        stats: &Vitals,
-        focus: &Focus,
-    ) -> Option<Vec2> {
-        let dest = &journey.region.rooms[&self.to];
-        if stats.health <= 0. {
-            // A pending door request dies with its author. A fallen teammate
-            // rejoins standing, even if they went down while crawling.
-            if self.door_owner() == Some(id) {
-                return None;
-            }
-            return dest.rescue_feet(self.feet, actor.standing_size(dest));
-        }
-        let size = actor.size(room);
-        let door = match self.arrival {
-            Arrival::Door { slot, .. } => Some(room.objects[slot].threshold()),
-            Arrival::Crossing => None,
-            Arrival::Recall | Arrival::Script => return Some(self.feet),
-        };
-        if actor.fetter.is_some() || focus.busy_at_passage(actor) {
-            return None;
-        }
-        if let Some(door) = door {
-            if actor.feet.distance_squared(door) > REACH * REACH
-                || !room.line_open(actor.feet + Vec2::Y * size.y * 0.5, door + Vec2::Y * 0.5)
-            {
-                return None;
-            }
-            return Journey::entry_feet(dest, self.feet, size);
-        }
-
-        // A teammate may wait up to one tile back from the same opening.
-        // Project the full body onto the rim, then probe the other room
-        // with its own stance, including small forms and low passages.
-        let dir = vec2(
-            (self.to[0] - journey.at[0]) as f32,
-            (journey.at[1] - self.to[1]) as f32,
-        );
-        let extent = vec2(room.columns as f32, room.rows as f32);
-        let outer = actor.feet + Vec2::Y * size.y * 0.5 + dir * size * 0.5;
-        let gap = (extent * dir.max(Vec2::ZERO) - outer).dot(dir);
-        if gap > 1. || !room.clear_for(actor.feet + dir * gap, size) {
-            return None;
-        }
-        let Boundary::Passage(_, feet) = journey.boundary(room, actor.feet, size, dir)? else {
-            return None;
-        };
-        // Several gaps can lead to the same room. A wall separating them
-        // must keep players on their respective sides of the boundary.
-        let rim = |map: &Room, outward: Vec2, feet: Vec2| {
-            let last = vec2(map.columns as f32, map.rows as f32) - 1.;
-            let edge = last * outward.max(Vec2::ZERO);
-            edge + feet.floor() * (Vec2::ONE - outward.abs()) + 0.5
-        };
-        for (map, edge) in [(room, dir), (dest, -dir)] {
-            if !map.line_open(rim(map, edge, feet), rim(map, edge, self.feet)) {
-                return None;
-            }
-        }
-        Some(feet)
+fn activate(
+    commands: &mut Commands,
+    room: &mut Room,
+    journey: &mut Journey,
+    catalog: &Catalog,
+    pip: &crate::pip_data::PipData,
+) {
+    let mut returning = journey.take_residents(journey.scene.at);
+    let backtracking = returning.motion.revision.is_some();
+    returning.motion.recycle(journey);
+    if let Some(bosses) = journey.bosses.remove(&journey.scene.at) {
+        returning.creatures.extend(bosses);
     }
+    journey.clear_encounter();
+    if let Some(visit) = &mut returning.handoff {
+        journey.scene.score = std::mem::take(&mut visit.score);
+        journey.scene.last_spotted = visit.last_spotted;
+        journey.scene.surface_ambush = visit.ambush;
+    } else {
+        room.refresh_residents(journey, backtracking);
+        journey.scene.surface_ambush = false;
+        for unit in returning.creatures.values_mut() {
+            // Seeing the room is not a stimulus for its residents. Only a chase
+            // after the player loses its obsolete exit when the player returns.
+            if !unit.brain.investigating() {
+                unit.brain.stop_following();
+            }
+        }
+    }
+    journey.scene.alert = std::mem::take(&mut returning.after.alert);
+    {
+        let motion = &mut returning.motion;
+        returning.after.finish_charges(motion, pip, catalog);
+        for ParkedToss { item, hp, .. } in motion.projectiles.drain(..) {
+            if let Some(hp) = hp {
+                if returning.handoff.is_some() {
+                    commands.spawn((Terrain, item, hp));
+                } else if let Some((item, hp)) = item.for_return(hp) {
+                    commands.spawn((Terrain, item, hp));
+                }
+            } else {
+                commands.spawn((Terrain, item));
+            }
+        }
+        motion.restore_bodies(commands, room);
+    }
+    spawn_environment(commands, room, journey, returning);
+    let floor = journey.take_floor();
+    loot::restore_floor(commands, floor);
 }
 
 pub(super) fn cross(
@@ -1841,20 +1989,16 @@ pub(super) fn cross(
     mut sounds: MessageWriter<Cue>,
     mut room: ResMut<Room>,
     mut journey: ResMut<Journey>,
-    clock: (Res<Time<Fixed>>, Res<Time<Real>>, ResMut<StoryState>),
-    catalog: Res<Catalog>,
-    mut rolls: ResMut<LootRolls>,
+    time: Res<Time<Fixed>>,
+    mut story: ResMut<StoryState>,
     mut residents: Residents,
-    mut drops: loot::FloorItems,
-    session: Option<Res<coop::Session>>,
+    mut session: Option<ResMut<coop::Session>>,
     mut players: Query<Passenger>,
-    mut pets: Query<(&mut summon::pet::Pet, &summon::Shield)>,
 ) {
-    let (time, real, mut story) = clock;
-    let party = session.is_some();
-    let pending = journey.passage.is_some() || journey.cliff_rescue.is_some() || story.defeat > 0.;
-    let door_owner = journey.passage.as_ref().and_then(Passage::door_owner);
-    let mut first = None;
+    let dt = time.delta_secs() * REFERENCE_HZ;
+    let mut recall = None;
+    let mut blast = None;
+    let multiplayer = session.is_some();
     for mut player in &mut players {
         let recovered = player.stats.finish_rescue(&residents.pip, |id| {
             Focus::queue_effect_end(&mut commands, player.entity, id, false, player.position.0);
@@ -1862,99 +2006,102 @@ pub(super) fn cross(
         if let Some(number) = CombatNumber::healing(recovered, player.position.0, &time) {
             commands.write_message(number);
         }
-        if party && player.stats.health <= 0. {
-            if !player.downed {
-                player.leave_combat(&mut journey, &mut residents);
-                player.actor.release_anchors();
-                commands.entity(player.entity).insert(Downed);
-            }
-            continue;
-        }
-        // Only the requester can commit a door, even if they leave before
-        // this step and everyone still here is standing at its threshold.
-        if door_owner.is_some_and(|owner| owner != *player.id)
-            || player.stats.health > 0. && !pending && player.actor.outward == Vec2::ZERO
+        let id = *player.id;
+        let defeated = player.downed.is_some() || player.stats.health <= 0.;
+        if defeated
+            && let Some(session) = session.as_mut()
+            && !(player.stats.alicorn && id == PlayerId::HOST)
         {
+            // Clinic travel uses the same owner and destination rules as a
+            // terminal. A rejected transfer leaves the local revive clock intact.
+            #[cfg(feature = "client")]
+            if player
+                .downed
+                .as_ref()
+                .is_some_and(|d| d.elapsed < 150. && d.elapsed + dt >= 150.)
+                && player.stats.emergency()
+                && let Some(base) = journey
+                    .emergency_base(&room, residents.atlas.as_deref())
+                    .map(str::to_owned)
+            {
+                journey.depart(id, base, LandEntry::Transfer(None), &mut story);
+            }
+            player.advance_defeat(
+                &room,
+                &mut journey,
+                &mut residents,
+                session,
+                dt,
+                &mut commands,
+                &mut sounds,
+            );
             continue;
         }
-        let exit = if journey.passage.is_none() && player.actor.outward != Vec2::ZERO {
-            journey.exit(&room, &player.actor, &player.focus)
-        } else {
-            None
-        };
-        // Resolve a fall before any ordinary crossing. Stable IDs break ties
-        // between simultaneous requests, regardless of ECS iteration order.
-        let key = (exit != Some(Boundary::Fall), exit.is_none(), *player.id);
-        if first.is_none_or(|(old, _, _)| key < old) {
-            first = Some((key, player.entity, exit));
+        let door = journey.scene.passage.is_some_and(|p| p.owner() == id);
+        let recalling = id == PlayerId::HOST
+            && (defeated || story.defeat > 0. || journey.cliff_rescue.is_some());
+        if !recalling && !door && player.actor.outward == Vec2::ZERO {
+            continue;
+        }
+        let exit = (!door && player.actor.outward != Vec2::ZERO)
+            .then(|| journey.exit(&room, &player.actor, &player.focus))
+            .flatten();
+        // A co-op fall is resolved locally even while the next map loads.
+        let falling = exit == Some(Boundary::Fall);
+        if !(multiplayer && falling) {
+            if recalling {
+                recall = Some(player.entity);
+                continue;
+            }
+            if journey.travel.is_some()
+                || story.game_over()
+                || *blast.get_or_insert_with(|| residents.pending_blast(&room))
+            {
+                continue;
+            }
+        }
+        if falling {
+            if journey.boss_fight() && !room.camp_challenge() {
+                player.block_exit(&room, true);
+                continue;
+            }
+            let Some((to, feet)) = journey.recall_point(&room) else {
+                player.actor.stop_at_bottom();
+                continue;
+            };
+            if multiplayer {
+                residents.forget_player(&mut journey, id);
+                journey.take_combat(id);
+                player.recall(&room, &mut journey, to, feet);
+                continue;
+            }
+            journey.cliff_rescue = Some((to, feet));
+            player.actor.velocity = Vec2::ZERO;
+            player.actor.outward = Vec2::ZERO;
+            recall = Some(player.entity);
+            continue;
+        }
+        if let Some(passage) = player.request_passage(&mut room, &mut journey, exit, &mut commands)
+        {
+            if id != PlayerId::HOST {
+                residents.forget_player(&mut journey, id);
+            }
+            passage.dispatch(&mut journey, id, multiplayer, &mut commands);
         }
     }
     if journey.travel.is_some() || story.game_over() {
         return;
     }
-    let from = journey.at;
-    let dt = time.delta_secs() * REFERENCE_HZ;
-    journey.battle = (journey.battle - dt).max(0.);
-    journey.score.advance(dt);
-    let Some((_, lead, exit)) = first else {
-        if door_owner.is_some() {
-            journey.passage = None;
-        }
-        return;
-    };
-    let mut leader = players.get_mut(lead).unwrap();
-    let defeating = story.defeat > 0. || leader.stats.health <= 0.;
-    if !defeating
-        && (journey.passage.is_some() || leader.actor.outward != Vec2::ZERO)
-        && residents.pending_blast(&room)
-    {
-        return;
+    for left in &mut journey.scene.battle {
+        *left = (*left - dt).max(0.);
     }
-    if !defeating && exit == Some(Boundary::Fall) {
-        if journey.boss_fight() && !room.camp_challenge() {
-            leader.block_exit(&room, true);
-            return;
-        }
-        if party {
-            // Only the falling player disappears. The rest of the team stays
-            // in this room, including ongoing fights and their cooldowns.
-            let anchor = players
-                .iter()
-                .filter(|p| p.entity != lead && p.stats.health > 0. && p.actor.feet.y > 0.)
-                .min_by_key(|p| *p.id)
-                .map(|p| p.actor.feet)
-                .or_else(|| room.spawn_point())
-                .unwrap_or(vec2(room.columns as f32, room.rows as f32) * 0.5);
-            let mut fallen = players.get_mut(lead).unwrap();
-            let Some(at) = room.rescue_feet(anchor, fallen.actor.standing_size(&room)) else {
-                return;
-            };
-            residents.forget_player(&mut journey, *fallen.id);
-            commands
-                .entity(lead)
-                .remove::<crate::creature::Thrown>()
-                .entry::<crate::creature::Senses>()
-                .and_modify(|mut senses| senses.clear_detection());
-            // The room key stays the same. Let pet::enter place just
-            // this player's follower at the rescue point.
-            if let Some((mut pet, _)) = pets.iter_mut().find(|(_, body)| body.owner == *fallen.id) {
-                pet.room = None;
-            }
-            fallen.clear_input();
-            fallen.rejoin(&room, at);
-            return;
-        }
-        let Some(point) = journey.recall_point(&room) else {
-            leader.actor.stop_at_bottom();
-            return;
-        };
-        journey.cliff_rescue = Some(point);
-        leader.actor.velocity = Vec2::ZERO;
-        leader.actor.outward = Vec2::ZERO;
-    }
-    let recalling = defeating || journey.cliff_rescue.is_some();
-    let passage = if recalling {
-        let Some(passage) = leader.advance_recall(
+    journey.scene.score.advance(dt);
+
+    // Recovery can clear the encounter lock. Everyone crosses against the
+    // same lock state, regardless of the ECS iteration order.
+    if let Some(entity) = recall {
+        let mut player = players.get_mut(entity).unwrap();
+        if let Some(passage) = player.advance_recall(
             &room,
             &mut journey,
             &mut residents,
@@ -1962,72 +2109,42 @@ pub(super) fn cross(
             dt,
             &mut commands,
             &mut sounds,
-        ) else {
-            return;
-        };
-        passage
-    } else if let Some(destination) = journey.passage.take() {
-        if journey.room_locked() && !matches!(destination.arrival, Arrival::Script) {
-            leader.focus.notify("info/noOutLoc");
-            return;
-        }
-        destination
-    } else if let Some(Boundary::Passage(to, feet)) = exit {
-        if journey.room_locked() {
-            leader.block_exit(&room, to[1] > from[1]);
-            return;
-        }
-        Passage {
-            to,
-            feet,
-            arrival: Arrival::Crossing,
-        }
-    } else {
-        for mut player in &mut players {
-            player.actor.stop_at_bottom();
-        }
-        return;
-    };
-    let arrivals = players
-        .iter()
-        .map(|p| {
-            let at = if !party || p.entity == lead && matches!(passage.arrival, Arrival::Crossing) {
-                passage.feet
-            } else {
-                passage.accompany(&room, &journey, *p.id, p.actor, p.stats, p.focus)?
-            };
-            let order = (p.stats.health <= 0., p.entity != lead, *p.id);
-            Some((order, p.entity, at))
-        })
-        .collect::<Option<smallvec::SmallVec<[_; 2]>>>();
-    let Some(mut arrivals) = arrivals else {
-        for mut player in &mut players {
-            if player.entity == lead {
-                player.focus.notify("info/partyExit");
-            }
-            player.actor.stop_at_bottom();
-        }
-        return;
-    };
-    let Passage { to, feet, arrival } = passage;
-    if let Arrival::Door { kind, slot, .. } = arrival {
-        let door = &room.objects[slot];
-        if !door.open_sound.is_empty()
-            && (kind != Kind::Passage || door.action_time <= 0. || door.all_action != "comein")
-        {
-            commands.write_message(SpatialCue(
-                Cue(door.open_sound.clone(), 1.),
-                door.center.into(),
-            ));
-        }
-        match kind {
-            Kind::StageGate => journey.runs.get_mut(&room.region).unwrap().entrance = Some(from),
-            Kind::Backtrack => room.close_trial_exits(),
-            _ => {}
+        ) {
+            passage.dispatch(&mut journey, *player.id, multiplayer, &mut commands);
         }
     }
+    if journey
+        .scene
+        .passage
+        .as_ref()
+        .and_then(Passage::door_owner)
+        .is_some_and(|owner| !players.iter().any(|p| *p.id == owner))
+    {
+        journey.scene.passage = None;
+    }
+}
+
+/// The primary view stays with the host. All room activation and edge
+/// continuity is shared with an ordinary solo crossing.
+fn enter_primary(
+    In(passage): In<Passage>,
+    mut commands: Commands,
+    mut room: ResMut<Room>,
+    mut journey: ResMut<Journey>,
+    catalog: Res<Catalog>,
+    mut rolls: ResMut<LootRolls>,
+    real: Res<Time<Real>>,
+    mut residents: Residents,
+    mut drops: loot::FloorItems,
+    mut players: Query<Passenger>,
+) {
+    let Passage { to, feet, arrival } = passage;
+    let from = journey.scene.at;
     let held = Focus::held_entities(players.iter().map(|p| p.focus));
-    let mut requester = players.get_mut(lead).unwrap();
+    let mut requester = players
+        .iter_mut()
+        .find(|p| *p.id == PlayerId::HOST)
+        .unwrap();
     journey.claim_trial(
         &room,
         drops.iter().map(|(_, d)| d),
@@ -2041,6 +2158,7 @@ pub(super) fn cross(
         &mut commands,
         feet,
     );
+    let recalling = matches!(arrival, Arrival::Recall);
     // Indoor doors continue the player's actions, but have no edge to climb
     // through or leave as a pursuit target.
     let passage_dy = matches!(arrival, Arrival::Crossing).then(|| to[1] - from[1]);
@@ -2049,11 +2167,8 @@ pub(super) fn cross(
     for entity in &residents.terrain {
         commands.entity(entity).despawn();
     }
-    let mut returning = journey.take_residents(to);
-    let backtracking = returning.motion.revision.is_some();
-    returning.motion.recycle(&mut journey);
-    if let Some(bosses) = journey.bosses.remove(&to) {
-        returning.creatures.extend(bosses);
+    if journey.schedule.occupied(from) {
+        residents.forget_player(&mut journey, PlayerId::HOST);
     }
     park(
         &mut journey,
@@ -2076,83 +2191,96 @@ pub(super) fn cross(
     let returning_to_base = next.base && !room.base && !recalling;
     let old = std::mem::replace(room.as_mut(), next);
     journey.region.rooms.insert(from, old);
-    journey.at = to;
+    journey.scene.at = to;
     room.prepare_deliveries(&journey, &requester.inventory, &catalog, &residents.pip);
-    room.refresh_residents(&journey, backtracking);
-    journey.clear_encounter();
-    journey.surface_ambush = false;
-    for unit in returning.creatures.values_mut() {
-        // Seeing the room is not a stimulus for its residents. Only a chase
-        // after the player loses its obsolete exit when the player returns.
-        if !unit.brain.investigating() {
-            unit.brain.stop_following();
-        }
-    }
-    journey.alert = std::mem::take(&mut returning.after.alert);
-    {
-        let motion = &mut returning.motion;
-        returning
-            .after
-            .finish_charges(motion, &residents.pip, &catalog);
-        for ParkedToss { item, hp, .. } in motion.projectiles.drain(..) {
-            if let Some(hp) = hp {
-                if let Some((item, hp)) = item.for_return(hp) {
-                    commands.spawn((Terrain, item, hp));
-                }
-            } else {
-                commands.spawn((Terrain, item));
-            }
-        }
-        motion.restore_bodies(&mut commands, &room);
-    }
-    spawn_environment(&mut commands, &room, &journey, returning);
-    let floor = journey.take_floor();
-    loot::restore_floor(&mut commands, floor);
-    // Preserve each live edge crossing, including its ladder or jump.
-    // The requester takes the shared door marker, then living teammates
-    // and finally revivals choose free space in player ID order.
-    arrivals.sort_unstable_by_key(|a| a.0);
-    let mut occupied = smallvec::SmallVec::<[_; 2]>::new();
-    for ((fallen, ..), entity, mut at) in arrivals {
-        let mut player = players.get_mut(entity).unwrap();
-        if party {
-            player.clear_input();
-            if fallen {
-                let size = player.actor.standing_size(&room);
-                at = room.beside_entry(at, size, &occupied);
-                commands.entity(entity).remove::<Downed>();
-                player.rejoin(&room, at);
-                player.revive(&residents.pip, &mut sounds);
-                occupied.push((at, size));
-                continue;
-            }
-            if !matches!(arrival, Arrival::Crossing) {
-                at = room.beside_entry(at, player.actor.size(&room), &occupied);
-            }
-        }
-        player.enter(&room, at, arrival, passage_dy);
-        if party {
-            occupied.push((player.actor.feet, player.actor.size(&room)));
-        }
-        if returning_to_base {
-            player.actor.refill_stamina();
-            player
-                .stats
-                .replenish_for_travel(&player.inventory, &catalog, &residents.pip);
-            player.sats.refill_for_transition(&player.stats);
-        }
+    activate(
+        &mut commands,
+        &mut room,
+        &mut journey,
+        &catalog,
+        &residents.pip,
+    );
+    requester.enter(&room, feet, arrival, passage_dy);
+    if returning_to_base {
+        requester.actor.refill_stamina();
+        requester
+            .stats
+            .replenish_for_travel(&requester.inventory, &catalog, &residents.pip);
+        requester.sats.refill_for_transition(&requester.stats);
     }
     if let Some(trial) = &room.trial {
         // Probation.over uses the land-title layer on each entry, including
         // a second visit after the objective has already been completed.
         commands.write_message(StoryRequest::Message {
             id: format!("map/{}", trial.id),
-            down: (room.rows as f32 - players.get(lead).unwrap().actor.feet.y) * TILE < 300.,
+            down: (room.rows as f32 - requester.actor.feet.y) * TILE < 300.,
         });
     }
 }
 
 impl PassengerItem<'_, '_> {
+    fn request_passage(
+        &mut self,
+        room: &mut Room,
+        journey: &mut Journey,
+        exit: Option<Boundary>,
+        commands: &mut Commands,
+    ) -> Option<Passage> {
+        let host = *self.id == PlayerId::HOST;
+        let passage = if let Some(p) = journey.scene.passage.take_if(|p| p.owner() == *self.id) {
+            p
+        } else if let Some(Boundary::Passage(to, feet)) = exit {
+            Passage {
+                to,
+                feet,
+                arrival: Arrival::Crossing,
+            }
+        } else {
+            self.actor.stop_at_bottom();
+            return None;
+        };
+        // Only the host may start an encounter. A guest leaving it does not
+        // close its gates or settle it for the remaining players.
+        if journey.room_locked() && !matches!(passage.arrival, Arrival::Script)
+            || !host
+                && !journey.occupied(passage.to)
+                && journey.region.rooms[&passage.to].guarded_entry()
+        {
+            if host && !matches!(passage.arrival, Arrival::Crossing) {
+                self.focus.notify("info/noOutLoc");
+            } else {
+                self.block_exit(room, passage.to[1] > journey.scene.at[1]);
+            }
+            return None;
+        }
+        if let Arrival::Door { kind, slot, .. } = passage.arrival {
+            let door = &room.objects[slot];
+            if !door.open_sound.is_empty()
+                && (kind != Kind::Passage || door.action_time <= 0. || door.all_action != "comein")
+            {
+                commands.write_message(SpatialCue(
+                    Cue(door.open_sound.clone(), 1.),
+                    door.center.into(),
+                ));
+            }
+            if host {
+                match kind {
+                    Kind::StageGate => {
+                        journey
+                            .campaign
+                            .runs
+                            .get_mut(&room.region)
+                            .unwrap()
+                            .entrance = Some(journey.scene.at)
+                    }
+                    Kind::Backtrack => room.close_trial_exits(),
+                    _ => {}
+                }
+            }
+        }
+        Some(passage)
+    }
+
     fn block_exit(&mut self, room: &Room, descending: bool) {
         // A locked exit bounces a fall, but lets a climber wait or reverse.
         let hanging = descending && self.actor.ladder != 0;
@@ -2180,7 +2308,7 @@ impl PassengerItem<'_, '_> {
         let died = rescue.is_none();
         let last = story.defeat;
         if last == 0. {
-            journey.passage = None;
+            journey.scene.passage = None;
             #[cfg(feature = "client")]
             if died
                 && self.stats.progress.rules.hardcore.is_none()
@@ -2195,7 +2323,6 @@ impl PassengerItem<'_, '_> {
                     down: false,
                 });
             }
-            journey.battle = 0.;
             journey.clear_encounter();
             self.leave_combat(journey, residents);
         }
@@ -2245,9 +2372,14 @@ impl PassengerItem<'_, '_> {
                     journey.checkpoint
                 }
             })
-            .unwrap_or_else(|| (journey.at, room.spawn_point().unwrap_or(self.actor.feet)));
+            .unwrap_or_else(|| {
+                (
+                    journey.scene.at,
+                    room.spawn_point().unwrap_or(self.actor.feet),
+                )
+            });
         self.respawn(room, foot);
-        if target == journey.at {
+        if target == journey.scene.at {
             self.inventory.reset_primary();
             return None;
         }
@@ -2274,6 +2406,7 @@ impl PassengerItem<'_, '_> {
     // A downed player and one awaiting recall both lose their actions
     // and pursuers. Existing shots and a reload can still finish.
     fn leave_combat(&mut self, journey: &mut Journey, residents: &mut Residents) {
+        journey.take_combat(*self.id);
         self.sats.clear();
         self.inventory.finish_switch();
         *self.aim = default();

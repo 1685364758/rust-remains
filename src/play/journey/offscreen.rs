@@ -801,7 +801,7 @@ pub(in crate::play) fn step(
     let ear_mult = listener.stats.ear_mult();
     let hardcore = listener.stats.difficulty == 4;
     let dt = time.delta_secs();
-    let batch = journey.schedule.begin(journey.at);
+    let batch = journey.schedule.begin(journey.scene.at);
     let mut simulate = |land: &mut Journey, active: Option<&mut Room>, batch: &scheduler::Batch| {
         let frame = dynamics::Step {
             dt,
@@ -1038,6 +1038,7 @@ impl Window {
         self.alert.signal();
         self.bells.push(bell);
         let difficulty = journey
+            .campaign
             .runs
             .get(&room.region)
             .map(|run| run.room_difficulty(room, key, journey.region.difficulty_per_row));
@@ -1107,7 +1108,7 @@ impl Earshot {
         feet: Vec2,
     ) -> Option<Self> {
         let current = active?;
-        let [x, y, z] = journey.at;
+        let [x, y, z] = journey.scene.at;
         let [nx, ny, nz] = key;
         if nz != z || x.abs_diff(nx) + y.abs_diff(ny) != 1 {
             return None;
@@ -1130,7 +1131,7 @@ impl Earshot {
             } as f32,
         );
         Some(Self {
-            room: journey.at,
+            room: journey.scene.at,
             offset,
             listener: feet,
             scale: current.columns.max(current.rows) as f32,
@@ -1544,8 +1545,8 @@ fn with_targets(
         bosses: journey.bosses.get_mut(&key),
     };
     let mut out = Outcome {
-        triggers: &mut journey.triggers,
-        material_sounds: &mut journey.material_sounds,
+        triggers: &mut journey.campaign.triggers,
+        material_sounds: &mut journey.scene.material_sounds,
         effects,
         sounds: frame.sounds,
         ear_mult: frame.ear_mult,
@@ -1567,7 +1568,7 @@ fn with_targets(
                 index,
                 center,
                 (difficulty, limit),
-                &mut journey.book_drops,
+                &mut journey.campaign.book_drops,
                 &mut effects.rolls,
                 &effects.data,
                 loot::Opener {

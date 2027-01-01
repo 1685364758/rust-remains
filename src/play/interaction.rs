@@ -101,11 +101,11 @@ impl Object {
         // once before it can act as the return point for the next visit.
         if self.kind != Kind::Checkpoint
             || !self.opened
-            || self.main && journey.at == journey.region.start
+            || self.main && journey.scene.at == journey.region.start
         {
             return false;
         }
-        journey.checkpoint != Some((journey.at, self.checkpoint_feet()))
+        journey.checkpoint != Some((journey.scene.at, self.checkpoint_feet()))
     }
 
     pub(crate) fn checkpoint_destination<'a>(&self, journey: &'a Journey) -> Option<&'a str> {
@@ -122,11 +122,11 @@ impl Object {
             return None;
         }
         if self.main {
-            journey.expedition.as_deref()
-        } else if journey.triggers.contains("noreturn") {
+            journey.campaign.expedition.as_deref()
+        } else if journey.campaign.triggers.contains("noreturn") {
             None
         } else {
-            journey.base.as_deref()
+            journey.campaign.base.as_deref()
         }
     }
 
@@ -909,7 +909,13 @@ fn interact_one(
         let object = hit.prop.map(|i| &room.objects[i]);
         let work = if let Some(obj) = object {
             // scrTouch consumes the press before any trap, lock or use.
-            if obj.script_on_touch && journey.triggers.insert(format!("touch/{}", obj.script)) {
+            if id == PlayerId::HOST
+                && obj.script_on_touch
+                && journey
+                    .campaign
+                    .triggers
+                    .insert(format!("touch/{}", obj.script))
+            {
                 occupants[current].subject = Some(hit.entity);
                 commands.write_message(StoryRequest::Script {
                     id: obj.script.clone(),
@@ -1028,7 +1034,7 @@ fn interact_one(
         WorkAction::Lock(LockAccess::Key) => {
             // A key releases only the lock. Activation and any @cons cost
             // belong to a subsequent action, not to this reusable key.
-            if obj.unlock_with_key(bag, catalog) {
+            if obj.unlock_with_key(bag, catalog, journey) {
                 lock::Outcome::Key.report(obj.lock.kind, foot, focus);
             }
             false
@@ -1082,11 +1088,11 @@ pub(super) fn sustain(
     room: Res<Room>,
     props: Props<'_, '_>,
     (drops, flying): (Query<&Drop>, Query<&toss::Toss>),
-    mut players: Query<(&Player, &mut Vitals, &Controls, &mut Focus)>,
+    mut players: Query<(&PlayerId, &Player, &mut Vitals, &Controls, &mut Focus)>,
     journey: Res<Journey>,
 ) {
     let frames = time.delta_secs() * REFERENCE_HZ;
-    for (actor, mut stats, input, mut focus) in &mut players {
+    for (&id, actor, mut stats, input, mut focus) in &mut players {
         let mut strain = 0.;
         let target = focus.carried.and_then(|entity| {
             if let Ok((_, body, unit)) = props.get(entity) {
@@ -1133,7 +1139,7 @@ pub(super) fn sustain(
             stats.mana_recovery = stats.mana_recovery.max(minimum) + 0.025 * rate * frames;
             stats.mana = (stats.mana + stats.mana_recovery * frames).min(Vitals::MAX_MANA);
         }
-        stats.strain(strain, time.delta_secs(), journey.in_battle());
+        stats.strain(strain, time.delta_secs(), journey.in_combat(id));
     }
 }
 
@@ -1274,20 +1280,16 @@ fn activate(
     match (obj.kind, obj.all_action.as_str()) {
         (Kind::Map, _) => {
             #[cfg(feature = "client")]
-            commands.write_message(crate::pip::OpenMap);
+            commands.write_message(crate::pip::OpenPanel(owner, crate::pip::Panel::Map));
             return;
         }
         (Kind::Station, _) => {
             #[cfg(feature = "client")]
-            {
-                use crate::pip_data::CraftStation;
-                let station = match obj.all_action.as_str() {
-                    "stove" => CraftStation::Stove,
-                    "lab" => CraftStation::Lab,
-                    "work" => CraftStation::Workbench,
-                    _ => return,
-                };
-                commands.write_message(crate::pip::OpenStation(station));
+            if let Some(station) = obj.craft_station() {
+                commands.write_message(crate::pip::OpenPanel(
+                    owner,
+                    crate::pip::Panel::Station(station),
+                ));
             }
             return;
         }
@@ -1313,20 +1315,22 @@ fn activate(
             focus.end_interaction(entity);
         }
         (Kind::Terminal, "prob_help") => {
-            commands.write_message(crate::story::StoryRequest::TrialHelp);
+            if owner == PlayerId::HOST {
+                commands.write_message(crate::story::StoryRequest::TrialHelp);
+            }
             return;
         }
         (Kind::Terminal, "app" | "vault") => {
             #[cfg(feature = "client")]
-            commands.write_message(crate::story::StoryCommand::Pip(
-                if obj.all_action == "app" { 8 } else { 9 },
-                0,
+            commands.write_message(crate::pip::OpenPanel(
+                owner,
+                crate::pip::Panel::Terminal(if obj.all_action == "app" { 8 } else { 9 }),
             ));
             return;
         }
         (Kind::Terminal, "stand") => {
             #[cfg(feature = "client")]
-            commands.write_message(crate::pip::OpenStand);
+            commands.write_message(crate::pip::OpenPanel(owner, crate::pip::Panel::Stand));
             return;
         }
         (Kind::Terminal, "hack_robot") => {

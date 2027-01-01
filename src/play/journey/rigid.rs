@@ -309,7 +309,7 @@ pub(super) struct Body {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Contacts<'w, 's> {
     supports: boxes::rest::Surfaces<'w, 's>,
-    props: Query<'w, 's, &'static Prop>,
+    pub(super) props: Query<'w, 's, &'static Prop>,
 }
 
 pub(super) struct Departure {

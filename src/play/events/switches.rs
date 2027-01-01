@@ -123,7 +123,7 @@ pub(super) fn activate(
     room: &mut Room,
     source: usize,
     open: bool,
-    (owner, actor, stats): (PlayerId, &mut Player, &mut Vitals),
+    (owner, operator): (PlayerId, Option<&mut OperatorItem>),
     data: &PipData,
     feedback: &mut ObjectFeedback,
 ) {
@@ -135,7 +135,9 @@ pub(super) fn activate(
         // Interact.allAct attaches the chain 20 pixels above the base
         // on both open and close. The physical switch has no group.
         let pin = Vec2::from(button.center) + Vec2::Y * (20. / TILE - button.size[1] * 0.5);
-        stats.bind_chain(data, actor, pin);
+        if let Some(player) = operator {
+            player.stats.bind_chain(data, &mut player.actor, pin);
+        }
         return;
     }
     if button.all_action == "electro_check" {

@@ -96,12 +96,20 @@ pub(crate) struct PipDisplay<'w> {
 }
 
 impl PipDisplay<'_> {
-    pub(crate) fn visible(&self, stats: &Vitals) -> bool {
-        self.story.hud && !self.menu.covers_gameplay_hud() && !stats.pip_off()
+    pub(crate) fn visible(&self, seat: PlayerId, stats: &Vitals) -> bool {
+        !stats.pip_off()
+            && self
+                .story
+                .for_actor(seat)
+                .is_none_or(|story| story.hud && !self.menu.covers_gameplay_hud())
     }
 
-    pub(crate) fn controls_visible(&self, stats: &Vitals) -> bool {
-        self.visible(stats) && !self.story.input_blocked()
+    pub(crate) fn controls_visible(&self, seat: PlayerId, stats: &Vitals) -> bool {
+        self.visible(seat, stats)
+            && !self
+                .story
+                .for_actor(seat)
+                .is_some_and(StoryState::input_blocked)
     }
 }
 
@@ -640,10 +648,15 @@ impl HoverInfo<'_, '_> {
     }
 
     fn viewer(&self, view: &ViewOf) -> Option<(ViewerItem<'_, '_>, &Camera, &GlobalTransform)> {
-        if self.menu.open || self.lessons.active() || self.story.input_blocked() {
+        let (camera, transform, actors) = self.cameras.get(view.0).ok()?;
+        if actors.operator != actors.owner
+            || self
+                .story
+                .for_actor(actors.seat)
+                .is_some_and(|s| self.menu.open || self.lessons.active() || s.input_blocked())
+        {
             return None;
         }
-        let (camera, transform, actors) = self.cameras.get(view.0).ok()?;
         let player = self.players.get(actors.owner).ok()?;
         (player.stats.health > 0. && !player.sats.planning()).then_some((player, camera, transform))
     }
@@ -1033,13 +1046,13 @@ pub(crate) fn project_sightline(
 
 fn clear_sightline(
     menu: Res<crate::pip::Menu>,
-    views: Query<(&ViewParts, &Sightline)>,
+    views: Query<(&ViewParts, &Sightline, &PlayerView)>,
     mut gauges: Query<(&Gauge, &Visibility, &mut ImageNode)>,
     mut slots: Query<(&effects::Slot, &Visibility, &mut ImageNode), Without<Gauge>>,
     mut labels: Query<(&Label, &mut TextColor)>,
     mut timers: Query<&mut TextColor, Without<Label>>,
 ) {
-    for (parts, sight) in &views {
+    for (parts, sight, view) in &views {
         let previous = parts.iter().find_map(|part| {
             let (bar, _, image) = gauges.get(part).ok()?;
             (bar.key == "frame").then_some(image.color.alpha())
@@ -1056,7 +1069,11 @@ fn clear_sightline(
             (*visible != Visibility::Hidden).then_some(slot.bounds)
         });
         let alpha = sight.group_opacity(areas, previous.unwrap_or(1.));
-        let effect_alpha = if menu.open { 0.2 } else { alpha };
+        let effect_alpha = if menu.open && view.seat == PlayerId::HOST {
+            0.2
+        } else {
+            alpha
+        };
         for part in parts.iter() {
             if let Ok((gauge, _, mut image)) = gauges.get_mut(part) {
                 if matches!(gauge.key, "blood" | "xp" | "xp_frame") {
@@ -1112,7 +1129,7 @@ fn gauges(
             continue;
         };
         let pet = stats.pets.selected;
-        let enabled = hud.visible(stats);
+        let enabled = hud.visible(view.seat, stats);
         let blood_hit = restart.contains(id);
         for part in parts.iter() {
             let Ok((mut bar, mut node, mut image, layout, mut visible)) = bars.get_mut(part) else {
@@ -1173,7 +1190,7 @@ fn gauges(
                 "rad" => stats.radiation / stats.max_health,
                 "xp" => stats.progress.fraction(),
                 "heal_mana" => {
-                    let target = stats.magic_recovery_target(journey.in_battle());
+                    let target = stats.magic_recovery_target(journey.in_combat(*id));
                     if target > stats.magic_health {
                         target / stats.max_magic_health
                     } else {
@@ -1227,7 +1244,14 @@ fn second_screen_tracks_its_own_health_magic_and_critical_flash() {
         world.spawn((owner, stats)).id()
     });
     let [first, second] = players.map(|owner| {
-        let camera = world.spawn(PlayerView { owner }).id();
+        let seat = *world.get::<PlayerId>(owner).unwrap();
+        let camera = world
+            .spawn(PlayerView {
+                seat,
+                operator: owner,
+                owner,
+            })
+            .id();
         ["hp", "mana", "blood"].map(|key| {
             world
                 .spawn((
@@ -1374,8 +1398,8 @@ fn update(
     keys: Res<Bindings>,
 ) {
     for (mut label, mut text, mut color, mut visible, view) in &mut labels {
-        let owner = cameras.get(view.0).unwrap().owner;
-        let Ok((stats, bag, player, focus)) = players.get(owner) else {
+        let actors = cameras.get(view.0).unwrap();
+        let Ok((stats, bag, player, focus)) = players.get(actors.owner) else {
             continue;
         };
         let next = match *label {
@@ -1388,7 +1412,7 @@ fn update(
             ),
             Label::Status(_) => Label::Status(StatusReading::read(stats, bag, player, focus)),
         };
-        let show = hud.visible(stats) && !matches!(next, Label::PetTimer(None));
+        let show = hud.visible(actors.seat, stats) && !matches!(next, Label::PetTimer(None));
         visible.set_if_neq(if show {
             Visibility::Inherited
         } else {

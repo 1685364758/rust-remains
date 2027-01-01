@@ -85,7 +85,7 @@ pub(super) fn collect(
             continue;
         }
         let lesson = &entry.lesson;
-        if !lesson.is_empty() && journey.triggers.insert(format!("mess_{lesson}")) {
+        if !lesson.is_empty() && journey.campaign.triggers.insert(format!("mess_{lesson}")) {
             lessons.queue.push_back(item.id);
         }
     }

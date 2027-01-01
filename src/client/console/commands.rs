@@ -79,7 +79,7 @@ impl Actions<'_, '_> {
                 [debug::QUEST_HALL] => Teleport::Quests,
                 ["camp"] => Teleport::Camp,
                 ["checkpoint"] => Teleport::Checkpoint,
-                ["room", x, y] => Teleport::Room([index(x)?, index(y)?, self.journey.at[2]]),
+                ["room", x, y] => Teleport::Room([index(x)?, index(y)?, self.journey.scene.at[2]]),
                 ["room", x, y, z] => Teleport::Room([index(x)?, index(y)?, index(z)?]),
                 [x, y] => Teleport::Point(vec2(coord(x)?, coord(y)?)),
                 _ => return Err(invalid()),
@@ -100,7 +100,7 @@ impl Actions<'_, '_> {
             "vision" => switch(&name, arg, &mut self.vision.0).ok_or_else(invalid),
             "room" if arg.is_none_or(|s| s.eq_ignore_ascii_case("info")) => {
                 let room = &self.room;
-                let [x, y, z] = self.journey.at;
+                let [x, y, z] = self.journey.scene.at;
                 Ok(format!(
                     "region={} room={} at=({x},{y},{z}) size={}x{}\n\
                      player=({:.2},{:.2}) battle={} base={} train={} sky={}",
@@ -123,12 +123,12 @@ impl Actions<'_, '_> {
                     .rooms
                     .keys()
                     .copied()
-                    .chain([self.journey.at])
+                    .chain([self.journey.scene.at])
                     .collect();
                 keys.sort_by_key(|key| {
                     (
                         key.iter()
-                            .zip(self.journey.at)
+                            .zip(self.journey.scene.at)
                             .map(|(a, b)| u64::from(a.abs_diff(b)))
                             .sum::<u64>(),
                         *key,
@@ -136,7 +136,7 @@ impl Actions<'_, '_> {
                 });
                 let arg = if arg == Some("phoenix") {
                     keys.retain(|key| {
-                        let room = if *key == self.journey.at {
+                        let room = if *key == self.journey.scene.at {
                             &*self.room
                         } else {
                             &self.journey.region.rooms[key]
@@ -152,7 +152,7 @@ impl Actions<'_, '_> {
                 };
                 page("rooms", arg, &keys, |&key| {
                     let [x, y, z] = key;
-                    let (mark, room) = if key == self.journey.at {
+                    let (mark, room) = if key == self.journey.scene.at {
                         ("*", &*self.room)
                     } else {
                         (" ", &self.journey.region.rooms[&key])

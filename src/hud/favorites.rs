@@ -123,7 +123,8 @@ pub(super) fn visibility(
         let Ok((window, input)) = windows.get(view.0) else {
             continue;
         };
-        let Ok((&seat, sats, stats, selector)) = players.get(actors.owner) else {
+        let Ok((&seat, sats, stats, selector)) = players.get(actors.operator) else {
+            overview.set_if_neq(Overview(false));
             continue;
         };
         let edge = options.show_favorites
@@ -132,10 +133,10 @@ pub(super) fn visibility(
                 .cursor
                 .is_some_and(|p| free_edge(p, window, ui.0, &readouts, seat));
         overview.set_if_neq(Overview(
-            (edge || !hud.menu.open && selector.showing_gear())
-                && hud.controls_visible(stats)
-                && !hud.menu.unfocused
-                && !lessons.active()
+            (edge || selector.showing_gear())
+                && hud.controls_visible(seat, stats)
+                && (seat != PlayerId::HOST
+                    || (!hud.menu.unfocused && !lessons.active() && (edge || !hud.menu.open)))
                 && !sats.planning(),
         ));
     }
@@ -207,10 +208,15 @@ fn draw(
 ) {
     let keys_changed = c.keys.is_changed();
     for (camera, actors, overview, mut rows) in &mut views {
-        if !overview.0 && !overview.is_changed() {
+        if !overview.0 {
+            if overview.is_changed() {
+                for cached in rows.0.iter_mut().filter_map(Option::take) {
+                    commands.entity(cached.root).despawn();
+                }
+            }
             continue;
         }
-        let Ok((bag, stats)) = players.get(actors.owner) else {
+        let Ok((bag, stats)) = players.get(actors.operator) else {
             continue;
         };
         let cooldowns_only = !overview.is_changed() && !bag.is_changed() && !keys_changed;
@@ -228,7 +234,7 @@ fn draw(
                 continue;
             }
             let slot = i as u8 + 1;
-            let next = overview.0.then(|| bag.slot(slot)).flatten().map(|id| {
+            let next = bag.slot(slot).map(|id| {
                 let row = Row {
                     id,
                     slot: Some(slot),

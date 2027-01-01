@@ -122,7 +122,7 @@ fn external_flash_saves_restore() {
             if quest.get("state").num() != 1. {
                 continue;
             }
-            let flags = &journey.triggers;
+            let flags = &journey.campaign.triggers;
             assert!(flags.contains(id));
             assert!(!flags.contains(&format!("quest/{id}/done")));
             for (stage, part) in quest.get("subs").fields().unwrap() {
@@ -137,7 +137,7 @@ fn external_flash_saves_restore() {
         for (name, value) in raw.fields().unwrap() {
             if name.starts_with("prob_") && !matches!(value, V::Null) {
                 assert!(
-                    journey.triggers.contains(name),
+                    journey.campaign.triggers.contains(name),
                     "{name} lost its completion"
                 );
             }
@@ -147,7 +147,7 @@ fn external_flash_saves_restore() {
                 assert!(journey.visited_land(id), "{id} lost its visit");
                 if atlas.random_floor(id) {
                     assert_eq!(journey.unlocked_stage(id), Some(land.get("st").num() as u8));
-                    assert!(!journey.runs.contains_key(id));
+                    assert!(!journey.campaign.runs.contains_key(id));
                 }
             }
         }
@@ -210,7 +210,7 @@ fn bartender_unlock_reaches_the_other_floor_before_save() {
         world.run_schedule(FixedUpdate);
     }
     let journey = world.resource::<Journey>();
-    assert!(journey.triggers.contains("dial_vendor_bar_hi"));
+    assert!(journey.campaign.triggers.contains("dial_vendor_bar_hi"));
     assert_eq!(lock(&journey.region.rooms[&entry]), 0);
     save.world = JourneySave::snapshot_on_entry(
         &base,
@@ -262,11 +262,11 @@ fn flash_keeps_a_registered_return_away_from_the_village_entrance() {
         })
         .unwrap();
     journey.checkpoint = Some((at, feet));
-    journey.triggers.insert("firstroom".into());
+    journey.campaign.triggers.insert("firstroom".into());
     save.world = JourneySave::snapshot_on_entry(&village(), &journey, &entry, &default()).unwrap();
     let imported = flash_copy(&save);
     let (loaded, ..) = imported.world.restore(village(), catalog, data).unwrap();
-    assert_eq!(loaded.at, at);
+    assert_eq!(loaded.scene.at, at);
     assert_eq!(loaded.checkpoint, journey.checkpoint);
 }
 
@@ -544,7 +544,7 @@ fn flash_keeps_camp_challenge_locks_and_claims_without_the_interior() {
     assert_eq!(rooms[&lobby].objects[door].lock.level, 0);
     assert!(rooms[&arena].objects[boss].hp > 0.);
     assert!(!rooms[&arena].objects[prize].has_loot());
-    assert!(state.journey.triggers.contains("prob_bossraider1"));
+    assert!(state.journey.campaign.triggers.contains("prob_bossraider1"));
 }
 
 #[test]
@@ -618,8 +618,8 @@ fn flash_campaign_roundtrip() {
         }
         assert_eq!(restored.campaign.armor, original.campaign.armor);
         let loaded = resources().prepare(restored).unwrap().journey;
-        assert_eq!(loaded.book_drops["book"], 3);
-        assert_eq!(loaded.book_drops["lp_item"], 1);
+        assert_eq!(loaded.campaign.book_drops["book"], 3);
+        assert_eq!(loaded.campaign.book_drops["lp_item"], 1);
         if ending {
             assert_eq!(travel::encounter("stable_pi", &loaded), "stable_pi_atk");
         }

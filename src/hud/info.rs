@@ -275,7 +275,8 @@ pub(super) fn update(
     let reset = loaded.read().count() > 0;
     for (root, camera, font, mut visible, mut feed, mut history, children) in &mut panels {
         let (actors, sight) = views.get(camera.entity()).unwrap();
-        let Ok((&seat, mut focus)) = players.get_mut(actors.owner) else {
+        let Ok((&seat, mut focus)) = players.get_mut(actors.operator) else {
+            visible.set_if_neq(Visibility::Hidden);
             continue;
         };
         let mut changed = reset;
@@ -288,9 +289,11 @@ pub(super) fn update(
         }
         let frames = screen.time.delta_secs() * REFERENCE_HZ;
         // GUI.step still runs over the Pip-Buck while simulation is paused.
-        let hidden =
-            screen.title.is_some() || screen.menu.covers_gameplay_hud() || screen.story.speaking();
-        if !hidden && !screen.lessons.active() && !screen.menu.unfocused {
+        let host = screen.story.for_actor(seat);
+        let hidden = host.is_some_and(|story| {
+            screen.title.is_some() || screen.menu.covers_gameplay_hud() || story.speaking()
+        });
+        if !hidden && (host.is_none() || !screen.lessons.active() && !screen.menu.unfocused) {
             changed |= feed.tick(frames);
         }
         while let Some(notice) = focus.notices.pop_front() {

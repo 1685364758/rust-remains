@@ -72,6 +72,8 @@ struct Context<'w, 's> {
             &'static PlayerId,
             &'static Vitals,
             &'static Focus,
+            &'static crate::play::sats::Sats,
+            Option<&'static crate::play::coop::Client>,
             Option<&'static crate::creature::Senses>,
         ),
         With<Player>,
@@ -91,20 +93,24 @@ struct Context<'w, 's> {
 
 impl Context<'_, '_> {
     fn shape(&self, id: PlayerId) -> Shape {
-        let Some((_, stats, focus, senses)) = self.players.iter().find(|(owner, ..)| **owner == id)
+        let Some((_, stats, focus, sats, client, senses)) =
+            self.players.iter().find(|(owner, ..)| **owner == id)
         else {
             return Shape::Arrow;
         };
-        if self.menu.open
-            || self.clock.is_paused()
-            || self.story.input_blocked()
-            || self.story.pose().is_some()
+        if self.clock.is_paused()
+            || self
+                .story
+                .for_actor(id)
+                .is_some_and(|s| self.menu.open || s.input_blocked() || s.pose().is_some())
+            || client.is_some_and(crate::play::coop::Client::inspecting)
+            || sats.planning()
             || stats.health <= 0.
         {
             return Shape::Arrow;
         }
         // World.cur overrides every in-world shape during combat.
-        if self.journey.in_battle() {
+        if self.journey.in_combat(id) {
             return Shape::Combat;
         }
         if focus.carried.is_some()

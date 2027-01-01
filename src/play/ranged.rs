@@ -784,6 +784,7 @@ pub(super) fn route(
 
 pub(super) fn advance(
     mut players: Query<(
+        Entity,
         &PlayerId,
         &Player,
         &mut Inventory,
@@ -803,7 +804,7 @@ pub(super) fn advance(
 ) {
     let data = &*tick.data;
     let world_dt = tick.time.delta_secs() * REFERENCE_HZ;
-    for (&owner, actor, mut bag, mut vitals, mut aim, mut sats, mut input, pointer, mut focus) in
+    for (_, &owner, actor, mut bag, mut vitals, mut aim, mut sats, mut input, pointer, mut focus) in
         &mut players
     {
         let primary_dt = aim.hands[0]
@@ -1156,6 +1157,16 @@ pub(super) fn advance(
             }
         }
     }
+    if flights.ordinary.is_empty() {
+        return;
+    }
+    out.avoidance.sample_team(
+        &room,
+        Some(&catalog),
+        players
+            .iter()
+            .map(|(e, &id, actor, bag, stats, ..)| (e, id, actor, stats, bag)),
+    );
     flights
         .ordinary
         .retain_mut(|shot| shot.travel(world_dt, &room, &props, &mut out));

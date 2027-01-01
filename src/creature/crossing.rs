@@ -184,7 +184,7 @@ impl CreatureItem<'_, '_> {
         let motion = if self.remains.is_some() {
             Motion::Passive
         } else {
-            Motion::Active(self.brain.pursuit_direction(interact.journey.at))
+            Motion::Active(self.brain.pursuit_direction(interact.journey.scene.at))
         };
         let Some(attempt) = crossing.finish(
             &mut self.brain,
@@ -199,7 +199,7 @@ impl CreatureItem<'_, '_> {
         }) {
             Some(Boundary::Passage(to, center)) => {
                 attempt.commit(&mut self.brain);
-                let from = interact.journey.at;
+                let from = interact.journey.scene.at;
                 if self.remains.is_none() && self.brain.shove != Vec2::ZERO {
                     let next = &interact.journey.region.rooms[&to];
                     self.brain
@@ -321,7 +321,7 @@ impl Brain {
     pub(crate) fn respond_to_siren(&mut self, obj: &Object, trail: Pursuit, point: Vec2) {
         // A vague report never replaces a confirmed exit, even when a
         // different room triggers another alarm before the pursuer arrives.
-        if self.can_pursue(obj) && !self.following().is_some_and(Pursuit::follows_player) {
+        if self.can_pursue(obj) && self.pursuing_player().is_none() {
             self.wake_roost(trail.exit);
             self.inactive.pursuit = Some(Pursuit {
                 siren: Some(point),
@@ -350,6 +350,10 @@ impl Brain {
         self.inactive.pursuit
     }
 
+    pub(crate) fn pursuing_player(&self) -> Option<PlayerId> {
+        self.following()?.follows_player().then_some(self.quarry)
+    }
+
     pub(crate) fn investigating(&self) -> bool {
         self.following().is_some_and(|p| p.siren.is_some())
     }
@@ -365,6 +369,20 @@ impl Brain {
         self.inactive.pursuit = None;
     }
 
+    // The room is unchanged but the previous ECS entity cannot be reused.
+    // Population::observe resolves the same resident by slot and generation.
+    pub(crate) fn relocate_target(&mut self, room: &Room, props: &Query<&Prop>) {
+        if let Some(entity) = self.rival
+            && let Ok(&Prop(slot)) = props.get(entity)
+        {
+            self.inactive.local_target = Some(room.objects[slot].offender(slot));
+            self.rival = None;
+        }
+        self.clear_rival();
+        self.combat.watched = None;
+        self.release_local_lift();
+    }
+
     pub(crate) fn player_vanished(&mut self, id: PlayerId) {
         // The first hit can come from someone other than the current target.
         if matches!(self.retaliation, Some((Offender::Player(owner), _)) if owner == id) {
@@ -375,7 +393,7 @@ impl Brain {
         }
         // A previous crossing can leave a confirmed trail in another room.
         // A siren or gunshot still has its own location to investigate.
-        if self.following().is_some_and(Pursuit::follows_player) {
+        if self.pursuing_player().is_some() {
             self.rest_pursuit();
         } else if self.remembers_player() {
             self.lose_departed_player();

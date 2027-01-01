@@ -40,9 +40,9 @@ fn hidden_checkpoint_keeps_spawn_contact_without_manual_reactivation() {
         .find(|o| o.main && o.visible_checkpoint())
         .unwrap();
     let mut journey = Journey::default();
-    journey.at = journey.region.start;
+    journey.scene.at = journey.region.start;
     assert!(main.checkpoint_destination(&journey).is_none() && !main.offers_action(&journey));
-    journey.expedition = Some("random_plant".into());
+    journey.campaign.expedition = Some("random_plant".into());
     assert_eq!(main.checkpoint_destination(&journey), Some("random_plant"));
     assert!(main.offers_action(&journey));
 }
@@ -66,7 +66,7 @@ fn village_terminal_registers_the_return_room_without_replaying_activation_rewar
         .find(|o| o.main && o.visible_checkpoint())
         .unwrap();
     assert!(terminal.offers_action(&journey) && terminal.checkpoint_is_old(&journey));
-    Checkpoint::remember(terminal, &mut journey, &mut Focus::default());
+    Checkpoint::remember(terminal, &mut journey, None);
     assert!(!terminal.checkpoint_is_old(&journey));
     assert_eq!(journey.checkpoint, Some((key, terminal.checkpoint_feet())));
     #[cfg(feature = "client")]
@@ -80,7 +80,7 @@ fn village_terminal_registers_the_return_room_without_replaying_activation_rewar
         .unwrap();
         let (catalog, data) = crate::content::inventory_tables();
         let (again, _, _, _) = save.restore(region(), catalog, data).unwrap();
-        assert_eq!(again.at, key);
+        assert_eq!(again.scene.at, key);
         assert_eq!(again.checkpoint, journey.checkpoint);
     }
 }
@@ -110,11 +110,24 @@ fn a_queued_conversation_can_only_offer_its_reward_once() {
     let vendor = npc("vendor_sr");
     let owner = room.objects[npc("steel")].code.clone();
     journey
+        .campaign
         .triggers
         .extend(["dial_vendor_sr_hi".into(), "encl_armor".into()]);
     let mut app = story_app(room);
     let world = app.world_mut();
     world.insert_resource(journey);
+    // The guest can visit the vendor without accepting the host's quest.
+    let physiology = world.resource::<PipData>().physiology;
+    world.spawn((
+        PlayerId(1),
+        Player::new(Vec2::ZERO),
+        Inventory::default(),
+        Vitals::new(physiology),
+    ));
+    world.write_message(Trigger::Use(vendor, PlayerId(1)));
+    world.run_system_once(resolve).unwrap();
+    assert!(world.resource::<Messages<StoryRequest>>().is_empty());
+
     // The final line waits for a click but still allows player movement.
     world.write_message(StoryRequest::Script {
         id: "npc/steel/dialStorm2".into(),
@@ -185,6 +198,17 @@ fn reentering_the_colonels_area_during_dialogue_grants_one_key() {
         .unwrap()
         .reshape(vec2(0., floor), true);
 
+    // A guest walking through first must not consume the host's dialogue.
+    world.entity_mut(player).insert(PlayerId(1));
+    world.get_mut::<Player>(player).unwrap().feet = vec2(24. / TILE, floor);
+    step.run(world);
+    assert!(
+        !world
+            .resource_mut::<Messages<StoryRequest>>()
+            .drain()
+            .any(|req| matches!(req, StoryRequest::Script { ref id, .. } if id == "commStory2"))
+    );
+    world.entity_mut(player).insert(PlayerId::HOST);
     // The 30 px rat enters commStory2 when its center passes x = 25 px.
     for x in [26., 24., 26.] {
         world.get_mut::<Player>(player).unwrap().feet = vec2(x / TILE, floor);

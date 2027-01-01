@@ -106,7 +106,7 @@ impl Work {
                 None,
             ),
             WorkLayer::Lock(obj) => {
-                let access = obj.lock_access(stats, bag, catalog)?;
+                let access = obj.lock_access(stats, bag, catalog, journey)?;
                 duration = match access {
                     LockAccess::Key => 20. / REFERENCE_HZ,
                     LockAccess::Requires(_) => 0.,

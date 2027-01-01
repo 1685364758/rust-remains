@@ -17,6 +17,7 @@ use crate::{
 use avian2d::prelude::{Position, Rotation};
 use bevy::{
     core_pipeline::Core2d,
+    ecs::entity_disabling::Disabled,
     prelude::*,
     render::{ExtractSchedule, Render, RenderApp, renderer::RenderGraph},
     window::{MonitorSelection, PrimaryWindow, WindowMode},
@@ -210,12 +211,14 @@ impl AvatarLayers {
     // Above recessed scenery, below the entire furniture layer. A pile of
     // crates can cover the pose even when only one owns the hide gesture.
     pub(crate) fn new(player: &Player, story: &StoryState, id: PlayerId) -> Self {
-        let base = Self::from_cover(Self::cover(player, story));
+        let base = Self::from_cover(Self::cover(player, story, id));
         Self(player_layer(base.0, id))
     }
 
-    fn cover(player: &Player, story: &StoryState) -> Option<crate::room::CoverKind> {
-        player.behind_cover().filter(|_| story.pose().is_none())
+    fn cover(player: &Player, story: &StoryState, id: PlayerId) -> Option<crate::room::CoverKind> {
+        player
+            .behind_cover()
+            .filter(|_| story.for_actor(id).and_then(StoryState::pose).is_none())
     }
 
     fn from_cover(cover: Option<crate::room::CoverKind>) -> Self {
@@ -318,7 +321,7 @@ pub(crate) struct ViewOf(pub Entity);
 pub(crate) struct ViewParts(Vec<Entity>);
 
 #[derive(Component)]
-struct AvatarView {
+pub(crate) struct AvatarView {
     body: Entity,
     horn: Entity,
     weapon: Entity,
@@ -781,14 +784,47 @@ impl FromWorld for BodyMaterials {
     }
 }
 
-fn spawn_avatar(event: On<Add<Player>>, mut commands: Commands, materials: Res<BodyMaterials>) {
+fn spawn_avatar(event: On<Add<Player>>, commands: Commands, materials: Res<BodyMaterials>) {
+    attach_avatar(event.entity, commands, materials.normal.clone());
+}
+
+fn retire_avatar(
+    event: On<Add<Disabled>>,
+    players: Query<(), (With<Player>, With<Disabled>)>,
+    mut commands: Commands,
+) {
+    if players.contains(event.entity) {
+        commands
+            .entity(event.entity)
+            .despawn_related::<ViewParts>()
+            .remove::<AvatarView>();
+    }
+}
+
+fn restore_avatar(
+    event: On<Remove<Disabled>>,
+    players: Query<(), (With<Player>, With<Disabled>)>,
+    mut commands: Commands,
+) {
     let owner = event.entity;
+    if players.contains(owner) {
+        // Remove also runs on despawn. Wait for the player to rejoin before rebuilding.
+        commands.queue(move |world: &mut World| {
+            if world.get::<Player>(owner).is_some() && world.get::<Disabled>(owner).is_none() {
+                let material = world.resource::<BodyMaterials>().normal.clone();
+                attach_avatar(owner, world.commands(), material);
+            }
+        });
+    }
+}
+
+fn attach_avatar(owner: Entity, mut commands: Commands, material: Handle<glow::Dash>) {
     let body = commands
         .spawn((
             ViewOf(owner),
             Sprite::default(),
             Avatar::Body,
-            SpriteMaterial(materials.normal.clone()),
+            SpriteMaterial(material),
         ))
         .id();
     let horn = commands
@@ -811,12 +847,13 @@ fn replacing_one_player_retires_only_their_sprites_and_weapon() {
     world.init_resource::<BodyMaterials>();
     world.init_resource::<Time<Fixed>>();
     world.init_resource::<StoryState>();
+    world.resource_mut::<StoryState>().defeat = 80.;
     world.add_observer(spawn_avatar);
+    world.add_observer(retire_avatar);
+    world.add_observer(restore_avatar);
     let [host, guest] = [PlayerId::HOST, PlayerId(1)].map(|id| {
         let mut stats = crate::play::Vitals::new(default());
-        if id != PlayerId::HOST {
-            stats.spells.glow = 1.;
-        }
+        stats.spells.glow = 1.;
         world.spawn((id, Player::new(Vec2::ZERO), stats)).id()
     });
     world.flush();
@@ -825,6 +862,14 @@ fn replacing_one_player_retires_only_their_sprites_and_weapon() {
     assert_eq!(guest_view.light, 1.);
     assert_eq!(world.get::<AvatarView>(host).unwrap().light, 0.);
     let weapon = guest_view.weapon;
+    world.entity_mut(guest).insert(Disabled);
+    world.flush();
+    assert!(!world.entities().contains(weapon));
+    assert!(world.get::<AvatarView>(guest).is_none());
+    assert!(world.get::<AvatarView>(host).is_some());
+    world.entity_mut(guest).remove::<Disabled>();
+    world.flush();
+    let weapon = world.get::<AvatarView>(guest).unwrap().weapon;
     world.despawn(host);
     assert_eq!(world.get::<ViewOf>(weapon).unwrap().0, guest);
     assert!(
@@ -946,12 +991,20 @@ fn toggle_window(window: &mut Window) {
 fn horn_light(
     time: Res<Time<Fixed>>,
     story: Res<StoryState>,
-    mut players: Query<(Ref<Player>, &crate::play::Vitals, &Focus, &mut AvatarView)>,
+    mut players: Query<(
+        Ref<Player>,
+        &PlayerId,
+        &crate::play::Vitals,
+        &Focus,
+        &mut AvatarView,
+    )>,
     held: Query<&crate::held::Held>,
 ) {
-    for (player, stats, focus, mut view) in &mut players {
-        let equipped = story.control && held.get(view.weapon).unwrap().levitating();
-        let target = if story.pose().is_some() || stats.rat_form() {
+    for (player, &id, stats, focus, mut view) in &mut players {
+        let script = story.for_actor(id);
+        let equipped =
+            script.is_none_or(|s| s.control) && held.get(view.weapon).unwrap().levitating();
+        let target = if script.and_then(StoryState::pose).is_some() || stats.rat_form() {
             0.
         } else if stats.spells.glow > 0.
             || stats.spells.crystal > 0.
@@ -1014,8 +1067,9 @@ fn animate(
     let density = screens.density(2);
     let (story, journey) = state;
     let t = time.overstep_fraction();
-    let timeline = story.pose_at(t);
     for (player, bag, senses, stats, &owner, avatar, down) in &players {
+        let script = story.for_actor(owner);
+        let timeline = script.and_then(|s| s.pose_at(t));
         let cloaked = senses.is_some_and(crate::creature::Senses::cloaked);
         let mut body = body.get_mut(avatar.body).unwrap();
         let material = if stats.effects.iter().any(|e| e.id == "freezing") {
@@ -1090,7 +1144,7 @@ fn animate(
         } else {
             Quat::IDENTITY
         };
-        let opacity = story.defeat_opacity();
+        let opacity = script.map_or(1., StoryState::defeat_opacity);
         let alpha = opacity * if cloaked { CLOAK_OPACITY } else { 1. };
         for (view, mut sprite, mut transform, mut visible) in
             views.get_many_mut([avatar.body, avatar.horn]).unwrap()

@@ -210,7 +210,7 @@ impl Brain {
             let origin = self.mount_pose(species, body.feet).grip;
             flight::cast(
                 ctx.commands,
-                ctx.journey.at,
+                ctx.journey.scene.at,
                 origin,
                 (self.weapon_target(stats, origin) - origin).normalize_or_zero(),
                 (0, species),

@@ -306,7 +306,7 @@ fn missed_shot_brings_a_listener_to_the_exit_without_spotting_the_player() {
     room.objects = vec![listener, guard];
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.at = [0; 3];
+    journey.scene.at = [0; 3];
     journey.region.rooms.insert(key, room);
     let route = Pursuit::through([0; 3], vec2(7.99, 1.5));
     let mut schedule = arena_schedule(&mut world, journey);
@@ -476,7 +476,7 @@ fn a_remote_hit_provokes_witnesses_but_only_survivors_relay_the_attacker() {
     assert!(!residents[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!residents[&1].brain.tracks_player() && !journey.in_battle());
     let survivors = &journey.rooms[&nearby].creatures;
-    assert!(journey.triggers.contains("first_sighting"));
+    assert!(journey.campaign.triggers.contains("first_sighting"));
     assert!(survivors[&0].brain.hostility.player(PlayerId::HOST));
     assert!(survivors[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!survivors[&2].brain.tracks_player());
@@ -610,7 +610,7 @@ fn broken_security_fires_once_in_the_room_of_the_breach() {
     // The last shots have hit the door when the room's lease expires.
     // A queued blast in the same room has not yet hit the safe.
     for _ in 0..20 * crate::SIMULATION_HZ {
-        journey.schedule.begin(journey.at);
+        journey.schedule.begin(journey.scene.at);
     }
     for y in 1..=2 {
         journey.resident_wall(
@@ -646,7 +646,7 @@ fn broken_security_fires_once_in_the_room_of_the_breach() {
     schedule.run(&mut world);
     let journey = world.resource::<Journey>();
     let after = &journey.rooms[&key].after;
-    assert!(after.alert.active() && !journey.alert.active());
+    assert!(after.alert.active() && !journey.scene.alert.active());
     assert_eq!(after.bells.len(), 1);
     assert!(
         journey.region.rooms[&key].objects[..2]
@@ -691,7 +691,7 @@ fn late_blast_stays_in_its_room_and_runs_once_on_either_side_of_a_return() {
         actor.outward = Vec2::X;
         world.entity_mut(avatar).insert(actor);
         world.run_system_once(cross).unwrap();
-        assert_eq!(world.resource::<Journey>().at, east);
+        assert_eq!(world.resource::<Journey>().scene.at, east);
         assert!(world.resource::<Messages<Burst>>().is_empty());
         assert_eq!(
             world.resource::<Journey>().rooms[&[0; 3]].after.next.len(),
@@ -707,7 +707,7 @@ fn late_blast_stays_in_its_room_and_runs_once_on_either_side_of_a_return() {
         back.outward = Vec2::NEG_X;
         world.entity_mut(avatar).insert(back);
         world.run_system_once(cross).unwrap();
-        assert_eq!(world.resource::<Journey>().at, [0; 3]);
+        assert_eq!(world.resource::<Journey>().scene.at, [0; 3]);
         assert_eq!(
             world.resource::<Messages<Burst>>().len(),
             usize::from(immediate)
@@ -954,7 +954,10 @@ fn a_grenade_left_in_the_departure_room_hits_residents_and_switches_once() {
     let mut journal = Schedule::default();
     journal.add_systems(quests::resolve);
     journal.run(&mut world);
-    assert_eq!(world.resource::<Journey>().defeats.get(&id), Some(&1));
+    assert_eq!(
+        world.resource::<Journey>().campaign.defeats.get(&id),
+        Some(&1)
+    );
 }
 
 #[test]

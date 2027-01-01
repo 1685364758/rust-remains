@@ -176,13 +176,15 @@ impl Floor {
         at: RoomKey,
         origin: IVec2,
         vision: &Vision,
+        journey: &Journey,
         positions: &std::collections::HashMap<usize, Vec2>,
     ) {
         let offset =
             |x: i32, y: i32| ((origin.y + y) as usize * self.stride + (origin.x + x) as usize) * 4;
         for y in 0..room.rows {
             for x in 0..room.columns {
-                let alpha = vision.map_light(at, room.columns as usize, x as usize, y as usize);
+                let alpha =
+                    vision.map_light(journey, at, room.columns as usize, x as usize, y as usize);
                 if alpha == 0 {
                     continue;
                 }
@@ -232,11 +234,11 @@ pub(super) fn populate(
 ) {
     let Ok(panel) = panels.single() else { return };
     let rooms = || {
-        std::iter::once((journey.at, room.as_ref()))
+        std::iter::once((journey.scene.at, room.as_ref()))
             .chain(journey.region.rooms.iter().map(|(at, r)| (*at, r)))
             .filter(|(at, r)| at[2] == 0 && r.trial.is_none())
     };
-    let [x, y, _] = journey.at;
+    let [x, y, _] = journey.scene.at;
     let mut min = ivec2(x, y);
     let mut max = min;
     let mut cell = IVec2::ZERO;
@@ -254,11 +256,15 @@ pub(super) fn populate(
     let resting = std::collections::HashMap::new();
     let origin = |[x, y, _]: RoomKey| (ivec2(x, y) - min) * cell;
     for (at, r) in rooms() {
-        let positions = if at == journey.at { &live } else { &resting };
-        floor.paint(r, at, origin(at), &vision, positions);
+        let positions = if at == journey.scene.at {
+            &live
+        } else {
+            &resting
+        };
+        floor.paint(r, at, origin(at), &vision, &journey, positions);
     }
     let center = player.center(&room);
-    let at = origin(journey.at).as_vec2() + vec2(center.x, room.rows as f32 - center.y);
+    let at = origin(journey.scene.at).as_vec2() + vec2(center.x, room.rows as f32 - center.y);
     let mut texture = Image::new(
         Extent3d {
             width: size.x as u32,

@@ -122,7 +122,7 @@ pub(super) fn describe(
     }
     if let WorkLayer::Lock(obj) = layer {
         let lock = &obj.lock;
-        let Some(access) = obj.lock_access(stats, bag, &info.catalog) else {
+        let Some(access) = obj.lock_access(stats, bag, &info.catalog, &info.journey) else {
             if lock.kind == 0 && !obj.lock_key.is_empty() {
                 let required = tr(&format!("item/{}", obj.lock_key));
                 text.difficulty = Some(Difficulty::Qualifier(

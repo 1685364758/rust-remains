@@ -1,5 +1,126 @@
 use super::*;
 
+pub(in crate::play) fn campaign_app() -> App {
+    start(CoopStart::New(NewGame::default()))
+}
+
+fn start(source: CoopStart<'_>) -> App {
+    use bevy::{input::InputPlugin, time::TimeUpdateStrategy};
+    let game = crate::content::test_game();
+    let (catalog, data) = game.test_inventory();
+    let mut app = App::new();
+    app.insert_resource(catalog)
+        .insert_resource(data)
+        .insert_resource(game.decode::<crate::pulse::PulseData>("pulse").unwrap())
+        .insert_resource(
+            game.decode::<crate::creature::CreatureData>("creatures")
+                .unwrap(),
+        )
+        .insert_resource(TimeUpdateStrategy::ManualDuration(
+            Duration::from_secs(1) / crate::SIMULATION_HZ,
+        ))
+        .add_plugins((
+            MinimalPlugins,
+            InputPlugin,
+            TransformPlugin,
+            crate::SimulationPlugin,
+            PlayPlugin,
+            crate::creature::CreaturePlugin,
+            coop::campaign,
+        ));
+    let region = crate::play::save::install(&mut app, game).unwrap();
+    let (journey, room) = Journey::enter(region, None).unwrap();
+    app.insert_resource(journey).insert_resource(room);
+    app.finish();
+    app.cleanup();
+    app.update();
+    source.host(app.world_mut()).unwrap();
+    // Headless tests skip the title transition.
+    app.insert_resource(StoryState::default());
+    app
+}
+
+#[test]
+#[ignore = "requires compiled gameplay data"]
+fn custom_party_reopens_the_host_world_and_each_players_own_character() {
+    use bevy::ecs::system::RunSystemOnce;
+    let folder = Path::new(".build/temp/tests/party");
+    std::fs::create_dir_all(folder).unwrap();
+    let host_path = folder.join("host.rrsav");
+    let guest_path = folder.join("guest.rrsav");
+    let mut app = campaign_app();
+    let world = app.world_mut();
+    world.resource_mut::<Storage>().folder = folder.into();
+    let id = CoopStart::New(NewGame {
+        name: "Away".into(),
+        difficulty: 4,
+        ..default()
+    })
+    .join(world)
+    .unwrap();
+    assert_eq!(world.resource::<Room>().region, Journey::HOME);
+    world
+        .resource_mut::<Journey>()
+        .campaign
+        .triggers
+        .insert("openland_random_plant".into());
+    world.resource_mut::<Journey>().travel = Some(("random_plant".into(), LandEntry::WorldMap));
+    world.run_system_once(travel).unwrap();
+    world.insert_resource(StoryState::default());
+    assert_eq!(world.resource::<Room>().region, "random_plant");
+    // A host in a temporary floor must export the occupied camp as it is
+    // now, not the old copy it left behind.
+    let (station, source) = coop::with_player(world, id, |camp, _| {
+        let at = camp.resource::<Journey>().scene.at;
+        let mut room = camp.resource_mut::<Room>();
+        assert_eq!(room.region, Journey::HOME);
+        let station = room
+            .objects
+            .iter()
+            .position(|o| o.kind == Kind::Station && o.body && o.interactive)
+            .unwrap();
+        room.objects[station].interactive = false;
+        let source = crate::story::RoomScript {
+            region: room.region.clone(),
+            at,
+            request: StoryRequest::Script {
+                id: "pickup".into(),
+                owner: String::new(),
+            },
+        };
+        (station, source)
+    })
+    .unwrap();
+    assert!(export_player(world, id, &folder.join("slot-01.rrsav")).is_err());
+    world.write_message(StoryRequest::FromRoom(source.into()));
+    assert!(export_player(world, PlayerId::HOST, &host_path).is_err());
+    world.resource_mut::<Messages<StoryRequest>>().clear();
+    export_player(world, PlayerId::HOST, &host_path).unwrap();
+    export_player(world, id, &guest_path).unwrap();
+    drop(app);
+
+    let mut app = start(CoopStart::File(&host_path));
+    let world = app.world_mut();
+    assert!(!world.resource::<Room>().objects[station].interactive);
+    assert!(
+        world
+            .resource::<Journey>()
+            .campaign
+            .triggers
+            .contains("openland_random_plant")
+    );
+    let id = CoopStart::File(&guest_path).join(world).unwrap();
+    coop::with_player(world, id, |room, entity| {
+        let guest = room.get::<Vitals>(entity).unwrap();
+        assert_eq!(guest.name, "Away");
+        assert_eq!(guest.difficulty, 2);
+    })
+    .unwrap();
+    let guest = file::read(&guest_path).unwrap();
+    assert_eq!(guest.campaign.difficulty, 4);
+    assert!(!guest.world.triggers.contains("openland_random_plant"));
+}
+
 fn session() -> World {
     let (_, catalog, data, atlas) = debug::staged_data();
     let mut world = World::new();
@@ -60,6 +181,14 @@ fn multiplayer_host_exports_without_overwriting_a_slot() {
         .prepare(file::read(&output).unwrap())
         .unwrap();
     assert_eq!(restored.stats.name, "Debug");
+    let host = world
+        .query_filtered::<Entity, With<Player>>()
+        .single(&world)
+        .unwrap();
+    world.resource_mut::<Menu>().saves.as_mut().unwrap().request =
+        Some(SaveRequest::Load(SaveTarget::File(output)));
+    world.run_system_once(process).unwrap();
+    assert!(world.get::<Player>(host).is_some());
 }
 
 #[test]
@@ -88,7 +217,6 @@ fn guest_keeps_world_and_difficulty_but_takes_home_personal_rewards() {
     stats.progress.gain(185);
     let xp = stats.progress.xp;
     let actor = world.spawn((guest, stats, bag)).id();
-    assert!(GuestSave::export(&world, actor, &slot).is_err());
     GuestSave::export(&world, actor, &export).unwrap();
     assert_eq!(std::fs::read(&slot).unwrap(), before);
     let saved = file::read(&export).unwrap();
@@ -145,11 +273,18 @@ fn guest_exports_original_story_form_and_equipment_in_both_directions() {
     let mut save = debug::campaign();
     save.inventory = bag.snapshot(catalog);
     save.world.triggers.insert("alicorn".into());
+    bag.set_alicorn(catalog, false);
+    let after = guest.equipment(&bag, resources);
+    assert_eq!((after.selected(), after.worn()), ordinary);
+    assert!(after.owned_variant(story).is_none());
     let path = Path::new(".build/temp/tests/guest/ending.sav");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     resources.write(path, &save, None).unwrap();
-    let (guest, stats, bag) = GuestSave::load(&world, path, 2).unwrap();
+    let (guest, stats, mut bag) = GuestSave::load(&world, path, 2).unwrap();
     assert!(!stats.alicorn && bag.selected().is_none());
+    bag.set_alicorn(catalog, true);
+    assert_eq!(guest.equipment(&bag, resources).selected(), Some(story));
+    bag.set_alicorn(catalog, false);
     let actor = world.spawn((guest, stats, bag)).id();
     let export = path.with_extension("rrsav");
     GuestSave::export(&world, actor, &export).unwrap();

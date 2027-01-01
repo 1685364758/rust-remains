@@ -361,7 +361,7 @@ pub(super) fn import(
             .region
             .rooms
             .iter_mut()
-            .chain(std::iter::once((&journey.at, &mut room)))
+            .chain(std::iter::once((&journey.scene.at, &mut room)))
             .filter(|(_, r)| r.trial.is_none())
         {
             for (obj, original) in r.objects.iter_mut().zip(&base.rooms[&key].objects) {
@@ -607,7 +607,9 @@ pub(super) fn encode(
                         if !o.opened {
                             continue;
                         }
-                        let active = journey.checkpoint.is_some_and(|(at, _)| at == journey.at)
+                        let active = journey
+                            .checkpoint
+                            .is_some_and(|(at, _)| at == journey.scene.at)
                             && r.name == room.name
                             && world.checkpoint.as_ref().map(|(_, key)| key.as_str())
                                 == Some(o.code.as_str());

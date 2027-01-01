@@ -1000,6 +1000,7 @@ pub(super) fn compulsion(
     time: Res<Time<Fixed>>,
     (room, story): (Res<Room>, Res<StoryState>),
     mut players: Query<(
+        &PlayerId,
         &Player,
         &mut Vitals,
         &mut Inventory,
@@ -1008,7 +1009,7 @@ pub(super) fn compulsion(
         &mut sats::Sats,
     )>,
 ) {
-    for (player, mut stats, mut bag, pointer, mut controls, mut sats) in &mut players {
+    for (&id, player, mut stats, mut bag, pointer, mut controls, mut sats) in &mut players {
         if !stats.can_attack() {
             controls.suppress_attacks(stats.rat_form() || stats.alicorn);
             if bag.selected().is_some() {
@@ -1019,7 +1020,11 @@ pub(super) fn compulsion(
             }
             continue;
         }
-        if room.base || story.input_blocked() || stats.health <= 0. || !stats.forced_attack() {
+        if room.base
+            || story.for_actor(id).is_some_and(StoryState::input_blocked)
+            || stats.health <= 0.
+            || !stats.forced_attack()
+        {
             controls.compulsion = None;
             continue;
         }
@@ -1063,12 +1068,19 @@ pub(super) fn award(
     room: Res<Room>,
     mut players: Query<(&PlayerId, &Player, &mut Vitals, &mut Focus)>,
     mut rewards: MessageReader<Experience>,
+    game: Option<Res<coop::Session>>,
     mut feedback: ExperienceFeedback,
 ) {
     // Quest and defeat events are room rewards. Grant each once to each
     // participant, but emit floating numbers and announcements only once.
     for reward in rewards.read() {
         for (&id, actor, mut stats, mut focus) in &mut players {
+            if game
+                .as_ref()
+                .is_some_and(|session| session.observing(id) != id)
+            {
+                continue;
+            }
             feedback.grant((id, actor, &mut stats, &mut focus), &pip, &room, reward);
         }
     }
@@ -1252,8 +1264,8 @@ impl<'a> Protection<'a> {
 
     // Read control when the hit lands. A shot can outlive the script
     // or defeat transition that was running when it was fired.
-    pub(crate) fn during(mut self, story: &StoryState) -> Self {
-        self.control_locked = story.control_locked();
+    pub(crate) fn during(mut self, story: &StoryState, id: PlayerId) -> Self {
+        self.control_locked = story.controls(id);
         self
     }
 
@@ -1608,7 +1620,7 @@ fn periodic_impact(
 pub(super) fn advance(
     time: Res<Time<Fixed>>,
     (room, story): (Res<Room>, Res<StoryState>),
-    mut players: Query<(Entity, &Player, &mut Inventory, &mut Vitals)>,
+    mut players: Query<(Entity, &PlayerId, &Player, &mut Inventory, &mut Vitals)>,
     (catalog, pip): (Res<Catalog>, Res<PipData>),
     mut environment: radiation::Environment,
     mut commands: Commands,
@@ -1619,26 +1631,33 @@ pub(super) fn advance(
         MessageWriter<Cue>,
     ),
 ) {
-    if story.defeat > 0. {
-        return;
-    }
     let frames = time.delta_secs() * REFERENCE_HZ;
     // Roll once on each original animation frame, independent of display FPS.
     let now = time.elapsed_secs_f64() * f64::from(REFERENCE_HZ);
     let pulse = now.fract() < f64::from(frames);
-    if pulse && players.iter().any(|(_, _, _, stats)| stats.health > 0.) {
+    if pulse
+        && players.iter().any(|(_, id, _, _, stats)| {
+            stats.health > 0. && (*id != PlayerId::HOST || story.defeat <= 0.)
+        })
+    {
         environment.refresh(&room);
-        if story.control && !room.protects_player() {
+        if (story.control || players.iter().any(|(_, id, ..)| *id != PlayerId::HOST))
+            && !room.protects_player()
+        {
             environment.affect_creatures(&room, &mut commands);
         }
     }
-    for (entity, actor, mut bag, mut stats) in &mut players {
+    for (entity, &id, actor, mut bag, mut stats) in &mut players {
+        if story.defeat > 0. && id == PlayerId::HOST {
+            continue;
+        }
+        let locked = story.controls(id);
         if stats.health > 0.
             && let Some(effect) = stats.advance_armor(
                 &bag,
                 &catalog,
                 &pip,
-                story.control && actor.armor_requested,
+                !locked && actor.armor_requested,
                 frames,
             )
         {
@@ -1671,7 +1690,7 @@ pub(super) fn advance(
             clouds = damage;
             stats.exposure = rate;
             stats.feed_radiation(rate);
-            if !story.control_locked() && rate > 0. {
+            if !locked && rate > 0. {
                 let gear = Protection::equipped(&bag, &catalog, &pip);
                 stats.irradiate(1. / REFERENCE_HZ, gear.radiation_transmission());
             }
@@ -1695,11 +1714,7 @@ pub(super) fn advance(
                 feedback.0.write(Bubble(actor.feet + mouth));
             }
         }
-        let drowning = stats.sustain(
-            frames,
-            actor.swimming,
-            room.protects_player() || story.control_locked(),
-        );
+        let drowning = stats.sustain(frames, actor.swimming, room.protects_player() || locked);
         if drowning > 0. {
             periodic_impact(&mut commands, entity, actor, &stats, drowning, 100);
         }
@@ -1754,7 +1769,7 @@ pub(super) fn advance(
                 feedback
                     .1
                     .write(PlayerEmission::Blood { center, count: 50 });
-                if !story.control_locked() {
+                if !locked {
                     let hit = stats.internal_hit(tick.sacrifice);
                     let time = time.elapsed_secs_f64();
                     commands
@@ -1779,7 +1794,7 @@ pub(super) fn advance(
                 if !room.protects_player() {
                     periodic_impact(&mut commands, entity, actor, &stats, raw, kind);
                     let amount = if matches!(kind, 3 | 7 | 10 | 16 | 19) {
-                        let gear = Protection::equipped(&bag, &catalog, &pip).during(&story);
+                        let gear = Protection::equipped(&bag, &catalog, &pip).during(&story, id);
                         gear.apply(
                             (actor, &mut stats),
                             raw,
@@ -1798,7 +1813,7 @@ pub(super) fn advance(
                         )
                         .wound
                         .amount()
-                    } else if story.control_locked() {
+                    } else if locked {
                         0.
                     } else {
                         stats.wound(raw, kind, 0.)

@@ -481,7 +481,7 @@ pub(super) fn resolve(
                     && proc.triggered()
                     && let Some(key) = player.stats.ranged_effect(
                         &out.contact.data,
-                        &out.contact.protection(&player.bag),
+                        &out.contact.protection(id, &player.bag),
                         proc.kind,
                         proc.power,
                     )
@@ -495,7 +495,7 @@ pub(super) fn resolve(
                     player.focus.notify("eff_start/burning");
                 }
                 out.contact
-                    .protection(&player.bag)
+                    .protection(id, &player.bag)
                     .knockback(&mut player.actor, exposure.impulse);
             }
             let mut summoned = *item;

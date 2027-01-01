@@ -34,6 +34,8 @@ pub fn enter_factory(app: &mut App) -> Result<(), String> {
 pub fn enable_coop(app: &mut App) -> Result<(), String> {
     enter_factory(app)?;
     app.add_plugins(coop::local_players(2))
+        .add_observer(super::retire_avatar)
+        .add_observer(super::restore_avatar)
         .register_required_components::<Player, LocalMotion>()
         .add_systems(PreUpdate, capture.after(bevy::input::InputSystems))
         .add_systems(
@@ -99,8 +101,10 @@ fn other_key(key: KeyCode) -> Option<InputButton> {
 
 fn capture(
     mut events: MessageReader<WindowEvent>,
+    ui: Res<crate::input::UiCapture>,
     host: crate::LocalActor<&mut Client>,
-    guest: Single<&mut Client, With<crate::RemotePlayer>>,
+    guest: Option<Single<&mut Client, With<crate::RemotePlayer>>>,
+    mut rooms: ResMut<coop::Rooms>,
     mut windows: Query<(&mut Window, Has<GuestView>, &ViewParts, &mut ViewButtons)>,
     keys: Res<ButtonInput<KeyCode>>,
     mut bags: Query<(&ViewOf, &ComputedNode, &mut ScrollPosition), With<Bag>>,
@@ -108,16 +112,33 @@ fn capture(
     mut exit: MessageWriter<AppExit>,
 ) {
     // Only this two-window harness maps the keypad to the other player.
-    let mut clients = [host.into_inner(), guest.into_inner()];
-    for (.., mut view) in &mut windows {
+    let mut host = host.into_inner();
+    if host.inspecting() != ui.modal {
+        host.menu(ui.modal);
+    }
+    if ui.through.is_some() {
+        host.release_buttons();
+    }
+    let guest = guest
+        .map(Single::into_inner)
+        .or_else(|| rooms.component(GUEST));
+    let mut clients = [Some(host), guest];
+    for (_, second, _, mut view) in &mut windows {
         view.zooms = 0;
+        if clients[usize::from(second)]
+            .as_deref()
+            .is_none_or(Client::inspecting)
+            || !second && ui.through.is_some()
+        {
+            view.release();
+        }
     }
     let project = |parts: &ViewParts, point: Option<Vec2>| {
         let point = point?;
         let (view, transform) = parts.iter().find_map(|part| cameras.get(part).ok())?;
         view.viewport_to_world_2d(transform, point).ok()
     };
-    for event in events.read() {
+    for (event, id) in events.read_with_id() {
         if let Some((window, point)) = cursor_event(event) {
             if let Ok((.., mut view)) = windows.get_mut(window) {
                 view.cursor = point;
@@ -139,7 +160,7 @@ fn capture(
         // Either window can drive both seats. Switching between them does
         // not necessarily emit a whole-application KeyboardFocusLost event.
         if lost_focus(event) {
-            for client in &mut clients {
+            for client in clients.iter_mut().flatten() {
                 client.release_buttons();
             }
             for (window, .., mut view) in &mut windows {
@@ -156,35 +177,41 @@ fn capture(
         let Ok((mut source, second, parts, mut view)) = windows.get_mut(window) else {
             continue;
         };
-        if !source.focused {
+        if !source.focused || (second && clients[1].is_none()) {
             continue;
         }
         let mut seat = usize::from(second);
-        if !clients[seat].inspecting()
-            && super::display_shortcut(event, &source, &clients[seat].bindings)
-        {
-            super::toggle_window(&mut source);
-            continue;
-        }
         // A keypad press uses the point under the mouse in the sending
         // window, even when the other window has no pointer.
         let point = project(parts, view.cursor);
-        if let InputButton::Key(key) = button {
-            if key == KeyCode::Escape && state.is_pressed() {
-                if clients[seat].inspecting() {
-                    clients[seat].menu(false);
-                } else {
-                    exit.write(AppExit::Success);
-                }
-                continue;
-            }
-            if let Some(other) = other_key(key) {
-                seat = 1 - seat;
-                button = other;
-            }
+        if let InputButton::Key(key) = button
+            && let Some(other) = other_key(key)
+        {
+            seat = 1 - seat;
+            button = other;
         }
-        let client = &mut *clients[seat];
-        if state.is_pressed()
+        let Some(client) = clients[seat].as_deref_mut() else {
+            continue;
+        };
+        if seat == 0 && ui.consumed(id.id) {
+            continue;
+        }
+        if super::display_shortcut(event, &source, &client.bindings) {
+            if second {
+                super::toggle_window(&mut source);
+            }
+            continue;
+        }
+        if button == InputButton::Key(KeyCode::Escape) && state.is_pressed() {
+            if client.inspecting() {
+                client.menu(false);
+            } else {
+                exit.write(AppExit::Success);
+            }
+            continue;
+        }
+        if seat == 1
+            && state.is_pressed()
             && matches!(
                 client.bindings.0.get(&button),
                 Some(Action::Pip | Action::Inventory)
@@ -216,12 +243,20 @@ fn capture(
     // Reproject held aim even if only the camera moved. Borrow the world
     // point, never the other window's pixels or its next button event.
     for (_, second, parts, view) in &windows {
-        clients[usize::from(second)].cursor = project(parts, view.cursor);
+        if let Some(client) = clients[usize::from(second)].as_deref_mut() {
+            client.cursor = project(parts, view.cursor);
+        }
     }
-    if keys.any_pressed([KeyCode::Numpad2, KeyCode::Numpad3])
+    if clients[1].is_some()
+        && keys.any_pressed([KeyCode::Numpad2, KeyCode::Numpad3])
         && let Some((_, second, ..)) = windows.iter().find(|(window, ..)| window.focused)
     {
-        clients[usize::from(!second)].cursor = clients[usize::from(second)].cursor;
+        let point = clients[usize::from(second)]
+            .as_deref()
+            .and_then(|c| c.cursor);
+        if let Some(client) = clients[usize::from(!second)].as_deref_mut() {
+            client.cursor = point;
+        }
     }
 }
 
@@ -280,14 +315,13 @@ fn captions(clients: Query<&Client>, mut windows: Query<(&mut Window, Option<&Gu
     }
 }
 
-/// A live, read-only inventory for each seat.
-/// Campaign menus can pause time and commit trades, so stay outside this session.
+/// The secondary test window provides a read-only inventory.
 #[derive(Component)]
 struct Bag;
 
 fn bags(
     mut commands: Commands,
-    views: Query<(Entity, &PlayerView)>,
+    views: Query<(Entity, &PlayerView), With<GuestView>>,
     panels: Query<(Entity, &ViewOf, &Children), With<Bag>>,
     mut labels: Query<&mut Text>,
     players: Query<(&Client, Ref<Inventory>)>,
@@ -297,16 +331,17 @@ fn bags(
 ) {
     use std::fmt::Write;
     for (camera, view) in &views {
-        let Ok((client, bag)) = players.get(view.owner) else {
-            continue;
-        };
         let panel = panels.iter().find(|(_, view, _)| view.0 == camera);
-        if !client.inspecting() {
+        let Some((_, bag)) = players
+            .get(view.operator)
+            .ok()
+            .filter(|(client, _)| client.inspecting())
+        else {
             if let Some((entity, ..)) = panel {
                 commands.entity(entity).despawn();
             }
             continue;
-        }
+        };
         if panel.is_some() && !bag.is_changed() {
             continue;
         }

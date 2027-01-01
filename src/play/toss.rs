@@ -158,7 +158,7 @@ impl Path {
         key: &mut crate::room::RoomKey,
         dt: f32,
     ) -> Option<(Vec2, f32, bool)> {
-        let room = if *key == journey.at {
+        let room = if *key == journey.scene.at {
             active
         } else {
             journey.region.rooms.get(key)?
@@ -1197,9 +1197,11 @@ pub(super) fn advance(
         }
         if let Some(dir) = item.outward() {
             let first = !item.crossed;
-            if let Some((to, center)) = item.resolve_exit(&journey, Some(&room), journey.at, dir) {
+            if let Some((to, center)) =
+                item.resolve_exit(&journey, Some(&room), journey.scene.at, dir)
+            {
                 let entrance = (first && item.effects.credits_player())
-                    .then(|| crate::creature::Pursuit::through(journey.at, center));
+                    .then(|| crate::creature::Pursuit::through(journey.scene.at, center));
                 let transfer = item.clone();
                 let hp = health.copied();
                 commands.queue(move |world: &mut World| {

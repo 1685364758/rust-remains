@@ -347,7 +347,6 @@ pub(super) fn emit(
         Res<crate::play::RoomVisit>,
     ),
     data: Res<CreatureData>,
-    player: crate::LocalActor<&Player>,
     story: Res<StoryState>,
     cameras: Query<(&PlayerView, Has<GuestView>)>,
     players: Query<(&PlayerId, &Vision, &Player)>,
@@ -375,18 +374,22 @@ pub(super) fn emit(
     // UnitPlayer.animate emits once per source frame when 120 < 205 - n < 170.
     // A render frame may span zero or several of those frames.
     let now = story.defeat.floor().min(84.) as u8;
-    for frame in (*last_defeat + 1).max(36)..=now {
+    if now > *last_defeat
+        && let Some((_, _, player)) = players.iter().find(|p| *p.0 == PlayerId::HOST)
+    {
         let origin = player.feet + Vec2::X * (20. * f32::from(player.facing) / TILE);
-        fx.cast(
-            "die_spark",
-            1,
-            origin,
-            Cast {
-                spread: Vec2::X * (120. / TILE),
-                defeat_frame: Some(frame),
-                ..default()
-            },
-        );
+        for frame in (*last_defeat + 1).max(36)..=now {
+            fx.cast(
+                "die_spark",
+                1,
+                origin,
+                Cast {
+                    spread: Vec2::X * (120. / TILE),
+                    defeat_frame: Some(frame),
+                    ..default()
+                },
+            );
+        }
     }
     *last_defeat = now;
     for &crate::play::RemoteUnlock(target) in messages.unlocks.read() {

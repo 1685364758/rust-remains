@@ -50,7 +50,15 @@ pub(super) fn setup(commands: &mut Commands, camera: Entity) {
 }
 
 pub(super) fn update(
-    players: Query<(&Player, &Senses, Option<&LocalMotion>), Without<crate::play::Downed>>,
+    players: Query<
+        (
+            &crate::play::PlayerId,
+            &Player,
+            &Senses,
+            Option<&LocalMotion>,
+        ),
+        Without<crate::play::Downed>,
+    >,
     journey: Res<crate::play::Journey>,
     cameras: Query<(&Camera, &GlobalTransform, &PlayerView)>,
     (ui, menu, story): (Res<UiScale>, Res<Menu>, Res<StoryState>),
@@ -66,13 +74,17 @@ pub(super) fn update(
 ) {
     for (view, mut meter, mut node, mut visible, mut image) in &mut widgets {
         let (camera, transform, actors) = cameras.get(view.0).unwrap();
-        let Ok((actor, senses, predicted)) = players.get(actors.owner) else {
+        let Ok((&owner, actor, senses, predicted)) = players.get(actors.owner) else {
             visible.set_if_neq(Visibility::Hidden);
             continue;
         };
-        let ratio = senses.indicator().filter(|_| !journey.in_battle());
+        let ratio = senses.indicator().filter(|_| !journey.in_combat(owner));
         let frame = meter.sample(ratio, time.elapsed_secs_f64());
-        let Some(frame) = frame.filter(|_| !menu.open && story.hud) else {
+        let Some(frame) = frame.filter(|_| {
+            story
+                .for_actor(actors.seat)
+                .is_none_or(|s| !menu.open && s.hud)
+        }) else {
             visible.set_if_neq(Visibility::Hidden);
             continue;
         };

@@ -1,4 +1,4 @@
-//! Same-room co-op. One authority runs the ordinary game; clients exchange
+//! Local co-op. One authority runs the ordinary game; clients exchange
 //! actions and observations in memory. No sockets, filesystem or wall clock.
 use super::*;
 use crate::input::{Bindings, InputButton, Pending, Step, Streamed};
@@ -9,9 +9,15 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "client")]
+pub use crate::pip::{Trade, WorkAt, craft, spend_points};
+#[cfg(feature = "client")]
+pub(crate) use journey::active::Rooms;
 mod local;
 pub use local::local_players;
 mod retention;
+#[cfg(feature = "client")]
+pub(super) use retention::disengage;
 pub use retention::{leave, resume, suspend};
 
 /// Same floor, actors and spawn rules for interactive play and headless tests.
@@ -22,6 +28,13 @@ pub fn factory(
     let mut run = library.start(1, 0);
     run.seed = seed;
     Journey::enter(library.build(&run)?, None).map_err(String::from)
+}
+
+/// Session rules do not change factions or the player's single-player save.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rules {
+    pub friendly_fire: bool,
+    pub shared_sight: bool,
 }
 
 pub const GUEST: PlayerId = PlayerId(1);
@@ -42,26 +55,130 @@ impl Plugin for CoopPlugin {
     fn build(&self, app: &mut App) {
         let count = self.players;
         assert!((2..=MAX_PLAYERS).contains(&count));
-        app.add_systems(Startup, (move || count).pipe(join).after(spawn_room))
-            .add_systems(
-                FixedUpdate,
-                apply
-                    .in_set(crate::input::ReadButtons)
-                    .in_set(ApplyControls),
-            )
-            .add_systems(FixedLast, finish_step.after(RoomTransition));
+        app.add_systems(Startup, (move || count).pipe(join).after(spawn_room));
+        campaign(app);
     }
+}
+
+/// Install only the additional schedules. The campaign loader supplies the
+/// host and imported characters before the first simulation step.
+pub fn campaign(app: &mut App) {
+    journey::active::install(app);
+    install(app);
+}
+
+#[cfg(feature = "client")]
+pub(super) fn host(world: &mut World) {
+    let actor = world
+        .query_filtered::<Entity, (With<Player>, Without<crate::RemotePlayer>)>()
+        .single(world)
+        .unwrap();
+    let visit = *world.resource::<RoomVisit>();
+    world.entity_mut(actor).insert(Inbox::new(visit));
+    world.insert_resource(Session {
+        seats: vec![Some(actor)],
+        visit,
+        ..default()
+    });
+}
+
+#[cfg(feature = "client")]
+pub(super) fn attach(
+    world: &mut World,
+    (save, mut stats, mut bag): (save::GuestSave, Vitals, Inventory),
+) -> Result<PlayerId, String> {
+    let session = world.resource::<Session>();
+    if session.seats.len() >= MAX_PLAYERS || session.ended {
+        return Err("no free seat".into());
+    }
+    let host = session.seats[0].unwrap();
+    let id = PlayerId(session.seats.len() as u32);
+    let visit = session.visit;
+    let active = world.get::<Vitals>(host).unwrap().alicorn;
+    finale::sync_form(
+        active,
+        &mut stats,
+        &mut bag,
+        world.resource(),
+        world.resource(),
+    );
+    let feet = world.get::<Player>(host).unwrap().feet;
+    let mut actors = world.query::<&Player>();
+    let room = world.resource::<Room>();
+    let occupied = actors
+        .iter(world)
+        .map(|p| (p.feet, p.size(room)))
+        .collect::<Vec<_>>();
+    let feet = room.beside_entry(feet, Player::new(feet).standing_size(room), &occupied);
+    let body = player_body(room, Player::new(feet), bag, stats);
+    let entity = world
+        .spawn((id, crate::RemotePlayer, Inbox::new(visit), save, body))
+        .id();
+    world.resource_mut::<Session>().seats.push(Some(entity));
+    world.resource_mut::<journey::active::Rooms>().add_seat();
+    Ok(id)
+}
+
+/// Spread the test party over ordinary factory rooms before sampling.
+pub fn position_party(world: &mut World) -> Result<usize, String> {
+    journey::active::position_party(world)
+}
+
+fn install(app: &mut App) {
+    sats::install(app);
+    loot::install(app);
+    app.init_resource::<Rules>()
+        .add_systems(
+            FixedUpdate,
+            apply
+                .in_set(crate::input::ReadButtons)
+                .in_set(ApplyControls),
+        )
+        .add_systems(
+            FixedLast,
+            finish_step
+                .after(RoomTransition)
+                .run_if(resource_exists::<Session>),
+        );
+}
+
+pub(super) fn install_room(app: &mut App, players: usize) {
+    app.insert_resource(Session {
+        seats: vec![None; players],
+        ..default()
+    });
+    install(app);
+    local::install(app);
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct Session {
     // Vacancies stay vacant. Projectiles and sleeping rooms retain PlayerIds.
-    seats: Vec<Option<Entity>>,
+    pub(super) seats: Vec<Option<Entity>>,
     away: BTreeMap<PlayerId, retention::Away>,
-    visit: RoomVisit,
-    tick: u64,
+    pub(super) watching: u32,
+    pub(super) visit: RoomVisit,
+    pub(super) tick: u64,
     ended: bool,
     collision: Option<Arc<Room>>,
+}
+
+impl Session {
+    pub(crate) fn observing(&self, id: PlayerId) -> PlayerId {
+        if self.watching & (1 << id.0) != 0 {
+            PlayerId::HOST
+        } else {
+            id
+        }
+    }
+
+    pub(crate) fn set_spectating(&mut self, id: PlayerId, watching: bool) {
+        if watching {
+            self.watching |= 1 << id.0;
+        } else {
+            self.watching &= !(1 << id.0);
+        }
+    }
 }
 
 fn join(
@@ -76,7 +193,7 @@ fn join(
     data: Res<crate::pip_data::PipData>,
 ) {
     let (entity, player, mut host_bag) = host.into_inner();
-    commands.entity(entity).insert(Inbox::default());
+    commands.entity(entity).insert(Inbox::new(*visit));
     // The reusable potion lets each player change shape without a campaign menu.
     let potion = catalog
         .find(GoodKind::Item, "potion_rat", 0)
@@ -113,7 +230,7 @@ fn join(
         let guest = commands.spawn((
             PlayerId(i as u32),
             crate::RemotePlayer,
-            Inbox::default(),
+            Inbox::new(*visit),
             player_body(&room, Player::new(feet), bag, stats),
         ));
         seats.push(Some(guest.id()));
@@ -143,7 +260,8 @@ pub struct Command {
 
 #[derive(Component, Default)]
 #[require(Streamed)]
-struct Inbox {
+pub(super) struct Inbox {
+    visit: RoomVisit,
     queued: BTreeMap<u64, Step>,
     through: u64,
     elapsed: u64,
@@ -151,21 +269,51 @@ struct Inbox {
     last: Step,
 }
 
+/// Execute an authority action beside the player, even when their room is
+/// separate from the host's. Entity handles must not escape the callback.
+pub fn with_player<T>(
+    world: &mut World,
+    id: PlayerId,
+    run: impl FnOnce(&mut World, Entity) -> T,
+) -> Option<T> {
+    let game = world.resource::<Session>();
+    if id.0 as usize >= game.seats.len() || game.observing(id) != id {
+        return None;
+    }
+    journey::active::for_seat(world, id, |room| {
+        let entity = room.resource::<Session>().seats[id.0 as usize].unwrap();
+        run(room, entity)
+    })
+}
+
 pub fn submit(world: &mut World, seat: PlayerId, cmd: &Command) -> bool {
-    let Some(&Some(entity)) = world.resource::<Session>().seats.get(seat.0 as usize) else {
+    let game = world.resource::<Session>();
+    let Some(&entity) = game.seats.get(seat.0 as usize) else {
         return false;
     };
-    let visit = *world.resource::<RoomVisit>();
-    world.get_mut::<Inbox>(entity).unwrap().accept(visit, cmd)
+    if game.observing(seat) != seat {
+        return false;
+    }
+    if let Some(entity) = entity {
+        return world.get_mut::<Inbox>(entity).unwrap().accept(cmd);
+    }
+    world
+        .resource_mut::<journey::active::Rooms>()
+        .component::<Inbox>(seat)
+        .is_some_and(|mut inbox| inbox.accept(cmd))
 }
 
 impl Inbox {
+    fn new(visit: RoomVisit) -> Self {
+        Self { visit, ..default() }
+    }
+
     // A retransmission may fill a gap, never replace an accepted step.
-    fn accept(&mut self, visit: RoomVisit, cmd: &Command) -> bool {
+    fn accept(&mut self, cmd: &Command) -> bool {
         use std::collections::btree_map::Entry;
         // The client starts at zero on entry. Use elapsed simulation
         // steps, not the last received number, so a long outage is safe.
-        if cmd.visit != visit
+        if cmd.visit != self.visit
             || cmd.number <= self.through
             || cmd.number > self.elapsed + PREDICTION as u64
         {
@@ -195,7 +343,14 @@ impl Inbox {
         false
     }
 
-    fn cross_room(&mut self) {
+    // A fresh controller cannot inherit movement from before a disconnect
+    // or from a spectator's last frame as a living character.
+    pub(super) fn restart(&mut self) {
+        *self = Self::new(RoomVisit(self.visit.0 + 1));
+    }
+
+    pub(super) fn cross_room(&mut self) {
+        self.visit.0 += 1;
         self.queued.clear();
         self.through = 0;
         self.elapsed = 0;
@@ -246,13 +401,23 @@ fn repeated_lost_batches_do_not_accumulate_input_lag() {
 
 fn apply(
     story: Res<StoryState>,
-    mut players: Query<(&mut Inbox, &mut Controls, &mut Pointer, &Vitals)>,
+    mut players: Query<(
+        &PlayerId,
+        &mut Inbox,
+        &mut Controls,
+        &mut Pointer,
+        &Vitals,
+        Option<&Client>,
+    )>,
 ) {
-    for (mut inbox, mut input, mut pointer, stats) in &mut players {
+    for (&id, mut inbox, mut input, mut pointer, stats, client) in &mut players {
         inbox.advance();
         pointer.0 = inbox.last.cursor;
         inbox.last.apply(&mut input);
-        if stats.health <= 0. || story.input_blocked() {
+        if stats.health <= 0.
+            || client.is_some_and(Client::inspecting)
+            || story.for_actor(id).is_some_and(StoryState::input_blocked)
+        {
             input.suppress_step();
         }
     }
@@ -261,26 +426,20 @@ fn apply(
 fn finish_step(
     mut game: ResMut<Session>,
     visit: Res<RoomVisit>,
-    mut clock: ResMut<Time<Virtual>>,
-    mut players: Query<(&mut Inbox, &Vitals, &mut Surfaces)>,
+    story: Res<StoryState>,
+    mut players: Query<(&PlayerId, &mut Inbox, &mut Surfaces)>,
 ) {
     game.tick += 1;
-    let changed = game.visit != *visit;
-    if changed {
+    game.ended = story.game_over();
+    if game.visit != *visit {
         game.visit = *visit;
         game.collision = None;
-    }
-    let mut alive = false;
-    for (mut inbox, stats, mut surfaces) in &mut players {
-        alive |= stats.health > 0.;
-        if changed {
-            inbox.cross_room();
+        for (&id, mut inbox, mut surfaces) in &mut players {
+            if id == PlayerId::HOST {
+                inbox.cross_room();
+            }
             *surfaces = default();
         }
-    }
-    if !alive {
-        game.ended = true;
-        clock.pause();
     }
 }
 
@@ -330,6 +489,7 @@ impl Motor {
 pub struct Avatar {
     pub health: f32,
     pub loaded: u32,
+    visit: RoomVisit,
     confirmed: u64,
     motor: Motor,
 }
@@ -362,6 +522,11 @@ pub fn snapshot(world: &mut World) -> Arc<Snapshot> {
     world.run_system_cached(capture).unwrap()
 }
 
+/// Read the map and players visible to one seat, including after a split.
+pub fn snapshot_for(world: &mut World, id: PlayerId) -> Option<Arc<Snapshot>> {
+    journey::active::for_seat(world, id, snapshot)
+}
+
 fn capture(
     mut game: ResMut<Session>,
     journey: Res<Journey>,
@@ -390,6 +555,7 @@ fn capture(
         Avatar {
             health: stats.health,
             loaded: bag.held().map_or(0, |id| bag.loaded(id)),
+            visit: inbox.visit,
             confirmed: inbox.through,
             motor: Motor {
                 actor: actor.clone(),
@@ -419,9 +585,17 @@ fn capture(
     Arc::new(Snapshot {
         tick: game.tick,
         visit: game.visit,
-        at: journey.at,
+        at: journey.scene.at,
         ended: game.ended,
-        seats: game.seats.iter().map(|seat| seat.map(observe)).collect(),
+        seats: game
+            .seats
+            .iter()
+            .enumerate()
+            .map(|(index, seat)| {
+                let id = PlayerId(index as u32);
+                seat.filter(|_| game.observing(id) == id).map(observe)
+            })
+            .collect(),
         map,
     })
 }
@@ -521,7 +695,7 @@ impl Client {
             self.motion.predict(&self.current.map, &actions);
         }
         self.pending.push_back_mut(Command {
-            visit: self.current.visit,
+            visit: self.avatar().visit,
             number: self.sent,
             actions,
         })
@@ -534,7 +708,7 @@ impl Client {
         let Some(own) = update.actor(self.seat) else {
             return;
         };
-        let changed = update.visit != self.current.visit;
+        let changed = own.visit != self.avatar().visit;
         if changed {
             self.sent = own.confirmed;
             self.pending.clear();

@@ -766,13 +766,13 @@ pub(super) fn contacts(
         let previous = std::mem::take(&mut fall.touching_players);
         if fall.lifter.map(Lifter::faction) != Some(hazards::proximity::PLAYER)
             && (!previous.is_empty() || speed2 > 0.)
-            && !out.story.control_locked()
         {
             let mut incoming = smallvec::SmallVec::<[_; 2]>::new();
             for (player, senses) in &mut players {
                 let id = *player.id;
                 let actor = &player.actor;
                 if player.stats.health <= 0.
+                    || out.story.controls(id)
                     || actor.riding.is_some_and(|(id, _)| id == body.entity)
                 {
                     continue;

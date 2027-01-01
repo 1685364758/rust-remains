@@ -53,7 +53,11 @@ pub(crate) struct Music(pub String);
 
 impl Music {
     pub(crate) fn for_room<'a>(&'a self, journey: &'a Journey) -> &'a str {
-        journey.region.music.get(&journey.at).unwrap_or(&self.0)
+        journey
+            .region
+            .music
+            .get(&journey.scene.at)
+            .unwrap_or(&self.0)
     }
 }
 
@@ -190,8 +194,8 @@ fn music(
     } else {
         // Loading into the same room restores its score. A script overrides
         // only the current visit, including the first tick after the title.
-        if loaded.read().count() > 0 || visit.at != Some(journey.at) {
-            visit.at = Some(journey.at);
+        if loaded.read().count() > 0 || visit.at != Some(journey.scene.at) {
+            visit.at = Some(journey.scene.at);
             visit.ambient = music.for_room(&journey).to_owned();
             visit.plays = None;
             visit.fixed = creatures.fixed_music.contains(&room.region);
@@ -204,7 +208,7 @@ fn music(
         }
         // Snd.combatMusic temporarily covers the room or scripted track.
         // Hearing, combat lockout and exploration never choose a battle song.
-        if let Some(track) = journey.score.track(visit.fixed) {
+        if let Some(track) = journey.scene.score.track(visit.fixed) {
             (track, None, true)
         } else {
             (visit.ambient.as_str(), visit.plays, false)

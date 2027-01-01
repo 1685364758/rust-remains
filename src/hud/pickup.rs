@@ -472,13 +472,12 @@ fn draw(
             let origin = pos.0 + Vec2::Y * (height / TILE - obj.size[1] * 0.5);
             Some((text.into_owned(), SPEAKER, origin, Style::Remark))
         });
-    let ambient: SmallVec<[_; 2]> = replies.chain(overhead).collect();
+    let replies: SmallVec<[_; 2]> = replies.collect();
+    let ambient: SmallVec<[_; 2]> = overhead.collect();
     let items: SmallVec<[_; 4]> = items.read().collect();
     let responses: SmallVec<[_; 2]> = responses.read().collect();
     for (target, actors, camera, transform, mut stack) in &mut views {
-        let Ok((&seat, player, stats, mut focus)) = players.get_mut(actors.owner) else {
-            continue;
-        };
+        let operator = players.get_mut(actors.operator);
         let stack = &mut *stack;
         if loaded {
             stack.speech = Speech::default();
@@ -487,12 +486,15 @@ fn draw(
             stack.bulb = Bulb::default();
         }
         stack.active.retain(|caption| {
-            if reset || caption.age(now) >= caption.style.lifetime() {
+            if reset || operator.is_err() || caption.age(now) >= caption.style.lifetime() {
                 commands.entity(caption.entity).despawn();
                 return false;
             }
             true
         });
+        let Ok((&seat, player, stats, mut focus)) = operator else {
+            continue;
+        };
         let pickups = items
             .iter()
             .copied()
@@ -538,9 +540,11 @@ fn draw(
         });
         let style = &view.data.fields["pickup"];
         let [x, y, w, h] = style.rect;
+        let script = replies.iter().filter(|_| seat == PlayerId::HOST);
         for (text, color, origin, kind) in pickups
             .chain(results)
             .chain(speech)
+            .chain(script.cloned())
             .chain(ambient.iter().cloned())
         {
             let Some(rise) = stack.bulb.take_rise(now, kind) else {
@@ -593,7 +597,7 @@ fn draw(
                 caption.origin + Vec2::Y * rise,
                 vec2(x, y),
                 view.ui.0,
-                view.menu.open,
+                seat == PlayerId::HOST && view.menu.open,
             );
             let remaining = caption.style.lifetime() - age;
             let alpha = if remaining < 9. { remaining / 10. } else { 1. };

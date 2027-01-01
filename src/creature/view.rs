@@ -407,7 +407,7 @@ fn show_droplets(
         })
     };
     for (entity, drop) in &drops {
-        if drop.room != journey.at {
+        if drop.room != journey.scene.at {
             if let Ok((_, _, mut visible)) = transforms.get_mut(entity) {
                 visible.set_if_neq(Visibility::Hidden);
             }

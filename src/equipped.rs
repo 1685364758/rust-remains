@@ -115,7 +115,7 @@ fn attach_meter(
     mut commands: Commands,
     art: Res<HudArt>,
     server: Res<crate::vector::Artwork>,
-    players: Query<Entity, Added<Player>>,
+    players: Query<Entity, Added<crate::client::AvatarView>>,
 ) {
     let [_, _, width, height] = art.0["equipped_reload"];
     for owner in &players {
@@ -163,22 +163,23 @@ fn counter(loaded: u32, capacity: u32, reserve: u32, cost: u32) -> Color {
 
 fn readout(
     hud: crate::hud::PipDisplay,
-    players: Query<(&PlayerId, &Inventory, &Vitals)>,
+    players: Query<(&Inventory, &Vitals)>,
     content: (Res<Catalog>, Res<PipData>, Res<Language>),
-    cameras: Query<&PlayerView>,
+    cameras: Query<(&PlayerView, Option<&GuestView>)>,
     mut rows: Query<(&ViewOf, &mut Row, &mut Visibility)>,
     mut labels: Query<(Option<&GuestView>, &Label, &mut Text, &mut TextColor)>,
 ) {
     let (catalog, data, language) = content;
     for (view, mut last, mut row) in &mut rows {
-        let owner = cameras.get(view.0).unwrap().owner;
-        let Ok((&seat, bag, stats)) = players.get(owner) else {
+        let (actors, guest) = cameras.get(view.0).unwrap();
+        let seat = GuestView::seat(guest);
+        let Ok((bag, stats)) = players.get(actors.owner) else {
             continue;
         };
         let Some(id) = bag
             .held()
             .or_else(|| bag.active_paint())
-            .filter(|_| hud.controls_visible(stats))
+            .filter(|_| hud.controls_visible(seat, stats))
         else {
             row.set_if_neq(Visibility::Hidden);
             last.values = None;
@@ -262,7 +263,7 @@ fn readout(
 fn progress(
     menu: Res<Menu>,
     story: Res<StoryState>,
-    actors: Query<(&Player, &Inventory)>,
+    actors: Query<(&Player, &PlayerId, &Inventory)>,
     content: (Res<Catalog>, Res<PipData>, Res<Room>),
     time: Res<Time<Fixed>>,
     images: Res<Assets<Image>>,
@@ -270,13 +271,15 @@ fn progress(
 ) {
     let (catalog, data, room) = content;
     for (owner, mut sprite, transform, mut visible) in &mut bars {
-        let Ok((player, bag)) = actors.get(owner.0) else {
+        let Ok((player, &seat, bag)) = actors.get(owner.0) else {
             continue;
         };
         let (Some(id), Some(elapsed), false) = (
             bag.held(),
             bag.reload_progress(),
-            menu.open || !story.hud || story.input_blocked(),
+            story
+                .for_actor(seat)
+                .is_some_and(|s| menu.open || !s.hud || s.input_blocked()),
         ) else {
             visible.set_if_neq(Visibility::Hidden);
             continue;

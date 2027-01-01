@@ -133,7 +133,7 @@ impl Preload<'_> {
 }
 
 pub(super) fn prepare_land(room: Res<Room>, journey: Res<Journey>, mut preload: Preload) {
-    preload.room(&room, journey.region.skies.get(&journey.at));
+    preload.room(&room, journey.region.skies.get(&journey.scene.at));
 }
 
 // Room entities, including carried weapons, can disappear in FixedUpdate,
@@ -240,7 +240,7 @@ impl Visit<'_, '_> {
         };
         // The camera keeps a shared sky alive even when its tint changes.
         // Only charge the previous room for a sky the camera will release.
-        let next_sky = self.journey.region.skies.get(&self.journey.at);
+        let next_sky = self.journey.region.skies.get(&self.journey.scene.at);
         if let Some((sky, sprite)) = self.sky.iter().next()
             && next_sky.is_none_or(|next| next.image != sky.0)
         {

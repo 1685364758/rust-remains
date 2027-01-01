@@ -2,6 +2,7 @@
 //! the reference clock, and every fixed step checks the swept tile edges.
 use super::*;
 mod projectile;
+pub(crate) use projectile::CrossingProjectile;
 pub(super) use projectile::droplets;
 mod swarm;
 
@@ -45,7 +46,7 @@ impl Residue {
 
 #[derive(Component)]
 #[cfg_attr(feature = "client", require(crate::play::Transient))]
-pub(super) struct Droplet {
+pub(crate) struct Droplet {
     pub(super) source: Option<Offender>,
     pub(super) damage: f32,
     pub(super) splash: f32,
@@ -60,6 +61,8 @@ pub(super) struct Droplet {
     pub(super) visible_from: Vec2,
     pub(super) stream: Option<crate::pulse::Stream>,
     pub(super) travel: ballistics::Travel,
+    // End of an integrated sweep and whether the airburst fuse fired.
+    pub(super) tail: Option<(Vec2, bool)>,
     pub(super) linger: Option<Residue>,
     pub(super) kind: String,
     pub(super) previous: Vec2,
@@ -317,7 +320,7 @@ impl Brain {
 }
 
 #[derive(Component)]
-pub(super) struct Sticky(crate::play::toss::Path);
+pub(crate) struct Sticky(crate::play::toss::Path);
 
 #[test]
 fn sticky_crosses_on_the_first_physics_step_and_adheres_in_the_next_room() {
@@ -325,7 +328,7 @@ fn sticky_crosses_on_the_first_physics_step_and_adheres_in_the_next_room() {
     let mut east = room.clone();
     east.tiles[2 * 8 + 1].solid = true;
     let mut journey = crate::play::Journey::default();
-    let mut key = journey.at;
+    let mut key = journey.scene.at;
     journey.region.rooms.insert([1, 0, 0], east);
     let start = vec2(7.95, 2.5);
     let mut path = crate::play::toss::Path::sticky(start, start + Vec2::X * 8., 32., 1., 6, 0.);
@@ -374,6 +377,7 @@ pub(super) fn throw_sticky(
             visible_from: origin,
             stream: None,
             travel: default(),
+            tail: None,
             linger: None,
             kind: spec.id.clone(),
             previous: origin,
@@ -531,6 +535,7 @@ impl<'a> Volley<'a> {
                 stream: crate::pulse::Stream::from_kind(spec.stream),
                 travel: ballistics::Travel::launched(self.from_wall, self.local_target)
                     .with_live_target(self.rival),
+                tail: None,
                 linger: None,
                 kind: spec.id.clone(),
                 previous: position,

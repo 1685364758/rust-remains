@@ -1,5 +1,4 @@
-//! Inventory owns its input while the simulation is paused. The same
-//! physical event stream drives the menu and the world, in arrival order.
+//! Inventory owns its input. Only a solo campaign also pauses the world.
 use crate::{
     catalog::{Catalog, Id, Kind, Role},
     client::title::{Control as MirrorControl, Editor as Mirror},
@@ -9,7 +8,10 @@ use crate::{
     pip_data::{CraftStation, Entry, PipData},
     play::save::{Browser, MapTravel, Page, SaveRequest, SaveTarget},
     play::summon::pet::Kind as Pet,
-    play::{CombatNumber, Cue, Drop, Focus, Journey, LootRolls, NumberKind, Vitals},
+    play::{
+        CombatNumber, Cue, Drop, Focus, Journey, LootRolls, NumberKind, PlayerId, Vitals,
+        coop::Session,
+    },
     room::{Language, LootSpec, Quantity, Room},
     story::{Lessons, StoryCommand, StoryState},
 };
@@ -30,25 +32,30 @@ mod maps;
 mod options;
 mod scroll;
 mod selector;
-mod shortcut;
+pub(crate) mod shortcut;
 pub(crate) use selector::Selector;
 mod stand;
 mod status;
+pub use status::spend_points;
 mod trade;
+pub use trade::Trade;
 pub(crate) use trade::{OpenTrade, VendorLedger};
 mod vault;
 mod view;
 pub(crate) use view::{FitLine, save_preview};
 mod work;
+pub use work::{WorkAt, craft};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Panel {
+    Station(CraftStation),
+    Map,
+    Stand,
+    Terminal(u8),
+}
 
 #[derive(Message)]
-pub(crate) struct OpenStation(pub CraftStation);
-
-#[derive(Message)]
-pub(crate) struct OpenMap;
-
-#[derive(Message)]
-pub(crate) struct OpenStand;
+pub(crate) struct OpenPanel(pub PlayerId, pub Panel);
 
 #[derive(Message)]
 struct OpenReturnRune(Id);
@@ -62,14 +69,13 @@ pub(crate) struct PipInput;
 pub(crate) struct OpenPanels;
 
 pub(crate) fn open_panels(world: &mut World) {
-    // All modal pages, including automatic lessons, must have a local
-    // pause owner. The factory session advances while either seat is idle.
-    if !world.contains_resource::<crate::play::coop::Session>() {
-        world.run_schedule(OpenPanels);
-    }
+    world.run_schedule(OpenPanels);
 }
 
 fn pause_between_steps(world: &mut World) {
+    if world.contains_resource::<Session>() {
+        return;
+    }
     let fixed = world.resource::<Time<Fixed>>();
     let whole_steps = fixed.timestep() * fixed.overstep_fraction_f64() as u32;
     if whole_steps.is_zero() {
@@ -95,12 +101,12 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
         .insert_resource(fixed)
         .init_resource::<Menu>()
         .init_resource::<Lessons>()
-        .add_message::<OpenMap>()
+        .add_message::<OpenPanel>()
         .add_systems(
             FixedLast,
-            |clock: Res<Time<Fixed>>, mut pages: MessageWriter<OpenMap>| {
+            |clock: Res<Time<Fixed>>, mut pages: MessageWriter<OpenPanel>| {
                 if clock.elapsed() == clock.timestep() * 2 {
-                    pages.write(OpenMap);
+                    pages.write(OpenPanel(PlayerId::HOST, Panel::Map));
                 }
             },
         )
@@ -110,7 +116,7 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
         )
         .add_systems(
             OpenPanels,
-            |mut pages: MessageReader<OpenMap>, mut menu: ResMut<Menu>| {
+            |mut pages: MessageReader<OpenPanel>, mut menu: ResMut<Menu>| {
                 if pages.read().count() > 0 {
                     menu.open = true;
                 }
@@ -129,9 +135,21 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
     world.resource_mut::<Menu>().close();
     world.run_schedule(RunFixedMainLoop);
     assert!(!world.resource::<Menu>().open);
-    world.write_message(OpenMap);
+    world.write_message(OpenPanel(PlayerId::HOST, Panel::Map));
     world.run_schedule(RunFixedMainLoop);
     assert!(world.resource::<Menu>().open);
+    world.init_resource::<Session>();
+    world.resource_mut::<Time<Virtual>>().advance_by(step * 4);
+    bevy::time::run_fixed_main_schedule(world);
+    assert_eq!(world.resource::<Time<Fixed>>().elapsed(), step * 6);
+}
+
+fn can_manage(id: PlayerId, bag: &Inventory, stats: &Vitals, story: &StoryState) -> bool {
+    stats.health > 0.
+        && !stats.pip_off()
+        && !bag.rat_form()
+        && !stats.rat_form()
+        && !story.for_actor(id).is_some_and(StoryState::input_blocked)
 }
 
 // UnitPlayer.changeWeapon checks attackForever even while autoAttack
@@ -217,12 +235,7 @@ impl Plugin for PipPlugin {
             watch_focus: self.watch_focus,
             ..default()
         })
-        .register_required_components::<Inventory, Selector>()
         .init_resource::<crate::client::console::Console>()
-        .add_message::<OpenStation>()
-        .add_message::<OpenTrade>()
-        .add_message::<OpenMap>()
-        .add_message::<OpenStand>()
         .add_message::<OpenReturnRune>()
         .add_systems(FixedPreUpdate, work::rewards)
         .add_systems(OpenPanels, scripted_page)
@@ -233,10 +246,7 @@ impl Plugin for PipPlugin {
         )
         .add_systems(
             First,
-            process
-                .in_set(PipInput)
-                .before(bevy::time::TimeSystems)
-                .run_if(not(any_with_component::<crate::input::Streamed>)),
+            process.in_set(PipInput).before(bevy::time::TimeSystems),
         )
         // Resolve the final step's requests before any view samples the menu.
         // This also runs on paused frames when gear can still change.
@@ -461,14 +471,68 @@ pub(crate) struct Menu {
 }
 
 #[derive(SystemParam)]
-pub(crate) struct Content<'w, 's> {
+pub(crate) struct ItemData<'w> {
     pub(crate) data: Res<'w, PipData>,
     pub(crate) catalog: Res<'w, Catalog>,
+    journey: Res<'w, Journey>,
+    room: Res<'w, Room>,
+}
+
+impl ItemData<'_> {
+    pub(crate) fn entry(&self, id: Id) -> &Entry {
+        self.data.entry(self.catalog.get(id))
+    }
+
+    fn key(&self, id: Id) -> String {
+        let it = self.entry(id);
+        let prefix = match it.kind {
+            Kind::Item if it.category != "e" => "item",
+            Kind::Weapon if self.catalog.get(id).role == Role::Spell => "item",
+            Kind::Armor => "armor",
+            _ => "weapon",
+        };
+        format!("{prefix}/{}", it.id)
+    }
+    fn count(&self, bag: &Inventory, key: &str) -> u32 {
+        self.catalog
+            .find(Kind::Item, key, 0)
+            .map_or(0, |id| bag.quantity(id))
+    }
+
+    fn rune_target(
+        &self,
+        atlas: &crate::play::save::Atlas,
+        bag: &Inventory,
+    ) -> Result<&str, &'static str> {
+        atlas
+            .rune_target(&self.journey, &self.room.region, bag, &self.catalog)
+            .map(|(base, _)| base)
+    }
+
+    fn standard_armor(&self, id: Id) -> bool {
+        let def = self.catalog.get(id);
+        def.role == crate::catalog::Role::Outfit
+            && self
+                .data
+                .armor_for(def, 0)
+                .is_some_and(|armor| armor.clo == 0)
+    }
+
+    fn armor_locked(&self, id: Id, stats: &Vitals) -> bool {
+        stats.progress.rules.limited_weight
+            && !self.room.base
+            && self.standard_armor(id)
+            && stats.previous_armor.as_deref() != Some(self.catalog.get(id).name.as_ref())
+    }
+}
+
+#[derive(SystemParam, Deref)]
+pub(crate) struct Content<'w, 's> {
+    #[deref]
+    items: ItemData<'w>,
+    atlas: Res<'w, crate::play::save::Atlas>,
     lang: Res<'w, Language>,
     pub(crate) keys: Res<'w, Bindings>,
-    journey: Res<'w, Journey>,
-    atlas: Res<'w, crate::play::save::Atlas>,
-    room: Res<'w, Room>,
     story: Res<'w, crate::story::Content>,
     history: Single<'w, 's, &'static crate::hud::info::History, Without<crate::client::GuestView>>,
 }
@@ -498,28 +562,6 @@ impl Content<'_, '_> {
             .map_travel(id, &self.room.region, &self.journey, &self.data)
     }
 
-    fn rune_target(&self, bag: &Inventory) -> Result<&str, &'static str> {
-        self.atlas
-            .rune_target(&self.journey, &self.room.region, bag, &self.catalog)
-            .map(|(base, _)| base)
-    }
-
-    fn standard_armor(&self, id: Id) -> bool {
-        let def = self.catalog.get(id);
-        def.role == crate::catalog::Role::Outfit
-            && self
-                .data
-                .armor_for(def, 0)
-                .is_some_and(|armor| armor.clo == 0)
-    }
-
-    fn armor_locked(&self, id: Id, stats: &Vitals) -> bool {
-        stats.progress.rules.limited_weight
-            && !self.room.base
-            && self.standard_armor(id)
-            && stats.previous_armor.as_deref() != Some(self.catalog.get(id).name.as_ref())
-    }
-
     fn character<'a>(&'a self, name: &'a str) -> &'a str {
         if name.is_empty() {
             self.text("unit/littlepip")
@@ -533,25 +575,12 @@ impl Content<'_, '_> {
     fn pip(&self, key: &str) -> &str {
         self.text(&format!("pip/{key}"))
     }
-    pub(crate) fn entry(&self, id: Id) -> &Entry {
-        self.data.entry(self.catalog.get(id))
-    }
     fn unavailable(&self, id: Id, bag: &Inventory, stats: &Vitals) -> bool {
         let item = self.entry(id);
         if item.kind != Kind::Weapon || self.catalog.get(id).role == Role::Spell {
             return false;
         }
         bag.durability(id).is_some_and(|hp| hp <= 0.) || weapon_restricted(&self.data, item, stats)
-    }
-    fn key(&self, id: Id) -> String {
-        let it = self.entry(id);
-        let prefix = match it.kind {
-            Kind::Item if it.category != "e" => "item",
-            Kind::Weapon if self.catalog.get(id).role == Role::Spell => "item",
-            Kind::Armor => "armor",
-            _ => "weapon",
-        };
-        format!("{prefix}/{}", it.id)
     }
     pub(crate) fn name(&self, id: Id) -> &str {
         let key = self.key(id);
@@ -579,12 +608,6 @@ impl Content<'_, '_> {
             cat
         }
     }
-    fn count(&self, bag: &Inventory, key: &str) -> u32 {
-        self.catalog
-            .find(Kind::Item, key, 0)
-            .map_or(0, |id| bag.quantity(id))
-    }
-
     /// Index only the ammunition families used by the displayed weapons.
     /// A weapon can consume crafting parts or scrap, so use the same
     /// base-to-ammo relation as magazine compatibility, independent of tab.
@@ -1527,11 +1550,18 @@ pub(crate) fn button_cue(n: u8) -> Cue {
     Cue(format!("pip{n}"), 0.25)
 }
 
-#[derive(SystemParam)]
+#[derive(SystemParam, Deref, DerefMut)]
 struct Interaction<'w, 's> {
-    commands: Commands<'w, 's>,
+    #[deref]
+    items: ItemEffects<'w, 's>,
     mix: ResMut<'w, crate::sound::Mix>,
     options: ResMut<'w, crate::options::GameOptions>,
+}
+
+#[derive(SystemParam)]
+struct ItemEffects<'w, 's> {
+    commands: Commands<'w, 's>,
+    atlas: Res<'w, crate::play::save::Atlas>,
     sound: MessageWriter<'w, Cue>,
     numbers: MessageWriter<'w, CombatNumber>,
     fixed: Res<'w, Time<Fixed>>,
@@ -1552,11 +1582,14 @@ impl Interaction<'_, '_> {
     fn cue(&mut self, n: u8) {
         self.sound.write(button_cue(n));
     }
+}
+
+impl ItemEffects<'_, '_> {
     fn activate(
         &mut self,
-        c: &Content,
+        c: &ItemData,
         (id, action): (Id, ItemUse),
-        player: &Player,
+        (owner, player): (PlayerId, &Player),
         bag: &mut Inventory,
         stats: &mut Vitals,
         focus: &mut Focus,
@@ -1568,8 +1601,10 @@ impl Interaction<'_, '_> {
             UpdateRow
         };
         match action {
+            // Only the primary window has campaign confirmation and dialogue panels.
+            ReturnRune | Read | Rollup if owner != PlayerId::HOST => return Unchanged,
             ReturnRune => {
-                return match c.rune_target(bag) {
+                return match c.rune_target(&self.atlas, bag) {
                     Ok(_) => ConfirmReturn,
                     Err(reason) => {
                         focus.notify(reason);
@@ -1582,7 +1617,7 @@ impl Interaction<'_, '_> {
                 return reject(focus, "info/alicornNot");
             }
             Companion(pet) => stats.call_pet(pet, &c.room, focus),
-            Read | Station(_) if c.journey.in_battle() => {
+            Read | Station(_) if c.journey.in_combat(owner) => {
                 return reject(focus, "info/noUseCombat");
             }
             Read => {
@@ -1602,7 +1637,8 @@ impl Interaction<'_, '_> {
             }
             Station(station) => {
                 if bag.quantity(id) > 0 {
-                    self.commands.write_message(OpenStation(station));
+                    self.commands
+                        .write_message(OpenPanel(owner, Panel::Station(station)));
                 }
             }
             Paint => {
@@ -1670,7 +1706,7 @@ impl Interaction<'_, '_> {
             }
             Armor => {
                 // UnitPlayer.changeArmor checks combat before either slot.
-                if c.journey.in_battle() {
+                if c.journey.in_combat(owner) {
                     return reject(focus, "info/noChArmor");
                 }
                 if c.armor_locked(id, stats) {
@@ -1696,13 +1732,18 @@ impl Interaction<'_, '_> {
             {
                 return reject(focus, "info/noBase");
             }
+            SkillBook if c.journey.in_combat(owner) => return reject(focus, "info/noUseCombat"),
             SkillBook => {
                 if let Some(reason) = self.read_book(c, id, bag, stats, focus) {
                     return reject(focus, reason);
                 }
             }
+            Consume if owner != PlayerId::HOST && c.entry(id).difficulty_card.is_some() => {
+                return reject(focus, "info/noPoss");
+            }
             Consume => {
-                let result = stats.consume(bag, &c.catalog, &c.data, id, c.journey.in_battle());
+                let result =
+                    stats.consume(bag, &c.catalog, &c.data, id, c.journey.in_combat(owner));
                 self.treatment_feedback(c, id, player, result, focus);
             }
             Ammo => bag.choose_ammo(&c.catalog, &c.data, id),
@@ -1713,7 +1754,7 @@ impl Interaction<'_, '_> {
 
     fn treatment_feedback(
         &mut self,
-        c: &Content,
+        c: &ItemData,
         id: Id,
         player: &Player,
         result: Result<crate::play::treatment::Recovery, crate::play::treatment::Refusal>,
@@ -1818,7 +1859,9 @@ impl Interaction<'_, '_> {
             });
         }
     }
+}
 
+impl Interaction<'_, '_> {
     fn toggle_menu(&mut self, c: &Content, m: &mut Menu, bag: &Inventory, stats: &Vitals) {
         if !m.showing(Section::Stand) {
             self.cue(3);
@@ -1870,7 +1913,7 @@ impl Interaction<'_, '_> {
             SelectionSource::Ordinary
         };
         let request = c.data.item_use(&c.catalog, id, source);
-        let result = self.activate(c, request, player, bag, stats, focus);
+        let result = self.activate(c, request, (PlayerId::HOST, player), bag, stats, focus);
         if (matches!(request.1, ItemUse::Weapon(_)) || matches!(result, Activation::Painted))
             && sats.queued() > 0
         {
@@ -1931,7 +1974,7 @@ impl Interaction<'_, '_> {
                     _ if button != MouseButton::Left => return,
                     5 => {
                         if let Some(remedy) = m.status.rows[index].remedy(c, bag, stats) {
-                            self.treat(c, remedy, (player, bag, stats), focus);
+                            self.treat(c, remedy, (PlayerId::HOST, player, bag, stats), focus);
                         }
                     }
                     6 => m.status.toggle_perk(index, &stats.progress),
@@ -2020,15 +2063,14 @@ impl Interaction<'_, '_> {
             }
             Target::SpendPoints => {
                 let new_perk = m.status.page == 6;
-                let result = stats.progress.spend(&c.data.progression, &m.status.pending);
-                if new_perk || result.is_none() {
+                let applied =
+                    stats.invest_points(&c.data, &m.status.pending, focus, &mut self.sound);
+                if new_perk || !applied {
                     m.reset_list();
                 } else {
                     m.status.cancel();
                 }
-                if let Some(learned) = result {
-                    focus.report_growth(learned, &mut self.sound);
-                    stats.recalculate(&c.data);
+                if applied {
                     if let Some(browser) = &mut m.saves {
                         browser.auto_requested = true;
                     }
@@ -2062,6 +2104,7 @@ impl Interaction<'_, '_> {
             }
             Target::Transaction => {
                 if let Err(key) = m.trade.transact(
+                    m.trade.tab,
                     c,
                     bag,
                     stats,
@@ -2086,9 +2129,10 @@ impl Interaction<'_, '_> {
                 }
             }
             Target::Row(Line::Recipe(index)) => {
-                if let Some(product) = m
-                    .work
-                    .make(c, index, bag, stats, focus, self.real.elapsed())
+                if m.work.page == 1
+                    && let Some(station) = m.work.at
+                    && let Some(product) =
+                        station.make(c, index, bag, stats, focus, self.real.elapsed())
                 {
                     m.received.push(product);
                     self.cue(1);
@@ -2137,9 +2181,10 @@ impl Interaction<'_, '_> {
                 if !m.journal.travel || c.map_travel(&id) != MapTravel::Available {
                     return;
                 }
-                let impediment = stats.departure_error(&id, c.journey.base.as_deref(), || {
-                    bag.mass(&c.catalog, &c.data)
-                });
+                let impediment =
+                    stats.departure_error(&id, c.journey.campaign.base.as_deref(), || {
+                        bag.mass(&c.catalog, &c.data)
+                    });
                 if let Some(key) = impediment {
                     self.commands
                         .write_message(crate::story::StoryRequest::Message {
@@ -2226,7 +2271,7 @@ impl Interaction<'_, '_> {
                 self.cue(2);
             }
             Target::ReturnRune => {
-                if let Ok(target) = c.rune_target(bag) {
+                if let Ok(target) = c.rune_target(&self.atlas, bag) {
                     self.depart(target.to_owned(), crate::play::LandEntry::ReturnRune);
                     m.close();
                 } else {
@@ -2253,8 +2298,8 @@ impl Interaction<'_, '_> {
                         fall_sound: it.fall.clone(),
                         quantity: Quantity::Fixed(n),
                     };
-                    self.commands
-                        .spawn(Drop::discarded(spec, pos, &mut self.rng.0));
+                    let drop = Drop::discarded(spec, pos, &mut self.rng.0);
+                    self.commands.spawn(drop);
                 }
                 m.close();
             }
@@ -2271,13 +2316,14 @@ impl Interaction<'_, '_> {
 struct WorldInput<'w, 's> {
     sats: crate::play::sats::Planner<'w, 's>,
     events: MessageReader<'w, 's, WindowEvent>,
-    window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
+    window: Single<'w, 's, (Entity, &'static Window), With<PrimaryWindow>>,
     capture: ResMut<'w, UiCapture>,
     console: ResMut<'w, crate::client::console::Console>,
     lessons: ResMut<'w, Lessons>,
     clock: ResMut<'w, Time<Virtual>>,
     title: Option<Res<'w, crate::client::title::Title>>,
     story: Res<'w, StoryState>,
+    session: Option<Res<'w, Session>>,
 }
 
 // Read the fixed-step script commands after the player and journey have
@@ -2289,11 +2335,9 @@ struct PageRequests<'w, 's> {
     conversations: MessageReader<'w, 's, crate::story::StoryRequest>,
     tasks: MessageReader<'w, 's, crate::play::VendorQuest>,
     accept_all: MessageReader<'w, 's, crate::play::AcceptAllQuests>,
-    stations: MessageReader<'w, 's, OpenStation>,
+    panels: MessageReader<'w, 's, OpenPanel>,
     trades: MessageReader<'w, 's, OpenTrade>,
     vendors: Query<'w, 's, &'static crate::play::Prop>,
-    maps: MessageReader<'w, 's, OpenMap>,
-    stands: MessageReader<'w, 's, OpenStand>,
     runes: MessageReader<'w, 's, OpenReturnRune>,
 }
 
@@ -2301,10 +2345,16 @@ fn scripted_page(
     mut requests: PageRequests,
     mut menu: ResMut<Menu>,
     mut clock: ResMut<Time<Virtual>>,
+    session: Option<Res<Session>>,
     c: Content,
     actor: crate::LocalActor<(&Inventory, &Vitals, &mut Selector)>,
 ) {
     let (bag, stats, mut selector) = actor.into_inner();
+    let mut sync_pause = |menu: &mut Menu| {
+        if session.is_none() {
+            menu.pause(&mut clock, false);
+        }
+    };
     let mut requested = false;
     // First submits the click and PreUpdate settles it. Refresh from the
     // resulting journey, or release the clock so a dialogue can actually run.
@@ -2317,7 +2367,7 @@ fn scripted_page(
     if requests.tasks.read().last().is_some() && menu.open && menu.showing(Section::Trade) {
         if dialogue {
             menu.close();
-            menu.pause(&mut clock, false);
+            sync_pause(&mut menu);
         } else {
             menu.refresh(&c, bag, stats);
         }
@@ -2328,14 +2378,25 @@ fn scripted_page(
         menu.inspect(Target::Outside);
         menu.refresh(&c, bag, stats);
     }
-    for cmd in requests.story.read() {
-        let &StoryCommand::Pip(page, subpage) = cmd else {
-            continue;
-        };
+    let panel = requests
+        .panels
+        .read()
+        .filter(|m| m.0 == PlayerId::HOST)
+        .last()
+        .map(|m| m.1);
+    let terminal = match panel {
+        Some(Panel::Terminal(page)) => Some((page, 0)),
+        _ => None,
+    };
+    let scripts = requests.story.read().filter_map(|cmd| match *cmd {
+        StoryCommand::Pip(page, subpage) => Some((page, subpage)),
+        _ => None,
+    });
+    for (page, subpage) in scripts.chain(terminal) {
         if (page, subpage) == (5, 1) {
             selector.close();
             menu.open_defeat_load(&c, bag, stats);
-            menu.pause(&mut clock, false);
+            sync_pause(&mut menu);
             return;
         }
         if !menu.script_page(page, subpage) {
@@ -2350,20 +2411,24 @@ fn scripted_page(
         }
         requested = true;
     }
-    if let Some(OpenStation(station)) = requests.stations.read().last() {
+    if let Some(Panel::Station(station)) = panel {
         menu.trade = default();
-        menu.work.at = Some(*station);
+        menu.work.at = Some(station);
         let tab = *menu.work.tabs().start();
         menu.select_page(Section::Work, tab);
         requested = true;
     }
-    if let Some(&OpenTrade(entity, shop)) = requests.trades.read().last()
+    if let Some(&OpenTrade(entity, shop, id)) = requests
+        .trades
+        .read()
+        .filter(|m| m.2 == PlayerId::HOST)
+        .last()
         && let Ok(prop) = requests.vendors.get(entity)
         && menu.trade.open(
             &c.room.objects[prop.0],
             shop,
             &c,
-            stats,
+            (id, stats.bonuses.value("barterLvl", 0.)),
             &mut requests.commands,
         )
     {
@@ -2371,12 +2436,12 @@ fn scripted_page(
         menu.section = Section::Trade;
         requested = true;
     }
-    if requests.maps.read().last().is_some() {
+    if matches!(panel, Some(Panel::Map)) {
         menu.journal.travel = true;
         menu.select_page(Section::Journal, journal::Tab::World as u8);
         requested = true;
     }
-    if requests.stands.read().last().is_some() {
+    if matches!(panel, Some(Panel::Stand)) {
         menu.keys.clear();
         menu.section = Section::Stand;
         requested = true;
@@ -2399,7 +2464,7 @@ fn scripted_page(
                 menu.point(&c.data);
             }
         }
-        menu.pause(&mut clock, false);
+        sync_pause(&mut menu);
     }
 }
 
@@ -2418,6 +2483,8 @@ fn process(
 ) {
     let m = &mut *state;
     let (player, bag, stats, controls, selector) = &mut *actor;
+    let (primary, window) = *input.window;
+    let coop = input.session.is_some();
     m.played_secs = io.real.elapsed().as_secs();
     input.capture.through = None;
     input.capture.selector_through = None;
@@ -2430,18 +2497,22 @@ fn process(
     if !waiting && !m.unfocused && !input.console.open {
         input.lessons.tick(io.real.delta_secs());
     }
-    if (input.story.input_blocked() && !m.open) || input.lessons.active() {
+    // In a live session death can interrupt a trade or an inventory screen.
+    let downed = coop && stats.health <= 0.;
+    if downed && m.open && m.mode == MenuMode::Game {
+        m.close();
+    }
+    let blocked = downed || input.story.input_blocked();
+    if (blocked && !m.open) || input.lessons.active() {
         m.keys.clear();
         m.pressed = None;
     }
     let previous = m.inventory_scope();
-    let size = input.window.size();
-    if size.min_element() > 0.
-        && (m.stage.size != size || m.stage.dpi != input.window.scale_factor())
-    {
+    let size = window.size();
+    if size.min_element() > 0. && (m.stage.size != size || m.stage.dpi != window.scale_factor()) {
         m.stage = view::Stage::fit(size);
-        m.stage.dpi = input.window.scale_factor();
-        m.cursor = input.window.cursor_position().map(|p| m.stage.point(p));
+        m.stage.dpi = window.scale_factor();
+        m.cursor = window.cursor_position().map(|p| m.stage.point(p));
         if m.open {
             m.point(&c.data);
             m.dirty = true;
@@ -2454,8 +2525,11 @@ fn process(
         m.dirty = true;
     }
     for (event, id) in input.events.read_with_id() {
+        if coop && crate::input::event_window(event).is_some_and(|w| w != primary) {
+            continue;
+        }
         let lesson = input.lessons.blocks_play(&input.story);
-        if input.title.is_some() || m.open || input.sats.active() || lesson {
+        if input.title.is_some() || m.open || (!coop && input.sats.active()) || lesson {
             input.capture.through = Some(id.id);
             selector.close();
         }
@@ -2500,7 +2574,7 @@ fn process(
                 }
                 input.console.read(event);
                 if !input.console.open && m.open {
-                    m.cursor = input.window.cursor_position().map(|p| m.stage.point(p));
+                    m.cursor = window.cursor_position().map(|p| m.stage.point(p));
                     if stats
                         .progress
                         .allocation(&c.data.progression, &m.status.pending)
@@ -2514,7 +2588,7 @@ fn process(
             }
             _ if m.listening.is_none()
                 && m.vault.editing.is_none()
-                && crate::client::display_shortcut(event, &input.window, &c.keys) =>
+                && crate::client::display_shortcut(event, window, &c.keys) =>
             {
                 io.commands
                     .run_system_cached(crate::client::toggle_fullscreen);
@@ -2533,7 +2607,9 @@ fn process(
                 if m.local_map() {
                     m.journal.map.motion(point);
                 }
-                input.sats.cursor(Some(p.position));
+                if !coop {
+                    input.sats.cursor(Some(p.position));
+                }
                 if m.open {
                     m.point(&c.data);
                     io.drag_volume(m, &c.data);
@@ -2543,7 +2619,9 @@ fn process(
             WindowEvent::CursorLeft(_) => {
                 m.cursor = None;
                 scroll::cancel(m);
-                input.sats.cursor(None);
+                if !coop {
+                    input.sats.cursor(None);
+                }
                 m.pressed = None;
                 if m.open {
                     m.point(&c.data);
@@ -2557,7 +2635,7 @@ fn process(
                     input.lessons.dismiss(&mut io.commands);
                 }
             }
-            _ if input.story.input_blocked() && !m.open => {
+            _ if blocked && !m.open => {
                 if input.story.can_reopen_load()
                     && let Some((button, state)) = InputButton::event(event)
                     && state.is_pressed()
@@ -2668,7 +2746,11 @@ fn process(
                 if !pointer && !m.keys.insert(button) {
                     continue;
                 }
-                if !m.open
+                if coop && input.sats.active() {
+                    continue;
+                }
+                if !coop
+                    && !m.open
                     && input.sats.press(
                         button,
                         m.cursor.map(|p| m.stage.pixel(p)),
@@ -2784,7 +2866,7 @@ fn process(
         || input.sats.active()
         || !stats.can_attack()
         || m.unfocused
-        || input.story.input_blocked()
+        || blocked
         || lesson
         || input.title.is_some()
     {
@@ -2796,10 +2878,12 @@ fn process(
     let overlay = input.title.is_some()
         || input.console.open
         || input.story.can_reopen_load()
-        || input.sats.active()
         || lesson
         || selector.active();
-    m.pause(&mut input.clock, waiting || overlay);
+    input.capture.modal = m.open || waiting || overlay;
+    if !coop {
+        m.pause(&mut input.clock, waiting || overlay || input.sats.active());
+    }
 }
 
 #[test]

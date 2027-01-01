@@ -856,7 +856,9 @@ mod view {
         mut sprites: Query<(Entity, &mut Effect), With<InFlight>>,
     ) {
         let t = fixed.overstep_fraction();
-        let incoming = hostile.iter().filter_map(|p| p.visible_path(journey.at));
+        let incoming = hostile
+            .iter()
+            .filter_map(|p| p.visible_path(journey.scene.at));
         let mut slots = sprites.iter_mut();
         for path in shots.paths().chain(incoming) {
             let Some(visual) = data.visuals.get(&path.symbol) else {

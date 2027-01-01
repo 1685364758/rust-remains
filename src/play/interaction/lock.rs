@@ -39,19 +39,24 @@ impl Object {
                 && stats.progress.rules.debug)
     }
 
-    pub(in crate::play) fn unlock_with_key(&mut self, bag: &Inventory, catalog: &Catalog) -> bool {
-        if self.lock.level <= 0 || !self.has_key(bag, catalog) {
+    pub(in crate::play) fn unlock_with_key(
+        &mut self,
+        bag: &Inventory,
+        catalog: &Catalog,
+        journey: &Journey,
+    ) -> bool {
+        if self.lock.level <= 0 || !self.has_key(bag, catalog, journey) {
             return false;
         }
         self.lock.level = 0;
         true
     }
 
-    fn has_key(&self, bag: &Inventory, catalog: &Catalog) -> bool {
+    fn has_key(&self, bag: &Inventory, catalog: &Catalog, journey: &Journey) -> bool {
         !self.lock_key.is_empty()
             && catalog
                 .find(GoodKind::Item, &self.lock_key, 0)
-                .is_some_and(|id| bag.quantity(id) > 0)
+                .is_some_and(|id| bag.quantity(id) > 0 || journey.campaign.host_keys.contains(&id))
     }
 
     // Consulted after traps and before a hold. A key even works on a
@@ -62,8 +67,9 @@ impl Object {
         stats: &Vitals,
         bag: &Inventory,
         catalog: &Catalog,
+        journey: &Journey,
     ) -> Option<LockAccess> {
-        if self.has_key(bag, catalog) {
+        if self.has_key(bag, catalog, journey) {
             Some(LockAccess::Key)
         } else if self.lock.kind == 0 || self.lock.level >= 100 {
             None

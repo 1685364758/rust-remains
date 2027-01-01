@@ -55,10 +55,13 @@ impl Quest {
             && self
                 .requires
                 .as_ref()
-                .is_none_or(|key| journey.triggers.contains(key))
+                .is_none_or(|key| journey.campaign.triggers.contains(key))
             && self.land.as_ref().is_none_or(|id| {
                 journey.visited_land(id)
-                    || journey.triggers.contains(&format!("openland_{id}"))
+                    || journey
+                        .campaign
+                        .triggers
+                        .contains(&format!("openland_{id}"))
                     || data
                         .destinations
                         .iter()
@@ -137,6 +140,7 @@ impl Rewards<'_, '_> {
                 let count = self.player.0.remove_up_to(shipment.item, shipment.count);
                 let delivered = shipment.paid + count;
                 journey
+                    .campaign
                     .objectives
                     .counts
                     .insert(stage.completion(), delivered);
@@ -155,7 +159,7 @@ impl Rewards<'_, '_> {
         }
         quest.refresh_stages(journey, catalog, &self.player.0);
         if let Some(report) = quest.report(|s| s.done(journey))
-            && journey.triggers.insert(report.completion())
+            && journey.campaign.triggers.insert(report.completion())
         {
             self.focus.notify("info/doneStage").name = Some(report.name_key());
         }

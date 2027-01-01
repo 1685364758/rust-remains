@@ -204,7 +204,7 @@ impl Brain {
                 let offset = (fastrand::f32() - 0.5) * 40. / TILE;
                 quake::start(
                     ctx.commands,
-                    ctx.journey.at,
+                    ctx.journey.scene.at,
                     body.feet + Vec2::X * offset,
                     40.,
                 );

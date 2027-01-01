@@ -6,7 +6,7 @@ use crate::creature::view::{ElectricArc, Fleck};
 use crate::creature::{Brain, Senses};
 use crate::room::Pulse;
 
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 pub(super) struct Emitter {
     period: f32,
     remaining: f32,
@@ -269,7 +269,7 @@ pub(super) fn conduct(
             if stats.health <= 0. {
                 break;
             }
-            let gear = health::Protection::equipped(&bag, &catalog, &pip).during(&story);
+            let gear = health::Protection::equipped(&bag, &catalog, &pip).during(&story, id);
             discharge(
                 &mut commands,
                 (&room, &time),

@@ -28,7 +28,7 @@ fn openings(room: &Room, journey: &Journey, actor: &Player, mut mark: impl FnMut
         return;
     }
     let size = actor.standing_size(room) * vec2(1., CROUCH_RATIO);
-    let [x, y, z] = journey.at;
+    let [x, y, z] = journey.scene.at;
     for dir in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
         if !journey
             .region
@@ -194,7 +194,7 @@ fn signs_follow_the_actual_passage_and_ignore_ordinary_battle() {
     room.tiles.fill(default());
     let mut journey = Journey::default();
     journey.region.rooms.insert([1, 0, 0], room.clone());
-    journey.engage(None);
+    journey.engage(crate::play::PlayerId::HOST, None);
     let mut exits = Vec::new();
     let actor = Player::new(Vec2::ZERO);
     openings(&room, &journey, &actor, |p, d| exits.push((p, d)));

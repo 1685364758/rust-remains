@@ -118,6 +118,17 @@ pub(crate) fn cursor_event(event: &WindowEvent) -> Option<(Entity, Option<Vec2>)
     }
 }
 
+#[cfg(feature = "client")]
+pub(crate) fn event_window(event: &WindowEvent) -> Option<Entity> {
+    match event {
+        WindowEvent::WindowFocused(e) => Some(e.window),
+        WindowEvent::KeyboardInput(e) => Some(e.window),
+        WindowEvent::MouseButtonInput(e) => Some(e.window),
+        WindowEvent::MouseWheel(e) => Some(e.window),
+        _ => cursor_event(event).map(|(window, _)| window),
+    }
+}
+
 pub(crate) fn lost_focus(event: &WindowEvent) -> bool {
     matches!(event, WindowEvent::KeyboardFocusLost(_))
         || matches!(event, WindowEvent::WindowFocused(focus) if !focus.focused)
@@ -847,6 +858,18 @@ pub(crate) struct UiCapture {
     pub rebinding: bool,
     #[cfg(feature = "client")]
     pub console: bool,
+    /// The primary seat owns the campaign panels, not the simulation clock.
+    #[cfg(feature = "client")]
+    pub modal: bool,
+}
+
+#[cfg(feature = "client")]
+impl UiCapture {
+    pub fn consumed(&self, id: usize) -> bool {
+        self.modal
+            || self.through.is_some_and(|last| id <= last)
+            || self.selector_through.is_some_and(|last| id <= last)
+    }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]

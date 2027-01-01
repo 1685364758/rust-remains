@@ -239,7 +239,7 @@ fn wave_trials_wait_for_earlier_survivors_and_unlock_once() {
         .clone();
     let mut journey = Journey::default();
     journey.region.encounters = book.encounters.clone();
-    prepare(&mut room, &journey.triggers);
+    prepare(&mut room, &journey.campaign.triggers);
     let door = room.objects.iter().position(|o| o.uid == "begin").unwrap();
     let first = room.objects.len();
     let mut world = trial_world(game, room, journey);
@@ -300,6 +300,7 @@ fn wave_trials_wait_for_earlier_survivors_and_unlock_once() {
     assert!(
         world
             .resource::<Journey>()
+            .campaign
             .triggers
             .contains(&format!("prob_{id}"))
     );
@@ -327,7 +328,7 @@ fn wave_retry_reuses_slots_without_replacing_a_visitor() {
         .clone();
     let mut journey = Journey::default();
     journey.region.encounters = book.encounters.clone();
-    prepare(&mut room, &journey.triggers);
+    prepare(&mut room, &journey.campaign.triggers);
     let mut world = World::new();
     let mut rng = fastrand::Rng::with_seed(17);
     let authored = room.objects.len();
