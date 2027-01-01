@@ -11,6 +11,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_PANIC: "abort"
+  CARGO_PROFILE_RELEASE_STRIP: "true"
 
 permissions:
   contents: read
@@ -73,33 +78,36 @@ jobs:
     name: Build Linux client
     needs: [check-version]
     runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
+      DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v4
-
       - name: Install Linux dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
             pkg-config \
             cmake \
+            xz-utils \
             libasound2-dev \
             libfontconfig1-dev \
             libx11-dev \
             libwayland-dev
-
+      - uses: actions/checkout@v4
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> .build/target"
-
       - name: Build release binary
         run: cargo build --locked --release --bin rust-remains
-
       # 打成 tar.xz，保留可执行权限
       - name: Stage binary
         run: |
@@ -108,7 +116,6 @@ jobs:
           tar -C .build/target/release -cf \
             - rust-remains \
             | xz -T0 -9 > "dist/rust-remains-v${VERSION}-linux-x86_64.tar.xz"
-
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
