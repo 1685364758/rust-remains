@@ -8,7 +8,7 @@ use crate::{
 };
 use bevy::prelude::*;
 
-use crate::client::{PlayerView, UiFont, ViewOf};
+use crate::client::{PlayerView, UiFont};
 
 const LIFETIME: f64 = 60.;
 const GROUP_FRAMES: f64 = 10.;
@@ -18,7 +18,7 @@ struct Number {
     entity: Entity,
     kind: NumberKind,
     origin: Vec2,
-    rect: [f32; 4],
+    offset: Vec2,
     total: f32,
     born: f64,
     last: f64,
@@ -100,12 +100,12 @@ impl NumberKind {
 }
 
 impl Number {
-    fn new(entity: Entity, hit: &CombatNumber, offset: Vec2, rect: [f32; 4]) -> Self {
+    fn new(entity: Entity, hit: &CombatNumber, jitter: Vec2, offset: Vec2) -> Self {
         Self {
             entity,
             kind: hit.kind,
-            origin: hit.center + offset / TILE,
-            rect,
+            origin: hit.center + jitter / TILE,
+            offset,
             total: hit.amount,
             born: hit.time,
             last: hit.time,
@@ -113,16 +113,12 @@ impl Number {
         }
     }
 
-    fn bounds(&self, camera: &Camera, tr: &GlobalTransform, scale: f32, now: f64) -> Option<Rect> {
+    fn point(&self, now: f64) -> Vec2 {
         // An emitter rises one pixel on the first frame with 0.98 drag.
         // A merged hit renews the lifetime without restarting the rise.
         let age = ((now - self.born) * f64::from(REFERENCE_HZ)) as f32;
         let rise = (1. - 0.98_f32.powf(age)) / 0.02;
-        let point = self.origin + Vec2::Y * (rise / TILE);
-        let pos = camera.world_to_viewport(tr, point.extend(0.)).ok()? / scale;
-        let [x, y, w, h] = self.rect;
-        let min = pos + vec2(x, y);
-        Some(Rect::from_corners(min, min + vec2(w, h)))
+        self.origin + Vec2::Y * (rise / TILE)
     }
 
     // Damage and a later miss share the target's timer. A miss never
@@ -272,8 +268,12 @@ pub(super) fn draw(
                 label.insert(Text::new(number.total.round().to_string()));
                 if enlarge {
                     let style = &view.data.fields[number.kind.style()];
-                    number.rect = style.rect.map(|v| v * CRITICAL_SCALE);
-                    label.insert(view.font.text(style.size * CRITICAL_SCALE));
+                    let [x, y, w, h] = style.rect.map(|v| v * CRITICAL_SCALE);
+                    number.offset = vec2(x, y);
+                    label.insert((
+                        super::rect(0., 0., w, h),
+                        view.font.text(style.size * CRITICAL_SCALE),
+                    ));
                 }
                 continue;
             }
@@ -298,17 +298,20 @@ pub(super) fn draw(
                 kind if kind.critical() => (amount.to_string(), CRITICAL_SCALE, 1.),
                 _ => (amount.to_string(), 1., 1.),
             };
-            let entity = commands
-                .spawn((
+            let [x, y, w, h] = style.rect.map(|v| v * scale);
+            let entity = super::spawn_readout(
+                &mut commands,
+                entity,
+                (
+                    super::rect(0., 0., w, h),
                     Text::new(text),
                     TextLayout::justify(Justify::Center),
                     view.font.text(style.size * scale),
                     TextColor(Color::srgb_u8(r, g, b).with_alpha(alpha)),
-                    UiTargetCamera(entity),
-                    ViewOf(entity),
                     GlobalZIndex(-1),
-                ))
-                .id();
+                ),
+            )
+            .id();
             let jitter = || fastrand::f32() - 0.5;
             let offset = match hit.kind {
                 // Unit.damage offsets independent labels before emitting them.
@@ -319,12 +322,11 @@ pub(super) fn draw(
                 _ => vec2(jitter(), jitter()) * 20.,
             };
             let offset = offset + Vec2::Y * labels.hit_rise(hit, mode);
-            let number = Number::new(entity, hit, offset, style.rect.map(|v| v * scale));
+            let number = Number::new(entity, hit, offset, vec2(x, y));
             if let Some(key) = hit.kind.icon() {
                 let [x, y, w, h] = view.data.layout[key].map(|v| v * scale);
-                let [x, y, w, h] = [x - number.rect[0], y - number.rect[1], w, h];
                 commands.entity(entity).with_child((
-                    super::rect(x, y, w, h),
+                    super::rect(x - number.offset.x, y - number.offset.y, w, h),
                     ImageNode::new(view.art.load(format!("pip/{key}"))),
                 ));
             }
@@ -339,14 +341,15 @@ pub(super) fn draw(
                 commands.entity(number.entity).despawn();
                 return false;
             }
-            let Some(bounds) = number.bounds(camera, tr, view.ui.0, now) else {
-                return true;
-            };
-            let mut node = super::rect(bounds.min.x, bounds.min.y, bounds.width(), bounds.height());
-            if view.menu.open {
-                node.display = Display::None;
-            }
-            commands.entity(number.entity).insert(node);
+            super::place_caption(
+                commands.entity(number.entity),
+                camera,
+                tr,
+                number.point(now),
+                number.offset,
+                view.ui.0,
+                view.menu.open,
+            );
             true
         });
     }
@@ -371,7 +374,7 @@ fn blocked_damage_extends_the_group_without_repainting_a_sneak_hit() {
         Entity::PLACEHOLDER,
         &first,
         Vec2::ZERO,
-        [0.; 4],
+        Vec2::ZERO,
     ));
     // A positive but sub-threshold hit is not a fully blocked hit.
     let next = hit(17., 4., false, true);
@@ -413,7 +416,7 @@ fn a_player_critical_enlarges_the_same_damage_group_only_once() {
         time: frame / f64::from(REFERENCE_HZ),
     };
     let first = hit(Player(id), 0.);
-    let mut number = Number::new(Entity::PLACEHOLDER, &first, Vec2::ZERO, [0.; 4]);
+    let mut number = Number::new(Entity::PLACEHOLDER, &first, Vec2::ZERO, Vec2::ZERO);
     assert!(!number.groups(&hit(PlayerCritical(PlayerId(1)), 0.)));
     assert!(!number.groups(&hit(Miss(PlayerId(1)), 0.)));
     for (kind, frame, enlarge) in [
@@ -443,9 +446,12 @@ fn individual_damage_only_offsets_simultaneous_hits_on_one_target() {
     };
     let mode = DamageDisplay::Individual;
     assert_eq!(labels.hit_rise(&hit, mode), 15.);
-    labels
-        .active
-        .push(Number::new(Entity::PLACEHOLDER, &hit, Vec2::ZERO, [0.; 4]));
+    labels.active.push(Number::new(
+        Entity::PLACEHOLDER,
+        &hit,
+        Vec2::ZERO,
+        Vec2::ZERO,
+    ));
     hit.kind = NumberKind::PlayerCritical(PlayerId(1));
     assert_eq!(labels.hit_rise(&hit, mode), 15.);
     hit.kind = NumberKind::PlayerCritical(PlayerId::HOST);
@@ -473,7 +479,7 @@ fn grouped_damage_stays_at_contact_except_after_a_same_step_miss_on_its_victim()
         Entity::PLACEHOLDER,
         &hit,
         Vec2::Y * 15.,
-        [-80., -20., 160., 24.],
+        vec2(-80., -20.),
     ));
     assert_eq!(labels.hit_rise(&hit, DamageDisplay::Individual), 30.);
     let damage = |target| NumberKind::Creature {

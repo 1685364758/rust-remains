@@ -205,7 +205,7 @@ fn overhead(
         &mut Visibility,
     )>,
 ) {
-    for (entity, bar, mut transform, mut sprite, mut visible) in &mut bars {
+    for (entity, bar, transform, mut sprite, mut visible) in &mut bars {
         let (head, ratio, order, alpha) = if let Ok((prop, (brain, gun), pos, prev, hp, buried)) =
             units.get(bar.source)
         {
@@ -265,7 +265,9 @@ fn overhead(
             commands.entity(entity).despawn();
             continue;
         };
-        sprite.color.set_alpha(alpha);
+        if sprite.color.alpha() != alpha {
+            sprite.color.set_alpha(alpha);
+        }
         let [x, y, w, h] = layout.0[bar.detail.key()];
         let offset = vec2(x + w * 0.5, -y - h * 0.5) / TILE;
         // Unit.setHpbarPos clamps the shared origin before positioning
@@ -273,10 +275,13 @@ fn overhead(
         let top = head.y + 20. / TILE;
         let at = vec2(head.x, top.min(room.rows as f32 - 20. / TILE)) + offset;
         let order = order * (Detail::Star as usize + 1) + bar.detail as usize;
-        transform.translation = at.extend(crate::client::ordered_layer(7., order));
+        transform
+            .map_unchanged(|t| &mut t.translation)
+            .set_if_neq(at.extend(crate::client::ordered_layer(7., order)));
         let row = ((1. - ratio) * 20.).floor().min(19.);
-        sprite.rect = Some(Rect::new(0., row * h, w, row * h + h));
-        sprite.custom_size = Some(vec2(w, h) / TILE);
+        let rect = Rect::new(0., row * h, w, row * h + h);
+        crate::client::FramePlacement::new(rect, Vec2::ZERO, Vec2::splat(1. / TILE))
+            .update(&mut sprite);
         visible.set_if_neq(Visibility::Inherited);
     }
 }

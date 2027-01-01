@@ -198,6 +198,57 @@ fn spawn_readout<'a>(
     commands.spawn((ViewOf(camera), UiTargetCamera(camera), bundle))
 }
 
+// Floating text keeps its layout box. Snap the projected top-left corner
+// to the target window's physical pixels, including the authored offset.
+fn place_caption(
+    mut label: bevy::ecs::system::EntityCommands,
+    camera: &Camera,
+    transform: &GlobalTransform,
+    point: Vec2,
+    offset: Vec2,
+    scale: f32,
+    hidden: bool,
+) {
+    let projected = camera.world_to_viewport(transform, point.extend(0.));
+    let Some(pos) = projected.ok().filter(|_| !hidden) else {
+        label.insert_if_neq(Visibility::Hidden);
+        return;
+    };
+    let density = camera.target_scaling_factor().unwrap_or(1.) * scale;
+    let pos = ((pos / scale + offset) * density).round() / density;
+    label
+        .insert_if_neq(Visibility::Inherited)
+        .insert_if_neq(UiTransform::from_translation(Val2::px(pos.x, pos.y)));
+}
+
+#[test]
+fn floating_text_moves_on_physical_pixels_without_invalidating_layout() {
+    let mut camera = Camera::default();
+    camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+        physical_size: UVec2::new(1280, 720),
+        scale_factor: 1.5,
+    });
+    let mut world = World::new();
+    let label = world.spawn(rect(0., 0., 80., 20.)).id();
+    world.clear_trackers();
+    for (y, top) in [(0., 368.), (0.1, 332.)] {
+        place_caption(
+            world.commands().entity(label),
+            &camera,
+            &GlobalTransform::IDENTITY,
+            vec2(0., y),
+            vec2(-12., 7.),
+            0.8,
+            false,
+        );
+        world.flush();
+        let entity = world.entity(label);
+        assert!(!entity.get_ref::<Node>().unwrap().is_changed());
+        let shift = entity.get::<UiTransform>().unwrap().translation;
+        assert_eq!(shift, Val2::px(626. / 1.2_f32, top / 1.2_f32));
+    }
+}
+
 fn spawn_gauges(
     commands: &mut Commands,
     camera: Entity,

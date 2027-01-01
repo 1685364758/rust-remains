@@ -127,17 +127,15 @@ pub(super) fn draw(
             let pivot = vec2(mx * facing, my) / TILE;
             let frame = sample.placement(facing);
             frame.update(&mut sprite);
-            let offset = frame.offset;
-            sprite.flip_x = facing < 0.;
             // The large form is composited by the filtered picture pass.
-            sprite.color = if brain.mega_drone() {
+            let tint = if brain.mega_drone() {
                 Color::NONE
             } else {
                 Color::LinearRgba(LinearRgba::WHITE * signal.alpha)
             };
+            flip_and_tint(&mut sprite, facing < 0., tint);
             let pos = feet + pivot + brain.collapse_shake().unwrap_or_default();
-            pose.rotation = Quat::from_rotation_z(signal.angle);
-            pose.translation = pos.extend(z) + pose.rotation * (offset - pivot).extend(0.);
+            pose.set_if_neq(mounted(pos.extend(z), frame.offset - pivot, signal.angle));
             visible.set_if_neq(Visibility::Inherited);
             continue;
         }
@@ -268,25 +266,29 @@ pub(super) fn draw(
             part.model = Some(variant);
         }
         let fx = &data.effects[name];
-        let size = vec2(fx.w as f32, fx.h as f32);
-        let offset = vec2((size.x * 0.5 - fx.ax) * facing, fx.ay - size.y * 0.5);
-        let scale = scale * fx.scale / TILE;
         let cell = if part.field {
             frame.min(fx.count - 1)
         } else {
             frame % fx.count
         };
-        sprite.rect = Some(fx.cell(cell));
-        sprite.custom_size = Some(size * scale);
-        sprite.flip_x = facing < 0.;
-        sprite.color = if part.field || carried {
+        let frame = FramePlacement::new(
+            fx.cell(cell),
+            vec2(fx.ax, fx.ay),
+            Vec2::splat(scale * fx.scale / TILE),
+        );
+        frame.update(&mut sprite);
+        let tint = if part.field || carried {
             Color::WHITE
         } else {
             room_tint
         }
         .with_alpha(alpha);
-        pose.rotation = Quat::from_rotation_z(angle);
-        pose.translation = pivot.extend(z) + pose.rotation * (offset * scale).extend(0.);
+        flip_and_tint(&mut sprite, facing < 0., tint);
+        pose.set_if_neq(mounted(
+            pivot.extend(z),
+            frame.offset * vec2(facing, 1.),
+            angle,
+        ));
         visible.set_if_neq(Visibility::Inherited);
     }
 }
@@ -345,7 +347,7 @@ pub(super) fn finish(
     // These full-screen clips share the pose cache. Match device pixels
     // without supersampling an entire blast at the small actor's density.
     let density = screens.density(1);
-    for (entity, state, mut sprite, mut pose) in &mut parts {
+    for (entity, state, mut sprite, pose) in &mut parts {
         let age = ((now - state.start) * f64::from(REFERENCE_HZ)) as f32;
         let i = age as usize;
         let Some(&node) = state.blast.get(i) else {
@@ -354,9 +356,12 @@ pub(super) fn finish(
         };
         let next = state.blast.get(i + 1).copied().unwrap_or(node);
         let frame = frames.pair(node, next, age.fract(), density);
-        sprite.image = frame.image.clone();
-        sprite.custom_size = Some(frame.size);
-        pose.translation = (state.feet + frame.offset).extend(4.5);
+        if sprite.image != frame.image || sprite.custom_size != Some(frame.size) {
+            sprite.image.clone_from(&frame.image);
+            sprite.custom_size = Some(frame.size);
+        }
+        pose.map_unchanged(|t| &mut t.translation)
+            .set_if_neq((state.feet + frame.offset).extend(4.5));
     }
 }
 

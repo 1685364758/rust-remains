@@ -407,27 +407,6 @@ impl Caption {
     fn age(&self, now: f64) -> f32 {
         ((now - self.born) * f64::from(REFERENCE_HZ)) as f32
     }
-
-    fn screen_pos(
-        &self,
-        camera: &Camera,
-        transform: &GlobalTransform,
-        scale: f32,
-        now: f64,
-    ) -> Option<Vec2> {
-        let rise = if self.style == Style::Pickup {
-            self.age(now) / TILE
-        } else {
-            0.
-        };
-        let center = self.origin + Vec2::Y * rise;
-        Some(
-            camera
-                .world_to_viewport(transform, center.extend(0.))
-                .ok()?
-                / scale,
-        )
-    }
 }
 
 fn draw(
@@ -573,9 +552,11 @@ fn draw(
             } else {
                 origin
             };
-            let entity = commands
-                .spawn((
-                    UiTargetCamera(target),
+            let entity = super::spawn_readout(
+                &mut commands,
+                target,
+                (
+                    rect(0., 0., w, h),
                     GlobalZIndex(-1),
                     Text::new(text),
                     TextLayout::justify(Justify::Center),
@@ -586,8 +567,9 @@ fn draw(
                         style.size
                     }),
                     UiFont::DENSE,
-                ))
-                .id();
+                ),
+            )
+            .id();
             stack.active.push(Caption {
                 entity,
                 origin,
@@ -598,18 +580,26 @@ fn draw(
         }
 
         for caption in &stack.active {
-            let Some(pos) = caption.screen_pos(camera, transform, view.ui.0, now) else {
-                continue;
+            let age = caption.age(now);
+            let rise = if caption.style == Style::Pickup {
+                age / TILE
+            } else {
+                0.
             };
-            let mut node = rect(pos.x + x, pos.y + y, w, h);
-            if view.menu.open {
-                node.display = Display::None;
-            }
-            let remaining = caption.style.lifetime() - caption.age(now);
+            super::place_caption(
+                commands.entity(caption.entity),
+                camera,
+                transform,
+                caption.origin + Vec2::Y * rise,
+                vec2(x, y),
+                view.ui.0,
+                view.menu.open,
+            );
+            let remaining = caption.style.lifetime() - age;
             let alpha = if remaining < 9. { remaining / 10. } else { 1. };
             commands
                 .entity(caption.entity)
-                .insert((node, TextColor(caption.color.with_alpha(alpha))));
+                .insert_if_neq(TextColor(caption.color.with_alpha(alpha)));
         }
     }
 }

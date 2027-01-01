@@ -77,8 +77,14 @@ fn local_mut<T: Component<Mutability = bevy::ecs::component::Mutable>>(
 
 pub struct SimulationPlugin;
 
-// Small systems cost less than a worker handoff. The render thread and
-// parallel work inside individual systems stay independent.
+/// Most per-frame queries are too small to amortize a worker handoff.
+/// Room painting, asset loading and the render thread stay independent.
+pub fn frame_tasks() -> bevy::app::TaskPoolPlugin {
+    let mut tasks = bevy::app::TaskPoolPlugin::default();
+    tasks.task_pool_options.compute.max_threads = 1;
+    tasks
+}
+
 fn serial_executor(schedule: &mut Schedule) {
     schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
 }

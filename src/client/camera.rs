@@ -612,31 +612,28 @@ fn follow(
         } else {
             (&mut sample, fixed.overstep().as_secs_f32())
         };
-        if let Some(frame) = target.project(
+        let Some((center, tile)) = target.project(
             view,
             source.0,
             owner,
             options.zoom,
             fixed.overstep_fraction(),
             seconds,
-        ) {
-            frame_view(&mut projection, &mut transform, frame);
+        ) else {
+            continue;
+        };
+        let scale = tile.recip();
+        if let Projection::Orthographic(current) = &*projection
+            && current.scale != scale
+        {
+            *projection = Projection::Orthographic(OrthographicProjection {
+                scale,
+                ..OrthographicProjection::default_2d()
+            });
         }
-    }
-}
-
-fn frame_view(projection: &mut Projection, transform: &mut Transform, (center, tile): (Vec2, f32)) {
-    let scale = tile.recip();
-    if let Projection::Orthographic(current) = &*projection
-        && current.scale != scale
-    {
-        *projection = Projection::Orthographic(OrthographicProjection {
-            scale,
-            ..OrthographicProjection::default_2d()
-        });
-    }
-    if transform.translation.truncate() != center {
-        transform.translation = center.extend(transform.translation.z);
+        if transform.translation.truncate() != center {
+            transform.translation = center.extend(transform.translation.z);
+        }
     }
 }
 

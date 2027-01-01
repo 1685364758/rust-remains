@@ -240,14 +240,17 @@ fn predict_view(pair: Res<Pair>, mut actors: Query<(&PlayerId, &mut LocalMotion)
 fn position_parts(
     time: Res<Time<Fixed>>,
     players: Query<(&Player, &LocalMotion, &ViewParts)>,
-    mut parts: Query<&mut Transform, With<Sprite>>,
+    mut parts: Query<(&mut Transform, &Visibility), With<Sprite>>,
 ) {
     let t = time.overstep_fraction();
     for (sim, local, sprites) in &players {
         let delta = (local.previous - sim.previous).lerp(local.feet - sim.feet, t);
         if delta != Vec2::ZERO {
             for &sprite in &sprites.0 {
-                if let Ok(mut pose) = parts.get_mut(sprite) {
+                // Hidden parts skip their absolute pose update in Update.
+                if let Ok((mut pose, visibility)) = parts.get_mut(sprite)
+                    && *visibility != Visibility::Hidden
+                {
                     pose.translation += delta.extend(0.);
                 }
             }
@@ -262,8 +265,8 @@ fn captions(pair: Res<Pair>, mut windows: Query<(&mut Window, Has<GuestView>)>) 
         let actor = view.actor(client.seat());
         let title = match (view.ended, actor.health <= 0., second) {
             (true, ..) => "Rust Remains • Game over",
-            (_, true, false) => "Rust Remains • P1 • Watching P2",
-            (_, true, true) => "Rust Remains • P2 • Watching P1",
+            (_, true, false) => "Rust Remains • P1 • Down",
+            (_, true, true) => "Rust Remains • P2 • Down",
             (_, _, false) => "Rust Remains • P1",
             (_, _, true) => "Rust Remains • P2",
         };

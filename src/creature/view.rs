@@ -1,6 +1,9 @@
 //! Original creature motion, particles and S.A.T.S. presentation.
 use super::*;
-use crate::{client::ScreenBlend, motion::ControlHistory};
+use crate::{
+    client::{FramePlacement, ScreenBlend},
+    motion::ControlHistory,
+};
 use bevy::camera::visibility::RenderLayers;
 use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
@@ -348,6 +351,19 @@ pub(super) fn install(app: &mut App) {
     );
 }
 
+fn mounted(pivot: Vec3, offset: Vec2, angle: f32) -> Transform {
+    let rotation = Quat::from_rotation_z(angle);
+    Transform::from_translation(pivot + rotation * offset.extend(0.)).with_rotation(rotation)
+}
+
+// A write to Sprite also queues a bounds update, even for an unchanged tint.
+fn flip_and_tint(sprite: &mut Mut<Sprite>, flip_x: bool, color: Color) {
+    if sprite.flip_x != flip_x || sprite.color != color {
+        sprite.flip_x = flip_x;
+        sprite.color = color;
+    }
+}
+
 fn show_droplets(
     mut commands: Commands,
     (room, journey, fixed): (Res<Room>, Res<crate::play::Journey>, Res<Time<Fixed>>),
@@ -418,21 +434,22 @@ fn show_droplets(
         let angle = drop.velocity.to_angle();
         // Stretch around the authored pivot, including asymmetric atlas padding.
         let scale = vec2(stretch, 1.) * (spec.scale / TILE);
-        let offset = vec2(size.x * 0.5 - spec.ax, spec.ay - size.y * 0.5) * scale;
-        let shown = size * scale;
-        let mut pos = position + Vec2::from_angle(angle).rotate(offset);
+        let start = Vec2::X * (frame * spec.width) as f32;
+        let frame = FramePlacement::new(
+            Rect::from_corners(start, start + size),
+            vec2(spec.ax, spec.ay),
+            scale,
+        );
+        let mut pivot = position;
         // Bullet.step translates the fading ray with its launcher. The
         // original heading, length and the contact emitter remain fixed.
         if spec.stretch == ProjectileStretch::Beam
             && drop.linger.is_some_and(flight::Residue::follows_muzzle)
             && let Some(origin) = muzzle(drop)
         {
-            pos += origin - drop.visible_from;
+            pivot += origin - drop.visible_from;
         }
-        let transform = Transform::from_translation(pos.extend(3.5))
-            .with_rotation(Quat::from_rotation_z(angle));
-        let start = Vec2::X * (frame * spec.width) as f32;
-        let rect = Some(Rect::from_corners(start, start + size));
+        let transform = mounted(pivot.extend(3.5), frame.offset, angle);
         // Screen compositing uses the premultiplied tint to fade a live beam.
         let color = if spec.screen {
             Color::linear_rgba(alpha, alpha, alpha, alpha)
@@ -441,24 +458,20 @@ fn show_droplets(
         };
         if let Ok((mut current, mut sprite, mut visible)) = transforms.get_mut(entity) {
             visible.set_if_neq(Visibility::Inherited);
-            *current = transform;
-            sprite.rect = rect;
-            sprite.custom_size = Some(shown);
-            sprite.color = color;
+            current.set_if_neq(transform);
+            frame.update(&mut sprite);
+            sprite.map_unchanged(|s| &mut s.color).set_if_neq(color);
         } else {
-            let mut sprite = commands.entity(entity);
-            sprite.insert((
-                transform,
-                Sprite {
-                    image: art.load(format!("creatures/{}", spec.symbol)),
-                    rect,
-                    custom_size: Some(shown),
-                    color,
-                    ..default()
-                },
-            ));
+            let mut sprite = Sprite {
+                image: art.load(format!("creatures/{}", spec.symbol)),
+                color,
+                ..default()
+            };
+            frame.apply(&mut sprite);
+            let mut entity = commands.entity(entity);
+            entity.insert((transform, sprite));
             if spec.screen {
-                sprite.insert(SpriteMaterial(blend.0.clone()));
+                entity.insert(SpriteMaterial(blend.0.clone()));
             }
         }
     }
@@ -864,17 +877,16 @@ fn carry(
             held.registration.idle
         };
         offset.x *= facing;
-        sprite.flip_x = facing < 0.;
         let carried = grips.contains(&held.source);
-        sprite.color = if carried { Color::WHITE } else { room_tint }.with_alpha(alpha);
-        pose.rotation = Quat::from_rotation_z(angle);
+        let tint = if carried { Color::WHITE } else { room_tint }.with_alpha(alpha);
+        flip_and_tint(&mut sprite, facing < 0., tint);
         let layer = creature_layer(
             stats.rig,
             carried,
             prop.draw_order(&room, depth).1,
             if trail { 2 } else { 1 },
         );
-        pose.translation = origin.extend(layer) + pose.rotation * offset.extend(0.);
+        pose.set_if_neq(mounted(origin.extend(layer), offset, angle));
     }
 }
 
@@ -1004,7 +1016,7 @@ fn draw(
             if sprite.image != pose.image {
                 sprite.image.clone_from(&pose.image);
             }
-            crate::client::FramePlacement::body(pose, facing, density)
+            FramePlacement::body(pose, facing, density)
         } else {
             sample.placement(facing)
         };
@@ -1014,10 +1026,8 @@ fn draw(
         }
         let center = brain.display_center(position.0, t);
         let rolling = matches!(rig, Rig::Roller | Rig::Dront);
-        let flip = facing < 0. && !rolling;
-        if sprite.flip_y != upended || sprite.flip_x != flip {
+        if sprite.flip_y != upended {
             sprite.flip_y = upended;
-            sprite.flip_x = flip;
         }
         // UnitPlayer.actTele brings the held object to the front of its
         // world layer. Keep the atlas untouched for S.A.T.S. and particles.
@@ -1065,8 +1075,7 @@ fn draw(
         }
         let rotation = || brain.turns.angle(brain.rotation, phase);
         let mut rotate = |pivot: Vec2, local: Vec2, angle: f32| {
-            pose.rotation = Quat::from_rotation_z(angle);
-            pose.translation = pivot.extend(layer) + pose.rotation * local.extend(0.);
+            pose = mounted(pivot.extend(layer), local, angle).with_scale(pose.scale);
         };
         if climbing {
             let angle = brain.facing * std::f32::consts::FRAC_PI_2;
@@ -1121,12 +1130,10 @@ fn draw(
             pose.translation = (center - Vec2::Y * height * 0.5 + offset).extend(layer);
         }
         frame.update(&mut sprite);
-        if sprite.color != tint {
-            sprite.color = tint;
-        }
+        flip_and_tint(&mut sprite, facing < 0. && !rolling, tint);
         transform.set_if_neq(pose);
         if let Some(light) = light
-            && let Ok((mut halo, mut local)) = lights.get_mut(light.0)
+            && let Ok((halo, local)) = lights.get_mut(light.0)
         {
             let amount = if !alive {
                 0.
@@ -1135,8 +1142,10 @@ fn draw(
             } else {
                 alpha
             };
-            local.translation = (Vec2::Y * (obj.size[1] * 0.5 * amount) - offset).extend(1.);
-            halo.color = Color::linear_rgba(0.12 * amount, 0.5 * amount, 0.04 * amount, amount);
+            let at = (Vec2::Y * (obj.size[1] * 0.5 * amount) - offset).extend(1.);
+            local.map_unchanged(|t| &mut t.translation).set_if_neq(at);
+            let tint = Color::linear_rgba(0.12 * amount, 0.5 * amount, 0.04 * amount, amount);
+            halo.map_unchanged(|s| &mut s.color).set_if_neq(tint);
         }
     }
 }

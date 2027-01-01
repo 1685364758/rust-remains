@@ -348,16 +348,20 @@ impl crate::room::Frame {
 
     pub(crate) fn scaled(self, scale: Vec2) -> FramePlacement {
         let [x, y, w, h] = self.rect.map(|v| v as f32);
-        let [ax, ay] = self.anchor;
-        FramePlacement {
-            rect: Rect::new(x, y, x + w, y + h),
-            size: vec2(w, h) * scale,
-            offset: vec2(w * 0.5 - ax, ay - h * 0.5) * scale,
-        }
+        FramePlacement::new(Rect::new(x, y, x + w, y + h), self.anchor.into(), scale)
     }
 }
 
 impl FramePlacement {
+    pub(crate) fn new(rect: Rect, anchor: Vec2, scale: Vec2) -> Self {
+        let size = rect.size();
+        Self {
+            rect,
+            size: size * scale,
+            offset: (size * 0.5 - anchor) * scale * vec2(1., -1.),
+        }
+    }
+
     pub(crate) fn body(pose: &crate::vector::actor::Frame, facing: f32, density: u32) -> Self {
         Self {
             rect: Rect::from_corners(Vec2::ZERO, (pose.size * (TILE * density as f32)).round()),
@@ -513,6 +517,7 @@ pub fn application_at(
         DefaultPlugins
             .build()
             .disable::<bevy::audio::AudioPlugin>()
+            .set(crate::frame_tasks())
             .set(bevy::log::LogPlugin {
                 custom_layer: diagnostics::capture,
                 ..default()
@@ -1122,33 +1127,33 @@ fn animate(
             };
             let offset = frame.offset * vec2(f32::from(player.facing), 1.);
             let center = feet.extend(0.) + rotation * offset.extend(0.);
-            sprite.color = match view {
+            let color = match view {
                 // UnitPlayer.setFilters stacks the hidden-source black shadow
                 // (alpha .5) and stealth opacity (.5) on the body silhouette.
                 Avatar::Body if stats.shadow_form() => Color::srgba(0., 0., 0., opacity * 0.25),
                 Avatar::Horn => Color::srgba(1., 1., 1., avatar.light * alpha),
                 _ => journey.tint().with_alpha(alpha),
             };
-            if sprite.image != frame.image {
-                sprite.image = frame.image.clone();
-            }
-            if matches!(view, Avatar::Body) {
+            let mut next = Sprite {
+                image: frame.image.clone(),
+                color,
+                flip_x: left,
+                custom_size: Some(frame.size),
+                ..default()
+            };
+            if !horn {
                 let width = if !rat && timeline.is_none() {
                     player.dash_blur()
                 } else {
                     0.
                 };
-                glow::Dash::size(&mut sprite, frame.size, density, width, cloaked);
-            } else {
-                sprite.custom_size = Some(frame.size);
+                glow::Dash::size(&mut next, frame.size, density, width, cloaked);
             }
-            sprite.flip_x = left;
-            transform.rotation = rotation;
-            transform.translation = center
-                + match view {
-                    Avatar::Body => vec3(0., 0., layers.0),
-                    Avatar::Horn => vec3(0., 0., layers.horn()),
-                };
+            sprite.set_if_neq(next);
+            let layer = if horn { layers.horn() } else { layers.0 };
+            transform.set_if_neq(
+                Transform::from_translation(center.with_z(layer)).with_rotation(rotation),
+            );
         }
     }
 }
@@ -1590,10 +1595,12 @@ fn signs(
         let [x, y, w, h] = art.0["sign"];
         let size = vec2(w, h);
         let corner = vec2((i % 5) as f32, (i / 5) as f32) * size * 2.;
-        sprite.rect = Some(Rect::from_corners(corner, corner + size * 2.));
-        sprite.custom_size = Some(size / TILE);
+        let rect = Rect::from_corners(corner, corner + size * 2.);
+        let frame = FramePlacement::new(rect, Vec2::ZERO, Vec2::splat(0.5 / TILE));
+        frame.update(&mut sprite);
         let at = PreviousPose::position(previous, pos.0, fixed.overstep_fraction());
-        transform.translation = (at + vec2(x + w * 0.5, -y - h * 0.5) / TILE).extend(8.5);
+        let center = at + vec2(x, -y) / TILE + frame.offset;
+        transform.set_if_neq(Transform::from_translation(center.extend(8.5)));
     }
     for (entity, prop) in &unmarked {
         if room.objects[prop.0].sign {

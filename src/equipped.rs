@@ -269,7 +269,7 @@ fn progress(
     mut bars: Query<(&ViewOf, &mut Sprite, &mut Transform, &mut Visibility), With<Progress>>,
 ) {
     let (catalog, data, room) = content;
-    for (owner, mut sprite, mut transform, mut visible) in &mut bars {
+    for (owner, mut sprite, transform, mut visible) in &mut bars {
         let Ok((player, bag)) = actors.get(owner.0) else {
             continue;
         };
@@ -295,12 +295,20 @@ fn progress(
         let size = image.size_f32();
         let frame = (remaining * 11.).floor();
         let width = size.x / 12.;
-        sprite.rect = Some(Rect::new(frame * width, 0., (frame + 1.) * width, size.y));
-        sprite.flip_x = player.facing < 0;
+        let rect = Rect::new(frame * width, 0., (frame + 1.) * width, size.y);
+        sprite
+            .reborrow()
+            .map_unchanged(|s| &mut s.rect)
+            .set_if_neq(Some(rect));
+        sprite
+            .map_unchanged(|s| &mut s.flip_x)
+            .set_if_neq(player.facing < 0);
         // UnitPlayer creates this child once using standing height, even when crouched.
         let feet = player.previous.lerp(player.feet, time.overstep_fraction());
-        transform.translation =
-            (feet + Vec2::Y * (player.standing_size(&room).y + 10. / TILE)).extend(4.5);
+        let at = feet + Vec2::Y * (player.standing_size(&room).y + 10. / TILE);
+        transform
+            .map_unchanged(|t| &mut t.translation)
+            .set_if_neq(at.extend(4.5));
         visible.set_if_neq(Visibility::Visible);
     }
 }
