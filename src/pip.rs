@@ -1270,6 +1270,7 @@ impl Menu {
             return Some((Target::ConfirmSlot, label));
         }
         Some(match self.section {
+            Section::Options if self.mode == MenuMode::Title => (Target::Close, "returnTitle"),
             Section::Options if self.mode == MenuMode::Game => {
                 let label = if self.confirm_title {
                     "confirmTitle"
@@ -2913,7 +2914,7 @@ fn return_to_title_confirmation_stays_in_game_options() {
     menu.mode = MenuMode::Defeat;
     assert!(menu.confirmation().is_none());
     menu.open_title_options();
-    assert!(menu.confirmation().is_none());
+    assert!(menu.confirmation() == Some((Target::Close, "returnTitle")));
 }
 
 #[test]

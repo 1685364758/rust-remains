@@ -27,7 +27,7 @@ const PALETTE: [[u32; 10]; 5] = [
 
 impl Canvas<'_, '_> {
     pub(super) fn setup(&mut self, t: &Title) {
-        self.panel("dialNew", "gui/newgame");
+        self.panel("dialNew", "gui/newgame", "gui/cancel");
         self.button("dialNew_butOk", "title/ok", Target::Confirm);
         self.localized("dialNew_infoName", "gui/inputname");
         self.localized("dialNew_hardOpt", "gui/hardopt");
@@ -93,7 +93,7 @@ impl Canvas<'_, '_> {
                 Target::Edit(Control::Cancel),
             );
         } else {
-            self.panel("dialVid", "gui/butvid");
+            self.panel("dialVid", "gui/butvid", "gui/cancel");
         }
         self.button("dialVid_butOk", "title/ok", Target::Edit(Control::Confirm));
         self.button(

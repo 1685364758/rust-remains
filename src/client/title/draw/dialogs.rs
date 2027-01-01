@@ -4,15 +4,10 @@ use crate::play::save::Browser;
 impl Canvas<'_, '_> {
     pub(super) fn slots(&mut self, t: &Title, browser: Option<&Browser>) {
         let choosing = t.page == Page::Hardcore;
-        self.panel(
-            "dialLoad",
-            if choosing {
-                "gui/select_slot"
-            } else {
-                "gui/loadgame"
-            },
-        );
-        if !choosing {
+        if choosing {
+            self.panel("dialLoad", "gui/select_slot", "gui/cancel");
+        } else {
+            self.panel("dialLoad", "gui/loadgame", "pip/returnTitle");
             self.button("dialLoad_butFile", "pip/loadfile", Target::File);
         }
         self.localized(
@@ -99,7 +94,7 @@ impl Canvas<'_, '_> {
     }
 
     pub(super) fn about(&mut self, t: &mut Title) {
-        self.panel("dialAbout", "gui/about");
+        self.panel("dialAbout", "gui/about", "gui/cancel");
         let body = self.field("dialAbout_txt");
         let mut lines = Vec::new();
         for (id, size, color) in [
