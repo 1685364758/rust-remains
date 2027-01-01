@@ -1015,7 +1015,7 @@ impl Journey {
     }
 
     // Door sound, rewards and gate changes commit with the transition.
-    // Two players can use the same door in a step, but open it only once.
+    // Simultaneous requests open the door only once.
     pub(super) fn use_door(
         &mut self,
         room: &Room,
@@ -1115,19 +1115,31 @@ impl Journey {
         true
     }
 
-    pub(super) fn sweeping_prizes(&self, room: &Room, players: &loot::Recipients) -> bool {
+    pub(super) fn sweeping_prizes(
+        &self,
+        room: &Room,
+        players: &loot::Recipients,
+        party: bool,
+    ) -> bool {
         let Some(passage) = &self.passage else {
             return false;
         };
+        if !room.cleared_trial() {
+            return false;
+        }
+        if !party {
+            return true;
+        }
         // A request at a trial door is not yet a departure. Don't vacuum
         // remote loot while the rest of the party is still in the room.
-        room.cleared_trial()
-            && (players.iter().len() == 1
-                || players.iter().all(|p| {
-                    passage
-                        .accompany(room, self, *p.id, p.actor, p.stats, p.focus)
-                        .is_some()
-                }))
+        passage
+            .door_owner()
+            .is_none_or(|id| players.iter().any(|p| *p.id == id))
+            && players.iter().all(|p| {
+                passage
+                    .accompany(room, self, *p.id, p.actor, p.stats, p.focus)
+                    .is_some()
+            })
     }
 
     // An explicit land coordinate takes priority over the current checkpoint
@@ -1260,36 +1272,61 @@ impl Journey {
 impl Room {
     // Restored walls and narrow entrances can invalidate a player's old
     // position. Keep it if possible, otherwise find the nearest clear spot.
+    #[cfg(any(feature = "client", test))]
     pub(super) fn safe_feet(&self, feet: Vec2, size: Vec2) -> Option<Vec2> {
         self.nearest_feet(feet, |at| self.clear_for(at, size).then_some(at))
     }
 
-    // Shared doors and spawn points have only one marker. Prefer the same
-    // ledge, but never search past a wall or into a pit to separate players.
-    pub(super) fn beside_entry(&self, feet: Vec2, size: Vec2) -> Vec2 {
-        let offset = Vec2::X * size.x;
-        [feet - offset, feet + offset]
+    // Move just past each overlapping body on the same ledge. If both
+    // sides are blocked, sharing the original landing is safer.
+    pub(super) fn beside_entry(&self, feet: Vec2, size: Vec2, occupied: &[(Vec2, Vec2)]) -> Vec2 {
+        let beside = |side: f32| {
+            let mut at = feet;
+            while let Some(x) = occupied.iter().find_map(|&(other, body)| {
+                let gap = (size.x + body.x) * 0.5;
+                (other.y < at.y + size.y
+                    && at.y < other.y + body.y
+                    && other.x - gap < at.x
+                    && at.x < other.x + gap)
+                    .then_some(other.x + side * gap)
+            }) {
+                let next = vec2(x, feet.y);
+                let sweep = size + Vec2::X * (x - at.x).abs();
+                if !self.clear_for((at + next) * 0.5, sweep)
+                    || self.floor_below(next, size, 2. / TILE).is_none()
+                {
+                    return None;
+                }
+                at = next;
+            }
+            Some(at)
+        };
+        [-1., 1.]
             .into_iter()
-            .find(|&at| {
-                self.clear_for(at, size)
-                    && self
-                        .vertical_contact(at, size, -2. / TILE, crate::terrain::Platforms::All)
-                        .support
-                        .is_some()
-            })
+            .filter_map(beside)
+            .min_by(|a, b| (a.x - feet.x).abs().total_cmp(&(b.x - feet.x).abs()))
             .unwrap_or(feet)
+    }
+
+    fn floor_below(&self, feet: Vec2, size: Vec2, depth: f32) -> Option<Vec2> {
+        let hit = self.vertical_contact(feet, size, -depth, crate::terrain::Platforms::All);
+        (hit.support.is_some() && hit.y > 0.).then_some(vec2(feet.x, hit.y))
     }
 
     // A hovering teammate can be directly above the same cliff. Respawning
     // cancels flight, so prefer a real floor over an empty patch of air.
-    fn rescue_feet(&self, feet: Vec2, size: Vec2) -> Option<Vec2> {
+    pub(super) fn rescue_feet(&self, feet: Vec2, size: Vec2) -> Option<Vec2> {
+        // A bigger body may need to leave a crawlspace, but never put
+        // the revived player on the other side of a wall.
+        let clear = |at| {
+            let probe = Vec2::Y / TILE;
+            self.clear_for(at, size) && self.line_open(feet + probe, at + probe)
+        };
         self.nearest_feet(feet, |at| {
-            let hit = self.vertical_contact(at, size, -1., crate::terrain::Platforms::All);
-            let landing = vec2(at.x, hit.y);
-            (hit.support.is_some() && hit.y > 0. && self.clear_for(landing, size))
-                .then_some(landing)
+            self.floor_below(at, size, 1.)
+                .filter(|&landing| clear(landing))
         })
-        .or_else(|| self.safe_feet(feet, size))
+        .or_else(|| self.nearest_feet(feet, |at| clear(at).then_some(at)))
     }
 
     fn nearest_feet(&self, feet: Vec2, place: impl Fn(Vec2) -> Option<Vec2>) -> Option<Vec2> {
@@ -1394,7 +1431,10 @@ impl Residents<'_, '_> {
             })
     }
 
-    fn forget_player(&mut self, journey: &mut Journey, id: PlayerId) {
+    pub(super) fn forget_player(&mut self, journey: &mut Journey, id: PlayerId) {
+        if journey.passage.as_ref().and_then(Passage::door_owner) == Some(id) {
+            journey.passage = None;
+        }
         for prop in &mut self.props {
             if let Some(mut unit) = prop.creature {
                 unit.brain.player_vanished(id);
@@ -1738,19 +1778,13 @@ impl Passage {
         focus: &Focus,
     ) -> Option<Vec2> {
         let dest = &journey.region.rooms[&self.to];
-        let owner = self.door_owner();
-        let place = |feet, size| match owner {
-            Some(other) if other != id => dest.beside_entry(feet, size),
-            _ => feet,
-        };
         if stats.health <= 0. {
             // A pending door request dies with its author. A fallen teammate
             // rejoins standing, even if they went down while crawling.
-            if owner == Some(id) {
+            if self.door_owner() == Some(id) {
                 return None;
             }
-            let size = actor.standing_size(dest);
-            return Some(place(dest.rescue_feet(self.feet, size)?, size));
+            return dest.rescue_feet(self.feet, actor.standing_size(dest));
         }
         let size = actor.size(room);
         let door = match self.arrival {
@@ -1767,7 +1801,7 @@ impl Passage {
             {
                 return None;
             }
-            return Some(place(Journey::entry_feet(dest, self.feet, size)?, size));
+            return Journey::entry_feet(dest, self.feet, size);
         }
 
         // A teammate may wait up to one tile back from the same opening.
@@ -1812,11 +1846,12 @@ pub(super) fn cross(
     mut rolls: ResMut<LootRolls>,
     mut residents: Residents,
     mut drops: loot::FloorItems,
+    session: Option<Res<coop::Session>>,
     mut players: Query<Passenger>,
     mut pets: Query<(&mut summon::pet::Pet, &summon::Shield)>,
 ) {
     let (time, real, mut story) = clock;
-    let party = players.iter().len() > 1;
+    let party = session.is_some();
     let pending = journey.passage.is_some() || journey.cliff_rescue.is_some() || story.defeat > 0.;
     let door_owner = journey.passage.as_ref().and_then(Passage::door_owner);
     let mut first = None;
@@ -1835,7 +1870,11 @@ pub(super) fn cross(
             }
             continue;
         }
-        if player.stats.health > 0. && !pending && player.actor.outward == Vec2::ZERO {
+        // Only the requester can commit a door, even if they leave before
+        // this step and everyone still here is standing at its threshold.
+        if door_owner.is_some_and(|owner| owner != *player.id)
+            || player.stats.health > 0. && !pending && player.actor.outward == Vec2::ZERO
+        {
             continue;
         }
         let exit = if journey.passage.is_none() && player.actor.outward != Vec2::ZERO {
@@ -1845,11 +1884,7 @@ pub(super) fn cross(
         };
         // Resolve a fall before any ordinary crossing. Stable IDs break ties
         // between simultaneous requests, regardless of ECS iteration order.
-        let key = (
-            exit != Some(Boundary::Fall),
-            exit.is_none() && door_owner != Some(*player.id),
-            *player.id,
-        );
+        let key = (exit != Some(Boundary::Fall), exit.is_none(), *player.id);
         if first.is_none_or(|(old, _, _)| key < old) {
             first = Some((key, player.entity, exit));
         }
@@ -1861,7 +1896,12 @@ pub(super) fn cross(
     let dt = time.delta_secs() * REFERENCE_HZ;
     journey.battle = (journey.battle - dt).max(0.);
     journey.score.advance(dt);
-    let Some((_, lead, exit)) = first else { return };
+    let Some((_, lead, exit)) = first else {
+        if door_owner.is_some() {
+            journey.passage = None;
+        }
+        return;
+    };
     let mut leader = players.get_mut(lead).unwrap();
     let defeating = story.defeat > 0. || leader.stats.health <= 0.;
     if !defeating
@@ -1956,10 +1996,11 @@ pub(super) fn cross(
             } else {
                 passage.accompany(&room, &journey, *p.id, p.actor, p.stats, p.focus)?
             };
-            Some((p.entity, at))
+            let order = (p.stats.health <= 0., p.entity != lead, *p.id);
+            Some((order, p.entity, at))
         })
         .collect::<Option<smallvec::SmallVec<[_; 2]>>>();
-    let Some(arrivals) = arrivals else {
+    let Some(mut arrivals) = arrivals else {
         for mut player in &mut players {
             if player.entity == lead {
                 player.focus.notify("info/partyExit");
@@ -2067,18 +2108,32 @@ pub(super) fn cross(
     spawn_environment(&mut commands, &room, &journey, returning);
     let floor = journey.take_floor();
     loot::restore_floor(&mut commands, floor);
-    for (entity, at) in arrivals {
+    // Preserve each live edge crossing, including its ladder or jump.
+    // The requester takes the shared door marker, then living teammates
+    // and finally revivals choose free space in player ID order.
+    arrivals.sort_unstable_by_key(|a| a.0);
+    let mut occupied = smallvec::SmallVec::<[_; 2]>::new();
+    for ((fallen, ..), entity, mut at) in arrivals {
         let mut player = players.get_mut(entity).unwrap();
         if party {
             player.clear_input();
-            if player.stats.health <= 0. {
+            if fallen {
+                let size = player.actor.standing_size(&room);
+                at = room.beside_entry(at, size, &occupied);
                 commands.entity(entity).remove::<Downed>();
                 player.rejoin(&room, at);
                 player.revive(&residents.pip, &mut sounds);
+                occupied.push((at, size));
                 continue;
+            }
+            if !matches!(arrival, Arrival::Crossing) {
+                at = room.beside_entry(at, player.actor.size(&room), &occupied);
             }
         }
         player.enter(&room, at, arrival, passage_dy);
+        if party {
+            occupied.push((player.actor.feet, player.actor.size(&room)));
+        }
         if returning_to_base {
             player.actor.refill_stamina();
             player
@@ -2203,7 +2258,11 @@ impl PassengerItem<'_, '_> {
         })
     }
 
-    fn revive(&mut self, pip: &crate::pip_data::PipData, sounds: &mut MessageWriter<Cue>) {
+    pub(super) fn revive(
+        &mut self,
+        pip: &crate::pip_data::PipData,
+        sounds: &mut MessageWriter<Cue>,
+    ) {
         if self.stats.resurrect() {
             let perk = pip.progression.find("dead").expect("ERS perk");
             self.focus
@@ -2240,7 +2299,7 @@ impl PassengerItem<'_, '_> {
         self.position.0 = at + Vec2::Y * size.y * 0.5;
     }
 
-    fn rejoin(&mut self, room: &Room, at: Vec2) {
+    pub(super) fn rejoin(&mut self, room: &Room, at: Vec2) {
         self.respawn(room, at);
         self.enter(room, at, Arrival::Recall, None);
     }

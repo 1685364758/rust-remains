@@ -316,7 +316,12 @@ fn a_pickup_has_one_recipient_by_request_then_reach_then_distance_then_id() {
             PickupPolicy::Automatic,
         )
     };
-    let [guest, host] = [(PlayerId(1), 0.25), (PlayerId::HOST, 0.)].map(|(id, x)| {
+    let [third, guest, host] = [
+        (PlayerId(2), 0.5),
+        (PlayerId(1), 0.25),
+        (PlayerId::HOST, 0.),
+    ]
+    .map(|(id, x)| {
         world
             .spawn((
                 id,
@@ -331,6 +336,18 @@ fn a_pickup_has_one_recipient_by_request_then_reach_then_distance_then_id() {
             .id()
     });
     world.entity_mut(guest).insert(crate::RemotePlayer);
+    world.entity_mut(third).insert(crate::RemotePlayer);
+    let mut contested = placed(0.5, 0.25);
+    for id in [PlayerId(1), PlayerId(2), PlayerId::HOST] {
+        contested.take(id);
+    }
+    world.spawn(contested);
+    world.run_system_once(collect).unwrap();
+    assert_eq!(world.get::<Inventory>(third).unwrap().quantity(potion), 1);
+    let mut taken = world.resource_mut::<Messages<ItemTaken>>();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken.drain().next().unwrap().owner, PlayerId(2));
+    world.despawn(third);
     for (x, request, downed, recipient) in [
         (0., true, false, PlayerId(1)),
         (0.25, false, false, PlayerId(1)),
@@ -444,6 +461,7 @@ fn overweight_loot_stays_put_until_explicitly_requested() {
     assert!(world.resource::<Messages<Trigger>>().is_empty());
 
     // Even an eligible stack stays on the floor until the team can leave.
+    world.init_resource::<coop::Session>();
     world.get_mut::<Player>(host).unwrap().feet = door;
     let stats = Vitals::new(world.resource::<PipData>().physiology);
     let guest = world

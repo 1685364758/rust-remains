@@ -9,8 +9,10 @@ use std::{
     time::Duration,
 };
 
-pub(crate) mod local;
-pub use local::local_pair;
+mod local;
+pub use local::local_players;
+mod retention;
+pub use retention::{leave, resume, suspend};
 
 /// Same floor, actors and spawn rules for interactive play and headless tests.
 pub fn factory(
@@ -23,17 +25,24 @@ pub fn factory(
 }
 
 pub const GUEST: PlayerId = PlayerId(1);
+pub const MAX_PLAYERS: usize = 32;
 const STEP: f32 = 1. / crate::SIMULATION_HZ as f32;
 const BATCH: u64 = 2;
 const RESEND: u64 = 2 * BATCH;
 const HISTORY: usize = (BATCH + RESEND) as usize;
+const PREDICTION: usize = crate::SIMULATION_HZ as usize / 2;
 
 /// Opt in on a fresh, in-memory PlayPlugin session, without save storage.
-pub struct CoopPlugin;
+pub struct CoopPlugin {
+    /// Initial party, including the host.
+    pub players: usize,
+}
 
 impl Plugin for CoopPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, join.after(spawn_room))
+        let count = self.players;
+        assert!((2..=MAX_PLAYERS).contains(&count));
+        app.add_systems(Startup, (move || count).pipe(join).after(spawn_room))
             .add_systems(
                 FixedUpdate,
                 apply
@@ -44,9 +53,11 @@ impl Plugin for CoopPlugin {
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub(crate) struct Session {
-    seats: [Entity; 2],
+    // Vacancies stay vacant. Projectiles and sleeping rooms retain PlayerIds.
+    seats: Vec<Option<Entity>>,
+    away: BTreeMap<PlayerId, retention::Away>,
     visit: RoomVisit,
     tick: u64,
     ended: bool,
@@ -54,6 +65,7 @@ pub(crate) struct Session {
 }
 
 fn join(
+    In(count): In<usize>,
     mut commands: Commands,
     host: crate::LocalActor<(Entity, &Player, &mut Inventory)>,
     visit: Res<RoomVisit>,
@@ -65,39 +77,60 @@ fn join(
 ) {
     let (entity, player, mut host_bag) = host.into_inner();
     commands.entity(entity).insert(Inbox::default());
-    let (mut bag, mut stats) = starter(&room, &journey, &catalog, &data, &loadout);
-    // Keep the starter weapon keys. The reusable potion lets either player
-    // change shape without a campaign inventory screen.
+    // The reusable potion lets each player change shape without a campaign menu.
     let potion = catalog
         .find(GoodKind::Item, "potion_rat", 0)
         .expect("rat potion");
-    for pack in [&mut *host_bag, &mut bag] {
+    let equip = |pack: &mut Inventory| {
         pack.add_stack(potion, 1);
         pack.bind_shortcut(potion, 3);
-    }
-    // Use the character editor's normal palette so the two players are
-    // distinguishable even where their labels or weapon sprites overlap.
-    stats.appearance = crate::room::Appearance {
-        colors: [0xa3cfd6, 0x294674, 0xffffff, 0xf9ad51, 0x42ceff],
-        hair: 3,
-        ..default()
     };
-    let guest = Player::new(room.beside_entry(player.feet, player.standing_size(&room)));
-    let second = commands
-        .spawn((
-            GUEST,
+    equip(&mut host_bag);
+    let mut seats = Vec::with_capacity(count);
+    let mut occupied = Vec::with_capacity(count);
+    let size = player.standing_size(&room);
+    seats.push(Some(entity));
+    occupied.push((player.feet, size));
+    let palette = [
+        (0xa3cfd6, 0x294674),
+        (0xe6b7aa, 0x823e4d),
+        (0xbbd7ab, 0x31564c),
+        (0xc9bbde, 0x59417a),
+        (0xf3d094, 0x935831),
+        (0xabb8cc, 0x393250),
+        (0xd7acc7, 0x7a385b),
+    ];
+    for (i, (coat, mane)) in (1..count).zip(palette.into_iter().cycle()) {
+        let (mut bag, mut stats) = starter(&room, &journey, &catalog, &data, &loadout);
+        equip(&mut bag);
+        stats.appearance = crate::room::Appearance {
+            colors: [coat, mane, 0xffffff, 0xf9ad51, 0x42ceff],
+            hair: 3,
+            ..default()
+        };
+        let feet = room.beside_entry(player.feet, size, &occupied);
+        occupied.push((feet, size));
+        let guest = commands.spawn((
+            PlayerId(i as u32),
             crate::RemotePlayer,
             Inbox::default(),
-            player_body(&room, guest, bag, stats),
-        ))
-        .id();
+            player_body(&room, Player::new(feet), bag, stats),
+        ));
+        seats.push(Some(guest.id()));
+    }
     commands.insert_resource(Session {
-        seats: [entity, second],
+        seats,
         visit: *visit,
-        tick: 0,
-        ended: false,
-        collision: None,
+        ..default()
     });
+}
+
+pub fn tick(world: &World) -> u64 {
+    world.resource::<Session>().tick
+}
+
+pub fn visit(world: &World) -> u64 {
+    world.resource::<RoomVisit>().0
 }
 
 /// The sender does not choose a player. The authority binds a stream to a seat.
@@ -113,12 +146,13 @@ pub struct Command {
 struct Inbox {
     queued: BTreeMap<u64, Step>,
     through: u64,
+    elapsed: u64,
     missing: u64,
     last: Step,
 }
 
 pub fn submit(world: &mut World, seat: PlayerId, cmd: &Command) -> bool {
-    let Some(&entity) = world.resource::<Session>().seats.get(seat.0 as usize) else {
+    let Some(&Some(entity)) = world.resource::<Session>().seats.get(seat.0 as usize) else {
         return false;
     };
     let visit = *world.resource::<RoomVisit>();
@@ -129,10 +163,32 @@ impl Inbox {
     // A retransmission may fill a gap, never replace an accepted step.
     fn accept(&mut self, visit: RoomVisit, cmd: &Command) -> bool {
         use std::collections::btree_map::Entry;
-        if cmd.visit == visit
-            && cmd.number > self.through
-            && let Entry::Vacant(slot) = self.queued.entry(cmd.number)
+        // The client starts at zero on entry. Use elapsed simulation
+        // steps, not the last received number, so a long outage is safe.
+        if cmd.visit != visit
+            || cmd.number <= self.through
+            || cmd.number > self.elapsed + PREDICTION as u64
         {
+            return false;
+        }
+        // When a burst arrives after a stall, skip commands outside the
+        // resend window rather than replaying the backlog at game speed.
+        let newest = self
+            .queued
+            .last_key_value()
+            .map_or(cmd.number, |(&n, _)| n.max(cmd.number));
+        let expired = newest.saturating_sub(HISTORY as u64);
+        if cmd.number <= expired {
+            return false;
+        }
+        while self
+            .queued
+            .first_key_value()
+            .is_some_and(|(&n, _)| n <= expired)
+        {
+            self.queued.pop_first();
+        }
+        if let Entry::Vacant(slot) = self.queued.entry(cmd.number) {
             slot.insert(cmd.actions.clone());
             return true;
         }
@@ -142,6 +198,7 @@ impl Inbox {
     fn cross_room(&mut self) {
         self.queued.clear();
         self.through = 0;
+        self.elapsed = 0;
         self.missing = 0;
         // The first batch in the new room arrives on step two. Keep the
         // held movement for that step without replaying the previous click.
@@ -150,6 +207,7 @@ impl Inbox {
     }
 
     fn advance(&mut self) {
+        self.elapsed += 1;
         // Let the next batch repair a short gap. Once a full resend window
         // is already here, waiting for earlier commands only builds latency.
         let expired = self.missing >= RESEND || self.queued.len() >= HISTORY;
@@ -289,13 +347,13 @@ pub struct Snapshot {
     pub visit: RoomVisit,
     pub at: crate::room::RoomKey,
     pub ended: bool,
-    pub actors: [Avatar; 2],
+    seats: Vec<Option<Avatar>>,
     map: Arc<Room>,
 }
 
 impl Snapshot {
-    pub fn actor(&self, id: PlayerId) -> &Avatar {
-        &self.actors[id.0 as usize]
+    pub fn actor(&self, id: PlayerId) -> Option<&Avatar> {
+        self.seats.get(id.0 as usize)?.as_ref()
     }
 }
 
@@ -320,14 +378,14 @@ fn capture(
     tracks: Query<(&Prop, &Position, &platforms::Travel)>,
 ) -> Arc<Snapshot> {
     // Doors, terrain edits and water use the same revision as sleeping rooms.
-    // Both clients reuse this map across acknowledgements and input replays.
+    // All clients reuse this map across acknowledgements and input replays.
     game.collision
         .take_if(|r| r.sight.revision != room.sight.revision);
     let map = game
         .collision
         .get_or_insert_with(|| Arc::new(room.clone()))
         .clone();
-    let actors = game.seats.map(|seat| {
+    let observe = |seat| {
         let (actor, input, surfaces, bag, stats, focus, inbox) = players.get(seat).unwrap();
         Avatar {
             health: stats.health,
@@ -357,25 +415,28 @@ fn capture(
                 can_predict: stats.health > 0. && !input.suppressed(),
             },
         }
-    });
+    };
     Arc::new(Snapshot {
         tick: game.tick,
         visit: game.visit,
         at: journey.at,
         ended: game.ended,
-        actors,
+        seats: game.seats.iter().map(|seat| seat.map(observe)).collect(),
         map,
     })
 }
 
 /// One independent local view. Prediction is deliberately restricted to
 /// movement. Inventory, impacts, doors and rewards come from the authority.
+#[derive(Component)]
 pub struct Client {
+    pub(crate) cursor: Option<Vec2>,
     pub bindings: Bindings,
     pub pickups: crate::options::PickupFilter,
     seat: PlayerId,
     buttons: Pending,
     menu: bool,
+    sent: u64,
     pending: VecDeque<Command>,
     current: Arc<Snapshot>,
     motion: Motor,
@@ -383,13 +444,15 @@ pub struct Client {
 
 impl Client {
     pub fn new(seat: PlayerId, state: Arc<Snapshot>) -> Self {
-        let avatar = state.actor(seat);
+        let avatar = state.actor(seat).expect("local player must be seated");
         let motion = avatar.motor.clone();
         Self {
             seat,
+            cursor: None,
             buttons: default(),
             bindings: default(),
             pickups: avatar.motor.input.pickups,
+            sent: avatar.confirmed,
             menu: false,
             pending: default(),
             current: state,
@@ -403,19 +466,16 @@ impl Client {
     pub fn state(&self) -> &Snapshot {
         &self.current
     }
+    pub fn avatar(&self) -> &Avatar {
+        self.current.actor(self.seat).unwrap()
+    }
     pub fn player(&self) -> &Player {
         &self.motion.actor
     }
 
-    // A new room starts with a fresh sequence. Acknowledged steps and
-    // the unsent/replayed tail always form one contiguous input stream.
-    fn sent(&self) -> u64 {
-        self.current.actor(self.seat).confirmed + self.pending.len() as u64
-    }
-
     pub fn button(&mut self, button: InputButton, state: ButtonState, cursor: Option<Vec2>) {
         if !self.menu {
-            let when = Duration::from_secs_f64(self.sent() as f64 * f64::from(STEP));
+            let when = Duration::from_secs_f64(self.sent as f64 * f64::from(STEP));
             self.buttons
                 .button(button, state, &self.bindings, when, cursor);
         }
@@ -454,10 +514,15 @@ impl Client {
         let actions =
             self.buttons
                 .take_step(if self.menu { None } else { cursor }, hover, self.pickups);
-        self.motion.predict(&self.current.map, &actions);
+        self.sent += 1;
+        if self.pending.len() == PREDICTION {
+            self.pending.pop_front();
+        } else {
+            self.motion.predict(&self.current.map, &actions);
+        }
         self.pending.push_back_mut(Command {
             visit: self.current.visit,
-            number: self.sent() + 1,
+            number: self.sent,
             actions,
         })
     }
@@ -466,22 +531,30 @@ impl Client {
         if update.tick <= self.current.tick {
             return;
         }
+        let Some(own) = update.actor(self.seat) else {
+            return;
+        };
         let changed = update.visit != self.current.visit;
-        let own = update.actor(self.seat);
         if changed {
+            self.sent = own.confirmed;
             self.pending.clear();
+            self.cursor = None;
             self.buttons.cross_room();
             self.menu = false;
         } else {
             // Retire the prefix already included in the new position.
+            self.sent = self.sent.max(own.confirmed);
             let count = self
                 .pending
                 .partition_point(|cmd| cmd.number <= own.confirmed);
             self.pending.drain(..count);
         }
         self.motion.clone_from(&own.motor);
-        for cmd in &self.pending {
-            self.motion.predict(&update.map, &cmd.actions);
+        // Do not replay a disconnected tail against an old position.
+        if self.sent - own.confirmed == self.pending.len() as u64 {
+            for cmd in &self.pending {
+                self.motion.predict(&update.map, &cmd.actions);
+            }
         }
         self.current = update;
     }

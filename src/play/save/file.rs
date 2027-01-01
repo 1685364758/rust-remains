@@ -292,7 +292,7 @@ fn installed_routes_roundtrip_on_entry() {
 }
 
 #[cfg(test)]
-fn session_world(
+pub(super) fn session_world(
     atlas: super::Atlas,
     catalog: super::Catalog,
     data: super::PipData,

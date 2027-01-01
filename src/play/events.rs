@@ -340,7 +340,7 @@ impl Checkpoint<'_> {
         focus: &mut Focus,
         story: &mut MessageWriter<StoryRequest>,
     ) -> bool {
-        // The two-seat factory session has no campaign or save slot.
+        // Factory co-op has no campaign or save slot.
         if self.coop.is_some() {
             focus.notify("info/noPoss");
             return false;

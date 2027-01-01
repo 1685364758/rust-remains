@@ -89,6 +89,13 @@ fn cliff_rescue_avoids_an_airborne_teammates_pit() {
     let size = vec2(1.25, 1.75);
     assert_eq!(room.safe_feet(anchor, size), Some(anchor));
     assert_eq!(room.rescue_feet(anchor, size), Some(vec2(6., 1.)));
+
+    // The nearest floor is behind a wall. Use the visible side of the pit.
+    room.tiles[0].solid = true;
+    for tile in room.tiles.iter_mut().skip(5).step_by(8) {
+        tile.solid = true;
+    }
+    assert_eq!(room.rescue_feet(vec2(4.25, 1.), size), Some(vec2(1., 1.)));
 }
 
 #[test]
@@ -105,6 +112,32 @@ fn narrow_entry_seats_the_whole_body_without_crossing_a_wall() {
         assert_eq!(entry(2.), Some(flush));
         assert_eq!(entry(3.), None);
     }
+}
+
+#[test]
+fn shared_entry_fits_different_bodies_and_stops_at_walls_and_pits() {
+    let mut room = crate::creature::tests::arena();
+    let feet = vec2(4., 1.);
+    let size = Player::new(feet).size(&room);
+    let mut rat = Player::new(feet);
+    rat.reshape(feet, true);
+    let mut occupied = vec![(feet, size)];
+    for body in [rat.size(&room), size, size] {
+        let at = room.beside_entry(feet, body, &occupied);
+        assert!(room.clear_for(at, body));
+        for &(other, bounds) in &occupied {
+            assert!((other.x - at.x).abs() >= (bounds.x + body.x) * 0.5);
+        }
+        occupied.push((at, body));
+    }
+
+    let ledge = vec2(4.5, 1.);
+    room.tiles[8 + 3].solid = true;
+    room.tiles[5].solid = false;
+    assert_eq!(
+        room.beside_entry(ledge, Vec2::ONE, &[(ledge, Vec2::ONE)]),
+        ledge
+    );
 }
 
 #[test]
@@ -232,10 +265,64 @@ fn rapid_round_trip_only_displays_shots_from_the_final_visit() {
 #[cfg(feature = "client")]
 #[test]
 #[ignore = "requires the compiled creature and weapon tables"]
+fn party_door_requires_its_owner_and_seats_revived_players_last() {
+    use bevy::ecs::system::RunSystemOnce;
+    let (mut world, host, _, _) = adjoining_rooms();
+    world.init_resource::<coop::Session>();
+    let feet = vec2(4., 1.);
+    let inside = [0, 0, 1];
+    let door = &mut world.resource_mut::<Room>().into_inner().objects[0];
+    door.kind = Kind::Passage;
+    door.enabled = true;
+    door.size[1] = 2.;
+    door.center = [feet.x, feet.y + 1.];
+    world.get_mut::<Player>(host).unwrap().feet = feet;
+    world
+        .resource_mut::<Journey>()
+        .region
+        .rooms
+        .insert(inside, crate::creature::tests::arena());
+    let request = |world: &mut World, owner| {
+        world.resource_scope(|world, mut journey: Mut<Journey>| {
+            let room = world.resource::<Room>();
+            assert!(journey.use_door(room, 0, owner, Player::new(feet).size(room)));
+        });
+        world.run_system_once(cross).unwrap();
+        assert!(world.resource::<Journey>().passage.is_none());
+    };
+    request(&mut world, coop::GUEST);
+    assert_eq!(world.resource::<Journey>().at, [0; 3]);
+    // A lone host still goes down instead of starting a solo checkpoint recall.
+    world.get_mut::<Vitals>(host).unwrap().health = 0.;
+    world.run_system_once(cross).unwrap();
+    assert!(world.get::<Downed>(host).is_some());
+
+    let [owner, second, first] = [3, 2, 1].map(|id| {
+        let guest = strike::spawn_guest(&mut world, feet);
+        world.entity_mut(guest).insert((
+            PlayerId(id),
+            Position::default(),
+            Collider::rectangle(1.25, 1.75),
+        ));
+        guest
+    });
+    request(&mut world, PlayerId::HOST);
+    assert_eq!(world.resource::<Journey>().at, [0; 3]);
+    request(&mut world, PlayerId(3));
+    assert_eq!(world.resource::<Journey>().at, inside);
+    assert!(world.get::<Vitals>(host).unwrap().health > 0.);
+    let x = [owner, first, second, host].map(|e| world.get::<Player>(e).unwrap().feet.x);
+    assert_eq!(x, [4., 2.75, 5.25, 1.5]);
+}
+
+#[cfg(feature = "client")]
+#[test]
+#[ignore = "requires the compiled creature and weapon tables"]
 fn party_crosses_one_opening_once_with_independent_positions_and_controls() {
     use crate::creature::{Senses, Thrown};
     use bevy::ecs::system::RunSystemOnce;
     let (mut world, first, _, east) = adjoining_rooms();
+    world.init_resource::<coop::Session>();
     let mut rat = Player::new(Vec2::ZERO);
     rat.reshape(vec2(7.5, 1.), true);
     rat.outward = Vec2::X;

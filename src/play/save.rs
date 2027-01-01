@@ -6,13 +6,16 @@ mod debug;
 pub use debug::write_debug_save;
 mod file;
 pub(crate) mod flash;
+mod guest;
+pub use guest::GuestSave;
 mod opening;
 #[cfg_attr(target_arch = "wasm32", path = "save/web.rs")]
 #[cfg_attr(not(target_arch = "wasm32"), path = "save/native.rs")]
 mod platform;
 pub(crate) mod recovery;
 use opening::Campaign;
-pub(crate) use opening::{NewGame, Opening, SaveTarget, Start};
+pub use opening::NewGame;
+pub(crate) use opening::{Opening, SaveTarget, Start};
 mod travel;
 pub(crate) use travel::MapTravel;
 use travel::{arrival, departed, travel};
@@ -28,7 +31,12 @@ use crate::{
 };
 use bevy::ecs::system::{NonSendMarker, SystemParam};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Message)]
@@ -60,6 +68,22 @@ struct Growth {
     addictions: BTreeMap<String, u16>,
     pets: Companions,
     defeats: BTreeMap<String, u32>,
+}
+
+impl Growth {
+    fn snapshot(
+        stats: &Vitals,
+        bag: &Inventory,
+        catalog: &Catalog,
+        defeats: &BTreeMap<String, u32>,
+    ) -> Self {
+        Self {
+            armor: bag.armor_upgrades(catalog),
+            addictions: stats.addictions.clone(),
+            pets: Companions::snapshot(stats),
+            defeats: defeats.clone(),
+        }
+    }
 }
 
 // Pers.save only stores the selected permanent companion and owl health.
@@ -109,7 +133,7 @@ impl Companions {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Routes {
     stages: BTreeMap<String, u8>,
     runs: BTreeMap<String, crate::room::expedition::Run>,
@@ -126,6 +150,19 @@ struct Memory {
     visited: BTreeMap<String, JourneySave>,
     vendors: crate::pip::VendorLedger,
     routes: Routes,
+}
+
+fn vault_stacks(bag: &Inventory, catalog: &Catalog) -> Vec<(ItemKey, u32)> {
+    bag.vault_stacks()
+        .map(|(id, n)| (ItemKey::new(catalog, id), n))
+        .collect()
+}
+
+fn timestamp() -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -337,22 +374,8 @@ impl Storage {
 
     // A single-life save will write back to its bound slot. Never let a
     // renamed file or an older backup replace a readable campaign there.
-    fn read(
-        &self,
-        path: &std::path::Path,
-        slot: Option<usize>,
-        resources: SaveData<'_>,
-    ) -> io::Result<Save> {
-        let save = file::read(path)?;
-        self.check_binding(path, slot, save, resources)
-    }
-    fn check_binding(
-        &self,
-        path: &std::path::Path,
-        slot: Option<usize>,
-        save: Save,
-        resources: SaveData<'_>,
-    ) -> io::Result<Save> {
+    fn read(&self, path: &Path, slot: Option<usize>, resources: SaveData<'_>) -> io::Result<Save> {
+        let save = resources.read(path)?;
         let Some(bound) = save.campaign.rules.hardcore.map(usize::from) else {
             return Ok(save);
         };
@@ -574,6 +597,7 @@ type Scenery = Or<(With<Terrain>, With<Transient>)>;
 
 #[derive(SystemParam)]
 struct Session<'w, 's> {
+    coop: Option<Res<'w, coop::Session>>,
     rolls: ResMut<'w, LootRolls>,
     catalog: Res<'w, Catalog>,
     data: Res<'w, PipData>,
@@ -626,7 +650,63 @@ struct Prepared {
 }
 
 impl SaveData<'_> {
-    fn prepare(&self, save: Save) -> Result<Prepared, String> {
+    fn read(self, path: &Path) -> io::Result<Save> {
+        if flash::matches(path) {
+            let bytes = platform::read_bytes(path)?;
+            flash::import(&bytes, self.catalog, self.data, self.atlas).map_err(io::Error::other)
+        } else {
+            file::read(path)
+        }
+    }
+
+    fn write(
+        self,
+        path: &Path,
+        save: &Save,
+        slot: Option<(usize, &mut VerifiedVisits)>,
+    ) -> Result<(), String> {
+        if flash::matches(path) {
+            flash::export(path, save, self.catalog, self.data, self.atlas)
+        } else {
+            file::write(path, save, slot, self).map_err(|e| e.to_string())
+        }
+    }
+
+    fn restore_player(
+        &self,
+        character: Character,
+        campaign: Campaign,
+        inventory: InventorySave,
+        growth: &mut Growth,
+        vault: Vec<(ItemKey, u32)>,
+        alicorn: bool,
+    ) -> Result<(Vitals, Inventory), String> {
+        let mut stats = character.restore(self.data)?;
+        campaign.apply(&mut stats);
+        if growth
+            .addictions
+            .keys()
+            .any(|k| !self.data.timed_effects.contains_key(k) || !k.starts_with("post_"))
+        {
+            return Err("unknown saved withdrawal effect".into());
+        }
+        // UnitPlayer.load re-enters the form without restoring withdrawal.
+        if !alicorn {
+            stats.addictions = std::mem::take(&mut growth.addictions);
+            stats.restore_addictions(self.data);
+        }
+        stats.recalculate(self.data);
+        stats.health = stats.max_health;
+        let mut bag = inventory.restore(self.catalog, self.data)?;
+        bag.restore_upgrades(std::mem::take(&mut growth.armor), self.catalog, self.data)?;
+        for (key, count) in vault {
+            let id = key.resolve(self.catalog, self.data)?;
+            bag.restore_vault(id, count, self.catalog, self.data)?;
+        }
+        Ok((stats, bag))
+    }
+
+    fn prepare(&self, mut save: Save) -> Result<Prepared, String> {
         let routes = &save.memory.routes;
         if self.atlas.temporary_land(&save.world.region)
             || routes.stages.keys().any(|id| !self.atlas.random_floor(id))
@@ -642,31 +722,15 @@ impl SaveData<'_> {
             .region(&save.world.region, &save.memory.routes.runs, None)?
             .for_campaign(save.campaign.difficulty);
         let home = save.world.region == Journey::HOME;
-        let mut stats = save.character.restore(self.data)?;
-        save.campaign.apply(&mut stats);
-        if save
-            .growth
-            .addictions
-            .keys()
-            .any(|k| !self.data.timed_effects.contains_key(k) || !k.starts_with("post_"))
-        {
-            return Err("unknown saved withdrawal effect".into());
-        }
-        // UnitPlayer.load re-enters the form without restoring withdrawal.
-        if !save.world.triggers.contains("alicorn") {
-            stats.addictions = save.growth.addictions;
-            stats.restore_addictions(self.data);
-        }
-        stats.medical |= home;
-        stats.recalculate(self.data);
-        stats.health = stats.max_health;
-        let mut bag = save.inventory.restore(self.catalog, self.data)?;
-        bag.restore_upgrades(save.growth.armor, self.catalog, self.data)?;
-
-        for (key, count) in save.memory.vault {
-            let id = key.resolve(self.catalog, self.data)?;
-            bag.restore_vault(id, count, self.catalog, self.data)?;
-        }
+        save.character.medical |= home;
+        let (mut stats, mut bag) = self.restore_player(
+            save.character,
+            save.campaign,
+            save.inventory,
+            &mut save.growth,
+            save.memory.vault,
+            save.world.triggers.contains("alicorn"),
+        )?;
         save.memory.objectives.validate(self.data)?;
         if save.memory.visited.iter().any(|(id, past)| {
             id == &save.world.region
@@ -870,19 +934,11 @@ impl Session<'_, '_> {
             Vec::new()
         };
         Ok(Save {
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_millis() as u64,
+            timestamp: timestamp()?,
             played: storage.played_ms(self.real.elapsed()),
             hud: self.story.hud_after_scene(),
             campaign: Campaign::snapshot(stats),
-            growth: Growth {
-                armor: bag.armor_upgrades(&self.catalog),
-                addictions: stats.addictions.clone(),
-                pets: Companions::snapshot(stats),
-                defeats: self.journey.defeats.clone(),
-            },
+            growth: Growth::snapshot(stats, &bag, &self.catalog, &self.journey.defeats),
             character,
             inventory: bag.snapshot(&self.catalog),
             world,
@@ -892,10 +948,7 @@ impl Session<'_, '_> {
                 visited,
                 vendors,
 
-                vault: bag
-                    .vault_stacks()
-                    .map(|(id, n)| (ItemKey::new(&self.catalog, id), n))
-                    .collect(),
+                vault: vault_stacks(&bag, &self.catalog),
                 objectives: self.journey.objectives.clone(),
                 routes,
             },
@@ -930,6 +983,9 @@ impl Session<'_, '_> {
         storage: &mut Storage,
         save: Save,
     ) -> Result<(), String> {
+        if self.coop.is_some() {
+            save.campaign.allow_coop()?;
+        }
         if save.campaign.dead {
             return Err("ended single-life campaign".into());
         }
@@ -1125,6 +1181,23 @@ impl Session<'_, '_> {
     }
 }
 
+// A crossing queues room links in FixedLast. A late hit can also queue
+// a script after StoryStep. Wait for the next tick before taking a save.
+fn can_export(
+    stats: &Vitals,
+    story: &StoryState,
+    triggers: &Messages<Trigger>,
+    requests: &Messages<StoryRequest>,
+) -> bool {
+    story.can_save()
+        && stats.health > 0.
+        && triggers.is_empty()
+        && !requests
+            .get_cursor()
+            .read(requests)
+            .any(|r| matches!(r, StoryRequest::Script { .. }))
+}
+
 fn process(
     _: NonSendMarker,
     mut commands: Commands,
@@ -1161,29 +1234,30 @@ fn process(
         levels.clear();
         return;
     }
-    // A crossing queues room links in FixedLast. A late hit can also queue
-    // a script after StoryStep. Wait for the next tick before taking a save.
-    let blocked = !session.story.can_save()
-        || session.actor.2.health <= 0.
-        || !triggers.is_empty()
-        || requests
-            .get_cursor()
-            .read(&requests)
-            .any(|r| matches!(r, StoryRequest::Script { .. }));
     let browsing = menu.browsing_saves();
     let Some(browser) = &mut menu.saves else {
         return;
     };
-    // A level can follow a checkpoint in the same conversation. Retain the
-    // request while the script owns input or the skill screen pauses play.
-    browser.auto_requested |= levels.read().count() != 0;
     browser.played_secs = played_seconds(storage.played_ms(session.real.elapsed()));
+    let multiplayer = session.coop.is_some();
+    if multiplayer {
+        levels.clear();
+        browser.auto_requested = false;
+        if browser.request.is_none() {
+            return;
+        }
+    } else {
+        // Retain a level-up request while a script owns input or play is paused.
+        browser.auto_requested |= levels.read().count() != 0;
+    }
+    let blocked = !can_export(&session.actor.2, &session.story, &triggers, &requests);
     if browser.loading() && screen.is_some_and(|s| !s.ready) {
         return;
     }
     // World.comLoad saves a single-life character before switching,
     // including a request to reload its own slot.
-    if !saved_life
+    if !multiplayer
+        && !saved_life
         && let Some(slot) = browser.hardcore
         && matches!(
             browser.request,
@@ -1304,7 +1378,9 @@ fn process(
             path
         };
         if page == Page::Load {
-            let save = session.read_save(&storage, &path, target)?;
+            let save = storage
+                .read(&path, target, session.resources())
+                .map_err(|e| e.to_string())?;
             let single_life = save.campaign.rules.hardcore.map(usize::from);
             session
                 .restore(&mut commands, &mut storage, save)
@@ -1316,21 +1392,14 @@ fn process(
             menu.loaded();
             return Ok(None);
         }
+        if multiplayer && target.is_some() {
+            return Ok(Some("info/noAct"));
+        }
         let save = session
             .snapshot(&storage)
             .map_err(|e| format!("snapshot: {e}"))?;
-        if flash::matches(&path) {
-            flash::export(
-                &path,
-                &save,
-                &session.catalog,
-                &session.data,
-                &session.atlas,
-            )?;
-        } else {
-            let slot = target.map(|index| (index, &mut storage.verified));
-            file::write(&path, &save, slot, session.resources()).map_err(|e| e.to_string())?;
-        }
+        let slot = target.map(|index| (index, &mut storage.verified));
+        session.resources().write(&path, &save, slot)?;
         if let Some(i) = target {
             let browser = menu.saves.as_mut().unwrap();
             let update = SlotUpdate {

@@ -1240,6 +1240,7 @@ pub(super) fn collect(
     mut drops: Query<(Entity, &mut Drop)>,
     catalog: Res<Catalog>,
     time: Res<Time<Fixed>>,
+    session: Option<Res<coop::Session>>,
     mut players: Recipients,
 ) {
     let dt = time.delta_secs();
@@ -1258,7 +1259,7 @@ pub(super) fn collect(
     if drops.is_empty() {
         return;
     }
-    let sweep = journey.sweeping_prizes(&room, &players);
+    let sweep = journey.sweeping_prizes(&room, &players, session.is_some());
     let settling = journey.travel.is_some() && room.cleared_trial();
     // Sample reach once per participant; keep each updated load alongside
     // the live bag so later drops in this step include any supplied ammo.

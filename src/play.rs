@@ -830,15 +830,14 @@ fn spawn_actor(
 }
 
 fn player_body(room: &Room, actor: Player, bag: Inventory, stats: Vitals) -> impl Bundle {
-    let size = actor.standing_size(room);
-    let feet = actor.feet;
+    let (center, size) = actor.bounds(room);
     (
         sats::Sats::full(&stats),
         actor,
         bag,
         stats,
         Layer::actor(Collider::rectangle(size.x, size.y)),
-        Position(feet + Vec2::Y * size.y * 0.5),
+        Position(center),
     )
 }
 

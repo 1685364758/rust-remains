@@ -7,8 +7,8 @@ use crate::{
     inventory::Inventory,
     motor::Player,
     play::{
-        Loadout, PlayerId,
-        coop::{self, GUEST, local::Pair},
+        Loadout,
+        coop::{self, Client, GUEST},
         save::Atlas,
     },
     room::Language,
@@ -33,7 +33,7 @@ pub fn enter_factory(app: &mut App) -> Result<(), String> {
 
 pub fn enable_coop(app: &mut App) -> Result<(), String> {
     enter_factory(app)?;
-    app.add_plugins(coop::local_pair)
+    app.add_plugins(coop::local_players(2))
         .register_required_components::<Player, LocalMotion>()
         .add_systems(PreUpdate, capture.after(bevy::input::InputSystems))
         .add_systems(
@@ -99,14 +99,16 @@ fn other_key(key: KeyCode) -> Option<InputButton> {
 
 fn capture(
     mut events: MessageReader<WindowEvent>,
-    mut pair: ResMut<Pair>,
+    host: crate::LocalActor<&mut Client>,
+    guest: Single<&mut Client, With<crate::RemotePlayer>>,
     mut windows: Query<(&mut Window, Has<GuestView>, &ViewParts, &mut ViewButtons)>,
     keys: Res<ButtonInput<KeyCode>>,
     mut bags: Query<(&ViewOf, &ComputedNode, &mut ScrollPosition), With<Bag>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let Pair { clients, cursor } = &mut *pair;
+    // Only this two-window harness maps the keypad to the other player.
+    let mut clients = [host.into_inner(), guest.into_inner()];
     for (.., mut view) in &mut windows {
         view.zooms = 0;
     }
@@ -137,7 +139,7 @@ fn capture(
         // Either window can drive both seats. Switching between them does
         // not necessarily emit a whole-application KeyboardFocusLost event.
         if lost_focus(event) {
-            for client in &mut *clients {
+            for client in &mut clients {
                 client.release_buttons();
             }
             for (window, .., mut view) in &mut windows {
@@ -181,7 +183,7 @@ fn capture(
                 button = other;
             }
         }
-        let client = &mut clients[seat];
+        let client = &mut *clients[seat];
         if state.is_pressed()
             && matches!(
                 client.bindings.0.get(&button),
@@ -214,20 +216,20 @@ fn capture(
     // Reproject held aim even if only the camera moved. Borrow the world
     // point, never the other window's pixels or its next button event.
     for (_, second, parts, view) in &windows {
-        cursor[usize::from(second)] = project(parts, view.cursor);
+        clients[usize::from(second)].cursor = project(parts, view.cursor);
     }
     if keys.any_pressed([KeyCode::Numpad2, KeyCode::Numpad3])
         && let Some((_, second, ..)) = windows.iter().find(|(window, ..)| window.focused)
     {
-        cursor[usize::from(!second)] = cursor[usize::from(second)];
+        clients[usize::from(!second)].cursor = clients[usize::from(second)].cursor;
     }
 }
 
 // Both clients are on this machine, so both locally predicted poses can
 // share the world layer. Never write a predicted pose into the simulation.
-fn predict_view(pair: Res<Pair>, mut actors: Query<(&PlayerId, &mut LocalMotion)>) {
-    for (id, mut motion) in &mut actors {
-        let player = pair.clients[id.0 as usize].player();
+fn predict_view(mut actors: Query<(&Client, &mut LocalMotion)>) {
+    for (client, mut motion) in &mut actors {
+        let player = client.player();
         *motion = LocalMotion {
             previous: player.previous,
             feet: player.feet,
@@ -258,12 +260,14 @@ fn position_parts(
     }
 }
 
-fn captions(pair: Res<Pair>, mut windows: Query<(&mut Window, Has<GuestView>)>) {
-    for (mut window, second) in &mut windows {
-        let client = &pair.clients[usize::from(second)];
+fn captions(clients: Query<&Client>, mut windows: Query<(&mut Window, Option<&GuestView>)>) {
+    for (mut window, guest) in &mut windows {
+        let Some(client) = clients.iter().find(|c| c.seat() == GuestView::seat(guest)) else {
+            continue;
+        };
         let view = client.state();
-        let actor = view.actor(client.seat());
-        let title = match (view.ended, actor.health <= 0., second) {
+        let actor = client.avatar();
+        let title = match (view.ended, actor.health <= 0., guest.is_some()) {
             (true, ..) => "Rust Remains • Game over",
             (_, true, false) => "Rust Remains • P1 • Down",
             (_, true, true) => "Rust Remains • P2 • Down",
@@ -283,22 +287,21 @@ struct Bag;
 
 fn bags(
     mut commands: Commands,
-    pair: Res<Pair>,
     views: Query<(Entity, &PlayerView)>,
     panels: Query<(Entity, &ViewOf, &Children), With<Bag>>,
     mut labels: Query<&mut Text>,
-    players: Query<(&PlayerId, Ref<Inventory>)>,
+    players: Query<(&Client, Ref<Inventory>)>,
     font: Res<super::UiFont>,
     catalog: Res<Catalog>,
     language: Res<Language>,
 ) {
     use std::fmt::Write;
     for (camera, view) in &views {
-        let Ok((&seat, bag)) = players.get(view.owner) else {
+        let Ok((client, bag)) = players.get(view.owner) else {
             continue;
         };
         let panel = panels.iter().find(|(_, view, _)| view.0 == camera);
-        if !pair.clients[seat.0 as usize].inspecting() {
+        if !client.inspecting() {
             if let Some((entity, ..)) = panel {
                 commands.entity(entity).despawn();
             }
