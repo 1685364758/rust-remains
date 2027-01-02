@@ -35,11 +35,9 @@ impl Trade {
         };
         // PipPageVend hides the third tab on plain shops. Quests stay in
         // the fourth slot, even if this named actor currently has none.
-        let tasks = (!self.treating() && !local_vendor(&self.vendor)).then_some((
-            Vec2::X * (3. * TAB_WIDTH),
-            Tasks,
-            "vend4",
-        ));
+        let tasks =
+            (!self.treating() && self.owner == PlayerId::HOST && !local_vendor(&self.vendor))
+                .then_some((Vec2::X * (3. * TAB_WIDTH), Tasks, "vend4"));
         tabs.iter()
             .enumerate()
             .map(|(i, &(tab, label))| (Vec2::X * (i as f32 * TAB_WIDTH), tab, label))
@@ -68,7 +66,7 @@ impl Interaction<'_, '_> {
         } else {
             let change = Selection::click(button, m.control(), m.shift());
             m.trade
-                .select(&c.catalog, id, change, c.count(bag, "money"));
+                .select(m.trade.tab, &c.catalog, id, change, c.count(bag, "money"));
         }
         self.cue(1);
         m.dirty = true;

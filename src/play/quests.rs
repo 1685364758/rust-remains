@@ -42,17 +42,18 @@ impl Journey {
             if let Some(unlock) = &quest.unlock {
                 let key = unlock.split('=').next();
                 if !self
+                    .campaign
                     .triggers
                     .iter()
                     .any(|flag| flag.split('=').next() == key)
                 {
-                    self.triggers.insert(unlock.clone());
+                    self.campaign.triggers.insert(unlock.clone());
                 }
             }
             // Game.prepare starts missing successors only on load. In normal
             // play the conversations own their timing, deposits and notices.
             for next in &quest.next {
-                if !self.triggers.contains(next) {
+                if !self.campaign.triggers.contains(next) {
                     commands.write_message(Change::Start(next.clone()));
                 }
             }
@@ -79,7 +80,7 @@ impl Change {
 
 impl Quest {
     pub fn active(&self, journey: &Journey) -> bool {
-        journey.triggers.contains(&self.id)
+        journey.campaign.triggers.contains(&self.id)
     }
 
     pub(super) fn completion(&self) -> String {
@@ -87,7 +88,7 @@ impl Quest {
     }
 
     pub fn done(&self, journey: &Journey) -> bool {
-        journey.triggers.contains(&self.completion())
+        journey.campaign.triggers.contains(&self.completion())
     }
 
     fn objectives_met(&self, journey: &Journey) -> bool {
@@ -105,6 +106,7 @@ impl Quest {
         for stage in &self.stages {
             if stage.result && !stage.visible(journey) {
                 journey
+                    .campaign
                     .triggers
                     .insert(format!("{}/visible", stage.completion()));
             }
@@ -142,13 +144,14 @@ impl QuestStage {
     }
 
     pub fn done(&self, journey: &Journey) -> bool {
-        journey.triggers.contains(&self.completion())
+        journey.campaign.triggers.contains(&self.completion())
     }
 
     pub fn visible(&self, journey: &Journey) -> bool {
         !self.invisible
             || self.done(journey)
             || journey
+                .campaign
                 .triggers
                 .contains(&format!("{}/visible", self.completion()))
     }
@@ -184,6 +187,7 @@ impl QuestStage {
                 if self.usable && self.done(journey) {
                     self.count
                 } else if journey
+                    .campaign
                     .triggers
                     .contains(&format!("quest/{}/done", self.quest))
                 {
@@ -230,6 +234,7 @@ impl QuestStage {
 
     fn recorded(&self, journey: &Journey) -> u32 {
         journey
+            .campaign
             .objectives
             .counts
             .get(&self.completion())
@@ -240,9 +245,9 @@ impl QuestStage {
     fn refresh(&self, journey: &mut Journey, catalog: &Catalog, bag: &Inventory) -> Option<u32> {
         let (count, needed) = self.progress(journey, catalog, bag)?;
         if count == needed {
-            journey.triggers.insert(self.completion());
+            journey.campaign.triggers.insert(self.completion());
         } else {
-            journey.triggers.remove(&self.completion());
+            journey.campaign.triggers.remove(&self.completion());
         }
         Some(count)
     }
@@ -288,7 +293,7 @@ impl Rewards<'_, '_> {
     }
 
     fn start(&mut self, quest: &Quest, journey: &mut Journey, catalog: &Catalog, sound: bool) {
-        if !journey.triggers.insert(quest.id.clone()) {
+        if !journey.campaign.triggers.insert(quest.id.clone()) {
             return;
         }
         self.focus.notify("info/addTask").name = Some(quest.name_key());
@@ -301,10 +306,11 @@ impl Rewards<'_, '_> {
     }
 
     fn finish(&mut self, quest: &Quest, journey: &mut Journey, catalog: &Catalog) {
-        if !journey.triggers.insert(quest.completion()) {
+        if !journey.campaign.triggers.insert(quest.completion()) {
             return;
         }
-        journey.objectives.reputation = journey
+        journey.campaign.objectives.reputation = journey
+            .campaign
             .objectives
             .reputation
             .saturating_add(quest.reputation);
@@ -319,7 +325,7 @@ impl Rewards<'_, '_> {
             }
         }
         if let Some(trigger) = &quest.unlock {
-            journey.triggers.insert(trigger.clone());
+            journey.campaign.triggers.insert(trigger.clone());
         }
         for item in &quest.rewards {
             self.grant(catalog, item.kind, &item.name, item.variant, item.count);
@@ -376,7 +382,7 @@ pub(super) fn resolve(
             Change::Start(id) | Change::Stage(id, _) | Change::Show(id, _) => id,
             Change::Bestiary(index) => {
                 let id = &data.bestiary[*index].id;
-                let count = journey.defeats.entry(id.clone()).or_default();
+                let count = journey.campaign.defeats.entry(id.clone()).or_default();
                 *count = count.saturating_add(1);
                 continue;
             }
@@ -398,7 +404,7 @@ pub(super) fn resolve(
                         };
                         if matches {
                             let key = stage.completion();
-                            let n = journey.objectives.counts.entry(key).or_default();
+                            let n = journey.campaign.objectives.counts.entry(key).or_default();
                             *n = n.saturating_add(1).min(stage.count);
                             counted.push((quest.id.as_str(), stage.id));
                         }
@@ -417,6 +423,7 @@ pub(super) fn resolve(
             if !quest.done(&journey)
                 && let Some(stage) = quest.stages.iter().find(|s| s.id == *index)
                 && journey
+                    .campaign
                     .triggers
                     .insert(format!("{}/visible", stage.completion()))
             {
@@ -432,7 +439,7 @@ pub(super) fn resolve(
             && let Change::Stage(_, index @ 1..) = change
         {
             if let Some(stage) = quest.stages.iter().find(|s| s.id == *index) {
-                journey.triggers.insert(stage.completion());
+                journey.campaign.triggers.insert(stage.completion());
             }
             continue;
         }
@@ -442,7 +449,7 @@ pub(super) fn resolve(
                 rewards.finish(quest, &mut journey, &catalog);
             } else if !quest.done(&journey)
                 && let Some(stage) = quest.stages.iter().find(|s| s.id == *index)
-                && journey.triggers.insert(stage.completion())
+                && journey.campaign.triggers.insert(stage.completion())
             {
                 rewards.focus.notify("info/doneStage").name = Some(stage.name_key());
             }
@@ -451,7 +458,11 @@ pub(super) fn resolve(
 
     // Invent.take runs the pickup trigger before Quest.check. A batch of
     // identical drops shares its final count and a single collection notice.
-    let items: Vec<_> = pickups.read().map(|pickup| pickup.id).collect();
+    let items: Vec<_> = pickups
+        .read()
+        .filter(|pickup| pickup.owner == PlayerId::HOST)
+        .map(|pickup| pickup.id)
+        .collect();
     for quest in &data.quests {
         if !quest.active(&journey) || quest.done(&journey) {
             continue;

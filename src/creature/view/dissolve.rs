@@ -12,7 +12,7 @@ enum Tint {
 }
 
 #[derive(Component)]
-#[require(crate::play::Terrain)]
+#[require(crate::client::ViewEffect)]
 pub(super) struct Dissolve {
     moving: Option<(Entity, Box<Brain>)>,
     mass: f32,
@@ -120,7 +120,7 @@ pub(super) fn start(
             transform.translation = (hit.center + frame.offset - Vec2::Y * hit.size.y * 0.5)
                 .extend(super::creature_layer(species.stats.rig, false, prop.0, 0));
         }
-        frozen.color = journey.tint();
+        frozen.color = brain.unit_tint(journey.tint(), false);
         // Freeze structural artwork only. Trails, shields and magic retain their own lifetime.
         let mut layers = Vec::new();
         for (part, sprite, pose, visible) in &attachments {
@@ -143,13 +143,16 @@ pub(super) fn start(
         }
         let hero = brain.level.hero;
         if (!layers.is_empty() || hero != 0)
-            && let Some(mut body) = Layer::new(&frozen, &transform, &images, ParticleBlend::Normal)
+            && let Some(body) = Layer::new(&frozen, &transform, &images, ParticleBlend::Normal)
         {
-            if hero != 0 {
-                body.offset = crate::client::FlashSprites::ELITE[usize::from(hero - 1)] / 255.;
-            }
             layers.insert(0, body);
-            if let Some(snapshot) = art.snapshot(layers, journey.tint()) {
+            if hero != 0 {
+                let offset = crate::client::FlashSprites::ELITE[usize::from(hero - 1)] / 255.;
+                for layer in &mut layers {
+                    layer.offset = offset;
+                }
+            }
+            if let Some(snapshot) = art.snapshot(layers, frozen.color) {
                 (frozen, transform) = snapshot;
             }
         }

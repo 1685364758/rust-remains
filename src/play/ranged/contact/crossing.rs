@@ -78,7 +78,8 @@ impl Segment {
         let Some((edge, dir, elapsed)) = self.edge(shot.path.pos, scene.room) else {
             return false;
         };
-        let Some((to, entry)) = journey.projectile_passage(Some(scene.room), journey.at, edge, dir)
+        let Some((to, entry)) =
+            journey.projectile_passage(Some(scene.room), journey.scene.at, edge, dir)
         else {
             return false;
         };
@@ -89,7 +90,7 @@ impl Segment {
         // Only the original crossing can identify the player's firing room.
         let entrance = (matches!(shot.path.gunner, crate::pulse::Gunner::Player(_))
             && shot.effects.credits_player())
-        .then(|| Pursuit::through(journey.at, entry));
+        .then(|| Pursuit::through(journey.scene.at, entry));
         self.transfer(shot, edge, entry, elapsed, Some(to));
         shot.set_entrance(entrance);
         true

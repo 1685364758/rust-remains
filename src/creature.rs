@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod animation;
 mod ballistics;
 pub(crate) use ballistics::{Passed, Penetration, ResidentRound, damage_roll};
+#[cfg(feature = "coop")]
+pub(crate) use ballistics::{hit_player, projectile_dexterity};
 mod barrel;
 mod blood_moon;
 mod crossing;
@@ -45,8 +47,10 @@ mod resident;
 pub use faction::{Group, Relation};
 pub(crate) use resident::{ResidentField, ResidentMark};
 mod flight;
-pub(crate) use flight::entry_fraction;
+pub(crate) use flight::{CrossingProjectile, entry_fraction};
 mod ghoul;
+#[cfg(all(feature = "client", feature = "coop"))]
+pub(crate) use ghoul::Wave as GhoulWave;
 mod ground;
 /// Untargetable by physical contacts while buried, or throughout a spectre's life.
 #[derive(Component)]
@@ -141,7 +145,7 @@ impl Death {
 /// One event per successful contact, including the final impact. The original
 /// damage determines particle density even if the victim had little HP left.
 #[cfg(feature = "client")]
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Burst {
     pub source: Entity,
     pub center: Vec2,
@@ -1058,7 +1062,6 @@ impl Demask {
 }
 
 impl Brain {
-    #[cfg(feature = "client")]
     pub(crate) fn demask(&self) -> f32 {
         self.demask.0
     }
@@ -1083,6 +1086,7 @@ impl Brain {
         self.contact_immunity == 0 && !self.veil.underground() && !self.collapsing()
     }
 
+    #[cfg(test)]
     pub(crate) fn tracks_player(&self) -> bool {
         self.tracked_player().is_some()
     }
@@ -2087,7 +2091,7 @@ fn player_target(room: &Room, player: &Player) -> Vec2 {
 // A boss can track the companion without spotting the player.
 fn boss_target(
     room: &Room,
-    player: &Player,
+    (id, player): (PlayerId, &Player),
     pet: Option<Vec2>,
     chance: f32,
     journey: &mut crate::play::Journey,
@@ -2099,7 +2103,7 @@ fn boss_target(
     {
         return (point, true);
     }
-    journey.spotted(music);
+    journey.spotted(id, music);
     (player_target(room, player), false)
 }
 
@@ -2459,7 +2463,7 @@ impl WoundFx {
 }
 
 #[cfg(feature = "client")]
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) enum HitFx {
     Contact {
         contact: Option<Vec2>,
@@ -3200,7 +3204,7 @@ fn attach(
             && let Some(home) = journey.original_room(prop.0)
         {
             brain.teleport(position.0);
-            brain.displaced(home, journey.at);
+            brain.displaced(home, journey.scene.at);
         }
         commands.entity(entity).insert((resistance, brain));
     }
@@ -3239,7 +3243,7 @@ impl CreatureItem<'_, '_> {
         if self.remains.as_ref().is_some_and(|r| r.reforming())
             || !self
                 .brain
-                .record_health_loss(*self.health, obj, &mut journey.triggers)
+                .record_health_loss(*self.health, obj, &mut journey.campaign.triggers)
         {
             return;
         }
@@ -3262,7 +3266,7 @@ impl CreatureItem<'_, '_> {
             // UnitSlime is a passive hazard (doop). Its death does not
             // shorten a fight with another enemy.
             if !species.stats.slime {
-                journey.enemy_died();
+                journey.enemy_died(self.brain.quarry);
             }
             if let Some(track) = species
                 .stats
@@ -3270,7 +3274,7 @@ impl CreatureItem<'_, '_> {
                 .as_ref()
                 .filter(|track| track.boss)
             {
-                journey.score.boss_defeated(track);
+                journey.scene.score.boss_defeated(track);
             }
             if species.stats.rig == Rig::Bossnecr {
                 commands.write_message(necromancer::Conjuration::Dismiss(self.prop.0));
@@ -3361,7 +3365,7 @@ fn perceive(
     mut disturbances: MessageReader<Disturbance>,
 ) -> bool {
     let pulse = population.tick(time.delta_secs());
-    for (_, player, mut vitals, mut senses, bag, focus) in &mut players {
+    for (&id, player, mut vitals, mut senses, bag, focus) in &mut players {
         senses.signature =
             Signature::from_gear(&vitals.bonuses, &Protection::equipped(bag, &catalog, &pip));
         senses.immune_limit = match vitals.difficulty {
@@ -3372,7 +3376,7 @@ fn perceive(
         if pulse {
             senses.tick(player);
         }
-        if story.defeat > 0. || vitals.health <= 0. {
+        if story.for_actor(id).is_some_and(|s| s.defeat > 0.) || vitals.health <= 0. {
             senses.clear_detection();
         }
         if pulse {
@@ -3484,7 +3488,7 @@ impl CreatureItem<'_, '_> {
                 if brain.tracking || brain.rival.is_some() || patrol || body.lifted {
                     brain.stop_following();
                 } else {
-                    brain.advance_route(&body, stats, interact.journey.at, dt, force);
+                    brain.advance_route(&body, stats, interact.journey.scene.at, dt, force);
                 }
             }
             force
@@ -3684,11 +3688,16 @@ fn simulate(
     if players.is_empty() {
         return;
     }
+    // Only a solo cutscene pauses local AI. With company, let the remaining
+    // actors drive the same targeting and contact rules.
+    if players.len() > 1 {
+        players.retain(|p| !interact.story.controls(*p.id));
+    }
     // A living player supplies the listener and friendly controller
     // context when the host is down.
     players.sort_unstable_by_key(|p| (p.vitals.health <= 0., *p.id));
     let dt = interact.time.delta_secs();
-    let control = !interact.story.control_locked();
+    let control = !interact.story.controls(*players[0].id);
     if pulse {
         interact.targets.pending.clear();
         population.players.clear();
@@ -3724,7 +3733,7 @@ fn simulate(
     let grip_weight = 1. - 0.8_f32.powf(dt * REFERENCE_HZ);
     if pulse && control {
         coord.step(
-            (players[0].entity, interact.journey.at),
+            (players[0].entity, interact.journey.scene.at),
             &creatures,
             &mut interact.commands,
         );
@@ -3814,7 +3823,7 @@ fn simulate(
                         &mut creature,
                         species,
                         commands,
-                        interact.journey.at,
+                        interact.journey.scene.at,
                         pulse,
                     );
                 }
@@ -4098,6 +4107,7 @@ fn simulate(
                     source: creature.prop.0,
                     catalog: &interact.catalog,
                     actor: &avatar.player,
+                    id: *avatar.id,
                     pet,
                     vitals: &avatar.vitals,
                     targets: &mut interact.targets,
@@ -4314,7 +4324,7 @@ fn simulate(
                     brain.secrete(
                         species,
                         &body,
-                        interact.journey.at,
+                        interact.journey.scene.at,
                         commands,
                         crate::progression::world_level(avatar.vitals.progress.level),
                     );

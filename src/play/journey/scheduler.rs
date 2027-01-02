@@ -1,7 +1,10 @@
 //! Only a departure or an incoming transfer wakes a room. Player movement
 //! changes the allowed age, never the time of the last event.
 use super::RoomKey;
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(super) const OTHER_ROOMS: usize = 20 - 1;
 
@@ -24,6 +27,7 @@ fn lifetime(distance: u64) -> u64 {
 #[derive(Default)]
 pub(super) struct RoomSchedule {
     tick: u64,
+    occupied: BTreeSet<RoomKey>,
     touched: BTreeMap<RoomKey, u64>,
     ranked: Vec<RoomKey>,
     ranked_for: Option<(Option<RoomKey>, usize)>,
@@ -44,6 +48,22 @@ impl Batch {
 }
 
 impl RoomSchedule {
+    pub(super) fn occupied(&self, key: RoomKey) -> bool {
+        self.occupied.contains(&key)
+    }
+
+    #[cfg(any(test, feature = "coop"))]
+    pub(super) fn set_occupied(&mut self, key: RoomKey, live: bool) {
+        if live {
+            self.occupied.insert(key);
+            self.touched.remove(&key);
+            self.ranked_for = None;
+        } else {
+            self.occupied.remove(&key);
+            self.touch(key);
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         !self.touched.is_empty()
     }
@@ -79,10 +99,15 @@ impl RoomSchedule {
     pub(super) fn select(&mut self, at: Option<RoomKey>, limit: usize) -> Batch {
         let mut batch = Batch::default();
         if self.ranked_for != Some((at, limit)) || self.tick >= self.next_expiry {
-            let range = |key| at.map_or(u64::MAX, |at| distance(key, at));
+            let range = |key| {
+                let primary = at.map_or(u64::MAX, |at| distance(key, at));
+                self.occupied
+                    .iter()
+                    .fold(primary, |d, &other| d.min(distance(key, other)))
+            };
             self.ranked.clear();
             self.touched.retain(|&key, &mut touched| {
-                if Some(key) == at {
+                if Some(key) == at || self.occupied.contains(&key) {
                     return false;
                 }
                 if touched + lifetime(range(key)) <= self.tick {

@@ -99,7 +99,7 @@ fn core_processor_pickup_opens_the_field_once_even_with_a_granted_copy() {
         .clone();
     let torso = Vec2::Y * room.player.height * 0.5;
     let mut world = switch_world(game, room, Vec2::ZERO);
-    world.resource_mut::<Journey>().at = at;
+    world.resource_mut::<Journey>().scene.at = at;
     world.resource_mut::<Journey>().region = core;
     world.init_resource::<Messages<Cue>>();
     world.init_resource::<Time<Real>>();
@@ -137,13 +137,35 @@ fn core_processor_pickup_opens_the_field_once_even_with_a_granted_copy() {
     let StoryRequest::Script { id, .. } = requests.drain().next().unwrap() else {
         panic!("missing pickup script")
     };
+    // The host is now in another room. The story command still operates
+    // this field, even though the room has only a guest to simulate it.
+    *world
+        .query::<&mut PlayerId>()
+        .single_mut(&mut world)
+        .unwrap() = PlayerId(1);
     let story: Programs = game.decode("story").unwrap();
     for step in &story.scripts[&id] {
         if let Action::Command(cmd @ StoryCommand::SetOpen(..)) = &step.action {
+            assert!(cmd.targets_room());
             world.write_message(cmd.clone());
         }
     }
     world.run_system_once(commands).unwrap();
+    world.run_system_once(resolve).unwrap();
+    assert!(world.resource::<Room>().objects[field].opened);
+    world.write_message(Trigger::CircuitNotice(None));
+    world.write_message(Trigger::SetOpen(field, false, PlayerId::HOST));
+    world.run_system_once(resolve).unwrap();
+    assert!(!world.resource::<Room>().objects[field].opened);
+    assert!(
+        !world
+            .query::<&Focus>()
+            .single(&world)
+            .unwrap()
+            .notices
+            .is_empty()
+    );
+    world.write_message(Trigger::Apply(Effect::Open("coreD5".into())));
     world.run_system_once(resolve).unwrap();
     assert!(world.resource::<Room>().objects[field].opened);
 }

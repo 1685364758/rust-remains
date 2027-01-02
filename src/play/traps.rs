@@ -103,10 +103,10 @@ pub(super) fn activate_cells(
     commands: &mut Commands,
     rng: &mut fastrand::Rng,
 ) {
-    let difficulty = journey
-        .runs
-        .get(&room.region)
-        .map(|run| run.room_difficulty(room, journey.at, journey.region.difficulty_per_row));
+    let difficulty =
+        journey.campaign.runs.get(&room.region).map(|run| {
+            run.room_difficulty(room, journey.scene.at, journey.region.difficulty_per_row)
+        });
     release_cells(
         room,
         &journey.region.encounters,
@@ -270,7 +270,7 @@ pub(super) fn resolve(
         out.alarm(bell.origin, bell.light);
         commands.spawn((Terrain, bell));
         journey.signal(&room, &mut walls);
-        let at = journey.at;
+        let at = journey.scene.at;
         journey.rally_neighbours(
             &room,
             at,

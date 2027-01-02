@@ -77,7 +77,7 @@ pub(super) struct Combat {
     pub(super) arm_frame: u16,
     pub(super) crouched: bool,
     pub(super) windup: u8,
-    watched: Option<levitation::Lift>,
+    pub(super) watched: Option<levitation::Lift>,
     confirmed: bool,
     remembered: u8,
     club: Option<Box<club::Club>>,
@@ -177,6 +177,7 @@ impl Brain {
 pub(super) struct Context<'a, 'w, 's> {
     pub source: usize,
     pub actor: &'a Player,
+    pub id: PlayerId,
     pub pet: Option<Vec2>,
     pub vitals: &'a Vitals,
     pub targets: &'a mut grip::Targets<'w, 's>,
@@ -197,7 +198,7 @@ impl Context<'_, '_, '_> {
     pub(super) fn boss_target(&mut self, room: &Room, stats: &Stats, chance: f32) -> (Vec2, bool) {
         boss_target(
             room,
-            self.actor,
+            (self.id, self.actor),
             self.pet,
             chance,
             self.journey,
@@ -743,7 +744,7 @@ impl Brain {
             let remembered =
                 stats.raider() && self.rival.is_none() && self.combat.remembers(detected, loud);
             if remembered {
-                ctx.journey.engage(stats.combat_track.as_ref());
+                ctx.journey.engage(self.quarry, stats.combat_track.as_ref());
                 self.target = player_target(body.room, ctx.actor);
                 self.tracking = true;
             }
@@ -762,7 +763,7 @@ impl Brain {
                     self.memory = self.memory_limit() + 10;
                     if self.rival.is_none()
                         && !spec.alarm.is_empty()
-                        && ctx.journey.triggers.insert(spec.alarm.clone())
+                        && ctx.journey.campaign.triggers.insert(spec.alarm.clone())
                     {
                         ctx.commands.write_message(StoryRequest::Script {
                             id: spec.alarm.clone(),
@@ -1221,7 +1222,7 @@ pub(super) fn resolve(
                     attack,
                     &catalog,
                     &data,
-                    (&room, journey.at, ShotScene::Visible),
+                    (&room, journey.scene.at, ShotScene::Visible),
                     out.art.as_deref(),
                     &mut out.commands,
                 );
@@ -1239,7 +1240,7 @@ pub(super) fn resolve(
         let center = player.center(&room);
         // Re-read protection for each pellet. An earlier hit can consume
         // the shield or break armor before the next pellet arrives.
-        let protection = Protection::equipped(bag, &catalog, &data).during(&story);
+        let protection = Protection::equipped(bag, &catalog, &data).during(&story, id);
         // WClub is a tipBullet=1 hit and shares the base dexterity gate.
         // Body contacts bypass it. Arriving rounds already rolled in flight.
         let can_dodge = match attack.source {

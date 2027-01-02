@@ -85,7 +85,7 @@ use std::collections::HashMap;
 use vello::wgpu::{Extent3d, TextureDimension, TextureFormat};
 
 /// One physical pixel of black around the ink, including all child spans.
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 pub(crate) struct InkOutline;
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
@@ -112,16 +112,17 @@ struct Page {
 // drag can create a new set for each pixel. Layouts store only texture
 // IDs, so include static and hidden labels before dropping any handles.
 fn release_old_sizes(
-    window: Single<&Window, With<bevy::window::PrimaryWindow>>,
-    mut previous: Local<Option<bevy::window::WindowResolution>>,
+    windows: Query<&Window>,
+    mut previous: Local<Vec<bevy::window::WindowResolution>>,
     labels: Query<&TextLayoutInfo>,
     mut atlases: ResMut<FontAtlasSet>,
     mut cache: ResMut<GlyphPages>,
 ) {
-    if previous.as_ref() == Some(&window.resolution) {
+    if windows.iter().map(|w| &w.resolution).eq(previous.iter()) {
         return;
     }
-    *previous = Some(window.resolution.clone());
+    previous.clear();
+    previous.extend(windows.iter().map(|w| w.resolution.clone()));
     let live: std::collections::HashSet<_> = labels
         .iter()
         .flat_map(|layout| layout.glyphs.iter().map(|glyph| glyph.atlas_info.texture))

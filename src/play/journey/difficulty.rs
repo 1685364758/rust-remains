@@ -50,9 +50,31 @@ impl Journey {
     }
 }
 
-pub(crate) fn rescale_difficulty(
-    stats: crate::LocalActor<&Vitals>,
+pub(crate) fn rescale_difficulty(world: &mut World) {
+    let difficulty = world
+        .query_filtered::<&Vitals, Without<crate::RemotePlayer>>()
+        .single(world)
+        .unwrap()
+        .difficulty;
+    // Update each live body before its room definition is rescaled as part
+    // of the land. Otherwise change_difficulty sees an already updated actor.
+    let apply = |room: &mut World, land: bool| {
+        room.run_system_cached_with(rescale_room, (difficulty, land))
+            .unwrap();
+    };
+    #[cfg(feature = "coop")]
+    active::for_each_room(world, &mut |room| {
+        let land = room.contains_resource::<active::Rooms>();
+        apply(room, land);
+    });
+    apply(world, true);
+}
+
+fn rescale_room(
+    In((difficulty, land)): In<(u8, bool)>,
     data: Res<CreatureData>,
+    #[cfg(feature = "coop")] pip: Res<crate::pip_data::PipData>,
+    #[cfg(feature = "coop")] mut guests: Query<&mut Vitals, With<crate::RemotePlayer>>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
     mut live: Query<(
@@ -63,8 +85,15 @@ pub(crate) fn rescale_difficulty(
         Option<&mut health::Susceptible>,
     )>,
 ) {
-    let campaign = stats.difficulty as i8 - 2;
-    journey.rescale_rooms(campaign, &data);
+    #[cfg(feature = "coop")]
+    for mut guest in &mut guests {
+        guest.difficulty = difficulty;
+        guest.recalculate(&pip);
+    }
+    let campaign = difficulty as i8 - 2;
+    if land {
+        journey.rescale_rooms(campaign, &data);
+    }
     let scales: Vec<_> = room
         .objects
         .iter_mut()
@@ -164,6 +193,29 @@ fn difficulty_change_preserves_live_wounds_but_reload_heals() {
     let player = world.spawn(Vitals::new(default())).id();
     let enemy = world.spawn((Prop(slot), live.brain, Health(12.))).id();
     let dead = world.spawn((Prop(slot + 1), Health(0.))).id();
+    #[cfg(feature = "coop")]
+    let (away, guest, away_enemy) = {
+        let away = [90, 0, 0];
+        let mut remote = World::new();
+        remote.insert_resource(active::Secondary);
+        remote.insert_resource(Journey {
+            scene: RoomState {
+                at: away,
+                ..default()
+            },
+            ..default()
+        });
+        let guest = remote
+            .spawn((crate::RemotePlayer, Vitals::new(pip.physiology)))
+            .id();
+        let away_enemy = remote.spawn((Prop(slot), Health(12.))).id();
+        journey.region.rooms.insert(away, room.clone());
+        let mut rooms = active::Rooms::default();
+        rooms.live.insert(away, remote);
+        world.insert_resource(rooms);
+        (away, guest, away_enemy)
+    };
+    world.insert_resource(pip);
     world.insert_resource(room);
     world.insert_resource(data);
     world.insert_resource(journey);
@@ -178,6 +230,15 @@ fn difficulty_change_preserves_live_wounds_but_reload_heals() {
             world.get::<Brain>(enemy).unwrap().combat_level(),
             obj.encounter_level()
         );
+        #[cfg(feature = "coop")]
+        {
+            let remote = &world.resource::<active::Rooms>().live[&away];
+            assert_eq!(remote.get::<Vitals>(guest).unwrap().difficulty, difficulty);
+            assert_eq!(
+                remote.get::<Health>(away_enemy).unwrap().0,
+                world.get::<Health>(enemy).unwrap().0
+            );
+        }
         let journey = world.resource::<Journey>();
         let sleeping = &journey.rooms[&key].creatures[&index];
         let obj = &journey.region.rooms[&key].objects[index];

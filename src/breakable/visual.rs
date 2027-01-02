@@ -17,7 +17,7 @@ use bevy::{
 const CELL: i32 = TILE as i32;
 const DECAL: i32 = 2 * CELL;
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Impact {
     pub(super) decal: u8,
     pub(super) ratio: f32,

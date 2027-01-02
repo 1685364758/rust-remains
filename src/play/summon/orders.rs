@@ -230,7 +230,11 @@ impl Orders<'_, '_> {
         step: f32,
     ) -> Option<Order> {
         use Action::Pet;
-        if self.story.input_blocked() {
+        if self
+            .story
+            .for_actor(owner.id)
+            .is_some_and(StoryState::input_blocked)
+        {
             *button = Button::default();
             return None;
         }
@@ -338,7 +342,7 @@ impl Orders<'_, '_> {
         }
         // UnitPlayer.controlOff prevents new autonomous targets while
         // retaining an existing, visible opponent.
-        if self.story.control_locked() {
+        if self.story.controls(owner.id) {
             return None;
         }
         let round = attack::Weapon::round(kind, damage);

@@ -71,16 +71,16 @@ fn horseshoe_set_doubles_once_and_remembers_detection() {
     world.init_resource::<Messages<WallHit>>();
     let mut walls = bevy::ecs::system::SystemState::<MessageWriter<WallHit>>::new(&mut world);
     journey.signal(&original, &mut walls.get_mut(&mut world).unwrap());
-    journey.engage(None);
-    assert!(journey.alert.active() && journey.in_battle());
+    journey.engage(crate::play::PlayerId::HOST, None);
+    assert!(journey.scene.alert.active() && journey.in_battle());
     assert!(!journey.discovered(&original.region));
     for seen in [false, true] {
         let mut room = original.clone();
         let mut total = 0;
         for (n, &slot) in slots.iter().rev().enumerate() {
             if n == 2 && seen {
-                journey.spotted(None);
-                journey.enemy_died();
+                journey.spotted(crate::play::PlayerId::HOST, None);
+                journey.enemy_died(crate::play::PlayerId::HOST);
             }
             let reward = take(&mut room, slot, &journey).unwrap();
             assert_eq!(reward.last, n == 4);
@@ -98,12 +98,12 @@ fn horseshoe_set_doubles_once_and_remembers_detection() {
         .trial_destination(entrance, "labirint")
         .unwrap();
     let mut maze = journey.region.rooms[&interior].clone();
-    journey.at = interior;
+    journey.scene.at = interior;
     assert!(!journey.discovered(&maze.region));
-    journey.spotted(None);
-    journey.at = entrance;
+    journey.spotted(crate::play::PlayerId::HOST, None);
+    journey.scene.at = entrance;
     assert!(!journey.discovered(&maze.region));
-    journey.at = interior;
+    journey.scene.at = interior;
     let tokens: Vec<_> = maze
         .objects
         .iter()

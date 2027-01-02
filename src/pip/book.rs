@@ -1,18 +1,15 @@
 //! Invent.use and Pers.upSkill. A used skill book becomes a plain book.
 use super::*;
 
-impl Interaction<'_, '_> {
+impl ItemEffects<'_, '_> {
     pub(super) fn read_book(
         &mut self,
-        c: &Content,
+        c: &ItemData,
         id: Id,
         bag: &mut Inventory,
         stats: &mut Vitals,
         focus: &mut Focus,
     ) -> Option<&'static str> {
-        if c.journey.in_battle() {
-            return Some("info/noUseCombat");
-        }
         let entry = c.entry(id);
         let p = &mut stats.progress;
         let abilities = &c.data.progression;

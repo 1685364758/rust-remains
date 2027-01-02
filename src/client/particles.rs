@@ -124,7 +124,7 @@ pub(crate) fn admit_clouds(
 }
 
 #[derive(Component)]
-#[require(crate::play::Terrain)]
+#[require(crate::client::ViewEffect)]
 pub(crate) struct Particle {
     pub position: Vec2,
     pub offset: Vec2,

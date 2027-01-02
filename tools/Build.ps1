@@ -15,6 +15,9 @@ param(
     [switch] $Optimized,
     [Parameter(ParameterSetName = 'Import')]
     [Parameter(ParameterSetName = 'Staged')]
+    [switch] $Solo,
+    [Parameter(ParameterSetName = 'Import')]
+    [Parameter(ParameterSetName = 'Staged')]
     [switch] $Verify,
     [Parameter(ParameterSetName = 'Import')]
     [Parameter(ParameterSetName = 'Staged')]
@@ -119,20 +122,25 @@ try {
     $target = Join-Path $metadata.target_directory 'x86_64-pc-windows-msvc'
     $profileArgs = @()
     if ($Optimized) { $profileArgs = @('--config', 'profile.release.codegen-units=1') }
-    cargo rr-release @profileArgs -p rust-remains -p rr-pack --features rr-pack/debug-saves
+    $selection = @()
+    if ($Solo) { $selection = @('--no-default-features', '--features', 'rust-remains/client') }
+    cargo rr-release @profileArgs @selection -p rust-remains -p rr-pack --features rr-pack/debug-saves
     $packer = Join-Path $target 'release/rr-pack.exe'
     & $packer build
     $packs = @(& $packer files)
 
     if ($Verify) {
-        cargo check --locked --workspace --all-targets
+        cargo check --locked @selection --workspace --all-targets
+        if (!$Solo) {
+            cargo check --locked -p rust-remains --no-default-features --features client --all-targets
+        }
         $suite = @('--include-ignored')
         if (!$env:FLASH_SAVE_DIR) { $suite += '--skip', 'external_flash_saves_restore' }
         # Import-only image features would rebuild Bevy's render dependencies.
         # MSVC can use about 10 GiB per debug link. Limit only this multi-binary test build.
-        cargo test --locked -j 2 -p rust-remains -p rr-pack --features rr-pack/debug-saves --lib --bin rr-pack --test simulation -- @suite
+        cargo test --locked @selection -j 2 -p rust-remains -p rr-pack --features rr-pack/debug-saves --lib --bin rr-pack --test simulation -- @suite
         cargo test --locked -p rr-import
-        cargo test --locked -p rust-remains --doc
+        cargo test --locked @selection -p rust-remains --doc
     }
 
     $checks = [IO.Directory]::CreateDirectory((Join-Path $root '.build/temp')).FullName
@@ -164,8 +172,8 @@ try {
         tutorial = @('--check-startup', '--zh')
         camp = @('--check-startup', '--en', '--skip-tutorial')
         debug = @('--check-startup', '--ru', '--debug-save')
-        coop = @('--check-startup', '--zh', '--coop-factory')
     }
+    if (!$Solo) { $probes.coop = @('--check-startup', '--zh', '--coop-factory') }
     foreach ($start in $probes.Keys) {
         $probe = $probes[$start]
         $errors = Join-Path $checks "startup-$start.stderr"

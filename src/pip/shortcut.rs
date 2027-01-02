@@ -12,23 +12,29 @@ use status::Remedy;
 #[derive(Message)]
 struct Equip(Entity, Id, ItemUse);
 
-pub(super) fn install(app: &mut App) {
-    app.add_message::<Equip>().add_systems(
-        FixedUpdate,
-        (
-            use_shortcut.after(DispatchShortcuts).in_set(UseItems),
-            equip
-                .after(StoryStep)
-                .after(UseItems)
-                .run_if(on_message::<Equip>),
-            pickup.after(StoryStep).run_if(on_message::<ItemTaken>),
-        ),
-    );
+pub(crate) fn install(app: &mut App) {
+    app.register_required_components::<Inventory, Selector>()
+        .add_message::<OpenPanel>()
+        .add_message::<OpenTrade>()
+        .add_message::<OpenReturnRune>()
+        .add_message::<Equip>()
+        .add_systems(
+            FixedUpdate,
+            (
+                use_shortcut.after(DispatchShortcuts).in_set(UseItems),
+                equip
+                    .after(StoryStep)
+                    .after(UseItems)
+                    .run_if(on_message::<Equip>),
+                pickup.after(StoryStep).run_if(on_message::<ItemTaken>),
+            )
+                .run_if(resource_exists::<QuickItems>),
+        );
 }
 
 fn pickup(
     mut pickups: MessageReader<ItemTaken>,
-    c: Content,
+    c: ItemData,
     items: Res<QuickItems>,
     time: Res<Time<Real>>,
     mut players: Query<(&crate::play::PlayerId, &mut QuickSlot)>,
@@ -45,15 +51,31 @@ fn pickup(
 fn equip(
     mut events: MessageReader<Equip>,
     story: Res<StoryState>,
-    mut io: Interaction,
-    c: Content,
-    mut players: Query<(&Player, &mut Inventory, &mut Vitals, &mut Focus, &mut Sats)>,
+    mut io: ItemEffects,
+    c: ItemData,
+    mut players: Query<(
+        &PlayerId,
+        &Player,
+        &mut Inventory,
+        &mut Vitals,
+        &mut Focus,
+        &mut Sats,
+    )>,
 ) {
     for &Equip(actor, id, action) in events.read() {
-        if !story.input_blocked()
-            && let Ok((player, mut bag, mut stats, mut focus, mut sats)) = players.get_mut(actor)
-            && let Activation::Painted =
-                io.activate(&c, (id, action), player, &mut bag, &mut stats, &mut focus)
+        if let Ok((&owner, player, mut bag, mut stats, mut focus, mut sats)) =
+            players.get_mut(actor)
+            && !story
+                .for_actor(owner)
+                .is_some_and(StoryState::input_blocked)
+            && let Activation::Painted = io.activate(
+                &c,
+                (id, action),
+                (owner, player),
+                &mut bag,
+                &mut stats,
+                &mut focus,
+            )
             && sats.queued() > 0
         {
             sats.clear();
@@ -71,11 +93,11 @@ struct Shortcuts<'w, 's> {
 fn use_shortcut(
     input: Shortcuts,
     story: Res<StoryState>,
-    mut io: Interaction,
-    c: Content,
+    mut io: ItemEffects,
+    c: ItemData,
     mut actors: Query<(
         Entity,
-        Has<crate::input::Streamed>,
+        &PlayerId,
         &mut Selector,
         &Controls,
         &Player,
@@ -97,7 +119,7 @@ fn use_shortcut(
         .collect::<smallvec::SmallVec<[_; 2]>>();
     for (
         actor,
-        streamed,
+        &owner,
         mut selector,
         controls,
         player,
@@ -113,7 +135,9 @@ fn use_shortcut(
         if quick.is_added() && quick.selected(&items).is_none() {
             quick.cycle(&items, bag, false, now);
         }
-        if story.input_blocked()
+        if story
+            .for_actor(owner)
+            .is_some_and(StoryState::input_blocked)
             || player.cover_blocks_actions(controls)
             || bag.rat_form()
             || stats.health <= 0.
@@ -121,8 +145,8 @@ fn use_shortcut(
             selector.close();
             continue;
         }
-        for &UseShortcut(slot, owner) in &taps {
-            if owner != actor {
+        for &UseShortcut(slot, user) in &taps {
+            if user != actor {
                 continue;
             }
             selector.close();
@@ -137,18 +161,10 @@ fn use_shortcut(
                     sats.clear();
                 }
                 equipment.write(Equip(actor, id, action));
-            } else if streamed
-                && matches!(
-                    action,
-                    ItemUse::ReturnRune | ItemUse::Station(_) | ItemUse::Read | ItemUse::Rollup
-                )
-            {
-                // The factory session has no campaign screens to confirm these actions.
-                continue;
             } else if let Activation::ConfirmReturn =
-                io.activate(&c, (id, action), player, bag, stats, &mut focus)
+                io.activate(&c, (id, action), (owner, player), bag, stats, &mut focus)
             {
-                io.commands.write_message(OpenReturnRune(id));
+                io.commands.write_message(OpenReturnRune(owner, id));
             }
         }
         let next = controls.pressed(Action::ItemNext);
@@ -159,7 +175,7 @@ fn use_shortcut(
             && let Some(id) = quick.request(&items, bag, now)
         {
             let request = c.data.item_use(&c.catalog, id, Ordinary);
-            io.activate(&c, request, player, bag, stats, &mut focus);
+            io.activate(&c, request, (owner, player), bag, stats, &mut focus);
         }
         // UnitPlayer.control checks both quick actions independently of slots.
         for (action, remedy) in [
@@ -167,7 +183,7 @@ fn use_shortcut(
             (Action::QuickMana, Remedy::Mana),
         ] {
             if controls.pressed(action) {
-                io.treat(&c, remedy, (player, bag, stats), &mut focus);
+                io.treat(&c, remedy, (owner, player, bag, stats), &mut focus);
             }
         }
         if bag.is_changed() && quick.spent(&items, bag) {

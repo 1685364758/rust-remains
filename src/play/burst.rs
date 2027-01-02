@@ -277,6 +277,19 @@ impl Burst {
         }
     }
 
+    // Bullet.explBullet travels toward the body center but hits the near
+    // face. Keep the center for pressure and direction, even for an inside hit.
+    fn unit_impact(self, entity: Entity, center: Vec2, size: Vec2) -> Impact {
+        let delta = center - self.center;
+        let point = if self.cloud() {
+            center
+        } else {
+            let t = crate::creature::entry_fraction(-delta, delta, size * 0.5).unwrap();
+            self.center + delta * t
+        };
+        Impact::creature(entity, point, delta.normalize_or_zero())
+    }
+
     pub(super) fn strength(self, room: &Room, at: Vec2, size: Vec2, standing: bool) -> f32 {
         if self.cloud() {
             // Gas uses the unit center alone. Liquid residue reaches only
@@ -481,7 +494,7 @@ pub(super) fn resolve(
                     && proc.triggered()
                     && let Some(key) = player.stats.ranged_effect(
                         &out.contact.data,
-                        &out.contact.protection(&player.bag),
+                        &out.contact.protection(id, &player.bag),
                         proc.kind,
                         proc.power,
                     )
@@ -495,7 +508,7 @@ pub(super) fn resolve(
                     player.focus.notify("eff_start/burning");
                 }
                 out.contact
-                    .protection(&player.bag)
+                    .protection(id, &player.bag)
                     .knockback(&mut player.actor, exposure.impulse);
             }
             let mut summoned = *item;
@@ -546,7 +559,7 @@ pub(super) fn resolve(
             let target = match target {
                 Splash::Switch(at) => Impact::Switch(index, at),
                 Splash::Container(at) => Impact::Container(entity, at),
-                Splash::Unit(at) => Impact::creature(entity, at, (at - center).normalize_or_zero()),
+                Splash::Unit { center, size } => item.unit_impact(entity, center, size),
             };
             let (effects, damage) = if obj.sticky_target {
                 (HitEffects::plain(), 0.)
@@ -636,6 +649,24 @@ fn training_blasts_stack_without_hurting_the_player() {
         assert!(velocity.x > previous.x && velocity.y > previous.y);
         assert_eq!(world.get::<Vitals>(id).unwrap().health, hp);
         previous = velocity;
+    }
+}
+
+#[test]
+fn blast_feedback_starts_where_the_wave_meets_the_body() {
+    let hull = vec2(4110., 1740.) / TILE;
+    let origin = vec2(100., 25.);
+    let blast = traps::explosion(origin, 270. / TILE, 800., 30., Periodic::Discharge);
+    for gap in [1_f32, -1.] {
+        let center = origin + Vec2::X * (hull.x * 0.5 + gap);
+        let Impact::Creature {
+            contact, direction, ..
+        } = blast.unit_impact(Entity::PLACEHOLDER, center, hull)
+        else {
+            unreachable!()
+        };
+        assert_eq!(contact, origin + Vec2::X * gap.max(0.));
+        assert!(direction.x > 0.99);
     }
 }
 

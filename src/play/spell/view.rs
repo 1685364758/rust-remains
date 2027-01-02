@@ -4,7 +4,7 @@ use crate::vector::{Artwork, PoseCanvas};
 
 pub(super) fn blast(commands: &mut Commands, origin: Vec2) {
     commands.spawn((
-        Terrain,
+        crate::client::ViewEffect,
         Sprite::default(),
         Overlay::new(Kind::Blast { origin }),
     ));
@@ -51,7 +51,7 @@ struct ShieldArt(Option<PoseCanvas>);
 fn setup(
     mut commands: Commands,
     flash: Option<Res<crate::client::FlashSprites>>,
-    players: Query<Entity, Added<Player>>,
+    players: Query<Entity, Added<crate::client::AvatarView>>,
 ) {
     for owner in &players {
         commands.entity(owner).insert(ShieldArt::default());

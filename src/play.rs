@@ -124,7 +124,7 @@ impl PlayerPortalItem<'_, '_> {
     }
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct ItemTaken {
     pub owner: PlayerId,
     pub id: crate::catalog::Id,
@@ -133,7 +133,7 @@ pub struct ItemTaken {
     pub feet: Option<Vec2>,
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub enum PlayerEmission {
     Poison(Vec2),
     Flame(Vec2),
@@ -148,10 +148,10 @@ pub enum PlayerEmission {
 }
 
 /// Interact.shine follows the remotely unlocked object, not the terminal.
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct RemoteUnlock(pub Entity);
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct Freed(pub Entity);
 
 #[derive(Message)]
@@ -203,7 +203,7 @@ pub struct SpatialCue(pub Cue, pub Vec2);
 pub struct MotorCue {
     pub owner: PlayerId,
     pub sample: String,
-    pub x: f32,
+    pub position: Vec2,
     /// Remaining spin on a new press. Subsequent requests only sustain it.
     pub start_charge: Option<f32>,
 }
@@ -237,7 +237,7 @@ pub enum NumberKind {
 
 /// Damage is recorded before clamping HP. Timing belongs to the simulation
 /// so a slow render frame cannot merge unrelated hits.
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct CombatNumber {
     pub kind: NumberKind,
     pub center: Vec2,
@@ -271,7 +271,7 @@ pub struct Experience {
     pub center: Option<Vec2>,
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct LevelUp {
     pub owner: PlayerId,
     pub level: u32,
@@ -292,6 +292,10 @@ pub(crate) struct InteractStep;
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AttackStep;
+
+/// The last effects in the outgoing room, including sounds from its neighbours.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RoomEffects;
 
 /// Publish the destination and local poses before the last views of this step.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -428,10 +432,10 @@ mod events;
 pub(crate) mod hazards;
 mod journey;
 mod quests;
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 pub(crate) use quests::Change as QuestChange;
 #[cfg(feature = "client")]
-pub(crate) use quests::vendors::{AcceptAllQuests, TaskState, VendorQuest};
+pub(crate) use quests::vendors::{AcceptAllQuests, QuestUpdate, TaskState, VendorQuest};
 mod burst;
 pub(crate) use burst::{creature_blast, creature_cloud, creature_death};
 pub(crate) mod ranged;
@@ -493,6 +497,15 @@ pub enum Loadout {
     SkipTraining,
 }
 
+/// Only co-op installs conditions on these sets. An occupied camp
+/// schedules its own land while the host advances the shared campaign.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Authority {
+    Land,
+    Campaign,
+}
+
+#[cfg(feature = "coop")]
 pub mod coop;
 
 pub struct PlayPlugin;
@@ -514,6 +527,7 @@ impl Plugin for PlayPlugin {
             .add_message::<crate::creature::view::Fleck>()
             .add_message::<VendorQuest>()
             .add_message::<AcceptAllQuests>()
+            .add_message::<QuestUpdate>()
             .add_systems(
                 PreUpdate,
                 quests::vendors::transact
@@ -536,7 +550,12 @@ impl Plugin for PlayPlugin {
             .add_systems(FixedUpdate, platforms::advance.before(prepare_control))
             .add_systems(
                 FixedUpdate,
-                loot::prepare.after(collect).before(overlap::reconcile),
+                (
+                    loot::prepare,
+                    toss::rigid::prepare.run_if(any_with_component::<toss::Toss>),
+                )
+                    .after(collect)
+                    .before(overlap::reconcile),
             )
             .add_systems(
                 FixedUpdate,
@@ -729,7 +748,13 @@ impl Plugin for PlayPlugin {
                         .run_if(any_with_component::<trials::Balance>),
                     // Read landing contacts before a late breach can remove
                     // their collider from Avian's contact graph.
-                    (boxes::contacts, loot::finish)
+                    (
+                        boxes::contacts,
+                        loot::finish,
+                        (toss::rigid::finish, toss::transfer)
+                            .chain()
+                            .run_if(any_with_component::<toss::Toss>),
+                    )
                         .after(PhysicsSystems::Last)
                         .before(journey::record_solve),
                     journey::record_solve.before(crate::creature::CreatureStep),
@@ -770,19 +795,37 @@ impl Plugin for PlayPlugin {
                         electrical::conduct
                             .run_if(|room: Res<Room>| !room.power_sources.is_empty()),
                         journey::transfer::collect_exits,
-                        journey::offscreen::step.run_if(journey::offscreen::active),
-                        quests::resolve,
-                        journey::track_encounter,
+                        journey::track_encounter.in_set(RoomEffects),
                         journey::cross.in_set(RoomTransition),
-                        health::award,
                     )
                         .chain(),
                     trials::shutter_sounds
+                        .in_set(RoomEffects)
                         .before(journey::cross)
                         .run_if(any_with_component::<trials::Shutter>),
                     (health::feedback, vision::update, hazards::reveal).after(journey::cross),
                 ),
             );
+
+        // A room runs its own encounter. An entire map schedules its sleeping
+        // rooms. Only the authority resolves campaign changes and rewards.
+        let background = journey::offscreen::step
+            .after(journey::transfer::collect_exits)
+            .before(journey::track_encounter)
+            .run_if(journey::offscreen::active);
+        app.add_systems(
+            FixedLast,
+            (
+                background.in_set(Authority::Land),
+                (
+                    quests::resolve
+                        .after(journey::offscreen::step)
+                        .before(journey::track_encounter),
+                    health::award.after(journey::cross),
+                )
+                    .in_set(Authority::Campaign),
+            ),
+        );
     }
 }
 
@@ -810,7 +853,7 @@ fn starter(
     loadout: &Loadout,
 ) -> (Inventory, Vitals) {
     let mut stats = Vitals::new(pip.physiology);
-    stats.medical = journey.base.as_deref() == Some(room.region.as_str());
+    stats.medical = journey.campaign.base.as_deref() == Some(room.region.as_str());
     let trained = matches!(loadout, Loadout::SkipTraining);
     if trained {
         stats.progress.perks.insert("levitation".into(), 1);
@@ -830,15 +873,20 @@ fn spawn_actor(
 }
 
 fn player_body(room: &Room, actor: Player, bag: Inventory, stats: Vitals) -> impl Bundle {
-    let size = actor.standing_size(room);
-    let feet = actor.feet;
     (
+        player_physics(room, &actor),
         sats::Sats::full(&stats),
         actor,
         bag,
         stats,
+    )
+}
+
+fn player_physics(room: &Room, actor: &Player) -> impl Bundle + use<> {
+    let (center, size) = actor.bounds(room);
+    (
         Layer::actor(Collider::rectangle(size.x, size.y)),
-        Position(feet + Vec2::Y * size.y * 0.5),
+        Position(center),
     )
 }
 
@@ -964,7 +1012,30 @@ pub(in crate::play) fn spawn_static_terrain(commands: &mut Commands, room: &Room
         while x < room.columns {
             let left = x;
             x += 1;
-            let Some((solid, cut, guarded)) = surface(room.tile(left, y)) else {
+            let cell = room.tile(left, y);
+            let Some((solid, cut, guarded)) = surface(cell) else {
+                if cell.slope != 0 {
+                    // One continuous, one-way face per flight of stairs.
+                    let dx = i32::from(cell.slope);
+                    let same = |n: i32| {
+                        let next = room.tile(left + n * dx, y + n);
+                        next.slope == cell.slope && next.cut == 0 && surface(next).is_none()
+                    };
+                    if cell.cut == 0 && same(-1) {
+                        continue;
+                    }
+                    let mut steps = 1;
+                    while cell.cut == 0 && same(steps) {
+                        steps += 1;
+                    }
+                    let foot = vec2((left + i32::from(dx < 0)) as f32, y as f32);
+                    let span = vec2(dx as f32, cell.surface_y(0)) * steps as f32;
+                    commands.spawn((
+                        Terrain,
+                        Layer::ledge(Collider::segment(Vec2::ZERO, span)),
+                        Position(foot),
+                    ));
+                }
                 continue;
             };
             while x < room.columns && surface(room.tile(x, y)) == Some((solid, cut, guarded)) {
@@ -1044,7 +1115,14 @@ fn spawn_prop(
     if obj.kind == Kind::Creature
         && let Some(unit) = returning.creatures.remove(&index)
     {
-        restore_arrival(&mut unit.spawn(commands, Prop(index)));
+        let mut entity = unit.spawn(commands, Prop(index));
+        restore_arrival(&mut entity);
+        if returning.handoff.as_ref().and_then(|visit| visit.boss) == Some(index) {
+            let boss = entity.id();
+            commands.queue(move |world: &mut World| {
+                world.resource_mut::<Journey>().scene.boss = Some(boss)
+            });
+        }
         return;
     }
     let mut entity = if obj.is_turret()
@@ -1081,7 +1159,11 @@ fn spawn_prop(
     if room.trial.is_some() && obj.kind == Kind::Backtrack {
         entity.insert(trials::Shutter(obj.enabled));
     }
-    if obj.kind == Kind::Door
+    if let Some(visit) = &mut returning.handoff {
+        if let Some(clock) = visit.closing.remove(&index) {
+            entity.insert(clock);
+        }
+    } else if obj.kind == Kind::Door
         && obj.opened
         && !obj.broken
         && !obj.pushed_open
@@ -1096,7 +1178,11 @@ fn spawn_prop(
         entity.insert(switch);
     }
     if obj.kind == Kind::Training {
-        entity.insert(crate::creature::Ailments::default());
+        let status = returning
+            .handoff
+            .as_mut()
+            .and_then(|visit| visit.training.remove(&index));
+        entity.insert(status.unwrap_or_default());
     }
     #[cfg(feature = "client")]
     if !obj.opened
@@ -1116,10 +1202,17 @@ fn spawn_prop(
     }
     if let Some(hazard) = obj.hazard.as_ref() {
         if let Some(pulse) = hazard.pulse {
-            entity.insert(electrical::Emitter::new(pulse));
+            let clock = returning
+                .handoff
+                .as_mut()
+                .and_then(|visit| visit.emitters.remove(&index));
+            entity.insert(clock.unwrap_or_else(|| electrical::Emitter::new(pulse)));
         } else {
-            let clock = returning.motion.sensors.remove(&index);
-            entity.insert(clock.map(hazards::Clock::for_return).unwrap_or_default());
+            let mut clock = returning.motion.sensors.remove(&index);
+            if returning.handoff.is_none() {
+                clock = clock.map(hazards::Clock::for_return);
+            }
+            entity.insert(clock.unwrap_or_default());
         }
     }
     attach_body(&mut entity, room, index, center, &mut returning.motion);
@@ -1294,6 +1387,7 @@ type Board<'a> = (
 
 type DrivenPlayer<'a> = (
     Entity,
+    &'a PlayerId,
     &'a mut Controls,
     &'a Surfaces,
     &'a mut Player,
@@ -1318,9 +1412,13 @@ struct Hands {
 impl Hands {
     fn new(bag: &Inventory, stats: &Vitals, focus: &Focus) -> Self {
         let switching = bag.is_switching();
+        let unarmed =
+            !switching && bag.held().is_none() && !stats.alicorn && !stats.forced_attack();
+        #[cfg(feature = "client")]
+        let unarmed = unarmed && bag.active_paint().is_none();
         Self {
             switching,
-            unarmed: !switching && bag.held().is_none() && !stats.alicorn && !stats.forced_attack(),
+            unarmed,
             alicorn: stats.alicorn,
             tele_key: focus.tele_key,
         }
@@ -1363,15 +1461,15 @@ fn prepare_control(
         Entity,
     )>,
 ) {
-    let [x, y, z] = journey.at;
+    let [x, y, z] = journey.scene.at;
     let sky_above = journey
         .region
         .skies
-        .get(&journey.at)
+        .get(&journey.scene.at)
         .is_some_and(|sky| sky.outdoor)
         && !room.open_sky
         && (room.trial.is_some() || !journey.region.rooms.contains_key(&[x, y - 1, z]));
-    let strong_quake = quakes.iter().any(|q| q.unseats(journey.at));
+    let strong_quake = quakes.iter().any(|q| q.unseats(journey.scene.at));
     for (mut actor, inventory, vitals, focus, mut controls, mut surfaces, mut waiting, entity) in
         &mut players
     {
@@ -1483,6 +1581,7 @@ fn drive(
 ) {
     for (
         entity,
+        &owner,
         mut controls,
         surfaces,
         mut actor,
@@ -1495,12 +1594,15 @@ fn drive(
     ) in &mut players
     {
         actor.crystal = vitals.spells.crystal > 0.;
-        actor.exertion = vitals.exertion(journey.in_battle());
+        actor.exertion = vitals.exertion(journey.in_combat(owner));
         actor.exertion.lifted = lifted;
-        actor.exertion.thrown = thrown.is_some_and(|flight| flight.active_in(journey.at));
+        actor.exertion.thrown = thrown.is_some_and(|flight| flight.active_in(journey.scene.at));
         // controlOff also bypasses involuntary movement. Empty key input
         // alone would let a burning character run through a cutscene.
-        actor.exertion.panic &= vitals.health > 0. && !story.input_blocked();
+        actor.exertion.panic &= vitals.health > 0.
+            && !story
+                .for_actor(owner)
+                .is_some_and(StoryState::input_blocked);
         if let Some(id) = inventory.held() {
             let def = catalog.get(id);
             let item = data.entry(def);

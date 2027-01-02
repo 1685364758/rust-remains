@@ -38,7 +38,7 @@ impl Trade {
         progress: &crate::progression::Progress,
     ) {
         self.tasks.clear();
-        if local_vendor(&self.vendor) {
+        if self.owner != PlayerId::HOST || local_vendor(&self.vendor) {
             return;
         }
         for (index, q) in c.data.quests.iter().enumerate() {

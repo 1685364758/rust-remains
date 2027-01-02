@@ -15,7 +15,7 @@ use crate::{
 use avian2d::prelude::Position;
 use bevy::prelude::*;
 
-pub(super) fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App) {
     app.add_systems(
         FixedUpdate,
         (
@@ -26,7 +26,8 @@ pub(super) fn install(app: &mut App) {
                 .before(crate::play::AttackStep)
                 .run_if(any_with_component::<Ally>),
         )
-            .run_if(resource_exists::<Room>),
+            .run_if(resource_exists::<Room>)
+            .run_if(resource_exists::<Content>),
     );
     #[cfg(feature = "client")]
     if app.world().contains_resource::<AssetServer>() {
@@ -112,7 +113,7 @@ impl Revealed {
 // NPC.refresh describes which member of a recurring cast is currently
 // present. This follows campaign flags, independent of room coordinates.
 pub(crate) fn actor_present(id: &str, journey: &crate::play::Journey) -> Option<bool> {
-    let flags = &journey.triggers;
+    let flags = &journey.campaign.triggers;
     let storm = || journey.trigger_value("storm");
     Some(match id {
         // NPC.init hides the first encounter after a visit to the base.
@@ -241,7 +242,7 @@ fn restore(
             && obj.actor.as_ref().is_some_and(|spec| {
                 spec.ai == "agro"
                     || (spec.flying && !obj.interactive)
-                    || journey.triggers.contains(&format!("agro/{}", obj.code))
+                    || journey.campaign.triggers.contains(&format!("agro/{}", obj.code))
             })
         {
             commands.entity(entity).insert(Ally::new(obj));
@@ -268,17 +269,16 @@ fn direct(
     mut commands: Commands,
     #[cfg(feature = "client")] fixed: Res<Time<Fixed>>,
     (state, content, mut journey): (Res<StoryState>, Res<Content>, ResMut<Journey>),
-    (mut room, mut vision): (
-        ResMut<Room>,
-        crate::LocalActor<&mut crate::play::vision::Vision>,
-    ),
+    (mut room, mut vision): (ResMut<Room>, Query<&mut crate::play::vision::Vision>),
     mut actors: Directed,
-    mut player: crate::LocalActor<&mut crate::motor::Player>,
+    mut player: Option<crate::LocalActor<&mut crate::motor::Player>>,
 ) {
     for event in events.read() {
         if let StoryCommand::Turn(direction) = event {
-            player.facing = *direction;
-            player.velocity.x += f32::from(*direction) * 3. * REFERENCE_HZ / TILE;
+            if let Some(player) = player.as_mut() {
+                player.facing = *direction;
+                player.velocity.x += f32::from(*direction) * 3. * REFERENCE_HZ / TILE;
+            }
             continue;
         }
         let StoryCommand::Actor(target, action) = event else {
@@ -297,7 +297,9 @@ fn direct(
                 // UnitSpectre.command("show") lights its feet, not its
                 // visual center. Ordinary AI detection only changes opacity.
                 let feet = position.0 - Vec2::Y * obj.size[1] * 0.5;
-                vision.illuminate(&room, feet);
+                for mut view in &mut vision {
+                    view.illuminate(&room, feet);
+                }
             }
             continue;
         }
@@ -314,7 +316,10 @@ fn direct(
             }
             ActorAction::Ai(mode) if mode == "agro" => {
                 if obj.actor.as_ref().is_some_and(|spec| !spec.flying) {
-                    journey.triggers.insert(format!("agro/{}", obj.code));
+                    journey
+                        .campaign
+                        .triggers
+                        .insert(format!("agro/{}", obj.code));
                 }
                 commands.entity(entity).insert(Ally::new(obj));
                 continue;
@@ -444,7 +449,7 @@ fn surface_actor_progress_restores_support_until_the_camp_visit() {
     world.run_system_once(restore).unwrap();
     assert!(world.get::<Ally>(actor).is_some());
     let mut journey = world.resource_mut::<Journey>();
-    journey.triggers.insert("rbl_visited".into());
+    journey.campaign.triggers.insert("rbl_visited".into());
     assert_eq!(actor_present("calam", &journey), Some(false));
 }
 
@@ -457,7 +462,7 @@ fn storm_show_reveals_the_hidden_observer_without_restoring_interaction() {
     let mut region = crate::content::test_land("src");
     let mut room = region.rooms.remove(&[0, 0, 0]).unwrap();
     let mut journey = Journey::default();
-    journey.triggers.insert("storm=3".into());
+    journey.campaign.triggers.insert("storm=3".into());
     let content = Content {
         programs: game.decode("story").unwrap(),
         texts: default(),
@@ -778,6 +783,7 @@ mod view {
         assert_eq!(world.get::<Patient>(patient).unwrap().0, 1.5);
         world
             .resource_mut::<Journey>()
+            .campaign
             .triggers
             .insert("patient_tr2=wait".into());
         schedule.run(&mut world);

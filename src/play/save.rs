@@ -6,14 +6,23 @@ mod debug;
 pub use debug::write_debug_save;
 mod file;
 pub(crate) mod flash;
+#[cfg(feature = "coop")]
+mod guest;
+#[cfg(feature = "coop")]
+pub(super) use guest::GuestSave;
+#[cfg(all(feature = "coop", test, not(target_arch = "wasm32")))]
+pub(super) use guest::campaign_app;
+#[cfg(feature = "coop")]
+pub use guest::{CoopStart, export_player};
 mod opening;
 #[cfg_attr(target_arch = "wasm32", path = "save/web.rs")]
 #[cfg_attr(not(target_arch = "wasm32"), path = "save/native.rs")]
 mod platform;
 pub(crate) mod recovery;
 use opening::Campaign;
-pub(crate) use opening::{NewGame, Opening, SaveTarget, Start};
-mod travel;
+pub use opening::NewGame;
+pub(crate) use opening::{Opening, SaveTarget, Start};
+pub(super) mod travel;
 pub(crate) use travel::MapTravel;
 use travel::{arrival, departed, travel};
 
@@ -28,10 +37,15 @@ use crate::{
 };
 use bevy::ecs::system::{NonSendMarker, SystemParam};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Loaded;
 
 /// Installed by the interactive client so a blocking load waits for a drawn frame.
@@ -60,6 +74,22 @@ struct Growth {
     addictions: BTreeMap<String, u16>,
     pets: Companions,
     defeats: BTreeMap<String, u32>,
+}
+
+impl Growth {
+    fn snapshot(
+        stats: &Vitals,
+        bag: &Inventory,
+        catalog: &Catalog,
+        defeats: &BTreeMap<String, u32>,
+    ) -> Self {
+        Self {
+            armor: bag.armor_upgrades(catalog),
+            addictions: stats.addictions.clone(),
+            pets: Companions::snapshot(stats),
+            defeats: defeats.clone(),
+        }
+    }
 }
 
 // Pers.save only stores the selected permanent companion and owl health.
@@ -109,7 +139,7 @@ impl Companions {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Routes {
     stages: BTreeMap<String, u8>,
     runs: BTreeMap<String, crate::room::expedition::Run>,
@@ -126,6 +156,19 @@ struct Memory {
     visited: BTreeMap<String, JourneySave>,
     vendors: crate::pip::VendorLedger,
     routes: Routes,
+}
+
+fn vault_stacks(bag: &Inventory, catalog: &Catalog) -> Vec<(ItemKey, u32)> {
+    bag.vault_stacks()
+        .map(|(id, n)| (ItemKey::new(catalog, id), n))
+        .collect()
+}
+
+fn timestamp() -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -303,7 +346,7 @@ impl SlotUpdate {
 }
 
 #[derive(Resource, Default)]
-struct Storage {
+pub(super) struct Storage {
     pending: Option<Pending>,
     folder: PathBuf,
     region: String,
@@ -337,22 +380,8 @@ impl Storage {
 
     // A single-life save will write back to its bound slot. Never let a
     // renamed file or an older backup replace a readable campaign there.
-    fn read(
-        &self,
-        path: &std::path::Path,
-        slot: Option<usize>,
-        resources: SaveData<'_>,
-    ) -> io::Result<Save> {
-        let save = file::read(path)?;
-        self.check_binding(path, slot, save, resources)
-    }
-    fn check_binding(
-        &self,
-        path: &std::path::Path,
-        slot: Option<usize>,
-        save: Save,
-        resources: SaveData<'_>,
-    ) -> io::Result<Save> {
+    fn read(&self, path: &Path, slot: Option<usize>, resources: SaveData<'_>) -> io::Result<Save> {
+        let save = resources.read(path)?;
         let Some(bound) = save.campaign.rules.hardcore.map(usize::from) else {
             return Ok(save);
         };
@@ -450,10 +479,25 @@ impl Atlas {
         journey: &Journey,
         difficulty: u8,
     ) -> Result<Region, String> {
+        self.baseline_at(
+            id,
+            &journey.campaign,
+            difficulty,
+            journey.region.scaled_level,
+        )
+    }
+
+    fn baseline_at(
+        &self,
+        id: &str,
+        campaign: &journey::CampaignState,
+        difficulty: u8,
+        scaled_level: Option<u32>,
+    ) -> Result<Region, String> {
         let mut base = self
-            .region(id, &journey.runs, journey.trial_plans.get(id))?
+            .region(id, &campaign.runs, campaign.trial_plans.get(id))?
             .for_campaign(difficulty);
-        if let Some(level) = journey.region.scaled_level {
+        if let Some(level) = scaled_level {
             base.scale_land(level);
         }
         Ok(base)
@@ -488,7 +532,12 @@ impl Atlas {
             .filter_map(|t| t.room.trial.as_ref())
         {
             total += 1;
-            done += usize::from(journey.triggers.contains(&format!("prob_{}", trial.id)));
+            done += usize::from(
+                journey
+                    .campaign
+                    .triggers
+                    .contains(&format!("prob_{}", trial.id)),
+            );
         }
         (total > 0).then_some((done, total))
     }
@@ -536,16 +585,23 @@ fn read_regions(game: &Pack) -> Result<(Atlas, Region), Box<dyn std::error::Erro
     Ok((Atlas(lands, libraries), region))
 }
 
-pub(crate) fn install(app: &mut App, game: &Pack) -> Result<Region, Box<dyn std::error::Error>> {
+pub fn install(app: &mut App, game: &Pack) -> Result<Region, Box<dyn std::error::Error>> {
     let (atlas, region) = read_regions(game)?;
-    app.insert_resource(atlas)
-        // Install the new room and flush its commands before rebuilding
-        // destructible walls. Old colliders must never meet new furniture.
-        .add_systems(
-            FixedFirst,
-            travel.run_if(departed).before(crate::breakable::enter),
-        );
+    app.insert_resource(atlas);
+    install_travel(app);
     Ok(region)
+}
+
+pub(super) fn install_travel(app: &mut App) {
+    // Flush the new room before rebuilding destructible walls.
+    app.add_systems(
+        FixedFirst,
+        travel
+            .before(crate::breakable::enter)
+            .in_set(Authority::Campaign)
+            .run_if(resource_exists::<Atlas>)
+            .run_if(departed),
+    );
 }
 
 /// Opt in explicitly. Training, captures and tests never touch the player's
@@ -574,10 +630,13 @@ type Scenery = Or<(With<Terrain>, With<Transient>)>;
 
 #[derive(SystemParam)]
 struct Session<'w, 's> {
+    #[cfg(feature = "coop")]
+    coop: Option<Res<'w, coop::Session>>,
+    #[cfg(feature = "coop")]
+    rooms: Option<Res<'w, journey::active::Rooms>>,
     rolls: ResMut<'w, LootRolls>,
     catalog: Res<'w, Catalog>,
     data: Res<'w, PipData>,
-    language: Res<'w, Language>,
     story: ResMut<'w, StoryState>,
     atlas: Res<'w, Atlas>,
     vision: crate::LocalActor<'w, 's, &'static mut vision::Vision>,
@@ -626,7 +685,63 @@ struct Prepared {
 }
 
 impl SaveData<'_> {
-    fn prepare(&self, save: Save) -> Result<Prepared, String> {
+    fn read(self, path: &Path) -> io::Result<Save> {
+        if flash::matches(path) {
+            let bytes = platform::read_bytes(path)?;
+            flash::import(&bytes, self.catalog, self.data, self.atlas).map_err(io::Error::other)
+        } else {
+            file::read(path)
+        }
+    }
+
+    fn write(
+        self,
+        path: &Path,
+        save: &Save,
+        slot: Option<(usize, &mut VerifiedVisits)>,
+    ) -> Result<(), String> {
+        if flash::matches(path) {
+            flash::export(path, save, self.catalog, self.data, self.atlas)
+        } else {
+            file::write(path, save, slot, self).map_err(|e| e.to_string())
+        }
+    }
+
+    fn restore_player(
+        &self,
+        character: Character,
+        campaign: Campaign,
+        inventory: InventorySave,
+        growth: &mut Growth,
+        vault: Vec<(ItemKey, u32)>,
+        alicorn: bool,
+    ) -> Result<(Vitals, Inventory), String> {
+        let mut stats = character.restore(self.data)?;
+        campaign.apply(&mut stats);
+        if growth
+            .addictions
+            .keys()
+            .any(|k| !self.data.timed_effects.contains_key(k) || !k.starts_with("post_"))
+        {
+            return Err("unknown saved withdrawal effect".into());
+        }
+        // UnitPlayer.load re-enters the form without restoring withdrawal.
+        if !alicorn {
+            stats.addictions = std::mem::take(&mut growth.addictions);
+            stats.restore_addictions(self.data);
+        }
+        stats.recalculate(self.data);
+        stats.health = stats.max_health;
+        let mut bag = inventory.restore(self.catalog, self.data)?;
+        bag.restore_upgrades(std::mem::take(&mut growth.armor), self.catalog, self.data)?;
+        for (key, count) in vault {
+            let id = key.resolve(self.catalog, self.data)?;
+            bag.restore_vault(id, count, self.catalog, self.data)?;
+        }
+        Ok((stats, bag))
+    }
+
+    fn prepare(&self, mut save: Save) -> Result<Prepared, String> {
         let routes = &save.memory.routes;
         if self.atlas.temporary_land(&save.world.region)
             || routes.stages.keys().any(|id| !self.atlas.random_floor(id))
@@ -642,31 +757,15 @@ impl SaveData<'_> {
             .region(&save.world.region, &save.memory.routes.runs, None)?
             .for_campaign(save.campaign.difficulty);
         let home = save.world.region == Journey::HOME;
-        let mut stats = save.character.restore(self.data)?;
-        save.campaign.apply(&mut stats);
-        if save
-            .growth
-            .addictions
-            .keys()
-            .any(|k| !self.data.timed_effects.contains_key(k) || !k.starts_with("post_"))
-        {
-            return Err("unknown saved withdrawal effect".into());
-        }
-        // UnitPlayer.load re-enters the form without restoring withdrawal.
-        if !save.world.triggers.contains("alicorn") {
-            stats.addictions = save.growth.addictions;
-            stats.restore_addictions(self.data);
-        }
-        stats.medical |= home;
-        stats.recalculate(self.data);
-        stats.health = stats.max_health;
-        let mut bag = save.inventory.restore(self.catalog, self.data)?;
-        bag.restore_upgrades(save.growth.armor, self.catalog, self.data)?;
-
-        for (key, count) in save.memory.vault {
-            let id = key.resolve(self.catalog, self.data)?;
-            bag.restore_vault(id, count, self.catalog, self.data)?;
-        }
+        save.character.medical |= home;
+        let (mut stats, mut bag) = self.restore_player(
+            save.character,
+            save.campaign,
+            save.inventory,
+            &mut save.growth,
+            save.memory.vault,
+            save.world.triggers.contains("alicorn"),
+        )?;
         save.memory.objectives.validate(self.data)?;
         if save.memory.visited.iter().any(|(id, past)| {
             id == &save.world.region
@@ -678,7 +777,8 @@ impl SaveData<'_> {
         }
         let (mut journey, room, vision, mut drops) =
             save.world.restore(region, self.catalog, self.data)?;
-        if journey.triggers.remove("alicorn") {
+        let campaign = &mut journey.campaign;
+        if campaign.triggers.remove("alicorn") {
             bag.set_alicorn(self.catalog, true);
             stats.alicorn = true;
             stats.update_trauma();
@@ -687,23 +787,22 @@ impl SaveData<'_> {
         if !stats.alicorn {
             save.growth.pets.restore(&mut stats);
         }
-        if journey.triggers.remove("curse") {
+        if campaign.triggers.remove("curse") {
             stats.add_effect(self.data, "curse", 0.);
         }
-        journey.objectives = save.memory.objectives;
-        journey.visited = save.memory.visited;
-        journey.notes = save.memory.notes;
-        journey.defeats = save.growth.defeats;
+        campaign.objectives = save.memory.objectives;
+        campaign.visited = save.memory.visited;
+        campaign.notes = save.memory.notes;
+        campaign.defeats = save.growth.defeats;
+        campaign.vendors = save.memory.vendors;
+        campaign.stages = save.memory.routes.stages;
+        campaign.runs = save.memory.routes.runs;
+        campaign.base = save.memory.routes.base;
+        campaign.expedition = save.memory.routes.expedition;
         journey.restore_loot_limits(self.data, &mut drops);
-        journey.vendors = save.memory.vendors;
-        journey.stages = save.memory.routes.stages;
-        journey.runs = save.memory.routes.runs;
         if home {
             journey.reach_home();
-        } else {
-            journey.base = save.memory.routes.base;
         }
-        journey.expedition = save.memory.routes.expedition;
         let (player, down) = arrival(&journey, &room, false)?;
 
         Ok(Prepared {
@@ -723,11 +822,12 @@ impl SaveData<'_> {
             let Ok(prepared) = self.prepare(save) else {
                 return false;
             };
-            let journey = prepared.journey;
+            let campaign = prepared.journey.campaign;
             let difficulty = prepared.stats.difficulty;
-            verified.retain(|id, _| journey.visited.contains_key(id));
-            journey.visited.into_iter().all(|(id, visit)| {
-                let Ok(bytes) = postcard::to_allocvec(&(difficulty, journey.runs.get(&id), &visit))
+            verified.retain(|id, _| campaign.visited.contains_key(id));
+            campaign.visited.into_iter().all(|(id, visit)| {
+                let Ok(bytes) =
+                    postcard::to_allocvec(&(difficulty, campaign.runs.get(&id), &visit))
                 else {
                     return false;
                 };
@@ -736,7 +836,7 @@ impl SaveData<'_> {
                 }
                 if !recovery::clean(|| {
                     self.atlas
-                        .region(&id, &journey.runs, None)
+                        .region(&id, &campaign.runs, None)
                         .is_ok_and(|base| {
                             visit
                                 .restore(base.for_campaign(difficulty), self.catalog, self.data)
@@ -788,15 +888,33 @@ impl Session<'_, '_> {
         }
     }
 
+    fn multiplayer(&self) -> bool {
+        #[cfg(feature = "coop")]
+        {
+            self.coop.is_some()
+        }
+        #[cfg(not(feature = "coop"))]
+        {
+            false
+        }
+    }
+
     fn snapshot(&self, storage: &Storage) -> Result<Save, String> {
         let (_, bag, stats, _) = &*self.actor;
         let mut character = Character::snapshot(stats);
         if !character.valid(&self.data) {
             return Err("invalid character progress".into());
         }
+        let campaign = &self.journey.campaign;
         let mut visited = self
             .journey
             .saved_visits(|id| !self.atlas.temporary_land(id))?;
+        #[cfg(feature = "coop")]
+        if let Some(rooms) = &self.rooms {
+            for (id, world) in &rooms.camps {
+                visited.insert(id.clone(), self.capture_camp(id, world, None)?);
+            }
+        }
         let mut world = if !self.atlas.temporary_land(&self.room.region) {
             self.capture()?
         } else {
@@ -806,24 +924,23 @@ impl Session<'_, '_> {
             } else {
                 let home = || {
                     self.atlas
-                        .region(Journey::HOME, &self.journey.runs, None)
+                        .region(Journey::HOME, &campaign.runs, None)
                         .map(|map| map.for_campaign(stats.difficulty))
                 };
-                let (map, here) =
-                    Journey::enter_with_triggers(home()?, None, &self.journey.triggers)?;
+                let (map, here) = Journey::enter_with_triggers(home()?, None, &campaign.triggers)?;
                 JourneySave::snapshot_on_entry(&home()?, &map, &here, &vision::Vision::default())?
             };
-            camp.triggers.clone_from(&self.journey.triggers);
+            camp.triggers.clone_from(&campaign.triggers);
             camp
         };
-        let mut vendors = self.journey.vendors.clone();
+        let mut vendors = campaign.vendors.clone();
         let mut routes = Routes {
-            stages: self.journey.stages.clone(),
-            base: self.journey.base.clone(),
-            expedition: self.journey.expedition.clone(),
+            stages: campaign.stages.clone(),
+            base: campaign.base.clone(),
+            expedition: campaign.expedition.clone(),
             ..default()
         };
-        for (id, run) in &self.journey.runs {
+        for (id, run) in &campaign.runs {
             if self.atlas.random_floor(id) {
                 routes.stages.insert(id.clone(), run.unlocked_stage());
                 Journey::clear_floor(&mut vendors, &mut world.triggers, id);
@@ -857,7 +974,7 @@ impl Session<'_, '_> {
                 },
                 (bag.to_mut(), self.real.elapsed()),
                 (&self.journey.region, scale),
-                (&mut self.journey.book_drops.clone(), &mut world.triggers),
+                (&mut campaign.book_drops.clone(), &mut world.triggers),
                 |_| {},
             );
             if xp > 0 {
@@ -870,33 +987,22 @@ impl Session<'_, '_> {
             Vec::new()
         };
         Ok(Save {
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_millis() as u64,
+            timestamp: timestamp()?,
             played: storage.played_ms(self.real.elapsed()),
             hud: self.story.hud_after_scene(),
             campaign: Campaign::snapshot(stats),
-            growth: Growth {
-                armor: bag.armor_upgrades(&self.catalog),
-                addictions: stats.addictions.clone(),
-                pets: Companions::snapshot(stats),
-                defeats: self.journey.defeats.clone(),
-            },
+            growth: Growth::snapshot(stats, &bag, &self.catalog, &campaign.defeats),
             character,
             inventory: bag.snapshot(&self.catalog),
             world,
             memory: Memory {
                 pending_scripts,
-                notes: self.journey.notes.clone(),
+                notes: campaign.notes.clone(),
                 visited,
                 vendors,
 
-                vault: bag
-                    .vault_stacks()
-                    .map(|(id, n)| (ItemKey::new(&self.catalog, id), n))
-                    .collect(),
-                objectives: self.journey.objectives.clone(),
+                vault: vault_stacks(&bag, &self.catalog),
+                objectives: campaign.objectives.clone(),
                 routes,
             },
         })
@@ -909,18 +1015,38 @@ impl Session<'_, '_> {
         self.capture_against(&base, None)
     }
 
+    // The camp owns its placement level. The campaign owns its seed, including
+    // when a visitor reopened a generated camp before the host arrived.
+    #[cfg(feature = "coop")]
+    fn capture_camp(
+        &self,
+        id: &str,
+        camp: &World,
+        vision: Option<&vision::Vision>,
+    ) -> Result<JourneySave, String> {
+        let base = self.atlas.baseline_at(
+            id,
+            &self.journey.campaign,
+            self.actor.2.difficulty,
+            camp.resource::<Journey>().region.scaled_level,
+        )?;
+        Ok(JourneySave::snapshot_camp(&base, camp, vision)?)
+    }
+
     fn capture_against(
         &self,
         base: &Region,
         vision: Option<&vision::Vision>,
     ) -> Result<JourneySave, String> {
-        Ok(JourneySave::snapshot(
+        Ok(JourneySave::snapshot_with_guests(
             base,
             &self.journey,
             &self.room,
             vision,
             self.props.iter(),
             self.drops.iter().map(|(_, drop)| drop),
+            #[cfg(feature = "coop")]
+            self.rooms.as_deref(),
         )?)
     }
 
@@ -930,6 +1056,10 @@ impl Session<'_, '_> {
         storage: &mut Storage,
         save: Save,
     ) -> Result<(), String> {
+        #[cfg(feature = "coop")]
+        if self.coop.is_some() {
+            save.campaign.allow_coop()?;
+        }
         if save.campaign.dead {
             return Err("ended single-life campaign".into());
         }
@@ -1001,7 +1131,7 @@ impl Session<'_, '_> {
             commands.entity(entity).despawn();
         }
         room.refresh_residents(&journey, false);
-        let residents = journey.take_residents(journey.at);
+        let residents = journey.take_residents(journey.scene.at);
         #[cfg(feature = "client")]
         commands.queue(crate::breakable::reset_marks);
         spawn_environment(commands, &room, &journey, residents);
@@ -1125,10 +1255,28 @@ impl Session<'_, '_> {
     }
 }
 
+// A crossing or late hit can queue a script after StoryStep.
+fn script_requested(requests: &Messages<StoryRequest>) -> bool {
+    requests
+        .get_cursor()
+        .read(requests)
+        .any(|r| matches!(r, StoryRequest::Script { .. } | StoryRequest::FromRoom(_)))
+}
+
+fn can_export(
+    stats: &Vitals,
+    story: &StoryState,
+    triggers: &Messages<Trigger>,
+    requests: &Messages<StoryRequest>,
+) -> bool {
+    story.can_save() && stats.health > 0. && triggers.is_empty() && !script_requested(requests)
+}
+
 fn process(
     _: NonSendMarker,
     mut commands: Commands,
     mut session: Session,
+    language: Res<Language>,
     mut storage: ResMut<Storage>,
     (mut menu, mut opening): (ResMut<Menu>, ResMut<Opening>),
     mut clock: ResMut<Time<Virtual>>,
@@ -1161,29 +1309,39 @@ fn process(
         levels.clear();
         return;
     }
-    // A crossing queues room links in FixedLast. A late hit can also queue
-    // a script after StoryStep. Wait for the next tick before taking a save.
-    let blocked = !session.story.can_save()
-        || session.actor.2.health <= 0.
-        || !triggers.is_empty()
-        || requests
-            .get_cursor()
-            .read(&requests)
-            .any(|r| matches!(r, StoryRequest::Script { .. }));
     let browsing = menu.browsing_saves();
     let Some(browser) = &mut menu.saves else {
         return;
     };
-    // A level can follow a checkpoint in the same conversation. Retain the
-    // request while the script owns input or the skill screen pauses play.
-    browser.auto_requested |= levels.read().count() != 0;
     browser.played_secs = played_seconds(storage.played_ms(session.real.elapsed()));
+    let multiplayer = session.multiplayer();
+    #[cfg(feature = "coop")]
+    if multiplayer {
+        levels.clear();
+        browser.auto_requested = false;
+        if browser.request.is_none() {
+            return;
+        }
+        // A solo load replaces the local actor and invalidates every seat.
+        if matches!(
+            browser.request,
+            Some(SaveRequest::Load(_) | SaveRequest::Browse)
+        ) {
+            browser.request = None;
+            menu.report("info/noAct", session.real.elapsed_secs_f64());
+            return;
+        }
+    }
+    // Retain a level-up request while a script owns input or play is paused.
+    browser.auto_requested |= levels.read().count() != 0;
+    let blocked = !can_export(&session.actor.2, &session.story, &triggers, &requests);
     if browser.loading() && screen.is_some_and(|s| !s.ready) {
         return;
     }
     // World.comLoad saves a single-life character before switching,
     // including a request to reload its own slot.
-    if !saved_life
+    if !multiplayer
+        && !saved_life
         && let Some(slot) = browser.hardcore
         && matches!(
             browser.request,
@@ -1223,7 +1381,7 @@ fn process(
                 *session.story = default();
                 *opening = Opening::title();
                 commands.write_message(crate::pip::button_cue(3));
-                commands.insert_resource(crate::client::title::Title::new(&session.language));
+                commands.insert_resource(crate::client::title::Title::new(&language));
                 return;
             }
             SaveRequest::Save(None) => (Page::Save, None, None),
@@ -1233,7 +1391,7 @@ fn process(
             SaveRequest::Load(SaveTarget::File(path)) => (Page::Load, None, Some(path)),
             SaveRequest::Browse => {
                 let started = Instant::now();
-                match SaveTarget::choose(&session.language) {
+                match SaveTarget::choose(&language) {
                     Ok(source) => browser.request = source.map(SaveRequest::Load),
                     Err(error) => {
                         warn!("Open save dialog: {error}");
@@ -1289,9 +1447,8 @@ fn process(
             path
         } else {
             let stats = &session.actor.2;
-            let Some(path) =
-                platform::choose(Some((&stats.name, stats.progress.level)), &session.language)
-                    .map_err(|e| e.to_string())?
+            let Some(path) = platform::choose(Some((&stats.name, stats.progress.level)), &language)
+                .map_err(|e| e.to_string())?
             else {
                 return Ok(None);
             };
@@ -1304,7 +1461,9 @@ fn process(
             path
         };
         if page == Page::Load {
-            let save = session.read_save(&storage, &path, target)?;
+            let save = storage
+                .read(&path, target, session.resources())
+                .map_err(|e| e.to_string())?;
             let single_life = save.campaign.rules.hardcore.map(usize::from);
             session
                 .restore(&mut commands, &mut storage, save)
@@ -1316,21 +1475,15 @@ fn process(
             menu.loaded();
             return Ok(None);
         }
+        #[cfg(feature = "coop")]
+        if multiplayer && target.is_some() {
+            return Ok(Some("info/noAct"));
+        }
         let save = session
             .snapshot(&storage)
             .map_err(|e| format!("snapshot: {e}"))?;
-        if flash::matches(&path) {
-            flash::export(
-                &path,
-                &save,
-                &session.catalog,
-                &session.data,
-                &session.atlas,
-            )?;
-        } else {
-            let slot = target.map(|index| (index, &mut storage.verified));
-            file::write(&path, &save, slot, session.resources()).map_err(|e| e.to_string())?;
-        }
+        let slot = target.map(|index| (index, &mut storage.verified));
+        session.resources().write(&path, &save, slot)?;
         if let Some(i) = target {
             let browser = menu.saves.as_mut().unwrap();
             let update = SlotUpdate {

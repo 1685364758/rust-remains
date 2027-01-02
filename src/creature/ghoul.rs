@@ -134,7 +134,7 @@ impl Brain {
                 if matches!(self.veil, Veil::Buried) {
                     self.veil = Veil::Stirring;
                 }
-                view.journey.spotted(track);
+                view.journey.spotted(self.quarry, track);
                 self.target = player_target(body.room, player);
                 self.memory = MEMORY + 10;
             } else {
@@ -370,7 +370,7 @@ impl Brain {
             self.tracking.then_some(self.rival.unwrap_or(battle.avatar)),
             self.memory,
         );
-        let room = battle.journey.at;
+        let room = battle.journey.scene.at;
         let center = body.feet + Vec2::Y * body.size.y * 0.5;
         let origin = body.feet + vec2(self.facing * 30. / TILE, body.size.y * 0.8);
         self.emission = self.emission.saturating_sub(1);
@@ -513,8 +513,8 @@ fn ghoul_pull_requires_a_seen_body_and_keeps_it_during_the_cast() {
     assert!(!power.pulling(player));
 }
 
-#[derive(Message)]
-pub(super) struct Wave {
+#[derive(Message, Clone)]
+pub(crate) struct Wave {
     pub(super) center: Vec2,
     heal: f32,
 }

@@ -169,7 +169,7 @@ impl Tactics {
             .launch(
                 demask,
                 ctx.commands,
-                ctx.journey.at,
+                ctx.journey.scene.at,
                 origin,
                 direction,
                 true,
@@ -490,7 +490,7 @@ impl Brain {
             origin,
             trigger,
             ctx.source,
-            ctx.journey.at,
+            ctx.journey.scene.at,
             ctx.content,
             ctx.commands,
             Some(ctx.population),

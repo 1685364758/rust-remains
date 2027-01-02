@@ -91,7 +91,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
     for impulse in [Vec2::ZERO, Vec2::X] {
         let (catalog, pip) = crate::content::test_game().test_inventory();
         let mut journey = Journey::default();
-        let a = journey.at;
+        let a = journey.scene.at;
         let b = [a[0] + 1, a[1], a[2]];
         journey
             .region
@@ -118,7 +118,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
         app.add_systems(
             FixedPostUpdate,
             (move |journey: Res<Journey>, mut hits: MessageWriter<crate::breakable::WallHit>| {
-                if journey.at == a && journey.passage.is_some() {
+                if journey.scene.at == a && journey.scene.passage.is_some() {
                     hits.write(crate::breakable::WallHit {
                         cell,
                         damage: 20.,
@@ -140,7 +140,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
             .single(world)
             .unwrap();
         assert!(!item.needs_offscreen_step());
-        world.resource_mut::<Journey>().passage = Some(Passage {
+        world.resource_mut::<Journey>().scene.passage = Some(Passage {
             to: b,
             feet,
             arrival: Arrival::Crossing,
@@ -158,14 +158,14 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
         assert!(app.world().resource::<Journey>().drops[&a][0].feet.y < height - 0.01);
         // The moving pickup has one owner, including on an immediate second visit.
         for to in [a, b, a] {
-            app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
+            app.world_mut().resource_mut::<Journey>().scene.passage = Some(Passage {
                 to,
                 feet,
                 arrival: Arrival::Crossing,
             });
             app.update();
             let world = app.world_mut();
-            assert_eq!(world.resource::<Journey>().at, to);
+            assert_eq!(world.resource::<Journey>().scene.at, to);
             assert_eq!(
                 world.query::<&Drop>().iter(world).count(),
                 usize::from(to == a)
@@ -245,7 +245,11 @@ fn offscreen_shuttle_waits_without_a_solver_and_lifts_on_its_first_step() {
     let mut room = crate::creature::tests::arena();
     room.objects.push(deck);
     let mut journey = Journey::default();
-    let key = [journey.at[0] + 1, journey.at[1], journey.at[2]];
+    let key = [
+        journey.scene.at[0] + 1,
+        journey.scene.at[1],
+        journey.scene.at[2],
+    ];
     journey.region.rooms.insert(key, room);
     journey.schedule.touch(key);
     let motion = &mut journey.rooms.entry(key).or_default().motion;
@@ -336,7 +340,7 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
     room.objects.push(obj);
     let mut journey = Journey::default();
     let a = [1, 0, 0];
-    let b = journey.at;
+    let b = journey.scene.at;
     journey.region.rooms.insert(a, room);
     // A shot reaches the restored room first. Entry reuses that controller.
     journey.accept_round(a);
@@ -354,7 +358,7 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
         feet,
         arrival: Arrival::Crossing,
     };
-    app.world_mut().resource_mut::<Journey>().passage = Some(cross_to(a));
+    app.world_mut().resource_mut::<Journey>().scene.passage = Some(cross_to(a));
     app.update();
     let world = app.world_mut();
     let (gun, body, density) = world
@@ -376,7 +380,7 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
     world
         .entity_mut(tube)
         .insert((Position(pos.0 + rot * pivot), rot * Rotation::radians(bore)));
-    world.resource_mut::<Journey>().passage = Some(cross_to(b));
+    world.resource_mut::<Journey>().scene.passage = Some(cross_to(b));
     app.update();
     let away = app.world().resource::<Journey>();
     let obj = &away.region.rooms[&a].objects[0];
@@ -389,7 +393,7 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
     assert!((away.region.rooms[&a].objects[0].barrel_angle() - bore).abs() > 0.1);
     assert!(landed.y < 3. && landed.x > 3.);
     assert_eq!(away.rooms[&a].turrets[&0].position.0, landed);
-    app.world_mut().resource_mut::<Journey>().passage = Some(cross_to(a));
+    app.world_mut().resource_mut::<Journey>().scene.passage = Some(cross_to(a));
     app.update();
     let world = app.world_mut();
     let pos = world
@@ -414,7 +418,7 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
     let landed = pose(app.world());
     for _ in 0..8 {
         for to in [b, a] {
-            app.world_mut().resource_mut::<Journey>().passage = Some(cross_to(to));
+            app.world_mut().resource_mut::<Journey>().scene.passage = Some(cross_to(to));
             app.update();
         }
         app.update();
@@ -459,7 +463,7 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
 
         let mut journey = Journey::default();
         journey.region.scaled_level = Some(1);
-        let a = journey.at;
+        let a = journey.scene.at;
         let b = [a[0] + 1, a[1], a[2]];
         let below = [a[0], a[1] + 1, a[2]];
         journey
@@ -485,7 +489,7 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
             .rules
             .limited_weight = true;
         if hidden {
-            app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
+            app.world_mut().resource_mut::<Journey>().scene.passage = Some(Passage {
                 to: b,
                 feet,
                 arrival: Arrival::Crossing,
@@ -496,7 +500,7 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
         }
         let world = app.world_mut();
         let journey = world.resource::<Journey>();
-        assert_eq!(journey.at, if hidden { b } else { a });
+        assert_eq!(journey.scene.at, if hidden { b } else { a });
         let room = if hidden {
             &journey.region.rooms[&a]
         } else {
@@ -564,7 +568,7 @@ fn tilted_furniture_pile_keeps_every_pose_across_rapid_room_returns() {
         room.objects.push(obj);
     }
     let mut journey = Journey::default();
-    let a = journey.at;
+    let a = journey.scene.at;
     let b = [a[0] + 1, a[1], a[2]];
     journey
         .region
@@ -593,13 +597,13 @@ fn tilted_furniture_pile_keeps_every_pose_across_rapid_room_returns() {
             .any(|(_, r)| (r.as_radians() * 2.).sin().abs() > 0.1)
     );
     let cross = |app: &mut App, to| {
-        app.world_mut().resource_mut::<Journey>().passage = Some(Passage {
+        app.world_mut().resource_mut::<Journey>().scene.passage = Some(Passage {
             to,
             feet,
             arrival: Arrival::Crossing,
         });
         app.update();
-        assert_eq!(app.world().resource::<Journey>().at, to);
+        assert_eq!(app.world().resource::<Journey>().scene.at, to);
     };
     for visit in 0..8 {
         cross(&mut app, b);
@@ -648,7 +652,7 @@ fn factory_crossing_keeps_a_falling_crate_in_motion() {
     let mut region = book.build(&run).unwrap();
     region.scale_land(29);
     let (journey, room) = Journey::enter(region, None).unwrap();
-    let a = journey.at;
+    let a = journey.scene.at;
     let b = [a[0] + 1, a[1], a[2]];
     let feet = room.spawn_point().unwrap();
     let half = room.player.width * 0.5;
@@ -703,7 +707,7 @@ fn factory_crossing_keeps_a_falling_crate_in_motion() {
         player.outward.x = side;
         app.update();
         let journey = app.world().resource::<Journey>();
-        assert_eq!(journey.at, to);
+        assert_eq!(journey.scene.at, to);
         if step == 0 {
             assert!(journey.region.rooms[&a].objects[target].center[1] > ground);
         }

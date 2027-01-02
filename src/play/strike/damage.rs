@@ -364,7 +364,13 @@ fn sneak_attack_accepts_a_patrolling_turret_without_a_creature_brain() {
     effects.sneak = 1.;
     let attack = Attack::new(obj, 0, effects, data, creatures);
     let hit = attack
-        .roll(obj.hp, (100., Vec2::X), None, Some(&mut mount), &stats)
+        .roll(
+            obj.hp,
+            (100., Vec2::X),
+            None,
+            Some(&mut mount),
+            Some(&stats),
+        )
         .unwrap();
     assert!(hit.sneak);
     assert_eq!(hit.amount, hit.defense.amount * 2.);
@@ -421,7 +427,13 @@ impl crate::creature::Penetration<'_> {
         }
         let obj = &room.objects[index];
         let attack = Attack::new(obj, hit.kind, hit.effects, self.data, self.actors);
-        hit.wound = attack.roll(hp, (hit.damage, hit.direction), brain, mount, self.stats);
+        hit.wound = attack.roll(
+            hp,
+            (hit.damage, hit.direction),
+            brain,
+            mount,
+            Some(self.stats),
+        );
         let (armor, amount) = Wound::penetration(hit.wound);
         ranged::remaining(self.power, self.pierce, armor, amount, obj.full_health())
     }
@@ -531,7 +543,7 @@ impl<'a> Attack<'a> {
         (mut amount, direction): (f32, Vec2),
         mut brain: Option<&mut Brain>,
         mut mount: Option<&mut Turret>,
-        stats: &Vitals,
+        stats: Option<&Vitals>,
     ) -> Option<Wound> {
         let obj = self.obj;
         let kind = self.kind;
@@ -562,7 +574,9 @@ impl<'a> Attack<'a> {
         }
         if effects.periodic.is_none() {
             amount = crate::creature::damage_roll(amount);
-            amount *= effects.species_multiplier(stats, self.traits());
+            if let Some(stats) = stats {
+                amount *= effects.species_multiplier(stats, self.traits());
+            }
         }
         if kind == 9
             && (brain.as_deref().is_some_and(Brain::airborne)

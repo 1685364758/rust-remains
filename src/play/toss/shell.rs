@@ -23,6 +23,12 @@ impl Path {
 }
 
 impl Shell {
+    pub(super) fn bounds(&self, rotation: Rotation) -> Rect {
+        self.vertices().fold(Rect::EMPTY, |bounds, point| {
+            bounds.union_point(rotation * point)
+        })
+    }
+
     pub(crate) fn collider(&self) -> Collider {
         Collider::convex_hull(&self.vertices().collect::<Vec<_>>()).expect("convex mine shell")
     }
@@ -41,14 +47,14 @@ impl Shell {
         true
     }
 
-    /// A deployed mine still moves through Unit's passive motor. Once it
+    /// A proximity mine still moves through Unit's passive motor. Once it
     /// rests, expose its top to Avian bodies falling onto it from above.
     /// Flight sprites place the entity's transform at the clip origin.
     pub(super) fn support(
         &self,
         commands: &mut Commands,
         entity: Entity,
-        attached: Option<(&Position, bool)>,
+        attached: Option<(&Position, &Rotation, bool)>,
         pose: Option<(Vec2, f32)>,
     ) {
         match (attached, pose) {
@@ -64,10 +70,12 @@ impl Shell {
                     Rotation::radians(angle),
                 ));
             }
-            (Some((_, false)), None) => {
+            (Some((_, _, false)), None) => {
                 commands.entity(entity).insert(ColliderDisabled);
             }
-            (Some((pos, disabled)), Some((at, angle))) if disabled || pos.0 != at => {
+            (Some((pos, rot, disabled)), Some((at, angle)))
+                if disabled || pos.0 != at || *rot != Rotation::radians(angle) =>
+            {
                 commands
                     .entity(entity)
                     .remove::<ColliderDisabled>()

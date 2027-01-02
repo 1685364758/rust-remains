@@ -134,7 +134,7 @@ impl Journey {
         room: &Room,
         walls: &mut MessageWriter<crate::breakable::WallHit>,
     ) {
-        self.alert.signal();
+        self.scene.alert.signal();
         if let Some(trial) = &room.trial {
             for &(index, damage) in &trial.alarm {
                 let _ = events::damage_area(room, index, damage, walls);
@@ -144,7 +144,7 @@ impl Journey {
 }
 
 pub(super) fn alert(journey: Res<Journey>) -> bool {
-    journey.alert.active() || journey.alert.next > 0.
+    journey.scene.alert.active() || journey.scene.alert.next > 0.
 }
 
 impl Room {
@@ -167,6 +167,7 @@ impl Room {
     pub(crate) fn prepare_arrival(&self, obj: &mut Object, difficulty: f32) {
         self.roll_arrival(obj, difficulty);
         obj.initialize_unit(Some(difficulty));
+        obj.assign_garrison(&self.region);
         if let Some(actor) = &mut obj.actor {
             actor.gear.retain(|choice| choice.difficulty <= difficulty);
         }
@@ -260,7 +261,7 @@ pub(super) fn reinforce(
     mut room: ResMut<Room>,
     mut rolls: ResMut<LootRolls>,
 ) {
-    if !journey.alert.due(time.delta_secs() * REFERENCE_HZ) {
+    if !journey.scene.alert.due(time.delta_secs() * REFERENCE_HZ) {
         return;
     }
 
@@ -293,7 +294,7 @@ pub(crate) fn spawn_reinforcement(
     if !call_reserve(
         room,
         &journey.region.encounters,
-        &mut journey.alert,
+        &mut journey.scene.alert,
         rng,
         call,
     ) {
@@ -398,9 +399,9 @@ fn reports_and_alicorn_calls_share_the_reserve_but_only_calls_start_a_timer() {
     let mut call = |room: &mut Room, journey: &mut Journey, kind| {
         spawn_reinforcement(room, journey, &mut world.commands(), &mut rng, kind)
     };
-    journey.alert.next = 43.;
+    journey.scene.alert.next = 43.;
     assert!(call(&mut room, &mut journey, ReserveCall::Report(Vec2::X)));
-    assert_eq!(journey.alert.next, 43.);
+    assert_eq!(journey.scene.alert.next, 43.);
     let gate = room
         .objects
         .iter()
@@ -414,6 +415,6 @@ fn reports_and_alicorn_calls_share_the_reserve_but_only_calls_start_a_timer() {
     assert!(ALICORNS.contains(&id));
     assert!(gate.accepts_arrival(&room, id, 1));
     assert!(!gate.accepts_arrival(&room, id, 2));
-    assert!((0.0..30.).contains(&journey.alert.next));
+    assert!((0.0..30.).contains(&journey.scene.alert.next));
     assert!(!call(&mut room, &mut journey, ReserveCall::Alarm));
 }

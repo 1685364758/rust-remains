@@ -14,10 +14,12 @@ use bevy::{
 pub(crate) struct TargetPart(pub Entity);
 
 pub(super) struct TargetPlugin;
+pub(super) fn material(app: &mut App) {
+    embedded_asset!(app, "target.wesl");
+    app.add_plugins(UiMaterialPlugin::<Target>::default());
+}
 impl Plugin for TargetPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "target.wesl");
-        app.add_plugins(UiMaterialPlugin::<Target>::default());
         app.add_systems(
             PostUpdate,
             highlight
@@ -29,7 +31,7 @@ impl Plugin for TargetPlugin {
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, PartialEq)]
-struct Target {
+pub(super) struct Target {
     #[texture(0)]
     #[sampler(1)]
     image: Handle<Image>,
@@ -60,10 +62,10 @@ struct HighlightOf(Entity);
 
 #[derive(Component)]
 #[relationship_target(relationship = HighlightOf, linked_spawn)]
-struct Highlight(Entity);
+struct Highlight(Vec<Entity>);
 
-fn show_highlights(sats: crate::LocalActor<&Sats>, active: Query<(), With<HighlightOf>>) -> bool {
-    sats.planning() || !active.is_empty()
+fn show_highlights(players: Query<&Sats>, active: Query<(), With<HighlightOf>>) -> bool {
+    players.iter().any(Sats::planning) || !active.is_empty()
 }
 
 type TargetSprite<'a> = (
@@ -79,98 +81,112 @@ type TargetSprite<'a> = (
 
 fn highlight(
     mut commands: Commands,
-    sats: crate::LocalActor<&Sats>,
+    players: Query<&Sats>,
     ui: Res<UiScale>,
-    camera: Single<(&Camera, &GlobalTransform), crate::client::MainCamera>,
+    cameras: Query<(Entity, &Camera, &GlobalTransform, &PlayerView)>,
     pictures: Query<TargetSprite<'static>, Or<(With<Picture>, With<View>, With<TargetPart>)>>,
     images: Res<Assets<Image>>,
     flash: Res<Assets<FlashBlend>>,
-    mut overlays: Query<(&mut Node, &mut UiTransform, &MaterialNode<Target>), With<HighlightOf>>,
+    mut overlays: Query<
+        (&ViewOf, &mut Node, &mut UiTransform, &MaterialNode<Target>),
+        With<HighlightOf>,
+    >,
     mut materials: ResMut<Assets<Target>>,
 ) {
-    let (camera, view) = *camera;
-    let viewport = camera
-        .physical_target_size()
-        .unwrap_or(UVec2::ONE)
-        .as_vec2();
-    for (entity, picture, prop, part, art, anchor, visible, active) in &pictures {
-        let source = picture
-            .map(|pic| pic.0)
-            .or_else(|| part.map(|part| part.0))
-            .or_else(|| prop.filter(|prop| !prop.shadow).map(|prop| prop.source));
-        let Some(hover) = source
-            .filter(|_| *visible != Visibility::Hidden)
-            .and_then(|id| sats.highlight(id))
-        else {
-            if let Some(active) = active {
-                commands.entity(active.0).despawn();
-            }
-            continue;
-        };
-        let (sprite, transform) = (art.sprite, art.transform);
-        let Some(frame) = sprite.rect.or_else(|| {
-            let image = images.get(&sprite.image)?;
-            Some(Rect::from_corners(Vec2::ZERO, image.size_f32()))
-        }) else {
-            continue;
-        };
-        let size = sprite.custom_size.unwrap_or_else(|| frame.size());
-        if size.min_element() <= 0. {
-            continue;
-        }
-        let center = transform.transform_point((-anchor.as_vec() * size).extend(0.));
-        let bounds =
-            Rect::from_center_size(center.truncate(), size * transform.scale.truncate().abs());
-        let project = |p: Vec2| camera.world_to_viewport(view, p.extend(transform.translation.z));
-        let (Ok(a), Ok(b)) = (project(bounds.min), project(bounds.max)) else {
-            continue;
-        };
-        let screen = Rect::from_corners(a / ui.0, b / ui.0);
-        let logical = bounds.size() * TILE;
-        let span = screen.size() * (Vec2::ONE + Vec2::splat(4.) / logical);
-        let origin = screen.center() - span * 0.5;
-        let node = Node {
-            position_type: PositionType::Absolute,
-            left: px(origin.x),
-            top: px(origin.y),
-            width: px(span.x),
-            height: px(span.y),
-            ..default()
-        };
-        let rotation = UiTransform::from_rotation(Rot2::radians(
-            -transform.rotation.to_euler(EulerRot::ZYX).0,
-        ));
-        let mut sample = frame;
-        if sprite.flip_x {
-            std::mem::swap(&mut sample.min.x, &mut sample.max.x);
-        }
-        if sprite.flip_y {
-            std::mem::swap(&mut sample.min.y, &mut sample.max.y);
-        }
-        let material = Target {
-            image: sprite.image.clone(),
-            frame: vec4(sample.min.x, sample.min.y, sample.max.x, sample.max.y),
-            size: logical.extend(f32::from(hover)).extend(0.),
-            tint: sprite.color.to_linear().to_vec4(),
-            elite_offset: art.elite_offset(&flash),
-            viewport: viewport.extend(0.).extend(0.),
-        };
-        if let Some(active) = active {
-            if let Ok((mut layout, mut pose, handle)) = overlays.get_mut(active.0) {
-                layout.set_if_neq(node);
-                pose.set_if_neq(rotation);
-                if materials.get(&handle.0) != Some(&material) {
-                    *materials.get_mut(&handle.0).unwrap() = material;
+    for (id, camera, view, actors) in &cameras {
+        let sats = players.get(actors.operator).ok().filter(|s| s.planning());
+        let viewport = camera
+            .physical_target_size()
+            .unwrap_or(UVec2::ONE)
+            .as_vec2();
+        for (entity, picture, prop, part, art, anchor, visible, active) in &pictures {
+            let active = active.and_then(|list| {
+                list.0
+                    .iter()
+                    .copied()
+                    .find(|&e| overlays.get(e).is_ok_and(|(v, ..)| v.0 == id))
+            });
+            let source = picture
+                .map(|pic| pic.0)
+                .or_else(|| part.map(|part| part.0))
+                .or_else(|| prop.filter(|prop| !prop.shadow).map(|prop| prop.source));
+            let Some(hover) = source
+                .filter(|_| *visible != Visibility::Hidden)
+                .and_then(|target| sats?.highlight(target))
+            else {
+                if let Some(active) = active {
+                    commands.entity(active).despawn();
                 }
+                continue;
+            };
+            let (sprite, transform) = (art.sprite, art.transform);
+            let Some(frame) = sprite.rect.or_else(|| {
+                let image = images.get(&sprite.image)?;
+                Some(Rect::from_corners(Vec2::ZERO, image.size_f32()))
+            }) else {
+                continue;
+            };
+            let size = sprite.custom_size.unwrap_or_else(|| frame.size());
+            if size.min_element() <= 0. {
+                continue;
             }
-        } else {
-            commands.spawn((
-                HighlightOf(entity),
-                GlobalZIndex(1),
-                node,
-                rotation,
-                MaterialNode(materials.add(material)),
+            let center = transform.transform_point((-anchor.as_vec() * size).extend(0.));
+            let bounds =
+                Rect::from_center_size(center.truncate(), size * transform.scale.truncate().abs());
+            let project =
+                |p: Vec2| camera.world_to_viewport(view, p.extend(transform.translation.z));
+            let (Ok(a), Ok(b)) = (project(bounds.min), project(bounds.max)) else {
+                continue;
+            };
+            let screen = Rect::from_corners(a / ui.0, b / ui.0);
+            let logical = bounds.size() * TILE;
+            let span = screen.size() * (Vec2::ONE + Vec2::splat(4.) / logical);
+            let origin = screen.center() - span * 0.5;
+            let node = Node {
+                position_type: PositionType::Absolute,
+                left: px(origin.x),
+                top: px(origin.y),
+                width: px(span.x),
+                height: px(span.y),
+                ..default()
+            };
+            let rotation = UiTransform::from_rotation(Rot2::radians(
+                -transform.rotation.to_euler(EulerRot::ZYX).0,
             ));
+            let mut sample = frame;
+            if sprite.flip_x {
+                std::mem::swap(&mut sample.min.x, &mut sample.max.x);
+            }
+            if sprite.flip_y {
+                std::mem::swap(&mut sample.min.y, &mut sample.max.y);
+            }
+            let material = Target {
+                image: sprite.image.clone(),
+                frame: vec4(sample.min.x, sample.min.y, sample.max.x, sample.max.y),
+                size: logical.extend(f32::from(hover)).extend(0.),
+                tint: sprite.color.to_linear().to_vec4(),
+                elite_offset: art.elite_offset(&flash),
+                viewport: viewport.extend(0.).extend(0.),
+            };
+            if let Some(active) = active {
+                if let Ok((_, mut layout, mut pose, handle)) = overlays.get_mut(active) {
+                    layout.set_if_neq(node);
+                    pose.set_if_neq(rotation);
+                    if materials.get(&handle.0) != Some(&material) {
+                        *materials.get_mut(&handle.0).unwrap() = material;
+                    }
+                }
+            } else {
+                commands.spawn((
+                    HighlightOf(entity),
+                    ViewOf(id),
+                    UiTargetCamera(id),
+                    GlobalZIndex(1),
+                    node,
+                    rotation,
+                    MaterialNode(materials.add(material)),
+                ));
+            }
         }
     }
 }

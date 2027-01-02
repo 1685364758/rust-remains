@@ -26,13 +26,10 @@ impl Victims<'_, '_> {
         })
     }
 
-    // Difficulty and campaign rules follow the host.
-    pub fn host(&self) -> &Vitals {
-        self.0
-            .iter()
-            .find(|(id, ..)| **id == PlayerId::HOST)
-            .unwrap()
-            .2
+    // Every local actor carries the same campaign difficulty, even in
+    // an occupied room with no host.
+    pub fn campaign(&self) -> &Vitals {
+        self.0.iter().next().expect("occupied room").2
     }
 
     pub fn get(&mut self, id: PlayerId) -> VictimBody<'_> {
@@ -60,7 +57,7 @@ impl Passed {
     // Room slots can name unrelated objects on the far side. A charge
     // falling through the same opening still belongs to the same throw.
     pub(crate) fn survives_crossing(&self) -> bool {
-        matches!(self, Self::Body(_) | Self::Player(_))
+        matches!(self, Self::Body(toss::Body::Charge(_)) | Self::Player(_))
     }
 }
 
@@ -92,6 +89,22 @@ impl Travel {
     pub(super) fn with_live_target(mut self, target: Option<Entity>) -> Self {
         self.pending = target;
         self
+    }
+
+    // Retiring an ECS world keeps the room's slots, but a new world can
+    // reuse any Entity value for an unrelated pet, guard or target.
+    #[cfg(feature = "coop")]
+    pub(super) fn retire(&mut self, world: &World) {
+        if let Some(target) = self.pending.take() {
+            self.rival = world
+                .get::<Prop>(target)
+                .map(|p| world.resource::<Room>().objects[p.0].offender(p.0));
+        }
+        if matches!(self.rival, Some(Offender::Companion(_))) {
+            self.rival = None;
+        }
+        self.passed
+            .retain(|p| matches!(p, Passed::Prop(..)) || p.survives_crossing());
     }
 }
 
@@ -129,6 +142,12 @@ pub(crate) struct Penetration<'a> {
     pub data: &'a PipData,
     pub catalog: &'a Catalog,
     pub actors: &'a CreatureData,
+}
+
+// Finish the preceding world's unspent segment before integrating this
+// world's fixed step. A normal projectile only has the fresh step.
+pub(super) fn segments<T>(tail: Option<T>) -> impl Iterator<Item = Option<T>> {
+    tail.into_iter().map(Some).chain([None])
 }
 
 pub(super) enum Approach {
@@ -282,7 +301,7 @@ impl Shot {
         state: &mut Travel,
         hit: Hit,
     ) -> bool {
-        let room = if let Some(active) = active.filter(|_| *key == journey.at) {
+        let room = if let Some(active) = active.filter(|_| *key == journey.scene.at) {
             active
         } else {
             let Some(room) = journey.region.rooms.get(key) else {
@@ -335,6 +354,10 @@ impl Shot {
         let rules = &obstacles.rules;
         let mut remaining = 1.;
         loop {
+            // Only the owning world can see its players and their defenses.
+            if active.is_some() && journey.occupied(*key) {
+                return Approach::Entered(1. - remaining);
+            }
             let Some(room) = journey.region.rooms.get(key) else {
                 return Approach::Stopped;
             };
@@ -419,9 +442,6 @@ impl Shot {
                 Contact::Clear => return Approach::Flying,
                 Contact::Outside if self.cross(key, journey, active, state, hit) => {
                     remaining *= 1. - hit.fraction;
-                    if active.is_some() && *key == journey.at {
-                        return Approach::Entered(1. - remaining);
-                    }
                 }
                 _ => {
                     if matches!(hit.contact, Contact::Wall(_)) && destroy > 0. {
@@ -588,6 +608,11 @@ pub(super) fn dexterity(stats: &Vitals, gear: &Protection) -> f32 {
 
 // Unit.udarBullet checks base dexterity before adding UnitPlayer.dexterPlus.
 // Cover replaces the crouch bonus. Dash affects dodge, never gun accuracy.
+#[cfg(feature = "coop")]
+pub(crate) fn projectile_dexterity(player: &Player, stats: &Vitals, gear: &Protection) -> f32 {
+    shot_dexterity(player, dexterity(stats, gear))
+}
+
 fn shot_dexterity(player: &Player, base: f32) -> f32 {
     if base <= 0. {
         0.
@@ -645,7 +670,7 @@ pub(super) fn push(protection: &Protection, player: &mut Player, dir: Vec2, knoc
 
 // Each weapon rolls its hit and applies its own status effects. Keep the
 // armor cost from this impact, even if it destroys the worn outfit.
-pub(super) fn hit_player(
+pub(crate) fn hit_player(
     (&id, actor, stats, bag, focus): VictimBody,
     protection: &Protection,
     hit: DirectHit,
@@ -673,7 +698,7 @@ pub(super) fn hit_player(
 }
 
 impl ResolvedHit {
-    pub(super) fn projectile_material(&self) -> u8 {
+    pub(crate) fn projectile_material(&self) -> u8 {
         if self.wound.amount() > 0. { 10 } else { 1 }
     }
 
@@ -827,7 +852,7 @@ impl Obstacles<'_, '_> {
                 continue;
             }
             let mut round = shot.resident_round();
-            let Some(pen) = self.rules.penetration(shot, players.host()) else {
+            let Some(pen) = self.rules.penetration(shot, players.campaign()) else {
                 round.deliver(commands, entity, hit.at);
                 return hit;
             };
@@ -1018,6 +1043,38 @@ pub(super) fn test_shot(
         effects: crate::play::HitEffects::plain(),
         knock: 0.,
     }
+}
+
+#[test]
+#[ignore = "requires the compiled Fort Rocks map"]
+fn fort_rocks_guards_ally_with_security_without_sharing_robot_sight() {
+    use Group::*;
+    let (journey, entry) =
+        crate::play::Journey::enter(crate::content::test_land("art"), None).unwrap();
+    let placements = std::iter::once(&entry)
+        .chain(journey.region.rooms.values())
+        .flat_map(|room| &room.objects);
+    for species in [Zebras, Rangers] {
+        let guard = placements
+            .clone()
+            .find(|o| Group::of_id(&o.id) == Some(species))
+            .unwrap();
+        let group = Group::of(guard).unwrap();
+        assert_eq!(group, FortGuard);
+        assert!(group.rival(Group::Player));
+        for security in [Robots, Turrets] {
+            assert!(security.allied(group));
+            assert!(!security.shares_sight_with(group));
+            let shot = test_shot(Vec2::ZERO, Vec2::X, 4, Some(security), 0);
+            assert!(!shot.can_hit_living(
+                0,
+                guard,
+                Some(guard.offender(0)),
+                &crate::content::CREATURES
+            ));
+        }
+    }
+    assert!(Zebras.rival(Rangers));
 }
 
 #[test]
@@ -1310,7 +1367,7 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
     journey.region.rooms.insert(key, room.clone());
     journey.accept_round(key);
     let end = shot.to;
-    let rules = (&obstacles, players.host());
+    let rules = (&obstacles, players.campaign());
     assert!(matches!(
         shot.approach(&mut key, &mut journey, Some(&room), &mut reply, 0., rules),
         Approach::Stopped

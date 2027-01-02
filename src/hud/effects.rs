@@ -103,7 +103,7 @@ pub(super) fn update(
         let Ok(stats) = players.get(view.owner) else {
             continue;
         };
-        let show = hud.visible(stats);
+        let show = hud.visible(view.seat, stats);
         let bleeding = stats.bleeding > 0.;
         let poisoned = stats.poison > 0.;
         let injuries = usize::from(bleeding) + usize::from(poisoned);
@@ -174,7 +174,12 @@ fn status_bar_and_timers_share_one_fade_only_for_visible_slots() {
         frames: default(),
         started: None,
     };
-    let view = world.spawn_empty().id();
+    let seat = |id| PlayerView {
+        seat: crate::play::PlayerId(id),
+        operator: Entity::PLACEHOLDER,
+        owner: Entity::PLACEHOLDER,
+    };
+    let view = world.spawn(seat(0)).id();
     let bar = world
         .spawn((ViewOf(view), frame, ImageNode::default()))
         .id();
@@ -190,11 +195,14 @@ fn status_bar_and_timers_share_one_fade_only_for_visible_slots() {
         .id();
     let timer2 = world.spawn(TextColor::default()).id();
     let guest = world
-        .spawn(Sightline {
-            cursor: Some(vec2(230., 25.)),
-            step: 1.,
-            ..default()
-        })
+        .spawn((
+            seat(1),
+            Sightline {
+                cursor: Some(vec2(230., 25.)),
+                step: 1.,
+                ..default()
+            },
+        ))
         .id();
     world.spawn((ViewOf(guest), slot(timer2), ImageNode::default()));
     let mut point = |x, visible, body, expected: f32| {

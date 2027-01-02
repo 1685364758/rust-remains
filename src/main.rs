@@ -83,12 +83,12 @@ fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
     } else {
         env::current_dir()?.join(".build/play")
     };
-    let coop = env::args().any(|arg| arg == "--coop-factory");
-    let mut app = if coop {
-        let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
-        let mut app = rust_remains::client::application_at(&directory, code, !probe, None)?;
-        rust_remains::client::enable_coop(&mut app)?;
-        app.add_systems(bevy::prelude::Startup, rust_remains::client::guest_window);
+    #[cfg(feature = "coop")]
+    let multiplayer = local_campaign(&directory, &profile, lang, probe)?;
+    #[cfg(not(feature = "coop"))]
+    let multiplayer = None;
+    let solo = multiplayer.is_none();
+    let mut app = if let Some(app) = multiplayer {
         app
     } else if training {
         let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
@@ -99,7 +99,7 @@ fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
     if probe {
         eprintln!("application built at {:?}", started.elapsed());
     }
-    if skip_training {
+    if solo && skip_training {
         app.insert_resource(rust_remains::play::Loadout::SkipTraining);
     }
     if probe {
@@ -111,4 +111,59 @@ fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
         );
     }
     Ok(app.run())
+}
+
+#[cfg(all(feature = "coop", not(target_arch = "wasm32")))]
+fn local_campaign(
+    directory: &Path,
+    profile: &Path,
+    lang: Option<&str>,
+    probe: bool,
+) -> Result<Option<bevy::prelude::App>, Box<dyn Error>> {
+    use rust_remains::{client::Start, play::save::CoopStart};
+    use std::env;
+    let value = |name: &str| -> Result<Option<String>, String> {
+        let mut args = env::args().skip(1);
+        if !args.any(|arg| arg == name) {
+            return Ok(None);
+        }
+        args.next()
+            .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))
+            .map(Some)
+            .ok_or_else(|| format!("missing value for {name}"))
+    };
+    let factory = env::args().any(|arg| arg == "--coop-factory");
+    let host = value("--coop-host")?;
+    let guest = value("--coop-guest")?;
+    let export = value("--coop-export-dir")?;
+    let start = match (factory, host.as_deref(), guest.as_deref()) {
+        (false, None, None) => None,
+        (true, None, None) => Some(Start::Factory),
+        (false, Some(host), Some(guest)) => Some(Start::Campaign {
+            host: CoopStart::File(Path::new(host)),
+            guest: CoopStart::File(Path::new(guest)),
+        }),
+        _ => {
+            return Err("use --coop-factory or both --coop-host FILE and --coop-guest FILE".into());
+        }
+    };
+    if export.is_some() && !matches!(start, Some(Start::Campaign { .. })) {
+        return Err("--coop-export-dir requires --coop-host and --coop-guest".into());
+    }
+    let Some(start) = start else { return Ok(None) };
+    let settings = if probe {
+        Settings::default()
+    } else {
+        Settings::load(profile)
+    };
+    let code = lang.unwrap_or(settings.language());
+    let seat = value("--seat")?.map(|id| id.parse()).transpose()?;
+    let mut app = rust_remains::client::campaign_at(directory, code, !probe, seat, start)?;
+    if !probe {
+        settings.enable(&mut app, profile);
+    }
+    if let Some(folder) = export {
+        Start::enable_export(&mut app, folder.into());
+    }
+    Ok(Some(app))
 }

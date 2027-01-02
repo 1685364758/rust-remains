@@ -5,6 +5,7 @@ use crate::{
     motion::ControlHistory,
 };
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::system::EntityCommands;
 use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
 use std::sync::Arc;
@@ -23,14 +24,14 @@ pub(crate) enum ElectricArc {
     Column { center: Vec2, height: f32 },
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Fleck {
     pub name: &'static str,
     pub position: Vec2,
 }
 
-#[derive(Message)]
-pub(super) struct Flash(pub &'static str, pub Vec2);
+#[derive(Message, Clone)]
+pub(crate) struct Flash(pub &'static str, pub Vec2);
 
 #[derive(Component)]
 pub(crate) struct Picture(pub Entity);
@@ -233,17 +234,17 @@ impl Picture {
     }
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct StatusParticle {
     pub source: Entity,
     pub position: Vec2,
     pub name: &'static str,
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Metal(pub Vec2);
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) enum SummonBurst {
     Field { center: Vec2, size: Vec2 },
     Moon(Vec2),
@@ -407,7 +408,7 @@ fn show_droplets(
         })
     };
     for (entity, drop) in &drops {
-        if drop.room != journey.at {
+        if drop.room != journey.scene.at {
             if let Ok((_, _, mut visible)) = transforms.get_mut(entity) {
                 visible.set_if_neq(Visibility::Hidden);
             }
@@ -492,14 +493,25 @@ fn spawn(
         Res<CreatureData>,
         Res<crate::room::HudArt>,
     ),
-    creatures: Query<(Entity, &Prop, Has<Emergence>), Added<Brain>>,
+    creatures: Query<(Entity, &Prop, &Brain, Has<Emergence>), Added<Brain>>,
 ) {
-    for (source, prop, arriving) in &creatures {
+    for (source, prop, brain, arriving) in &creatures {
         let obj = &room.objects[prop.0];
         let id = &obj.id;
         let species = &species.entries[id];
         let stats = &species.stats;
-        let mut track_aim = machines::attach(&mut commands, source, stats, arriving, &blend);
+        // AS applies the owner's color transform to the whole unit, including
+        // the arm and weapon even when they animate outside the body clip.
+        let hero = brain.level.hero;
+        let appearance = |part: &mut EntityCommands| {
+            if arriving {
+                part.insert(Arriving(source));
+            }
+            if hero != 0 {
+                part.insert(SpriteMaterial(flash.elite[usize::from(hero - 1)].clone()));
+            }
+        };
+        let mut track_aim = machines::attach(&mut commands, source, stats, &blend, appearance);
         if let Some(spec) = &obj.actor
             && stats.weapon_mount() == WeaponMount::Separate
             && let Some(gear) = &spec.equipped
@@ -515,8 +527,8 @@ fn spawn(
                     },
                     sprite,
                 ));
-                if arriving {
-                    held.insert(Arriving(source));
+                if part != WeaponPart::Trail {
+                    appearance(&mut held);
                 }
                 if part == WeaponPart::Mounted {
                     held.insert(crate::pulse::PulseOrigin {
@@ -583,18 +595,9 @@ fn spawn(
                 grounded: true,
             });
         }
-        if arriving {
-            picture.insert(Arriving(source));
-        }
+        appearance(&mut picture);
         if matches!(stats.rig, Rig::Bossnecr | Rig::Alicorn) {
             picture.insert(PictureFilter::default());
-        }
-        if let Some(actor) = &obj.actor
-            && actor.hero > 0
-        {
-            picture.insert(SpriteMaterial(
-                flash.elite[usize::from(actor.hero - 1)].clone(),
-            ));
         }
         let parent = picture.id();
         if stats.contact_radiation > 0. {
@@ -618,6 +621,15 @@ fn spawn(
 }
 
 impl Brain {
+    // Unit.putLoc selects either heroTransforms or the location transform.
+    fn unit_tint(&self, room: Color, ignore_room: bool) -> Color {
+        if ignore_room || self.level.hero != 0 {
+            Color::WHITE
+        } else {
+            room
+        }
+    }
+
     pub(crate) fn display_center(&self, at: Vec2, t: f32) -> Vec2 {
         self.previous.lerp(at, t)
     }
@@ -878,7 +890,7 @@ fn carry(
         };
         offset.x *= facing;
         let carried = grips.contains(&held.source);
-        let tint = if carried { Color::WHITE } else { room_tint }.with_alpha(alpha);
+        let tint = brain.unit_tint(room_tint, carried).with_alpha(alpha);
         flip_and_tint(&mut sprite, facing < 0., tint);
         let layer = creature_layer(
             stats.rig,
@@ -1032,7 +1044,7 @@ fn draw(
         // UnitPlayer.actTele brings the held object to the front of its
         // world layer. Keep the atlas untouched for S.A.T.S. and particles.
         let carried = rig != Rig::Thunderhead && grips.contains(&picture.0);
-        let color = if carried { Color::WHITE } else { room_tint };
+        let color = brain.unit_tint(room_tint, carried);
         let layer = creature_layer(rig, carried, prop.draw_order(&room, depth).1, 0);
         let mut pose = *transform;
         pose.scale.z = crate::client::part_step(layer);

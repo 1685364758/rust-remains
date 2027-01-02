@@ -21,16 +21,18 @@ use bevy::{
 
 pub(crate) struct ExplorationView;
 
+pub(crate) fn material(app: &mut App) {
+    embedded_asset!(app, "visibility.wgsl");
+    app.add_plugins(Material2dPlugin::<Shade>::default());
+}
 impl Plugin for ExplorationView {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "visibility.wgsl");
-        app.add_plugins(Material2dPlugin::<Shade>::default())
-            .add_systems(Update, (setup, upload).chain());
+        app.add_systems(Update, (setup, upload).chain());
     }
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
-struct Shade {
+pub(crate) struct Shade {
     #[texture(0)]
     #[sampler(1)]
     map: Handle<Image>,
@@ -136,7 +138,8 @@ fn upload(
     mut masks: Query<(&ViewOf, &mut Mask, &mut Visibility, &MeshMaterial2d<Shade>)>,
 ) {
     for (camera, mut mask, mut visibility, material) in &mut masks {
-        let owner = targets.get(camera.0).unwrap().owner;
+        let view = targets.get(camera.0).unwrap();
+        let owner = view.owner;
         let Ok((vision, stats)) = players.get(owner) else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
@@ -152,7 +155,9 @@ fn upload(
         {
             materials.get_mut(&material.0).unwrap().red = red;
         }
-        if room.sight.clear || full.as_ref().is_some_and(|f| f.0) {
+        if room.sight.clear
+            || view.seat == crate::play::PlayerId::HOST && full.as_ref().is_some_and(|f| f.0)
+        {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         }
@@ -166,7 +171,7 @@ fn upload(
         let stride = image.width() as usize;
         let pixels = image.data.as_mut().expect("CPU visibility samples");
         let columns = vision.size.x as usize;
-        for (j, row) in vision.field.chunks_exact(columns).enumerate().skip(1) {
+        for (j, row) in vision.visible().chunks_exact(columns).enumerate().skip(1) {
             let offset = (j + 1) * stride;
             for (i, sample) in row.iter().enumerate().skip(1) {
                 pixels[offset + i] = 255 - ((1. - sample.level) * 255.).floor() as u8;
@@ -186,11 +191,18 @@ fn opposite_players_upload_independent_exploration_masks() {
     world.init_resource::<Assets<Shade>>();
     world.init_resource::<Assets<Image>>();
     let room = Room::test_grid(48, 25);
-    let [host, _] = [(PlayerId::HOST, 4.), (PlayerId(1), 44.)].map(|(id, x)| {
+    let [host, guest] = [(PlayerId::HOST, 4.), (PlayerId(1), 44.)].map(|(id, x)| {
         let mut vision = Vision::default();
         vision.enter(&room, [0; 3], &crate::motor::Player::new(vec2(x, 4.)));
         let owner = world.spawn((id, vision, Vitals::new(default()))).id();
-        let mut camera = world.spawn((Camera2d, PlayerView { owner }));
+        let mut camera = world.spawn((
+            Camera2d,
+            PlayerView {
+                seat: id,
+                operator: owner,
+                owner,
+            },
+        ));
         if id != PlayerId::HOST {
             camera.insert(GuestView(id));
         }
@@ -198,20 +210,26 @@ fn opposite_players_upload_independent_exploration_masks() {
     });
     world.insert_resource(room);
     world.run_system_once(setup).unwrap();
-    world.run_system_once(upload).unwrap();
     let mut masks = world.query::<(&ViewOf, &Mask)>();
     assert_eq!(masks.iter(&world).count(), 2);
-    for (camera, mask) in masks.iter(&world) {
-        let image = world
-            .resource::<Assets<Image>>()
-            .get(&mask.texture)
-            .unwrap();
-        let rows = image
-            .data
-            .as_ref()
-            .unwrap()
-            .chunks_exact(image.width() as usize);
-        let lit = |x: usize| rows.clone().any(|row| row[x] == 255);
-        assert_eq!((lit(4), lit(44)), (camera.0 == host, camera.0 != host));
+    let [left, right] = [host, guest].map(|c| world.get::<PlayerView>(c).unwrap().owner);
+    // The two actors have the same vision generation when spectating starts.
+    for target in [right, left, right] {
+        world.get_mut::<PlayerView>(guest).unwrap().owner = target;
+        world.run_system_once(upload).unwrap();
+        for (camera, mask) in masks.iter(&world) {
+            let image = world
+                .resource::<Assets<Image>>()
+                .get(&mask.texture)
+                .unwrap();
+            let rows = image
+                .data
+                .as_ref()
+                .unwrap()
+                .chunks_exact(image.width() as usize);
+            let lit = |x: usize| rows.clone().any(|row| row[x] == 255);
+            let follows_host = camera.0 == host || target == left;
+            assert_eq!((lit(4), lit(44)), (follows_host, !follows_host));
+        }
     }
 }

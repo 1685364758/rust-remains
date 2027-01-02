@@ -271,12 +271,12 @@ impl Canvas<'_, '_> {
             tint,
         );
     }
-    fn panel(&mut self, key: &str, title: &str) {
+    fn panel(&mut self, key: &str, title: &str, back: &str) {
         let area = self.area(key);
         self.picture("panel", area);
         self.hit(area, Target::Outside);
         self.localized(&format!("{key}_title"), title);
-        self.button(&format!("{key}_butCancel"), "gui/cancel", Target::Back);
+        self.button(&format!("{key}_butCancel"), back, Target::Back);
     }
 
     fn home(&mut self, t: &mut Title, fills: &mut Assets<FlashFill>, latest: Option<usize>) {

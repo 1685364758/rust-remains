@@ -25,17 +25,11 @@ impl Level {
         // Location.createUnit varies ordinary placements by 0.7..1.1.
         // Use the stable placement code, without advancing the map RNG or
         // consuming the loot rolls again on a load or after leaving a room.
-        // Land.setLocDif raises only enemyLevel, never locks or loot.
-        let difficulty = actor.difficulty + f32::from(actor.campaign.max(0)) * 2.;
-        // UnitTurret uses the integer enemyLevel, independent of the
-        // unrounded locDifLevel used to pick its appearance.
-        let difficulty = if actor.mount.is_some() {
-            difficulty.trunc()
-        } else {
-            difficulty
-        };
+        // Land.setLocDif writes an integer enemyLevel before the roll.
+        // Gear, locks and loot still use the fractional location difficulty.
+        let difficulty = actor.difficulty.trunc() + f32::from(actor.campaign.max(0)) * 2.;
         let value = if actor.hero != 0 || obj.is_boss() {
-            difficulty.trunc()
+            difficulty
         } else {
             let roll = f64::from(crc32fast::hash(obj.code.as_bytes())) / (f64::from(u32::MAX) + 1.);
             (f64::from(difficulty) * (1.1 - 0.4 * roll)).round() as f32
@@ -171,21 +165,22 @@ impl Object {
         if !self.scales_health() {
             return prototype_hp;
         }
+        // Unit.getXmlParam applies easy-mode HP before subclass setLevel.
+        let hp = prototype_hp * self.campaign_health();
         let campaign = self.actor.as_ref().map_or(0, |a| a.campaign.max(0));
         match self.id.as_str() {
-            "thunderhead" => return prototype_hp * (1. + f32::from(campaign) * 0.1),
+            "thunderhead" => return hp * (1. + f32::from(campaign) * 0.1),
             "ttur" => {
-                let hp = prototype_hp * (1. + f32::from(campaign) * 0.5);
+                let hp = hp * (1. + f32::from(campaign) * 0.5);
                 return if thunder::shielded(self) {
                     hp * 10.
                 } else {
                     hp
                 };
             }
-            "destr1" => return prototype_hp,
+            "destr1" => return hp,
             _ => {}
         }
-        let scale = self.campaign_health();
         let level = Level::for_object(self);
         let growth = if self.is_turret() {
             0.2
@@ -210,8 +205,7 @@ impl Object {
             4 => 2.,
             _ => 1.,
         };
-        let health =
-            prototype_hp * scale * (1. + level.value * growth) * level.boss_factor() * elite;
+        let health = hp * (1. + level.value * growth) * level.boss_factor() * elite;
         if self.bound_blade() {
             health * 8.
         } else {
@@ -476,6 +470,26 @@ impl Brain {
             self.level.hero,
         ) + shield;
         Defense::new(amount, (rating * scale - penetration).max(0.), broken)
+    }
+}
+
+#[test]
+#[ignore = "requires compiled encounter data"]
+fn location_level_is_integer_and_finale_targets_keep_easy_health() {
+    let region: crate::room::Region = crate::content::test_game().decode("region").unwrap();
+    let mut unit = region.encounters["rat"].clone();
+    unit.code.clear(); // Zero placement hash gives the upper roll of 1.1.
+    let actor = unit.actor.as_mut().unwrap();
+    actor.difficulty = 10.5;
+    actor.campaign = 0;
+    assert_eq!(unit.encounter_level(), 11.);
+
+    for id in ["thunderhead", "ttur", "destr1"] {
+        unit.id = id.into();
+        for (difficulty, expected) in [(-2, 40.), (-1, 70.), (0, 100.)] {
+            unit.actor.as_mut().unwrap().campaign = difficulty;
+            assert_eq!(unit.leveled_health(100.), expected, "{id} at {difficulty}");
+        }
     }
 }
 

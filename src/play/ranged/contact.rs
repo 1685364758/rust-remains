@@ -28,6 +28,18 @@ impl Flight {
             }
             return Some(impact(entity, self.path.pos, body.material(), key));
         }
+        if self.effects.weapon == Some(strike::PlayerWeapon::Projectile) {
+            for player in avoidance.teammates(self.effects.owner) {
+                let key = Passed::Player(player.id);
+                if !player.bounds.contains(self.path.pos) || self.crossed.contains(&key) {
+                    continue;
+                }
+                if self.hits(distance, player.dexterity) {
+                    return Some(impact(player.entity, self.path.pos, 10, key));
+                }
+                self.crossed.push(key);
+            }
+        }
         loop {
             // A corpse changes ECS archetype. Break ties at a shared sample by
             // room slot, as in the sleeping room, even after a death or revisit.
@@ -428,6 +440,10 @@ impl<'a> Sweep<'a> {
             index: 0,
             step: None,
         }
+    }
+
+    pub(in crate::play) fn is_empty(&self) -> bool {
+        self.shots.is_empty()
     }
 
     pub(in crate::play) fn next(

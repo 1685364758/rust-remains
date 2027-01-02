@@ -44,11 +44,11 @@ impl Journey {
         for cache in land.rooms.values_mut() {
             cache.stop_pursuits();
         }
-        if let Some(run) = self.runs.get(&room.region) {
-            land.runs.insert(room.region.clone(), run.clone());
+        if let Some(run) = self.campaign.runs.get(&room.region) {
+            land.campaign.runs.insert(room.region.clone(), run.clone());
         }
-        land.region.rooms.insert(land.at, room);
-        land.schedule.touch(land.at);
+        land.region.rooms.insert(land.scene.at, room);
+        land.schedule.touch(land.scene.at);
         self.evacuation = Some(Box::new(Evacuation { land, base, sight }));
     }
 
@@ -69,15 +69,15 @@ impl Journey {
         let batch = land.schedule.select(None, slots);
         // A delayed blast can both cancel a first-sighting line and roll
         // limited loot. Both changes belong to the current campaign.
-        std::mem::swap(&mut land.triggers, &mut self.triggers);
-        std::mem::swap(&mut land.book_drops, &mut self.book_drops);
+        std::mem::swap(&mut land.campaign.triggers, &mut self.campaign.triggers);
+        std::mem::swap(&mut land.campaign.book_drops, &mut self.campaign.book_drops);
         simulate(land, &batch);
-        std::mem::swap(&mut land.book_drops, &mut self.book_drops);
-        std::mem::swap(&mut land.triggers, &mut self.triggers);
+        std::mem::swap(&mut land.campaign.book_drops, &mut self.campaign.book_drops);
+        std::mem::swap(&mut land.campaign.triggers, &mut self.campaign.triggers);
         if !land.schedule.active() && !land.traffic.pending() {
             match self.evacuation_snapshot() {
                 Ok(Some(save)) => {
-                    self.visited.insert(save.region.clone(), save);
+                    self.campaign.visited.insert(save.region.clone(), save);
                 }
                 Ok(None) => {}
                 Err(reason) => {
@@ -97,6 +97,7 @@ impl Journey {
         };
         let id = &old.land.region_id;
         let can_revert = self
+            .campaign
             .visited
             .get(id)
             .is_some_and(|saved| &saved.region == id);
@@ -125,7 +126,7 @@ impl Journey {
         {
             visits.insert(save.region.clone(), save);
         }
-        for (id, saved) in &self.visited {
+        for (id, saved) in &self.campaign.visited {
             if keep(id) {
                 visits.entry(id.clone()).or_insert_with(|| saved.clone());
             }
@@ -160,14 +161,14 @@ fn a_delayed_alarm_belongs_to_the_campaign_after_evacuation() {
     };
     clinic.reach_home();
     clinic.step_evacuation(1, |field, _| {
-        field.triggers.insert("first_sighting".into());
+        field.campaign.triggers.insert("first_sighting".into());
     });
-    assert!(clinic.triggers.contains("first_sighting"));
+    assert!(clinic.campaign.triggers.contains("first_sighting"));
     let visits = clinic.saved_visits(|_| true).unwrap();
     assert!(visits["field"].triggers.is_empty());
     clinic.step_evacuation(0, |_, _| {});
-    assert!(clinic.triggers.contains("rbl_visited"));
-    assert!(clinic.triggers.contains("first_sighting"));
+    assert!(clinic.campaign.triggers.contains("rbl_visited"));
+    assert!(clinic.campaign.triggers.contains("first_sighting"));
 }
 
 #[test]
@@ -181,12 +182,15 @@ fn evacuation_falls_back_only_to_the_same_land_and_keeps_running_during_save() {
     };
     assert!(clinic.saved_visits(|_| false).unwrap().is_empty());
     assert!(clinic.saved_visits(|_| true).is_err());
-    clinic.visited.insert(fallback.region.clone(), fallback);
+    clinic
+        .campaign
+        .visited
+        .insert(fallback.region.clone(), fallback);
     assert!(clinic.saved_visits(|_| true).unwrap().contains_key("field"));
     assert!(clinic.evacuation.is_some());
     clinic.step_evacuation(0, |_, _| {});
     assert!(clinic.evacuation.is_none());
-    assert!(clinic.visited.contains_key("field"));
+    assert!(clinic.campaign.visited.contains_key("field"));
 }
 
 #[test]
@@ -218,8 +222,8 @@ fn evacuated_gun_hits_its_own_switch_even_at_the_clinic_coordinates() {
     let mut room = crate::creature::tests::arena();
     room.objects = vec![gun, switch];
     let mut land = Journey::default();
-    land.region.rooms.insert(land.at, room);
-    land.wake_room(land.at);
+    land.region.rooms.insert(land.scene.at, room);
+    land.wake_room(land.scene.at);
     let clinic = Journey {
         evacuation: Some(Box::new(Evacuation {
             land,
@@ -240,7 +244,7 @@ fn evacuated_gun_hits_its_own_switch_even_at_the_clinic_coordinates() {
         .unwrap()
         .land;
     assert!(
-        old.rooms[&old.at]
+        old.rooms[&old.scene.at]
             .motion
             .pending
             .iter()

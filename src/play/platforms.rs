@@ -182,6 +182,7 @@ impl Travel {
         (Vec2::from(path.delta) * fraction, arrived)
     }
 
+    #[cfg(feature = "coop")]
     pub(super) fn forecast(&self, object: &crate::room::Object) -> Self {
         Self {
             returning: self.returning(object),

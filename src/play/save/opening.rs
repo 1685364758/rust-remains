@@ -53,7 +53,7 @@ impl SaveTarget {
 }
 
 #[derive(Clone)]
-pub(crate) struct NewGame {
+pub struct NewGame {
     pub name: String,
     pub appearance: Appearance,
     pub difficulty: u8,
@@ -98,6 +98,14 @@ impl Default for Campaign {
 }
 
 impl Campaign {
+    #[cfg(feature = "coop")]
+    pub(super) fn allow_coop(&self) -> Result<(), &'static str> {
+        if self.rules.hardcore.is_some() {
+            return Err("single-life campaigns cannot join multiplayer");
+        }
+        Ok(())
+    }
+
     pub(super) fn snapshot(stats: &Vitals) -> Self {
         Self {
             name: stats.name.clone(),
@@ -131,7 +139,7 @@ impl Campaign {
 }
 
 impl NewGame {
-    fn campaign(self) -> Result<Campaign, &'static str> {
+    pub(super) fn campaign(self) -> Result<Campaign, &'static str> {
         let [
             _,
             single_life,
@@ -239,34 +247,21 @@ fn fixed_entrance_checkpoints_offer_return_after_activation() {
             .unwrap();
         assert!(point.checkpoint_destination(&journey).is_none());
         point.opened = true;
-        journey.checkpoint = Some((journey.at, point.checkpoint_feet()));
+        journey.checkpoint = Some((journey.scene.at, point.checkpoint_feet()));
         assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
 
         // A regular save point gains the same return action as soon as the map clears.
         point.teleporter = false;
         assert!(!point.offers_action(&journey));
-        journey.triggers.insert(format!("passed_{id}"));
+        journey.campaign.triggers.insert(format!("passed_{id}"));
         assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
-        journey.triggers.insert("noreturn".into());
+        journey.campaign.triggers.insert("noreturn".into());
         assert!(!point.offers_action(&journey));
     }
 }
 
-impl Session<'_, '_> {
-    fn new_game(
-        &mut self,
-        commands: &mut Commands,
-        storage: &mut Storage,
-        setup: NewGame,
-    ) -> Result<Option<usize>, String> {
-        let skip = setup.options[0];
-        let campaign = setup.campaign()?;
-        let slot = campaign.rules.hardcore.map(usize::from);
-        if let Some(i) = slot
-            && platform::exists(&storage.path(i)).map_err(|e| e.to_string())?
-        {
-            return Err("single-life slot no longer empty".into());
-        }
+impl SaveData<'_> {
+    pub(super) fn start(self, campaign: Campaign, skip: bool) -> Result<Prepared, String> {
         // Game.init: skipping starts at the Resistance itself, never a
         // later room in the underground training area.
         let id = if skip { Journey::HOME } else { "begin" };
@@ -276,19 +271,65 @@ impl Session<'_, '_> {
             .for_campaign(campaign.difficulty);
         let (mut journey, room) = Journey::enter(region, None)?;
         if skip {
-            journey.triggers.insert("dial_dialCalam2".into());
+            journey.campaign.triggers.insert("dial_dialCalam2".into());
         }
-        let (actor, down) = arrival(&journey, &room, false)?;
+        let (player, down) = arrival(&journey, &room, false)?;
         let mut stats = Vitals::new(self.data.physiology);
         campaign.apply(&mut stats);
         stats.medical = room.base;
         if skip {
             stats.progress.perks.insert("levitation".into(), 1);
         }
-        stats.recalculate(&self.data);
-        let bag = Inventory::new_game(&self.catalog, skip);
+        stats.recalculate(self.data);
+        let bag = Inventory::new_game(self.catalog, skip);
+        // The title pauses fixed time. Rendering can precede the first step.
+        let mut vision = vision::Vision::default();
+        vision.enter(&room, journey.scene.at, &player);
+        Ok(Prepared {
+            journey,
+            room,
+            vision,
+            drops: Vec::new(),
+            player,
+            down,
+            bag,
+            stats,
+        })
+    }
+}
+
+impl Session<'_, '_> {
+    pub(super) fn new_game(
+        &mut self,
+        commands: &mut Commands,
+        storage: &mut Storage,
+        setup: NewGame,
+        multiplayer: bool,
+    ) -> Result<Option<usize>, String> {
+        let skip = multiplayer || setup.options[0];
+        let campaign = setup.campaign()?;
+        #[cfg(feature = "coop")]
+        if multiplayer {
+            campaign.allow_coop()?;
+        }
+        let slot = campaign.rules.hardcore.map(usize::from);
+        if let Some(i) = slot
+            && platform::exists(&storage.path(i)).map_err(|e| e.to_string())?
+        {
+            return Err("single-life slot no longer empty".into());
+        }
+        let Prepared {
+            journey,
+            room,
+            vision,
+            drops,
+            player,
+            down,
+            bag,
+            stats,
+        } = self.resources().start(campaign, skip)?;
         let story = if skip {
-            StoryState::arrived(true, id, down, None)
+            StoryState::arrived(true, &room.region, down, None)
         } else {
             StoryState::tutorial()
         };
@@ -299,17 +340,8 @@ impl Session<'_, '_> {
         storage.played = 0;
         storage.last_auto = self.fixed.elapsed();
         storage.last_auto_error = None;
-        // The title pauses fixed time. Rendering may run before the first
-        // simulation step, so publish the room and its initial sight together.
-        let mut vision = vision::Vision::default();
-        vision.enter(&room, journey.at, &actor);
-        let destination = self.reset_actor(commands, &room, actor, bag, stats);
-        self.install_world(
-            commands,
-            destination,
-            (journey, room, vision, Vec::new()),
-            story,
-        );
+        let destination = self.reset_actor(commands, &room, player, bag, stats);
+        self.install_world(commands, destination, (journey, room, vision, drops), story);
         Ok(slot)
     }
 
@@ -321,14 +353,16 @@ impl Session<'_, '_> {
         request: Start,
     ) -> Result<(), String> {
         let slot = match request {
-            Start::New(setup) => self.new_game(commands, storage, setup)?,
+            Start::New(setup) => self.new_game(commands, storage, setup, self.multiplayer())?,
             Start::Load(source) => {
                 let (path, slot) = match source {
                     SaveTarget::Slot(i) if i <= 10 => (storage.path(i), Some(i)),
                     SaveTarget::Slot(_) => return Err("unknown slot".into()),
                     SaveTarget::File(path) => (path, None),
                 };
-                let save = self.read_save(storage, &path, slot)?;
+                let save = storage
+                    .read(&path, slot, self.resources())
+                    .map_err(|e| e.to_string())?;
                 let slot = save.campaign.rules.hardcore.map(usize::from);
                 self.restore(commands, storage, save)?;
                 slot
@@ -372,7 +406,9 @@ impl Session<'_, '_> {
             return true;
         }
         let stats = &self.actor.2;
-        if let Some(slot) = stats.progress.rules.hardcore.filter(|_| stats.health <= 0.) {
+        if !self.multiplayer()
+            && let Some(slot) = stats.progress.rules.hardcore.filter(|_| stats.health <= 0.)
+        {
             // UnitPlayer.die saves a memorial in the only permitted slot.
             // Never overwrite another slot or perform a checkpoint revival.
             let index = usize::from(slot);

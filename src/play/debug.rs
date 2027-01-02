@@ -13,6 +13,7 @@ pub(crate) struct FullVision(pub bool);
 
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<FullVision>()
+        .add_message::<Notice>()
         .add_message::<Teleport>()
         .add_systems(
             RunFixedMainLoop,
@@ -33,8 +34,7 @@ pub(crate) fn install(app: &mut App) {
         );
 }
 
-// The console pauses fixed ticks. Keep requests on their target entities
-// until play resumes. Resetting the room retires its pending executions.
+// Single-player pauses while typing. A reset retires pending executions.
 #[derive(Component)]
 pub(crate) struct Execute;
 
@@ -85,8 +85,8 @@ fn destination(
     actor: &Player,
 ) -> Option<(crate::room::RoomKey, Vec2)> {
     let (to, point) = match request {
-        Teleport::Point(p) => (journey.at, Some(p)),
-        Teleport::Spawn => (journey.at, Some(room.spawn_point()?)),
+        Teleport::Point(p) => (journey.scene.at, Some(p)),
+        Teleport::Spawn => (journey.scene.at, Some(room.spawn_point()?)),
         Teleport::Checkpoint => {
             let (key, p) = journey.checkpoint?;
             (key, Some(p))
@@ -95,7 +95,7 @@ fn destination(
         Teleport::Quests => (journey.region.start, None),
         Teleport::Camp => return None,
     };
-    let dest = if to == journey.at {
+    let dest = if to == journey.scene.at {
         room
     } else {
         journey.region.rooms.get(&to)?
@@ -162,7 +162,7 @@ fn teleport(
         notices.write(Notice("console/blocked"));
         return;
     };
-    if key != journey.at {
+    if key != journey.scene.at {
         if !journey.debug_passage(key, feet) {
             notices.write(Notice("console/unavailable"));
             return;
@@ -202,15 +202,16 @@ impl FreshRoom {
         let base = atlas.baseline(&current.region, journey, stats.difficulty)?;
         // Only the land entrance needs a spawn marker. Interior and trial
         // rooms use the same coordinate override as scripted travel.
-        let (mut initial, mut room) = Journey::enter_with_triggers(base, None, &journey.triggers)?;
+        let (mut initial, mut room) =
+            Journey::enter_with_triggers(base, None, &journey.campaign.triggers)?;
         let mut floor = initial.take_floor();
-        initial.arrive_at(journey.at, &mut room, &mut floor)?;
+        initial.arrive_at(journey.scene.at, &mut room, &mut floor)?;
         if room.name != current.name {
             return Err("room does not match the installed floor".into());
         }
         initial.detect_metal(&room, data, stats);
         floor.extend(initial.take_floor());
-        let color = initial.region.colors.remove(&journey.at);
+        let color = initial.region.colors.remove(&journey.scene.at);
         room.refresh_residents(journey, false);
         let feet = room
             .safe_feet(actor.feet, actor.size(&room))
@@ -232,24 +233,28 @@ fn reset(
     data: Res<crate::pip_data::PipData>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
-    mut vision: crate::LocalActor<&mut vision::Vision>,
     story: Res<StoryState>,
     entities: Query<(Entity, Option<&Drop>), LocalEntities>,
     catalog: Res<Catalog>,
     mut rolls: ResMut<LootRolls>,
     real: Res<Time<Real>>,
-    player: crate::LocalActor<(
+    mut players: Query<(
         Entity,
+        &PlayerId,
         &mut Player,
         &mut Position,
         &mut Vitals,
         &mut Inventory,
+        &mut ranged::Aim,
+        &mut swing::Swing,
+        &mut sats::Sats,
+        &mut vision::Vision,
     )>,
-    mut aim: crate::LocalActor<&mut ranged::Aim>,
-    mut swing: crate::LocalActor<&mut swing::Swing>,
-    mut sats: crate::LocalActor<&mut sats::Sats>,
 ) {
-    let (entity, mut actor, mut position, mut stats, mut inventory) = player.into_inner();
+    let (_, _, actor, _, stats, mut inventory, ..) = players
+        .iter_mut()
+        .find(|(_, id, ..)| **id == PlayerId::HOST)
+        .unwrap();
     if !story.can_travel() || journey.travel.is_some() || stats.health <= 0. {
         commands.write_message(Notice("console/unavailable"));
         return;
@@ -286,22 +291,43 @@ fn reset(
     spawn_environment(&mut commands, &room, &journey, default());
     loot::restore_floor(&mut commands, fresh.floor);
 
-    actor.velocity = Vec2::ZERO;
-    actor.outward = Vec2::ZERO;
-    actor.strike = None;
-    actor.enter_room(&room, fresh.feet, None);
-    position.0 = actor.center(&room);
-    stats.enter_room();
-    inventory.reset_primary();
-    aim.move_to(position.0);
-    swing.move_to(position.0);
-    sats.clear();
-    commands
-        .entity(entity)
-        .insert(crate::creature::Senses::default());
-    commands.entity(entity).insert(Focus::default());
+    // Every occupant loses references to the old room. Restored terrain
+    // can also cover a guest whose feet were clear before the reset.
+    for (
+        entity,
+        id,
+        mut actor,
+        mut position,
+        mut stats,
+        mut bag,
+        mut aim,
+        mut swing,
+        mut sats,
+        mut vision,
+    ) in &mut players
+    {
+        let feet = if *id == PlayerId::HOST {
+            fresh.feet
+        } else {
+            room.safe_feet(actor.feet, actor.size(&room))
+                .unwrap_or(fresh.feet)
+        };
+        actor.velocity = Vec2::ZERO;
+        actor.outward = Vec2::ZERO;
+        actor.strike = None;
+        actor.enter_room(&room, feet, None);
+        position.0 = actor.center(&room);
+        stats.enter_room();
+        bag.reset_primary();
+        aim.move_to(position.0);
+        swing.move_to(position.0);
+        sats.clear();
+        commands
+            .entity(entity)
+            .insert((crate::creature::Senses::default(), Focus::default()));
+        vision.rediscover(&room, journey.scene.at, &actor);
+    }
     commands.insert_resource(ranged::Flights::default());
-    vision.rediscover(&room, journey.at, &actor);
     // The room key has not changed. Explicitly invalidate the terrain,
     // lighting, hazard and camera views that key off an ordinary load.
     commands.write_message(save::Loaded);
@@ -335,8 +361,8 @@ fn reset_restores_a_spent_room_but_keeps_the_character_and_neighbour() {
     let other = journey.region.rooms.get_mut(&neighbour).unwrap();
     other.tiles[0].solid = !other.tiles[0].solid;
     let solid = other.tiles[0].solid;
-    journey.triggers.insert("quest/test/done".into());
-    journey.spotted(None);
+    journey.campaign.triggers.insert("quest/test/done".into());
+    journey.spotted(PlayerId::HOST, None);
     assert!(journey.discovered(&room.region));
     let data: crate::pip_data::PipData = game.decode("pip").unwrap();
     let mut stats = Vitals::new(data.physiology);
@@ -363,9 +389,9 @@ fn reset_restores_a_spent_room_but_keeps_the_character_and_neighbour() {
     assert!(room.objects[enemy].hp > 0.);
     assert!(!room.objects[chest].opened && !room.objects[chest].contents.is_empty());
     let journey = world.resource::<Journey>();
-    assert_eq!(journey.at, at);
+    assert_eq!(journey.scene.at, at);
     assert_eq!(journey.region.rooms[&neighbour].tiles[0].solid, solid);
-    assert!(journey.triggers.contains("quest/test/done"));
+    assert!(journey.campaign.triggers.contains("quest/test/done"));
     assert!(!journey.discovered(&room.region));
 }
 

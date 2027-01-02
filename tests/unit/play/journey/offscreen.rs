@@ -306,7 +306,7 @@ fn missed_shot_brings_a_listener_to_the_exit_without_spotting_the_player() {
     room.objects = vec![listener, guard];
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.at = [0; 3];
+    journey.scene.at = [0; 3];
     journey.region.rooms.insert(key, room);
     let route = Pursuit::through([0; 3], vec2(7.99, 1.5));
     let mut schedule = arena_schedule(&mut world, journey);
@@ -326,6 +326,63 @@ fn missed_shot_brings_a_listener_to_the_exit_without_spotting_the_player() {
         assert_eq!(heard.health.0, 50.);
         assert!(!j.in_battle());
     }
+}
+
+#[cfg(feature = "coop")]
+#[test]
+#[ignore = "requires the compiled inventory"]
+fn guest_in_another_room_keeps_shot_ownership_and_requested_pit_loot() {
+    let (mut main, ..) = strike::mortal_target();
+    let host = main
+        .query_filtered::<Entity, With<Player>>()
+        .single(&main)
+        .unwrap();
+    main.entity_mut(host)
+        .insert(crate::creature::Senses::with_socks());
+    let key = [3, 0, 0];
+    let owner = PlayerId(1);
+    let mut other = World::new();
+    let guest = other
+        .spawn((
+            owner,
+            Player::new(Vec2::X),
+            Vitals::new(main.resource::<PipData>().physiology),
+            Inventory::default(),
+        ))
+        .id();
+    other.init_resource::<coop::Session>();
+    other.resource_mut::<coop::Session>().seats = vec![None, Some(guest)];
+    main.init_resource::<active::Rooms>();
+    main.resource_mut::<active::Rooms>().live.insert(key, other);
+    let mut state = bevy::ecs::system::SystemState::<Effects>::new(&mut main);
+    let fx = &mut state.get_mut(&mut main).unwrap();
+    let (at, shooter) = participant(&fx.players, fx.rooms.as_deref(), owner);
+    assert_eq!((at, shooter.actor.feet), (Some(key), Vec2::X));
+    let route = Neighbour {
+        key,
+        offset: Vec2::ZERO,
+        main: false,
+    };
+    assert!(!fx.pacified(Some(&route), None));
+    assert!(!fx.pacified(None, None));
+    let mut drop = Drop::discarded(
+        crate::room::LootSpec::test_item("potion_rat", [0.5; 2]),
+        Vec2::ZERO,
+        &mut fx.rolls.0,
+    );
+    drop.take(owner);
+    let drop = drop.retire(false, false);
+    let id = drop.item(&fx.catalog);
+    let (mut collector, recipient) = loot::recover_at(
+        &mut fx.players,
+        loot::Pit::Away(fx.rooms.as_deref_mut()),
+        |id| drop.requested(id),
+        (&mut fx.rolls, &fx.data, &fx.catalog),
+    );
+    fx.receipts.recover_drop(&drop, &mut collector, recipient);
+    assert_eq!(main.get::<Inventory>(host).unwrap().quantity(id), 0);
+    let world = &main.resource::<active::Rooms>().live[&key];
+    assert_eq!(world.get::<Inventory>(guest).unwrap().quantity(id), 1);
 }
 
 #[test]
@@ -476,7 +533,7 @@ fn a_remote_hit_provokes_witnesses_but_only_survivors_relay_the_attacker() {
     assert!(!residents[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!residents[&1].brain.tracks_player() && !journey.in_battle());
     let survivors = &journey.rooms[&nearby].creatures;
-    assert!(journey.triggers.contains("first_sighting"));
+    assert!(journey.campaign.triggers.contains("first_sighting"));
     assert!(survivors[&0].brain.hostility.player(PlayerId::HOST));
     assert!(survivors[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!survivors[&2].brain.tracks_player());
@@ -610,7 +667,7 @@ fn broken_security_fires_once_in_the_room_of_the_breach() {
     // The last shots have hit the door when the room's lease expires.
     // A queued blast in the same room has not yet hit the safe.
     for _ in 0..20 * crate::SIMULATION_HZ {
-        journey.schedule.begin(journey.at);
+        journey.schedule.begin(journey.scene.at);
     }
     for y in 1..=2 {
         journey.resident_wall(
@@ -646,7 +703,7 @@ fn broken_security_fires_once_in_the_room_of_the_breach() {
     schedule.run(&mut world);
     let journey = world.resource::<Journey>();
     let after = &journey.rooms[&key].after;
-    assert!(after.alert.active() && !journey.alert.active());
+    assert!(after.alert.active() && !journey.scene.alert.active());
     assert_eq!(after.bells.len(), 1);
     assert!(
         journey.region.rooms[&key].objects[..2]
@@ -691,7 +748,7 @@ fn late_blast_stays_in_its_room_and_runs_once_on_either_side_of_a_return() {
         actor.outward = Vec2::X;
         world.entity_mut(avatar).insert(actor);
         world.run_system_once(cross).unwrap();
-        assert_eq!(world.resource::<Journey>().at, east);
+        assert_eq!(world.resource::<Journey>().scene.at, east);
         assert!(world.resource::<Messages<Burst>>().is_empty());
         assert_eq!(
             world.resource::<Journey>().rooms[&[0; 3]].after.next.len(),
@@ -707,7 +764,7 @@ fn late_blast_stays_in_its_room_and_runs_once_on_either_side_of_a_return() {
         back.outward = Vec2::NEG_X;
         world.entity_mut(avatar).insert(back);
         world.run_system_once(cross).unwrap();
-        assert_eq!(world.resource::<Journey>().at, [0; 3]);
+        assert_eq!(world.resource::<Journey>().scene.at, [0; 3]);
         assert_eq!(
             world.resource::<Messages<Burst>>().len(),
             usize::from(immediate)
@@ -776,6 +833,9 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
     let lower = [upper[0], upper[1] + 1, upper[2]];
     let mut journey = Journey::default();
     let mut source = crate::creature::tests::arena();
+    for tile in &mut source.tiles[..6] {
+        tile.hp = 10.;
+    }
     source.tiles[6] = default();
     journey.region.rooms.insert(upper, source);
     journey
@@ -819,9 +879,8 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
         assert_eq!(charges.len(), 3);
         assert!(charges[1].item.foot().y > charges[0].item.foot().y);
         let source = journey.region.rooms.get_mut(&upper).unwrap();
-        for tile in &mut source.tiles[..6] {
-            tile.solid = false;
-            tile.broken = true;
+        for i in 0..6 {
+            source.open_breach(i);
         }
     }
     for _ in 0..crate::SIMULATION_HZ {
@@ -954,7 +1013,10 @@ fn a_grenade_left_in_the_departure_room_hits_residents_and_switches_once() {
     let mut journal = Schedule::default();
     journal.add_systems(quests::resolve);
     journal.run(&mut world);
-    assert_eq!(world.resource::<Journey>().defeats.get(&id), Some(&1));
+    assert_eq!(
+        world.resource::<Journey>().campaign.defeats.get(&id),
+        Some(&1)
+    );
 }
 
 #[test]

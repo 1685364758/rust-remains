@@ -10,6 +10,8 @@ pub mod data;
 pub use data::{ActorAction, GroupAction, StoryCommand};
 #[cfg(feature = "client")]
 mod view;
+#[cfg(all(feature = "client", feature = "coop"))]
+pub(crate) use view::StoryView;
 #[cfg(feature = "client")]
 pub(crate) use view::{lesson::Lessons, player_name};
 
@@ -18,13 +20,13 @@ use crate::{
     content::Pack,
     inventory::Inventory,
     options::GameOptions,
-    play::Journey,
+    play::{Journey, PlayerId},
     progression::Progress,
     room::{Clip, Effect, REFERENCE_HZ},
 };
 use bevy::{prelude::*, window::WindowEvent};
 use data::{Action, Motion, Programs, Step, Texts};
-use std::{collections::VecDeque, io};
+use std::{collections::VecDeque, io, sync::Arc};
 
 #[derive(Message, Debug, Clone)]
 pub enum StoryRequest {
@@ -32,6 +34,17 @@ pub enum StoryRequest {
     Message { id: String, down: bool },
     Dialog(String),
     TrialHelp,
+    FromRoom(Arc<RoomScript>),
+}
+
+/// The host runs the timeline, even when an action originated elsewhere.
+#[derive(Debug)]
+pub struct RoomScript {
+    #[cfg(feature = "coop")]
+    pub(crate) region: String,
+    #[cfg(feature = "coop")]
+    pub(crate) at: crate::room::RoomKey,
+    pub(crate) request: StoryRequest,
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +83,14 @@ impl StoryCommand {
 }
 
 impl Content {
+    #[cfg(test)]
+    pub(crate) fn test_programs() -> Self {
+        Self {
+            programs: crate::content::test_game().decode("story").unwrap(),
+            texts: default(),
+        }
+    }
+
     pub(crate) fn destination(&self, script: &str) -> Option<&str> {
         self.programs
             .scripts
@@ -91,7 +112,7 @@ impl Content {
         let speaker = self.programs.speakers.get(actor)?;
         let armor = inventory.worn().map(|id| catalog.get(id).name.as_ref());
         let barter = progress.rank("barter");
-        let flags = &journey.triggers;
+        let flags = &journey.campaign.triggers;
         speaker.conversations.iter().find(|c| {
             progress.level >= c.level
                 && barter >= c.barter
@@ -161,6 +182,7 @@ impl Content {
 }
 
 struct Running {
+    origin: Option<Arc<RoomScript>>,
     script: String,
     owner: String,
     next: usize,
@@ -242,7 +264,8 @@ pub struct StoryState {
     camera_target: Option<String>,
     cinema: Option<cinema::Playback>,
     good_ending: bool,
-    queue: VecDeque<StoryRequest>,
+    queue: VecDeque<(StoryRequest, Option<Arc<RoomScript>>)>,
+    pub(crate) room_commands: Vec<(Arc<RoomScript>, StoryCommand)>,
     click: Option<MouseButton>,
     revision: u64,
 }
@@ -267,6 +290,7 @@ impl Default for StoryState {
             cinema: None,
             good_ending: false,
             queue: default(),
+            room_commands: default(),
             click: None,
             revision: 0,
         }
@@ -347,7 +371,11 @@ impl StoryState {
     /// Manual travel replaces this state, so it must not discard those steps.
     /// A script's own GoToLand instruction still calls depart directly.
     pub(crate) fn can_travel(&self) -> bool {
-        !self.input_blocked() && self.running.is_none() && self.queue.is_empty()
+        !self.input_blocked() && self.scripts_idle()
+    }
+
+    pub(crate) fn scripts_idle(&self) -> bool {
+        self.running.is_none() && self.queue.is_empty()
     }
 
     pub fn can_save(&self) -> bool {
@@ -361,7 +389,7 @@ impl StoryState {
     // Movement can continue before a script disables its area or marks
     // a conversation complete. Don't enqueue its owner again in that gap.
     pub(crate) fn owner_busy(&self, code: &str) -> bool {
-        self.running_for(code) || self.queue.iter().any(|request| {
+        self.running_for(code) || self.queue.iter().any(|(request, _)| {
             matches!(request, StoryRequest::Script { owner, .. } if !code.is_empty() && owner == code)
         })
     }
@@ -403,6 +431,15 @@ impl StoryState {
     /// returns control. An opaque fade by itself only masks input.
     pub(crate) fn control_locked(&self) -> bool {
         !self.control || self.defeat > 0.
+    }
+
+    /// The story may change the world, but it directs only the host's avatar.
+    pub(crate) fn for_actor(&self, id: PlayerId) -> Option<&Self> {
+        (id == PlayerId::HOST).then_some(self)
+    }
+
+    pub(crate) fn controls(&self, id: PlayerId) -> bool {
+        self.for_actor(id).is_some_and(Self::control_locked)
     }
 
     pub fn input_blocked(&self) -> bool {
@@ -486,10 +523,22 @@ impl StoryState {
         self.revision += 1;
     }
 
-    fn execute(&mut self, step: &Step, owner: &str, out: &mut MessageWriter<StoryCommand>) {
+    fn execute(
+        &mut self,
+        step: &Step,
+        owner: &str,
+        origin: Option<&Arc<RoomScript>>,
+        out: &mut MessageWriter<StoryCommand>,
+    ) {
         match &step.action {
             Action::Command(command) => {
                 let command = command.for_owner(owner);
+                if let Some(origin) = origin
+                    && command.targets_room()
+                {
+                    self.room_commands.push((origin.clone(), command));
+                    return;
+                }
                 if let StoryCommand::Actor(id, ActorAction::Show) = &command {
                     self.camera_target = (!id.is_empty()).then(|| id.clone());
                 }
@@ -574,7 +623,7 @@ impl StoryState {
             if options.dialogue
                 || !matches!(step.action, Action::Dialog(_) | Action::LandLevel(_, _))
             {
-                self.execute(step, &running.owner, out);
+                self.execute(step, &running.owner, running.origin.as_ref(), out);
             }
             running.next += 1;
             running.delay = step.frames;
@@ -663,6 +712,11 @@ impl StoryState {
     }
 }
 
+pub(crate) fn install_mouse(app: &mut App) {
+    app.init_resource::<GameOptions>()
+        .add_systems(PreUpdate, mouse);
+}
+
 fn mouse(
     #[cfg(feature = "client")] capture: Option<Res<crate::input::UiCapture>>,
     mut events: MessageReader<WindowEvent>,
@@ -676,7 +730,7 @@ fn mouse(
         .is_some_and(|c| c.wait != Wait::Timed)
         || state.cinema.as_ref().is_some_and(|scene| scene.reading);
     #[cfg(feature = "client")]
-    let listening = listening && !capture.is_some_and(|c| c.console);
+    let listening = listening && !capture.as_ref().is_some_and(|c| c.console || c.modal);
     if clock.is_paused() || !listening {
         events.clear();
         state.click = None;
@@ -686,9 +740,11 @@ fn mouse(
     // Preserve event order only within this batch.
     #[cfg(feature = "client")]
     let mut cursor = None;
-    for event in events.read() {
+    for (event, _id) in events.read_with_id() {
         #[cfg(feature = "client")]
-        if help.consume(&mut state, event, &mut cursor) {
+        if capture.as_ref().is_some_and(|c| c.consumed(_id.id))
+            || help.consume(&mut state, event, &mut cursor)
+        {
             continue;
         }
         match event {
@@ -708,17 +764,18 @@ fn mouse(
     }
 }
 
-fn play(
+pub(crate) fn play(
     time: Res<Time<Fixed>>,
     (content, options): (Res<Content>, Res<GameOptions>),
     mut state: ResMut<StoryState>,
     mut requests: MessageReader<StoryRequest>,
     levels: Option<MessageReader<crate::play::LevelUp>>,
     (journey, room): (Option<Res<Journey>>, Option<Res<crate::room::Room>>),
+    #[cfg(feature = "coop")] session: Option<Res<crate::play::coop::Session>>,
     mut commands: MessageWriter<StoryCommand>,
 ) {
     // Pers.repGood controls both the graveyard score and the epilogue.
-    state.good_ending = journey.is_some_and(|j| j.objectives.reputation >= 70);
+    state.good_ending = journey.is_some_and(|j| j.campaign.objectives.reputation >= 70);
     state.phase += time.delta_secs() * REFERENCE_HZ;
     while state.phase >= 1. {
         state.phase -= 1.;
@@ -729,6 +786,10 @@ fn play(
         return;
     }
     for request in requests.read() {
+        let (request, origin) = match request {
+            StoryRequest::FromRoom(source) => (&source.request, Some(source)),
+            _ => (request, None),
+        };
         if let StoryRequest::Message { id, down } = request {
             // Area titles come from the UI language pack, like arrived().
             if id.starts_with("map/") || content.texts.lines.contains_key(id) {
@@ -750,10 +811,10 @@ fn play(
             // Script.start dispatches untimed programs in one pass, even
             // while another program is waiting for a dialogue click.
             for step in steps {
-                state.execute(step, owner, &mut commands);
+                state.execute(step, owner, origin, &mut commands);
             }
         } else {
-            state.queue.push_back(request.clone());
+            state.queue.push_back((request.clone(), origin.cloned()));
         }
     }
     if let Some(mut levels) = levels {
@@ -765,11 +826,12 @@ fn play(
     }
     if state.running.is_none()
         && state.caption.is_none()
-        && let Some(request) = state.queue.pop_front()
+        && let Some((request, origin)) = state.queue.pop_front()
     {
         match request {
             StoryRequest::Script { id, owner } if content.programs.scripts.contains_key(&id) => {
                 state.running = Some(Running {
+                    origin,
                     script: id,
                     owner,
                     next: 0,
@@ -790,15 +852,33 @@ fn play(
             other => warn!("Missing tutorial data for {other:?}"),
         }
     }
+    // A clinic transfer can start while the host is reading a guest's
+    // pickup dialogue. Keep the scene visible until the host answers.
+    #[cfg(feature = "coop")]
+    if session.is_some()
+        && state.departure.is_some()
+        && state.caption.is_some()
+        && !state.scripts_idle()
+    {
+        state.departure = Some(0.);
+    }
+}
+
+pub(crate) fn install_simulation(app: &mut App) {
+    actor::install(app);
+    app.add_systems(
+        FixedUpdate,
+        play.in_set(StoryStep)
+            .in_set(crate::play::Authority::Campaign)
+            .run_if(resource_exists::<Content>),
+    );
 }
 
 pub struct StoryPlugin;
 impl Plugin for StoryPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<GameOptions>()
-            .add_systems(PreUpdate, mouse)
-            .add_systems(FixedUpdate, play.in_set(StoryStep));
-        actor::install(app);
+        install_mouse(app);
+        install_simulation(app);
         #[cfg(feature = "client")]
         if app.world().contains_resource::<AssetServer>() {
             app.add_plugins(view::StoryView);
@@ -828,6 +908,67 @@ mod tests {
     };
     use std::time::Duration;
 
+    fn script_world(programs: Programs) -> (World, Schedule) {
+        let mut world = World::new();
+        world.insert_resource(Content {
+            programs,
+            texts: default(),
+        });
+        world.init_resource::<Time<Fixed>>();
+        world.init_resource::<GameOptions>();
+        world.init_resource::<StoryState>();
+        world.init_resource::<Messages<StoryRequest>>();
+        world.init_resource::<Messages<StoryCommand>>();
+        world.init_resource::<Messages<crate::play::LevelUp>>();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(play);
+        (world, schedule)
+    }
+
+    #[cfg(feature = "coop")]
+    #[test]
+    fn a_guest_script_waits_for_the_host_and_sends_only_the_switch_back() {
+        let mut programs = Programs::default();
+        programs.scripts.insert(
+            "diary".into(),
+            [
+                Action::Dialog("note".into()),
+                Action::Command(StoryCommand::SetOpen("this".into(), true)),
+                Action::Command(StoryCommand::Xp(5000)),
+            ]
+            .map(|action| Step { frames: 0, action })
+            .into(),
+        );
+        let (mut world, mut schedule) = script_world(programs);
+        let origin = Arc::new(RoomScript {
+            region: "sewer".into(),
+            at: [2, 3, 0],
+            request: StoryRequest::Script {
+                id: "diary".into(),
+                owner: "gate".into(),
+            },
+        });
+        world.write_message(StoryRequest::FromRoom(origin.clone()));
+        schedule.run(&mut world);
+        let mut state = world.resource_mut::<StoryState>();
+        assert!(state.caption.is_some() && state.room_commands.is_empty());
+        state.click = Some(MouseButton::Right);
+        state.phase = 2.;
+        schedule.run(&mut world);
+        assert_eq!(
+            world
+                .resource_mut::<Messages<StoryCommand>>()
+                .drain()
+                .collect::<Vec<_>>(),
+            [StoryCommand::Note("note".into()), StoryCommand::Xp(5000)]
+        );
+        let [(source, command)] = world.resource::<StoryState>().room_commands.as_slice() else {
+            panic!("missing switch command");
+        };
+        assert!(Arc::ptr_eq(source, &origin));
+        assert_eq!(*command, StoryCommand::SetOpen("gate".into(), true));
+    }
+
     #[test]
     fn untimed_exit_runs_in_order_during_a_dialogue_without_taking_its_clock() {
         let mut programs = Programs::default();
@@ -851,19 +992,7 @@ mod tests {
                 step(Action::Command(StoryCommand::Passed)),
             ],
         );
-        let mut world = World::new();
-        world.insert_resource(Content {
-            programs,
-            texts: default(),
-        });
-        world.init_resource::<Time<Fixed>>();
-        world.init_resource::<GameOptions>();
-        world.init_resource::<StoryState>();
-        world.init_resource::<Messages<StoryRequest>>();
-        world.init_resource::<Messages<StoryCommand>>();
-        world.init_resource::<Messages<crate::play::LevelUp>>();
-        let mut schedule = Schedule::default();
-        schedule.add_systems(play);
+        let (mut world, mut schedule) = script_world(programs);
         for (id, owner) in [("talk", "speaker"), ("exit", "sensor")] {
             world.write_message(StoryRequest::Script {
                 id: id.into(),
@@ -954,7 +1083,7 @@ mod tests {
                 ];
                 for action in script {
                     let step = Step { action, frames: 0 };
-                    state.execute(&step, "", &mut out);
+                    state.execute(&step, "", None, &mut out);
                     if step.destination().is_some() {
                         state.depart();
                     }
@@ -1043,10 +1172,7 @@ mod tests {
     #[ignore = "requires the compiled storm handoff"]
     fn storm_handoff_blocks_manual_travel_until_the_next_quest_even_when_skipping() {
         use bevy::ecs::system::RunSystemOnce;
-        let content = Content {
-            programs: crate::content::test_game().decode("story").unwrap(),
-            texts: default(),
-        };
+        let content = Content::test_programs();
         let mut world = World::new();
         world.init_resource::<Messages<StoryCommand>>();
         world
@@ -1058,6 +1184,7 @@ mod tests {
                     };
                     let mut state = StoryState {
                         running: Some(Running {
+                            origin: None,
                             script: "npc/steel/dialStorm5".into(),
                             owner: "speaker".into(),
                             next: 0,

@@ -211,8 +211,8 @@ fn control_off_protects_the_revival_window_but_keeps_pre_hit_effects() {
     let mut player = Player::new(Vec2::ZERO);
     let mut bag = Inventory::default();
     let mut focus = Focus::default();
-    let mut impact = |story: &StoryState, stats: &mut Vitals, player: &mut Player| {
-        let gear = Protection::default().during(story);
+    let mut impact = |story: &StoryState, id, stats: &mut Vitals, player: &mut Player| {
+        let gear = Protection::default().during(story, id);
         gear.knockback(player, Vec2::X * 100.);
         gear.hit_with_impact(player, stats, 25., 0, &mut bag, &mut focus);
         gear.discharge(player, stats, 5., &mut bag, &mut focus);
@@ -220,18 +220,18 @@ fn control_off_protects_the_revival_window_but_keeps_pre_hit_effects() {
     let hp = stats.health;
     stats.spells.shield = 75.;
     story.control = false;
-    impact(&story, &mut stats, &mut player);
+    impact(&story, PlayerId::HOST, &mut stats, &mut player);
     assert!(player.staggered());
     assert_eq!(stats.spells.shield, 75.);
     story.control = true;
     story.defeat = 200.;
-    impact(&story, &mut stats, &mut player);
+    impact(&story, PlayerId::HOST, &mut stats, &mut player);
     assert_eq!(
         (stats.health, stats.spells.shield, player.velocity),
         (hp, 75., Vec2::ZERO)
     );
-    story.defeat = 0.;
-    impact(&story, &mut stats, &mut player);
+    // A guest is still vulnerable during the host’s defeat sequence.
+    impact(&story, PlayerId(1), &mut stats, &mut player);
     assert!(stats.health < hp && stats.spells.shield < 75. && player.velocity.x > 0.);
 }
 

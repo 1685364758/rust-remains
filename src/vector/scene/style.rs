@@ -39,6 +39,7 @@ enum Slot {
     Face,
     Outfit,
     Head,
+    CharacterDetail,
 }
 
 #[derive(Deserialize)]
@@ -216,27 +217,24 @@ fn both_wings_keep_their_shoulders_fixed_across_the_full_flap() {
 }
 
 #[test]
+#[ignore = "requires the compiled player drawings"]
 fn stand_isolates_garments_without_changing_worn_previews() {
-    let outfit = Part {
-        slot: Slot::Outfit,
-        frames: Box::new([1, 2]),
+    let lib = &crate::content::VECTOR;
+    let portrait = lib.roots["portrait"];
+    let visible = |view, name| {
+        let style = ActorStyle {
+            view,
+            outfit: lib.outfit(name),
+            ..Default::default()
+        };
+        lib.bounds(portrait, super::Affine::IDENTITY, &style)
+            .is_some()
     };
-    let fur = Part {
-        slot: Slot::Fur,
-        frames: Box::new([3]),
-    };
-    let worn = ActorStyle {
-        outfit: 1,
-        ..Default::default()
-    };
-    let stand = ActorStyle {
-        view: BodyView::Stand,
-        ..worn
-    };
-    assert_eq!(outfit.select(&stand), Some(2));
-    assert!(outfit.nested(&stand).view == BodyView::Garment);
-    assert_eq!(fur.select(&outfit.nested(&stand)), None);
-    assert_eq!(fur.select(&outfit.nested(&worn)), Some(3));
+    assert!(!visible(BodyView::Stand, None));
+    assert!(visible(BodyView::Character, None));
+    for armor in ["metal", "antirad"] {
+        assert!(visible(BodyView::Stand, Some(armor)));
+    }
 }
 
 #[test]

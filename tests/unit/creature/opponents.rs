@@ -61,6 +61,8 @@ fn a_second_players_attack_breaks_only_their_own_truce() {
             assert_eq!(sight.contact, Detection::Seen);
             assert_eq!(players[1].senses.observed(), SPOTTED);
             assert_eq!(brain.tracked_player(), Some(PlayerId(1)));
+            assert!(journey.in_combat(PlayerId(1)));
+            assert!(!journey.in_combat(PlayerId::HOST));
             assert!(!brain.hostility.player(PlayerId::HOST));
             assert!(players[0].senses.suspicion.is_empty());
             players[1].vitals.health = 0.;
@@ -320,14 +322,14 @@ fn witnessing_a_duel_does_not_start_player_combat() {
     assert!(sighting.alert && sighting.contact == Detection::Seen);
     assert!(brain.tracking && brain.rival == Some(rival));
     assert!(!view.journey.in_battle());
-    assert!(view.journey.score.track(false).is_none());
+    assert!(view.journey.scene.score.track(false).is_none());
     brain.provoke_player(PlayerId::HOST);
     view.population
         .observe(observer_id, Group::Rodents, &mut brain);
     view.acquire(&mut brain, &room, observer, Group::Rodents, Some(&track));
     assert!(brain.tracks_player());
     assert!(journey.in_battle());
-    assert_eq!(journey.score.track(false), Some("combat"));
+    assert_eq!(journey.scene.score.track(false), Some("combat"));
 }
 
 #[test]

@@ -21,9 +21,7 @@ pub(super) fn install(app: &mut App) {
         (platform_audio, queue)
             .run_if(not(resource_exists::<Title>))
             .before(resolve),
-    )
-    .add_systems(PostUpdate, resolve.before(levels))
-    .add_systems(Last, discard_unplayable);
+    );
 }
 
 #[derive(Component)]
@@ -53,22 +51,38 @@ pub(super) struct PlatformMotor(Entity);
 // Interact.sound cuts the running motor on arrival and plays only the
 // braking tail of the same sample. Each lift has an independent channel.
 fn platform_audio(
-    mut commands: Commands,
+    stage: Stage,
     platforms: Query<(Entity, &Travel, &Position)>,
     motors: Query<(Entity, &PlatformMotor)>,
-    camera: Single<&Transform, crate::client::MainCamera>,
-    server: Res<AssetServer>,
-    mut sounds: ResMut<Sounds>,
-    mut variation: Local<Variation>,
 ) {
-    for (entity, travel, pos) in &platforms {
+    play_platforms(
+        stage,
+        platforms
+            .iter()
+            .map(|(id, travel, pos)| (id, travel.moving(), pos.x)),
+        motors,
+    );
+}
+
+pub(super) fn play_platforms(
+    Stage {
+        mut commands,
+        server,
+        mut sounds,
+        camera,
+        mut variation,
+    }: Stage,
+    platforms: impl Iterator<Item = (Entity, bool, f32)>,
+    motors: Query<(Entity, &PlatformMotor)>,
+) {
+    for (entity, moving, x) in platforms {
         let active = motors.iter().find(|(_, motor)| motor.0 == entity);
-        if active.is_some() == travel.moving() {
+        if active.is_some() == moving {
             continue;
         }
         let mut pending = Pending::new(
             sounds.effect(&server, "move"),
-            pos.x,
+            x,
             &camera,
             Voice(Channel::Effects, effect_gain(1., &mut variation)),
         );
@@ -133,6 +147,31 @@ pub(super) struct Stream {
 enum StreamMode {
     Hum(Hum),
     Weapon(Option<PlayerId>, Trigger),
+}
+
+// A room can reuse another room's entity indices. Stop its machines and
+// pending one-shots before accepting requests from the new scene.
+#[cfg(feature = "coop")]
+pub(super) fn disconnect(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    listener: Res<client::Listener>,
+    voices: Query<(Entity, Option<&Stream>, Has<Voice>), Or<(With<Effect>, With<ActionSound>)>>,
+) {
+    for (entity, stream, audible) in &voices {
+        match stream.map(|stream| &stream.mode) {
+            Some(StreamMode::Weapon(Some(id), _)) if listener.preparing(*id) => continue,
+            Some(StreamMode::Hum(_)) if audible => {
+                commands
+                    .entity(entity)
+                    .remove::<Stream>()
+                    .insert(Fading(time.elapsed_secs_f64(), true));
+            }
+            _ => {
+                commands.entity(entity).despawn();
+            }
+        }
+    }
 }
 
 impl WeaponLoop {
@@ -286,30 +325,59 @@ struct Request {
 type Ambient = HashMap<String, Option<Request>>;
 
 #[derive(bevy::ecs::system::SystemParam)]
-struct Incoming<'w, 's> {
+pub(super) struct Incoming<'w, 's> {
     cues: MessageReader<'w, 's, SpatialCue>,
     preparations: MessageReader<'w, 's, MotorCue>,
-    players: Query<'w, 's, (&'static PlayerId, &'static Aim, &'static Swing)>,
     loaded: MessageReader<'w, 's, Loaded>,
+    mix: Res<'w, Mix>,
+    clock: Res<'w, Time<Virtual>>,
+    requests: Local<'s, Ambient>,
+    active: Query<'w, 's, (Entity, &'static mut Stream, Option<&'static mut Voice>)>,
 }
 
 fn queue(
-    mut commands: Commands,
+    stage: Stage,
+    incoming: Incoming,
+    players: Query<(&PlayerId, &Aim, &Swing)>,
+    visit: Res<RoomVisit>,
+    data: Res<PipData>,
+) {
+    play_streams(
+        stage,
+        incoming,
+        players
+            .iter()
+            .map(|(&id, aim, swing)| (id, aim.preparing() || swing.spinning)),
+        &data.weapon_loops,
+        data.is_changed(),
+        visit.is_changed(),
+    );
+}
+
+pub(super) fn play_streams(
+    Stage {
+        mut commands,
+        server,
+        mut sounds,
+        camera,
+        variation: mut noise,
+    }: Stage,
     Incoming {
         mut cues,
         mut preparations,
-        players,
         mut loaded,
+        mix,
+        clock,
+        mut requests,
+        mut active,
     }: Incoming,
-    (mix, data, visit, clock): (Res<Mix>, Res<PipData>, Res<RoomVisit>, Res<Time<Virtual>>),
-    camera: Single<&Transform, crate::client::MainCamera>,
-    (server, mut sounds): (Res<AssetServer>, ResMut<Sounds>),
-    (mut noise, mut requests): (Local<Variation>, Local<Ambient>),
-    mut active: Query<(Entity, &mut Stream, Option<&mut Voice>)>,
+    players: impl Iterator<Item = (PlayerId, bool)>,
+    loops: &std::collections::BTreeMap<String, WeaponLoop>,
+    changed: bool,
+    entering: bool,
 ) {
-    if data.is_changed() {
-        *requests = data
-            .weapon_loops
+    if changed {
+        *requests = loops
             .keys()
             .map(|sample| (sample.clone(), None))
             .chain(HUMS.map(|id| (id.to_owned(), None)))
@@ -320,7 +388,7 @@ fn queue(
     let paused = clock.is_paused();
     // The weapon follows the player. A one-shot charge has no sustain
     // sample to restart if the old room takes its channel away.
-    let stop_ambient = reset || paused || visit.is_changed();
+    let stop_ambient = reset || paused || entering;
     let now = clock.elapsed_secs_f64();
     let spatial = cues.read().map(|SpatialCue(Cue(key, level), at)| {
         (
@@ -335,8 +403,7 @@ fn queue(
     // A fresh press takes precedence over sustain ticks in the same frame,
     // independently for each trigger, even with identical weapons.
     let mut prepared = players
-        .iter()
-        .map(|(&id, aim, swing)| (id, aim.preparing() || swing.spinning, None::<&MotorCue>))
+        .map(|(id, spinning)| (id, spinning, None::<&MotorCue>))
         .collect::<smallvec::SmallVec<[_; 2]>>();
     for cue in preparations.read() {
         if !reset
@@ -436,7 +503,7 @@ fn queue(
             (
                 &cue.sample,
                 Request {
-                    x: cue.x,
+                    x: cue.position.x,
                     level: 1.,
                     start_charge: cue.start_charge,
                 },
@@ -452,7 +519,7 @@ fn queue(
         let (mode, gain, offset) = if HUMS.contains(&key.as_str()) {
             (StreamMode::Hum(Hum::new(level, now)), level, Duration::ZERO)
         } else {
-            let Some(&markers) = data.weapon_loops.get(key) else {
+            let Some(&markers) = loops.get(key) else {
                 continue;
             };
             let Some(offset) = markers.offset(start_charge) else {
@@ -516,7 +583,7 @@ fn releasing_one_of_two_identical_weapons_preserves_the_other_motor() {
         world.get_mut::<Swing>(actor).unwrap().spinning = true;
         world.write_message(MotorCue {
             owner,
-            x: 0.,
+            position: Vec2::ZERO,
             sample: sample.into(),
             start_charge: Some(0.),
         });
@@ -582,7 +649,7 @@ pub(super) fn resolve(
 
 type SilentEffect = (With<AudioPlayer<Stereo>>, With<Effect>, Without<AudioSink>);
 
-fn discard_unplayable(mut commands: Commands, pending: Query<Entity, SilentEffect>) {
+pub(super) fn discard_unplayable(mut commands: Commands, pending: Query<Entity, SilentEffect>) {
     for entity in &pending {
         commands.entity(entity).despawn();
     }

@@ -152,17 +152,17 @@ fn boss(
     units: Query<(&Prop, &Brain, &Health)>,
     mut bars: Query<(&Strip, &ChildOf, &mut Node, &mut Visibility)>,
 ) {
-    let active = journey
-        .boss
-        .filter(|_| !hud.menu.open)
-        .and_then(|entity| units.get(entity).ok());
+    let active = journey.scene.boss.and_then(|entity| units.get(entity).ok());
     let width = layout.0["boss_hp"][2];
     for (strip, parent, mut node, mut visible) in &mut bars {
         let ratio = active
             .filter(|_| {
                 let view = roots.get(parent.parent()).unwrap();
-                let owner = cameras.get(view.0).unwrap().owner;
-                players.get(owner).is_ok_and(|stats| hud.visible(stats))
+                let actors = cameras.get(view.0).unwrap();
+                !hud.menu.open_for(actors.seat)
+                    && players
+                        .get(actors.owner)
+                        .is_ok_and(|stats| hud.visible(actors.seat, stats))
             })
             .and_then(|(prop, brain, hp)| match strip {
                 Strip::Frame => Some(1.),

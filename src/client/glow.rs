@@ -30,16 +30,18 @@ pub(super) struct GlowPlugin;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct FollowSprites;
 
+pub(super) fn materials(app: &mut App) {
+    embedded_asset!(app, "glow.wesl");
+    embedded_asset!(app, "dash.wesl");
+    app.add_plugins((
+        Material2dPlugin::<Aura>::default(),
+        SpriteMaterialPlugin::<Dash>::default(),
+    ));
+}
+
 impl Plugin for GlowPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "glow.wesl");
-        embedded_asset!(app, "dash.wesl");
-        app.add_plugins((
-            Material2dPlugin::<Aura>::default(),
-            SpriteMaterialPlugin::<Dash>::default(),
-        ))
-        .add_systems(Startup, setup)
-        .add_systems(
+        app.add_systems(Startup, setup).add_systems(
             PostUpdate,
             (
                 fade_arrivals.run_if(any_with_component::<Arriving>),
@@ -89,7 +91,7 @@ impl Dash {
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Default, PartialEq)]
 #[bind_group_data(bool)]
-struct Aura {
+pub(super) struct Aura {
     #[texture(0)]
     #[sampler(1)]
     image: Handle<Image>,
@@ -325,17 +327,17 @@ impl Sources<'_, '_> {
     fn actor_glow(
         &self,
         body: Entity,
-        story: &StoryState,
+        story: Option<&StoryState>,
         strength: f32,
         lift: Option<&EnemyLift>,
     ) -> Option<(Aura, Transform)> {
-        let death = vec2(story.defeat_light(), story.defeat_opacity());
+        let death = story.map_or(Vec2::ZERO, |s| vec2(s.defeat_light(), s.defeat_opacity()));
         // UnitPlayer.setFilters replaces the self-levitation glow on capture.
         let effect = if death.x > 0. {
             Effect::Defeat(death)
         } else if let Some(lift) = lift {
             Effect::EnemyLift(lift.color())
-        } else if strength > 0. && story.pose().is_none() {
+        } else if strength > 0. && story.and_then(StoryState::pose).is_none() {
             Effect::SelfLift(strength)
         } else {
             return None;
@@ -504,6 +506,7 @@ fn follow(
         Option<&crate::creature::Senses>,
         &crate::play::Vitals,
         Option<&EnemyLift>,
+        &super::PlayerId,
     )>,
     sources: Sources,
     mut materials: ResMut<Assets<Aura>>,
@@ -513,11 +516,11 @@ fn follow(
         let mut caster = view.map(|owner| players.get(owner.0).unwrap());
         let effect = match layer {
             Layer::Actor => {
-                let (avatar, _, player, _, stats, lifted) = caster.unwrap();
+                let (avatar, _, player, _, stats, lifted, &id) = caster.unwrap();
                 let shielded = stats.effects.iter().any(|active| active.id == "bloodinv");
                 let strength = if shielded { 1. } else { player.magic_glow };
                 sources
-                    .actor_glow(avatar.body, &story, strength, lifted)
+                    .actor_glow(avatar.body, story.for_actor(id), strength, lifted)
                     .map(|(mut aura, pose)| {
                         aura.blood_shield = f32::from(shielded);
                         (aura, pose)
@@ -594,7 +597,7 @@ fn follow(
             }
             continue;
         };
-        if let Some((_, _, _, senses, stats, lifted)) = caster
+        if let Some((_, _, _, senses, stats, lifted, _)) = caster
             && aura.death.x <= 0.
         {
             // An alicorn's hold has the caster's colour even on the player.

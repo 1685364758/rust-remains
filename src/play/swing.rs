@@ -35,6 +35,21 @@ pub(crate) struct Swing {
 }
 
 impl Swing {
+    #[cfg(all(feature = "client", feature = "coop"))]
+    pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
+        if let Some(cycle) = &mut self.cycle {
+            cycle.trace.designated = cycle.trace.designated.and_then(&target);
+            cycle.trace.crossed.retain_mut(|old| {
+                if let Some(new) = target(*old) {
+                    *old = new;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     pub(super) fn translate(&mut self, delta: Vec2) {
         self.origin += delta;
         self.previous += delta;
@@ -233,7 +248,7 @@ impl Trace {
         targets: &mut Targets<'_, '_>,
         spec: &SwingSpec,
         (origin, offset, dir): (Vec2, Vec2, Vec2),
-        selected: Option<Entity>,
+        (owner, selected): (PlayerId, Option<Entity>),
         mut hit: impl FnMut(Vec2, Option<Impact>, u32, Vec2),
     ) {
         // A thrust advances the contact segment. Weapon.isLine still
@@ -263,7 +278,15 @@ impl Trace {
                 }
                 // One sample can touch several bodies. Bullet.udar remembers
                 // each one for the rest of the stroke, even on the final sample.
-                for (entity, bounds, _) in toss::living(&targets.bodies) {
+                for (entity, bounds) in toss::living(&targets.bodies)
+                    .map(|(e, bounds, _)| (e, bounds))
+                    .chain(
+                        targets
+                            .avoidance
+                            .teammates(owner)
+                            .map(|p| (p.entity, p.bounds)),
+                    )
+                {
                     if !bounds.contains(point) || self.crossed.contains(&entity) || !step.visible()
                     {
                         continue;
@@ -588,6 +611,7 @@ pub(crate) fn follow_melee(
 
 pub(super) fn advance(
     mut players: Query<(
+        Entity,
         &PlayerId,
         &Player,
         &mut Inventory,
@@ -606,7 +630,16 @@ pub(super) fn advance(
     (mut hits, mut preparations): (MessageWriter<Blow>, MessageWriter<MotorCue>),
 ) {
     let data = &*tick.data;
+    #[cfg(feature = "coop")]
+    targets.avoidance.sample_team(
+        &room,
+        None,
+        players
+            .iter()
+            .map(|(e, &id, actor, bag, stats, ..)| (e, id, actor, stats, bag)),
+    );
     for (
+        _,
         &owner,
         actor,
         mut bag,
@@ -834,7 +867,7 @@ pub(super) fn advance(
                 preparations.write(MotorCue {
                     owner,
                     sample: spec.prepare.clone(),
-                    x: origin.x,
+                    position: origin,
                     start_charge: (!was_spinning).then_some(0.),
                 });
             }
@@ -887,7 +920,7 @@ pub(super) fn advance(
                     &mut targets,
                     spec,
                     (contact_origin, offset, dir),
-                    focus.selected,
+                    (owner, focus.selected),
                     |point, target, points, direction| {
                         sound_at(&mut tick.spatial, point, &spec.hit_sound, 1.);
                         let Some(target) = target else { return };
@@ -1093,7 +1126,7 @@ mod tests {
                         &mut targets,
                         spec,
                         (grip, Vec2::ZERO, Vec2::X),
-                        Some(selected),
+                        (PlayerId::HOST, Some(selected)),
                         |_, hit, _, _| match hit {
                             Some(Impact::Creature { entity, .. }) => bodies.push(entity),
                             Some(Impact::Switch(slot, _)) => buttons.push(slot),
@@ -1149,7 +1182,7 @@ mod tests {
                             &mut targets,
                             spec,
                             (pose.0, Vec2::ZERO, pose.1),
-                            None,
+                            (PlayerId::HOST, None),
                             |point, hit, _, _| match hit {
                                 Some(Impact::Creature { entity, .. }) => units.push(entity),
                                 Some(Impact::Wall(cell, at)) => {
@@ -1178,7 +1211,7 @@ mod tests {
                         &mut targets,
                         &data.swings["spear"][0],
                         (grip, offset, -Vec2::X),
-                        None,
+                        (PlayerId::HOST, None),
                         |_, _, _, _| panic!("thrust crossed a solid wall"),
                     );
                 },
@@ -1230,7 +1263,7 @@ mod tests {
                             &mut targets,
                             spec,
                             (grip, Vec2::ZERO, Vec2::X),
-                            None,
+                            (PlayerId::HOST, None),
                             |_, impact, _, _| match impact {
                                 Some(Impact::Wall(at, _)) if at == cell => walls += 1,
                                 Some(Impact::Creature { entity, .. }) if entity == target => {

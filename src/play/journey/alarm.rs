@@ -31,7 +31,7 @@ impl Journey {
         hardcore: bool,
         pacified: impl Fn(Option<&Brain>) -> bool,
     ) {
-        let source = if target == self.at {
+        let source = if target == self.scene.at {
             active
         } else {
             &self.region.rooms[&target]
@@ -44,7 +44,7 @@ impl Journey {
             let from = [x - dir.x, y + dir.y, z];
             // A neighbouring active room hears the projected siren in
             // its own ECS world. Never create a second simulation for it.
-            if from == self.at {
+            if self.occupied(from) {
                 continue;
             }
             let Some(room) = self.region.rooms.get(&from) else {
@@ -68,7 +68,7 @@ impl Journey {
                     || !obj.combat_target()
                     || obj.actor.as_ref().is_some_and(|actor| actor.unres)
                     || !Group::of(obj).is_some_and(|g| g.rival(Group::Player))
-                    || !obj.condition.is_empty() && !self.triggers.contains(&obj.condition)
+                    || !obj.condition.is_empty() && !self.campaign.triggers.contains(&obj.condition)
                     || data.entries.get(&obj.id).is_none_or(|s| s.stats.fixed)
                 {
                     continue;
@@ -188,7 +188,7 @@ fn a_siren_moves_a_real_neighbour_through_a_door_without_granting_sight() {
     here.objects.push(panel);
     let from = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.at = [0; 3];
+    journey.scene.at = [0; 3];
     journey.region.rooms.insert(from, left);
     journey.region.rooms.insert([1, 0, 0], protected);
     world.insert_resource(here);
@@ -209,7 +209,7 @@ fn a_siren_moves_a_real_neighbour_through_a_door_without_granting_sight() {
     schedule.add_systems((traps::resolve, offscreen::step.run_if(offscreen::active)).chain());
     schedule.run(&mut world);
     let j = world.resource::<Journey>();
-    assert!(j.alert.active() && !j.rooms.contains_key(&[1, 0, 0]));
+    assert!(j.scene.alert.active() && !j.rooms.contains_key(&[1, 0, 0]));
     assert_eq!(world.resource::<Room>().objects.len(), 1);
     // A siren gives a direction, not a confirmed target or a way past a lock.
     assert!(j.rooms[&from].creatures[&0].brain.following().is_none());

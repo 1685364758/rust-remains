@@ -179,6 +179,7 @@ fn recovery_reaches_the_new_focus_once_even_with_the_debug_panel_disabled() {
     app.init_resource::<GameOptions>()
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<Language>()
+        .init_resource::<bevy::text::FontAtlasSet>()
         .init_resource::<Assets<Font>>();
     app.world_mut().spawn(Focus::default());
     UiFont::install(&mut app).unwrap();

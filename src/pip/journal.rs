@@ -177,7 +177,12 @@ impl Journal {
     }
 
     /// Rebind the pinned destination to its row when the visible map changes.
-    pub(super) fn refresh(&mut self, c: &Content, stats: &Vitals) -> Option<usize> {
+    pub(super) fn refresh(
+        &mut self,
+        c: &Content,
+        owner: PlayerId,
+        stats: &Vitals,
+    ) -> Option<usize> {
         let mut pinned = None;
         self.accept_all = false;
         match self.tab {
@@ -191,7 +196,9 @@ impl Journal {
                             done: q.done(&c.journey),
                             body: Body::Quest(index),
                         });
-                    } else if q.bulk_available(&c.room, &c.journey, &c.data, &stats.progress) {
+                    } else if owner == PlayerId::HOST
+                        && q.bulk_available(&c.room, &c.journey, &c.data, &stats.progress)
+                    {
                         self.accept_all = true;
                     }
                 }
@@ -204,7 +211,13 @@ impl Journal {
                     let id = &land.id;
                     let visited =
                         c.journey.at_destination(id, &c.room.region) || c.journey.visited_land(id);
-                    if !visited && !c.journey.triggers.contains(&format!("openland_{id}")) {
+                    if !visited
+                        && !c
+                            .journey
+                            .campaign
+                            .triggers
+                            .contains(&format!("openland_{id}"))
+                    {
                         continue;
                     }
                     let Some(&area) = c.data.layout.get(&format!("map_{id}")) else {
@@ -228,7 +241,7 @@ impl Journal {
             }
             Tab::Notes => {
                 let mut others = Vec::new();
-                for id in note_ids(c.story.initial_notes(), &c.journey.notes) {
+                for id in note_ids(c.story.initial_notes(), &c.journey.campaign.notes) {
                     let Some((title, icon)) = c.story.note_heading(id, &stats.name) else {
                         continue;
                     };
@@ -249,7 +262,8 @@ impl Journal {
             Tab::Bestiary => {
                 let entries = &c.data.bestiary;
                 for (index, entry) in entries.iter().enumerate() {
-                    if let Some(kills) = bestiary_count(entries, index, &c.journey.defeats) {
+                    if let Some(kills) = bestiary_count(entries, index, &c.journey.campaign.defeats)
+                    {
                         self.rows.push(Row {
                             title: c.text(&format!("unit/{}", entry.id)).to_owned(),
                             icon: None,

@@ -155,10 +155,10 @@ pub(super) fn step(
     players: Query<(&PlayerId, &Player, &Vitals, &Senses)>,
     mut targets: strike::ImpactBodies,
 ) {
-    if story.control_locked() {
-        return;
-    }
     for (&owner, actor, vitals, senses) in &players {
+        if story.controls(owner) {
+            continue;
+        }
         let down = actor.landing_speed.max(-actor.velocity.y);
         if vitals.health <= 0.
             || down <= 0.
