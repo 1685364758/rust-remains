@@ -867,7 +867,7 @@ pub(super) fn advance(
                 preparations.write(MotorCue {
                     owner,
                     sample: spec.prepare.clone(),
-                    x: origin.x,
+                    position: origin,
                     start_charge: (!was_spinning).then_some(0.),
                 });
             }

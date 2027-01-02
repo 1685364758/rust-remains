@@ -1130,7 +1130,7 @@ pub(super) struct ScheduledRoom<'a> {
 }
 
 /// Simulate every occupied neighbour, mix only for the current listener.
-pub(super) struct Earshot {
+pub(crate) struct Earshot {
     routes: smallvec::SmallVec<[Neighbour; 4]>,
     audio: Option<Projection>,
 }
@@ -1214,14 +1214,18 @@ impl Earshot {
         }
     }
 
-    pub(super) fn between(
+    pub(crate) fn between(
         journey: &Journey,
         active: Option<&Room>,
         key: RoomKey,
         (at, listener): (RoomKey, Vec2),
     ) -> Option<Self> {
         let current = active?;
-        let source = journey.region.rooms.get(&key)?;
+        let source = if key == journey.scene.at {
+            current
+        } else {
+            journey.region.rooms.get(&key)?
+        };
         let [x, y, z] = key;
         let mut routes = smallvec::SmallVec::new();
         let mut audio = None;
@@ -1257,7 +1261,7 @@ impl Earshot {
         (!routes.is_empty()).then_some(Self { routes, audio })
     }
 
-    pub(super) fn play(&self, out: &mut Vec<SpatialCue>, point: Vec2, key: &str, gain: f32) {
+    pub(crate) fn play(&self, out: &mut Vec<SpatialCue>, point: Vec2, key: &str, gain: f32) {
         let Some(Projection {
             offset,
             listener,

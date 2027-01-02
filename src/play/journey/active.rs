@@ -8,8 +8,8 @@ use bevy::{app::FixedMain, input::InputPlugin};
 pub(in crate::play) struct Secondary;
 
 #[derive(Resource, Default)]
-pub(in crate::play) struct Rooms {
-    pub(in crate::play) live: BTreeMap<RoomKey, World>,
+pub(crate) struct Rooms {
+    pub(crate) live: BTreeMap<RoomKey, World>,
     #[cfg(feature = "client")]
     pub(in crate::play) camps: BTreeMap<String, World>,
 }

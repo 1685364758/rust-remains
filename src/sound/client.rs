@@ -1,10 +1,10 @@
-//! One speaker mix for the local windows. Each simulation room keeps just
-//! this step's sounds. Only the room being heard feeds the display frame.
+//! One speaker mix for the local windows. Each room records one step.
+//! Project nearby sounds into the listener's room before anyone crosses.
 use super::*;
 use crate::{
     pip_data::{PipData, WeaponLoop},
     play::{
-        MotorCue, RoomTransition, RoomVisit, SpatialCue, platforms::Travel, ranged::Aim,
+        MotorCue, RoomTransition, RoomVisit, SpatialCue, coop, platforms::Travel, ranged::Aim,
         swing::Swing,
     },
 };
@@ -16,7 +16,11 @@ use std::collections::BTreeMap;
 pub(crate) fn install_room(app: &mut App) {
     app.init_resource::<Recorder>().add_systems(
         FixedLast,
-        (crate::magazine::feedback, record)
+        (
+            crate::magazine::feedback,
+            record,
+            neighbours.run_if(resource_exists::<coop::Rooms>),
+        )
             .chain()
             .after(crate::play::RoomEffects)
             .before(RoomTransition),
@@ -67,7 +71,7 @@ impl Events {
 #[derive(Resource, Default)]
 struct Recorder {
     visit: RoomVisit,
-    audience: u32,
+    listener: Option<(PlayerId, Vec2)>,
     events: Events,
     script: Option<Track>,
 }
@@ -77,6 +81,7 @@ struct Recorder {
 fn record(
     mut tape: ResMut<Recorder>,
     visit: Res<RoomVisit>,
+    listener: Res<coop::Listening>,
     players: Query<(&PlayerId, &Player)>,
     mut motions: MessageReader<MotionEvent>,
     mut kicks: MessageReader<Kick>,
@@ -99,7 +104,10 @@ fn record(
             });
         }
     }
-    tape.audience = players.iter().fold(0, |bits, (id, _)| bits | 1 << id.0);
+    tape.listener = players
+        .iter()
+        .find(|(id, _)| **id == listener.0)
+        .map(|(&id, player)| (id, player.feet));
     let step = &mut tape.events;
     step.clear();
     step.motions.extend(motions.read().copied());
@@ -112,6 +120,61 @@ fn record(
             step.spatial
                 .push(SpatialCue(Cue(key.to_owned(), volume), player.feet));
         }
+    }
+}
+
+// Secondary rooms have already recorded this step. Background sounds are
+// already in the listener's room, which never feeds back into this pass.
+fn neighbours(
+    journey: Res<Journey>,
+    room: Res<crate::room::Room>,
+    current: ResMut<Recorder>,
+    mut rooms: ResMut<coop::Rooms>,
+    mut projected: Local<Vec<SpatialCue>>,
+) {
+    if rooms.live.is_empty() {
+        return;
+    }
+    let here = journey.scene.at;
+    let tapes = std::iter::once((here, &*current)).chain(
+        rooms
+            .live
+            .iter()
+            .map(|(&key, world)| (key, world.resource::<Recorder>())),
+    );
+    let Some((at, feet)) = tapes
+        .clone()
+        .find_map(|(key, tape)| tape.listener.map(|(_, feet)| (key, feet)))
+    else {
+        return;
+    };
+    for (key, tape) in tapes {
+        let events = &tape.events;
+        if key != at
+            && !(events.spatial.is_empty() && events.motors.is_empty())
+            && let Some(ear) = coop::Earshot::between(&journey, Some(&room), key, (at, feet))
+        {
+            for SpatialCue(Cue(sample, gain), point) in &events.spatial {
+                ear.play(&mut projected, *point, sample, *gain);
+            }
+            // Across a seam the ordinary ambient weapon loop owns the tail.
+            for motor in &events.motors {
+                ear.play(&mut projected, motor.position, &motor.sample, 1.);
+            }
+        }
+    }
+    if !projected.is_empty() {
+        let target = if at == here {
+            current.into_inner()
+        } else {
+            rooms
+                .live
+                .get_mut(&at)
+                .unwrap()
+                .resource_mut::<Recorder>()
+                .into_inner()
+        };
+        target.events.spatial.append(&mut projected);
     }
 }
 
@@ -173,7 +236,7 @@ pub(crate) fn collect(shell: &mut World, room: &mut World, listener: PlayerId) {
         output.pending.clear();
     }
     let mut tape = room.resource_mut::<Recorder>();
-    if tape.visit == visit && tape.audience & (1 << listener.0) != 0 {
+    if tape.visit == visit && tape.listener.is_some_and(|(id, _)| id == listener) {
         output.pending.append(&mut tape.events);
     }
     // Room entry, rewards and UI can also issue sounds after FixedLast's
@@ -288,6 +351,7 @@ mod tests {
     fn room() -> App {
         let mut app = App::new();
         app.insert_resource(Room::test_grid(10, 8))
+            .insert_resource(coop::Listening(SEAT))
             .insert_resource(Catalog::fixture(&[("pin", Role::Stack)]))
             .init_resource::<RoomVisit>()
             .init_resource::<PipData>()
@@ -317,6 +381,57 @@ mod tests {
             .add_message::<MotorCue>()
             .add_message::<Loaded>();
         app
+    }
+
+    #[test]
+    fn occupied_neighbours_share_spatial_sounds_in_both_directions_but_keep_ui_local() {
+        let mut primary = room();
+        let mut guest = room();
+        let main = primary.world_mut();
+        let other = guest.world_mut();
+        let next = [1, 0, 0];
+        *main.query::<&mut PlayerId>().single_mut(main).unwrap() = PlayerId::HOST;
+        other.resource_mut::<Journey>().scene.at = next;
+        let mut map = main.resource_mut::<Journey>();
+        map.region
+            .rooms
+            .insert(next, other.resource::<Room>().clone());
+        map.set_occupied(next, true);
+        main.get_resource_or_init::<coop::Rooms>()
+            .live
+            .insert(next, std::mem::take(other));
+        for (seat, x) in [(PlayerId::HOST, 11.), (SEAT, -9.)] {
+            let fire = |world: &mut World, owner| {
+                world.insert_resource(coop::Listening(seat));
+                world.write_message(SpatialCue(Cue("shot".into(), 1.), Vec2::ONE));
+                world.write_message(MotorCue {
+                    owner,
+                    sample: "gatl_s".into(),
+                    position: Vec2::ONE,
+                    start_charge: Some(0.),
+                });
+                world.write_message(Cue("ui".into(), 1.));
+            };
+            fire(main, PlayerId::HOST);
+            let mut rooms = main.resource_mut::<coop::Rooms>();
+            let other = rooms.live.get_mut(&next).unwrap();
+            fire(other, SEAT);
+            other.run_schedule(FixedLast);
+            main.run_schedule(FixedLast);
+            let listener = if seat == PlayerId::HOST {
+                &*main
+            } else {
+                &main.resource::<coop::Rooms>().live[&next]
+            };
+            let events = &listener.resource::<Recorder>().events;
+            assert_eq!(events.cues.len(), 1);
+            assert_eq!(events.motors.len(), 1);
+            let echoes: Vec<_> = events.spatial[1..]
+                .iter()
+                .map(|SpatialCue(Cue(name, gain), at)| (name.as_str(), *gain, at.x))
+                .collect();
+            assert_eq!(echoes, [("shot", 0.5, x), ("gatl_s", 0.5, x)]);
+        }
     }
 
     #[test]
@@ -416,7 +531,7 @@ mod tests {
         first.write_message(MotorCue {
             owner: SEAT,
             sample: "spin".into(),
-            x: 0.,
+            position: Vec2::ZERO,
             start_charge: Some(0.),
         });
         listen(shell, first, SEAT);

@@ -137,7 +137,7 @@ impl Cycle {
         &mut self,
         owner: PlayerId,
         sample: &str,
-        x: f32,
+        position: Vec2,
         charge: Option<f32>,
         dt: f32,
     ) -> Option<MotorCue> {
@@ -151,7 +151,7 @@ impl Cycle {
         (start || before < self.sound_tick.floor()).then(|| MotorCue {
             owner,
             sample: sample.to_owned(),
-            x,
+            position,
             // Weapon.actions spends one reference frame after attack
             // added two, before seeking the sound at t_prep * 30 ms.
             start_charge: start.then_some((charge - 1.).max(0.)),
@@ -920,11 +920,14 @@ pub(super) fn advance(
                 && (casting || condition > 0.);
             let charge = aim.cycle.pull_charge(spec.warmup);
             if !spec.prepare.is_empty() {
-                let x = aim.origin.x;
-                if let Some(cue) =
-                    aim.cycle
-                        .preparation(owner, &spec.prepare, x, preparing.then_some(charge), dt)
-                {
+                let origin = aim.origin;
+                if let Some(cue) = aim.cycle.preparation(
+                    owner,
+                    &spec.prepare,
+                    origin,
+                    preparing.then_some(charge),
+                    dt,
+                ) {
                     out.preparation.write(cue);
                 }
             }

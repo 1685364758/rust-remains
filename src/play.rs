@@ -203,7 +203,7 @@ pub struct SpatialCue(pub Cue, pub Vec2);
 pub struct MotorCue {
     pub owner: PlayerId,
     pub sample: String,
-    pub x: f32,
+    pub position: Vec2,
     /// Remaining spin on a new press. Subsequent requests only sustain it.
     pub start_charge: Option<f32>,
 }

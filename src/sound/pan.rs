@@ -503,7 +503,7 @@ pub(super) fn play_streams(
             (
                 &cue.sample,
                 Request {
-                    x: cue.x,
+                    x: cue.position.x,
                     level: 1.,
                     start_charge: cue.start_charge,
                 },
@@ -583,7 +583,7 @@ fn releasing_one_of_two_identical_weapons_preserves_the_other_motor() {
         world.get_mut::<Swing>(actor).unwrap().spinning = true;
         world.write_message(MotorCue {
             owner,
-            x: 0.,
+            position: Vec2::ZERO,
             sample: sample.into(),
             start_charge: Some(0.),
         });

@@ -169,12 +169,16 @@ impl Frame<'_> {
         } else if proxy.published.is_none() {
             shell.entity_mut(id).insert(Visibility::Inherited);
         }
+        // Bevy creates the sprite quad in the window on Added<Sprite>.
+        // Re-publishing after an archetype change must leave that mesh alone.
+        if source.sprite.is_none() {
+            proxy.copy(shell, now, source.mesh);
+        }
         proxy.copy(shell, now, source.sprite);
         proxy.copy(shell, now, source.anchor);
         proxy.copy(shell, now, source.screen);
         proxy.copy(shell, now, source.flash);
         proxy.copy(shell, now, source.dash);
-        proxy.copy(shell, now, source.mesh);
         proxy.copy(shell, now, source.paint);
         proxy.copy(shell, now, source.glow);
         proxy.copy(shell, now, source.shade);
@@ -269,6 +273,8 @@ fn moving_a_view_keeps_local_children_and_isolates_private_passes() {
         stamp
     );
 
+    // Bevy adds the sprite quad in the window world only, on Added<Sprite>.
+    shell.entity_mut(pass).insert(Mesh2d::default());
     room.entity_mut(sprite)
         .remove::<(ChildOf, SpriteMaterial<Screen>)>();
     room.despawn(mask);
@@ -277,6 +283,7 @@ fn moving_a_view_keeps_local_children_and_isolates_private_passes() {
     assert!(shell.get_entity(shade).is_err());
     assert!(shell.entity(pass).get::<ChildOf>().is_none());
     assert!(shell.get::<SpriteMaterial<Screen>>(pass).is_none());
+    assert!(shell.get::<Mesh2d>(pass).is_some());
     sprites.clear(&mut shell);
     assert!(shell.get_entity(pass).is_err());
 }

@@ -300,7 +300,10 @@ pub(super) struct Inbox {
 }
 
 #[cfg(feature = "client")]
-pub(crate) use journey::active::find_room;
+pub(crate) use journey::{
+    active::{Rooms, find_room},
+    offscreen::Earshot,
+};
 
 #[cfg(feature = "client")]
 pub(crate) fn view_visit(room: &World, owner: PlayerId) -> Option<(PlayerId, RoomVisit)> {
