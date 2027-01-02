@@ -833,6 +833,9 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
     let lower = [upper[0], upper[1] + 1, upper[2]];
     let mut journey = Journey::default();
     let mut source = crate::creature::tests::arena();
+    for tile in &mut source.tiles[..6] {
+        tile.hp = 10.;
+    }
     source.tiles[6] = default();
     journey.region.rooms.insert(upper, source);
     journey
@@ -876,9 +879,8 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
         assert_eq!(charges.len(), 3);
         assert!(charges[1].item.foot().y > charges[0].item.foot().y);
         let source = journey.region.rooms.get_mut(&upper).unwrap();
-        for tile in &mut source.tiles[..6] {
-            tile.solid = false;
-            tile.broken = true;
+        for i in 0..6 {
+            source.open_breach(i);
         }
     }
     for _ in 0..crate::SIMULATION_HZ {

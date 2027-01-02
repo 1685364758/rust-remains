@@ -14,6 +14,7 @@ use crate::{
     pip_data::{TossMotion, TossSpec},
 };
 
+pub(super) mod rigid;
 mod shell;
 pub(super) use shell::Supports as MineSupports;
 type Supports<'a> = (&'a mut dyn ShelfSource, &'a MineSupports);
@@ -547,7 +548,7 @@ impl Toss {
         let Some(exit) = self.exit.take() else { return };
         let thrown = self.path.body.thrown;
         self.attached = None;
-        self.path.pos = center;
+        self.path.pos = center - (self.passage_bounds().center() - self.path.pos);
         self.path.body = Motion::default();
 
         self.crossed = true;
@@ -557,6 +558,12 @@ impl Toss {
 
     fn blocked_exit(&mut self, fall: bool) {
         let Some(exit) = self.exit.take() else { return };
+        if self.placed() && !fall {
+            self.path.pos.y -= self.bounds().min.y;
+            self.path.body.velocity.y = 0.;
+            self.path.body.grounded = true;
+            return;
+        }
         // A high ballistic arc is still allowed to fall back into the room.
         if fall || exit.outward != IVec2::Y {
             self.path.left = 0.;
@@ -591,10 +598,7 @@ impl Toss {
         }
         if self.path.body.grounded {
             self.angular_speed = 0.;
-            if self.path.motion == TossMotion::Proximity {
-                (self.angle, self.base_offset) =
-                    self.path.incline(room, supports.map(|(s, _)| &*s));
-            }
+            (self.angle, self.base_offset) = self.path.incline(room, supports.map(|(s, _)| &*s));
         } else {
             self.base_offset = 0.;
         }
@@ -719,11 +723,13 @@ impl Toss {
         } else if self.attached.is_some() {
             self.angular_speed = 0.;
         }
-        self.angle += self.angular_speed * dt;
-        if !self.placed() {
-            return self.tick_flight(room, spec, frames, held, target, opponent, sound);
+        if !self.rigid() {
+            self.angle += self.angular_speed * dt;
+            if !self.placed() {
+                return self.tick_flight(room, spec, frames, held, target, opponent, sound);
+            }
+            self.move_charge(room, held, dt, supports);
         }
-        self.move_charge(room, held, dt, supports);
         self.tick_charge(spec, frames, held.is_some(), near, sound);
         Some(())
     }
@@ -838,6 +844,14 @@ impl Toss {
     }
 
     pub(crate) fn bounds(&self) -> Rect {
+        if self.rigid() {
+            let hull = self
+                .path
+                .shell
+                .unwrap()
+                .bounds(Rotation::radians(self.angle));
+            return Rect::from_corners(self.center() + hull.min, self.center() + hull.max);
+        }
         Rect::from_center_size(self.center(), self.path.size())
     }
 
@@ -865,7 +879,7 @@ impl Toss {
 
     pub(crate) fn foot(&self) -> Vec2 {
         if self.path.motion.placed() {
-            self.center() - Vec2::Y * (self.path.size().y * 0.5)
+            vec2(self.center().x, self.bounds().min.y)
         } else {
             self.center()
         }
@@ -937,11 +951,7 @@ impl Toss {
             return self.pose().0;
         };
         let (center, rotation) = self.shell_pose(shell);
-        let bottom = shell
-            .vertices()
-            .map(|v| (rotation * v).y)
-            .fold(f32::INFINITY, f32::min);
-        center + Vec2::Y * bottom
+        center + Vec2::Y * shell.bounds(rotation).min.y
     }
 
     /// Pointer hits follow the visible pose. A charge keeps its shell even
@@ -1110,14 +1120,13 @@ type Detonators<'w, 's> = (
     >,
     Shelves<'w, 's>,
     Local<'s, shell::Supports>,
-    Query<'w, 's, (&'static Position, Has<ColliderDisabled>), With<Toss>>,
 );
 
 pub(super) fn advance(
-    (time, room, journey): (Res<Time<Fixed>>, Res<Room>, Res<Journey>),
+    (time, room): (Res<Time<Fixed>>, Res<Room>),
     (data, catalog): (Res<crate::pip_data::PipData>, Res<Catalog>),
     mut flying: Query<(Entity, &mut Toss, Option<&Health>)>,
-    (residents, boxes, mut shelves, mut mines, bases): Detonators,
+    (residents, boxes, mut shelves, mut mines): Detonators,
     mut players: Query<(&PlayerId, &Player, &Vitals, &Inventory, LiftAim, &mut Focus)>,
     mut commands: Commands,
     mut sound: MessageWriter<SpatialCue>,
@@ -1129,7 +1138,10 @@ pub(super) fn advance(
         (obj.sticky_target && obj.enabled && !obj.opened && !obj.broken)
             .then(|| (prop.0, Rect::from_center_size(pos.0, obj.size.into())))
     };
-    if flying.iter().any(|(_, item, _)| item.placed()) {
+    if flying
+        .iter()
+        .any(|(_, item, _)| item.path.motion == TossMotion::Proximity)
+    {
         let grips = Focus::held_entities(players.iter().map(|(.., focus)| focus));
         let carried = |id| grips.contains(&id);
         shelves.sample(&room, carried);
@@ -1170,7 +1182,7 @@ pub(super) fn advance(
                 }
             }
         }
-        let mut vanished = item
+        let vanished = item
             .simulate(
                 &room,
                 spec,
@@ -1195,24 +1207,8 @@ pub(super) fn advance(
                 focus.end_interaction(entity);
             }
         }
-        if let Some(dir) = item.outward() {
-            let first = !item.crossed;
-            if let Some((to, center)) =
-                item.resolve_exit(&journey, Some(&room), journey.scene.at, dir)
-            {
-                let entrance = (first && item.effects.credits_player())
-                    .then(|| crate::creature::Pursuit::through(journey.scene.at, center));
-                let transfer = item.clone();
-                let hp = health.copied();
-                commands.queue(move |world: &mut World| {
-                    world
-                        .resource_mut::<Journey>()
-                        .move_toss(to, transfer, hp, entrance);
-                });
-                vanished = true;
-            } else {
-                vanished = item.spent();
-            }
+        if item.outward().is_some() {
+            continue;
         }
         if !vanished && let Some(speed) = item.water_entry(&room, from) {
             sound_at(&mut sound, item.path.pos, "fall_item_water", speed / 10.);
@@ -1224,14 +1220,6 @@ pub(super) fn advance(
             });
         }
         if !vanished && !item.spent() {
-            if let Some(shell) = item.path.shell {
-                shell.support(
-                    &mut commands,
-                    entity,
-                    bases.get(entity).ok(),
-                    (held.is_none() && item.path.resting()).then(|| item.pose()),
-                );
-            }
             if health.is_none() && item.stuck() {
                 commands
                     .entity(entity)
@@ -1247,6 +1235,32 @@ pub(super) fn advance(
             item.burst(spec)
                 .emit(spec.pulses, &mut commands, &mut bursts);
         }
+    }
+}
+
+// Both flight and rigid motion must finish before routing this step's exits.
+pub(super) fn transfer(
+    mut commands: Commands,
+    room: Res<Room>,
+    mut journey: ResMut<Journey>,
+    mut flying: Query<(Entity, &mut Toss, Option<&Health>)>,
+    mut players: Query<&mut Focus>,
+) {
+    let from = journey.scene.at;
+    for (entity, mut item, hp) in &mut flying {
+        let Some(dir) = item.outward() else { continue };
+        let first = !item.crossed;
+        if let Some((to, center)) = item.resolve_exit(&journey, Some(&room), from, dir) {
+            let entrance = (first && item.effects.credits_player())
+                .then(|| crate::creature::Pursuit::through(from, center));
+            journey.move_toss(to, item.clone(), hp.copied(), entrance);
+        } else if !item.spent() {
+            continue;
+        }
+        for mut focus in &mut players {
+            focus.forget(entity);
+        }
+        commands.entity(entity).despawn();
     }
 }
 

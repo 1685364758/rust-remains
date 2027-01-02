@@ -398,7 +398,7 @@ impl Drop {
     }
 
     // The drawing origin can be offset from the collision hull's center.
-    fn center_limits(hull: Rect, room: Vec2) -> Rect {
+    pub(super) fn center_limits(hull: Rect, room: Vec2) -> Rect {
         let min = -hull.min;
         Rect {
             min,

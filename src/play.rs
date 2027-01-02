@@ -550,7 +550,12 @@ impl Plugin for PlayPlugin {
             .add_systems(FixedUpdate, platforms::advance.before(prepare_control))
             .add_systems(
                 FixedUpdate,
-                loot::prepare.after(collect).before(overlap::reconcile),
+                (
+                    loot::prepare,
+                    toss::rigid::prepare.run_if(any_with_component::<toss::Toss>),
+                )
+                    .after(collect)
+                    .before(overlap::reconcile),
             )
             .add_systems(
                 FixedUpdate,
@@ -743,7 +748,13 @@ impl Plugin for PlayPlugin {
                         .run_if(any_with_component::<trials::Balance>),
                     // Read landing contacts before a late breach can remove
                     // their collider from Avian's contact graph.
-                    (boxes::contacts, loot::finish)
+                    (
+                        boxes::contacts,
+                        loot::finish,
+                        (toss::rigid::finish, toss::transfer)
+                            .chain()
+                            .run_if(any_with_component::<toss::Toss>),
+                    )
                         .after(PhysicsSystems::Last)
                         .before(journey::record_solve),
                     journey::record_solve.before(crate::creature::CreatureStep),
@@ -1001,7 +1012,30 @@ pub(in crate::play) fn spawn_static_terrain(commands: &mut Commands, room: &Room
         while x < room.columns {
             let left = x;
             x += 1;
-            let Some((solid, cut, guarded)) = surface(room.tile(left, y)) else {
+            let cell = room.tile(left, y);
+            let Some((solid, cut, guarded)) = surface(cell) else {
+                if cell.slope != 0 {
+                    // One continuous, one-way face per flight of stairs.
+                    let dx = i32::from(cell.slope);
+                    let same = |n: i32| {
+                        let next = room.tile(left + n * dx, y + n);
+                        next.slope == cell.slope && next.cut == 0 && surface(next).is_none()
+                    };
+                    if cell.cut == 0 && same(-1) {
+                        continue;
+                    }
+                    let mut steps = 1;
+                    while cell.cut == 0 && same(steps) {
+                        steps += 1;
+                    }
+                    let foot = vec2((left + i32::from(dx < 0)) as f32, y as f32);
+                    let span = vec2(dx as f32, cell.surface_y(0)) * steps as f32;
+                    commands.spawn((
+                        Terrain,
+                        Layer::ledge(Collider::segment(Vec2::ZERO, span)),
+                        Position(foot),
+                    ));
+                }
                 continue;
             };
             while x < room.columns && surface(room.tile(x, y)) == Some((solid, cut, guarded)) {

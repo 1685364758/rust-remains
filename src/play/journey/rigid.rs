@@ -11,6 +11,7 @@ pub(super) struct Scene {
     revision: Option<u32>,
     slots: BTreeMap<usize, (Entity, Form)>,
     drops: Vec<Entity>,
+    charges: Vec<Entity>,
     profiles: loot::Profiles,
 }
 
@@ -59,6 +60,7 @@ impl RoomMotion {
     fn bodies_changed(&self, room: &Room) -> bool {
         self.support_lost
             || !self.boxes.is_empty()
+            || self.projectiles.iter().any(|p| p.item.needs_solver())
             || self.terrain_changed(room)
             || room.water_in_motion()
     }
@@ -126,7 +128,9 @@ impl Scene {
         let world = &mut self.world;
         // Despawn through hooks so Avian retires its broad-phase proxies,
         // constraints and contact graph before this schedule is borrowed again.
-        let mut query = world.query_filtered::<Entity, (With<RigidBody>, Without<BarrelOf>)>();
+        let mut query = world
+            .query_filtered::<Entity, (Or<(With<RigidBody>, With<toss::Toss>)>, Without<BarrelOf>)>(
+            );
         let ids: Vec<_> = query.iter(world).collect();
         for id in ids {
             world.despawn(id);
@@ -134,6 +138,7 @@ impl Scene {
         world.flush();
         self.slots.clear();
         self.drops.clear();
+        self.charges.clear();
         self.revision = None;
         self.walls = default();
     }
@@ -147,13 +152,24 @@ impl Scene {
             .init_resource::<Messages<crate::breakable::WallHit>>()
             .add_systems(
                 FixedUpdate,
-                (boxes::move_free, loot::prepare_free, overlap::reconcile).chain(),
+                (
+                    boxes::move_free,
+                    loot::prepare_free,
+                    toss::rigid::prepare,
+                    overlap::reconcile,
+                )
+                    .chain(),
             )
             .add_systems(
                 FixedPostUpdate,
                 (
                     boxes::capture.before(PhysicsSystems::First),
-                    (boxes::contacts_free, loot::finish_free, snapshot)
+                    (
+                        boxes::contacts_free,
+                        loot::finish_free,
+                        toss::rigid::finish,
+                        snapshot,
+                    )
                         .chain()
                         .after(PhysicsSystems::Last),
                 ),
@@ -170,6 +186,7 @@ impl Scene {
             revision: None,
             slots: default(),
             drops: default(),
+            charges: default(),
             profiles: default(),
         }
     }
@@ -242,6 +259,26 @@ impl Scene {
             motion.contacts.restore(&mut world.commands());
         }
         motion.boxes.clear();
+        // Only placed charges participate in contacts. Keep their solver
+        // entities across steps even when other projectiles leave the list.
+        let mut count = 0;
+        for shot in motion.projectiles.iter().filter(|p| p.item.placed()) {
+            if let Some(slot) = self.charges.get_mut(count) {
+                let mut cached = world.get_mut::<toss::Toss>(*slot).unwrap();
+                if cached.id == shot.item.id {
+                    cached.clone_from(&shot.item);
+                } else {
+                    world.despawn(*slot);
+                    *slot = world.spawn(shot.item.clone()).id();
+                }
+            } else {
+                self.charges.push(world.spawn(shot.item.clone()).id());
+            }
+            count += 1;
+        }
+        for entity in self.charges.drain(count..) {
+            world.despawn(entity);
+        }
         for e in self.drops.drain(drops.len().min(self.drops.len())..) {
             world.despawn(e);
         }
@@ -439,6 +476,17 @@ pub(super) fn advance(
         motion.hit_wall(&mut room, &hit);
     }
     journey.region.rooms.insert(key, room);
+    for (shot, &entity) in motion
+        .projectiles
+        .iter_mut()
+        .filter(|p| p.item.placed())
+        .zip(&scene.charges)
+    {
+        if shot.item.rigid() {
+            shot.item
+                .clone_from(world.get::<toss::Toss>(entity).unwrap());
+        }
+    }
     for (item, &entity) in items.iter_mut().zip(&scene.drops) {
         item.read_motion(world.get::<Drop>(entity).unwrap());
     }

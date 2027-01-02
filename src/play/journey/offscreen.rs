@@ -200,6 +200,7 @@ impl Window {
                     &mut |key, gain| sound(point, key, gain),
                 ) {
                     explode(hit, spec.pulses, *entrance);
+                    motion.support_lost |= item.placed();
                 } else if hp.is_none() && item.deployed() {
                     *hp = Some(Health(item.charge_hp(data, catalog)));
                 }
@@ -1033,14 +1034,14 @@ fn simulate_rooms(
         let mut residents = std::mem::take(entry);
         let first_event = residents.motion.pending.len();
         resolve_impacts(journey, source, &mut residents, &mut frame);
+        let reforming = contact_hazards(journey, source, &mut residents, &mut frame, pulse);
+        frame.advance(journey, source, &mut residents, &mut pursuers, live);
         residents.after.cross_projectiles(
             &mut residents.motion,
             journey,
             frame.active.as_deref(),
             key,
         );
-        let reforming = contact_hazards(journey, source, &mut residents, &mut frame, pulse);
-        frame.advance(journey, source, &mut residents, &mut pursuers, live);
         finish_arrivals(&mut residents);
         if reforming {
             residents.finish_revivals(
