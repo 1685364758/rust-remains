@@ -26,7 +26,7 @@ impl Plugin for CursorPlugin {
             update
                 .before(CursorSystems::Update)
                 .run_if(resource_exists::<Artwork>)
-                .run_if(any_with_component::<PrimaryWindow>),
+                .run_if(any_with_component::<Window>),
         );
     }
 }
@@ -99,10 +99,11 @@ impl Context<'_, '_> {
             return Shape::Arrow;
         };
         if self.clock.is_paused()
+            || self.menu.open_for(id)
             || self
                 .story
                 .for_actor(id)
-                .is_some_and(|s| self.menu.open || s.input_blocked() || s.pose().is_some())
+                .is_some_and(|s| s.input_blocked() || s.pose().is_some())
             || client.is_some_and(crate::play::coop::Client::inspecting)
             || sats.planning()
             || stats.health <= 0.
@@ -151,6 +152,45 @@ struct Installed {
     icon: CursorIcon,
 }
 
+// A real window outlives the room that selected its cursor. Preserve its own
+// previous icon and any later override across room changes.
+pub(crate) fn publish(room: &World, source: Entity, shell: &mut World, window: Entity) {
+    let request = room
+        .get::<Installed>(source)
+        .map(|c| (c.shape, c.percent, &c.icon));
+    apply(shell.entity_mut(window), request);
+}
+
+fn apply(mut target: EntityWorldMut, request: Option<(Shape, u32, &CursorIcon)>) {
+    let Some((shape, percent, icon)) = request else {
+        if let Some(active) = target.take::<Installed>()
+            && target.get::<CursorIcon>() == Some(&active.icon)
+        {
+            if let Some(previous) = active.previous {
+                target.insert(previous);
+            } else {
+                target.remove::<CursorIcon>();
+            }
+        }
+        return;
+    };
+    let current = target.get::<CursorIcon>();
+    let installed = target.get::<Installed>();
+    if current == Some(icon) || installed.is_some_and(|active| current != Some(&active.icon)) {
+        return;
+    }
+    let previous = installed.map_or_else(|| current.cloned(), |active| active.previous.clone());
+    target.insert((
+        Installed {
+            shape,
+            percent,
+            previous,
+            icon: icon.clone(),
+        },
+        icon.clone(),
+    ));
+}
+
 type Windows<'w, 's> = Query<
     'w,
     's,
@@ -181,16 +221,10 @@ fn update(
             || !options.visible
             || window.cursor_position().is_none()
         {
-            if let Some(active) = installed {
-                let mut target = commands.entity(entity);
-                target.remove::<Installed>();
-                if current == Some(&active.icon) {
-                    if let Some(icon) = &active.previous {
-                        target.insert(icon.clone());
-                    } else {
-                        target.remove::<CursorIcon>();
-                    }
-                }
+            if installed.is_some() {
+                commands
+                    .entity(entity)
+                    .queue(|target: EntityWorldMut| apply(target, None));
             }
             continue;
         }
@@ -218,25 +252,44 @@ fn update(
             hotspot,
             ..default()
         }));
-        if current == Some(&icon) {
-            continue;
-        }
-        let previous = installed.map_or_else(|| current.cloned(), |active| active.previous.clone());
-        commands.entity(entity).insert((
-            Installed {
-                shape,
-                percent,
-                previous,
-                icon: icon.clone(),
-            },
-            icon,
-        ));
+        commands
+            .entity(entity)
+            .queue(move |target: EntityWorldMut| {
+                apply(target, Some((shape, percent, &icon)));
+            });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_rooms_restores_the_windows_own_cursor_and_respects_overrides() {
+        use bevy::window::SystemCursorIcon;
+        let mut room = World::new();
+        let mut shell = World::new();
+        let original = CursorIcon::System(SystemCursorIcon::Help);
+        let crosshair = CursorIcon::System(SystemCursorIcon::Crosshair);
+        let pointer = CursorIcon::System(SystemCursorIcon::Pointer);
+        let window = shell.spawn(original.clone()).id();
+        let source = room.spawn_empty().id();
+        let next = room.spawn_empty().id();
+        apply(
+            room.entity_mut(source),
+            Some((Shape::Target, 100, &crosshair)),
+        );
+        publish(&room, source, &mut shell, window);
+        assert_eq!(shell.get::<CursorIcon>(window), Some(&crosshair));
+        publish(&room, next, &mut shell, window);
+        assert_eq!(shell.get::<CursorIcon>(window), Some(&original));
+
+        publish(&room, source, &mut shell, window);
+        shell.entity_mut(window).insert(pointer.clone());
+        publish(&room, source, &mut shell, window);
+        publish(&room, next, &mut shell, window);
+        assert_eq!(shell.get::<CursorIcon>(window), Some(&pointer));
+    }
 
     #[test]
     fn cursors_follow_each_players_grip_and_life_state() {
@@ -260,6 +313,16 @@ mod tests {
             world.run_system_once(cursors).unwrap(),
             [Shape::Target, Shape::Action]
         );
+        {
+            let mut menu = world.resource_mut::<Menu>();
+            menu.owner = PlayerId(1);
+            menu.open = true;
+        }
+        assert_eq!(
+            world.run_system_once(cursors).unwrap(),
+            [Shape::Target, Shape::Arrow]
+        );
+        world.resource_mut::<Menu>().open = false;
         world.get_mut::<Vitals>(host).unwrap().health = 0.;
         assert_eq!(
             world.run_system_once(cursors).unwrap(),

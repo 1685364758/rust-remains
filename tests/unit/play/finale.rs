@@ -65,7 +65,6 @@ fn story_armor_grants_only_its_own_weapons_and_releases_them_on_exit() {
 #[test]
 #[ignore = "requires compiled story equipment"]
 fn only_present_participants_receive_the_one_time_transformation() {
-    use bevy::ecs::entity_disabling::Disabled;
     let (catalog, data) = crate::content::test_game().test_inventory();
     let armor = catalog.find(GoodKind::Armor, "metal", 0).unwrap();
     let weapon = catalog.find(GoodKind::Weapon, WEAPONS[0], 0).unwrap();
@@ -73,7 +72,7 @@ fn only_present_participants_receive_the_one_time_transformation() {
     world.init_resource::<Messages<StoryCommand>>();
     world.init_resource::<Messages<PlayerEmission>>();
     world.init_resource::<Messages<SpatialCue>>();
-    let [host, guest, spectator] = [PlayerId::HOST, coop::GUEST, PlayerId(2)].map(|id| {
+    let [host, guest] = [PlayerId::HOST, coop::GUEST].map(|id| {
         let mut stats = Vitals::new(data.physiology);
         stats.recalculate(&data);
         stats.health = 1.;
@@ -88,7 +87,6 @@ fn only_present_participants_receive_the_one_time_transformation() {
             ))
             .id()
     });
-    world.entity_mut(spectator).insert(Disabled);
     world.insert_resource(catalog);
     world.insert_resource(data);
     world.write_message(StoryCommand::Armor("metal".into()));
@@ -116,8 +114,6 @@ fn only_present_participants_receive_the_one_time_transformation() {
             Some(weapon)
         );
     }
-    let watcher = world.get::<Vitals>(spectator).unwrap();
-    assert!(!watcher.alicorn && watcher.pets.selected.is_some());
     world.get_mut::<Vitals>(guest).unwrap().health = 7.;
     world.write_message(StoryCommand::Alicorn(true));
     world.run_system_cached(transform).unwrap();

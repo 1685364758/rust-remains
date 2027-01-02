@@ -75,21 +75,17 @@ pub(crate) struct Projected;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Quake>().add_systems(
+        app.add_systems(
             Startup,
             |mut commands: Commands, window: Single<Entity, With<PrimaryWindow>>| {
                 spawn_camera(&mut commands, *window, None);
             },
-        )
-        .add_systems(
-            PreUpdate,
-            |mut commands: Commands,
-             windows: Query<(Entity, &GuestView), (With<Window>, Added<GuestView>)>| {
-                for (window, &owner) in &windows {
-                    spawn_camera(&mut commands, window, Some(owner));
-                }
-            },
-        )
+        );
+        install(app);
+    }
+}
+pub(super) fn install(app: &mut App) {
+    app.init_resource::<Quake>()
         .add_systems(
             FixedFirst,
             track_aim.run_if(resource_exists::<crate::play::RoomVisit>),
@@ -106,6 +102,7 @@ impl Plugin for CameraPlugin {
         .add_systems(
             PostUpdate,
             retarget
+                .run_if(not(resource_exists::<Session>))
                 .after(CameraUpdateSystems)
                 .after(TransformSystems::Propagate)
                 .before(Projected),
@@ -118,10 +115,13 @@ impl Plugin for CameraPlugin {
                 .before(UiSystems::Prepare)
                 .before(VisibilitySystems::VisibilityPropagate),
         );
-    }
 }
 
-fn spawn_camera(commands: &mut Commands, window: Entity, guest: Option<GuestView>) {
+pub(super) fn spawn_camera(
+    commands: &mut Commands,
+    window: Entity,
+    guest: Option<GuestView>,
+) -> Entity {
     // Terrain, actors and effects stay on shared layer 0. The sky, border
     // and exploration mask each cover exactly one viewer's projection.
     commands.entity(window).insert(ViewButtons::default());
@@ -129,7 +129,10 @@ fn spawn_camera(commands: &mut Commands, window: Entity, guest: Option<GuestView
     let mut camera = commands.spawn((
         ViewOf(window),
         Camera2d,
-        Tracking::default(),
+        Tracking {
+            target: GuestView::seat(guest.as_ref()),
+            ..default()
+        },
         PlayerView {
             seat: GuestView::seat(guest.as_ref()),
             operator: Entity::PLACEHOLDER,
@@ -159,6 +162,7 @@ fn spawn_camera(commands: &mut Commands, window: Entity, guest: Option<GuestView
         Sprite::default(),
         Visibility::Hidden,
     ));
+    owner
 }
 
 // Mask the world once, including sprites crossing an exit and the player
@@ -303,8 +307,9 @@ impl Zoom {
 }
 
 #[derive(Component, Default, Clone, Copy)]
-struct Tracking {
-    zoom: Option<Zoom>,
+pub(super) struct Tracking {
+    pub(super) target: PlayerId,
+    pub(super) zoom: Option<Zoom>,
     look: f32,
     last_y: Option<f32>,
     last_tile: f32,
@@ -312,7 +317,7 @@ struct Tracking {
 }
 
 #[derive(Resource, Default)]
-struct Quake {
+pub(super) struct Quake {
     offset: Vec2,
     frames: f32,
 }
@@ -478,10 +483,9 @@ impl ViewTarget<'_, '_> {
             .find_map(|(entity, &id, ..)| (id == seat).then_some(entity))
     }
 
-    fn view(&self, guest: Option<&GuestView>) -> PlayerView {
+    fn view(&self, guest: Option<&GuestView>, watching: PlayerId) -> PlayerView {
         let seat = GuestView::seat(guest);
         let operator = self.actor(seat).unwrap_or(Entity::PLACEHOLDER);
-        let watching = self.session.as_ref().map_or(seat, |s| s.observing(seat));
         let owner = if watching == seat {
             operator
         } else {
@@ -588,7 +592,7 @@ fn track_aim(
         if visit.is_changed() {
             camera.last_y = None;
         }
-        let view = target.view(guest);
+        let view = target.view(guest, camera.target);
         if let Some((center, tile)) = target.project(
             &mut camera,
             source.0,
@@ -627,7 +631,7 @@ fn follow(
     ),
 ) {
     for (source, guest, mut player, mut tracking, mut projection, mut transform) in &mut cameras {
-        if player.set_if_neq(target.view(guest)) || visit.is_changed() {
+        if player.set_if_neq(target.view(guest, tracking.target)) || visit.is_changed() {
             tracking.last_y = None;
         }
         // Paused targeting still pans. Ordinary display frames sample the
@@ -702,7 +706,8 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
         ))
         .id();
     world.run_schedule(Startup);
-    world.run_schedule(PreUpdate);
+    spawn_camera(&mut world.commands(), guest, Some(GuestView(PlayerId(1))));
+    world.flush();
     world.run_system_once(follow).unwrap();
     world.run_system_once(room_borders).unwrap();
     let (host_x, host_layers) = world
@@ -719,9 +724,7 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     assert!(!layers.clone().without(0).intersects(&host_layers));
     // The spectator sees the host but view commands still belong to the guest.
     world.init_resource::<Session>();
-    world
-        .resource_mut::<Session>()
-        .set_spectating(PlayerId(1), true);
+    world.get_mut::<Tracking>(other).unwrap().target = PlayerId::HOST;
     world.run_system_once(follow).unwrap();
     assert_eq!(world.get::<PlayerView>(other).unwrap().owner, main);
     assert_eq!(world.get::<PlayerView>(other).unwrap().operator, teammate);
@@ -739,9 +742,7 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     assert_eq!(spectator.owner, main);
     assert_eq!(spectator.operator, Entity::PLACEHOLDER);
     world.entity_mut(teammate).remove::<Disabled>();
-    world
-        .resource_mut::<Session>()
-        .set_spectating(PlayerId(1), false);
+    world.get_mut::<Tracking>(other).unwrap().target = PlayerId(1);
     world
         .entity_mut(main)
         .insert(crate::play::Downed::default());

@@ -5,12 +5,12 @@ use super::*;
 pub fn local_players(players: usize) -> impl Plugin {
     move |app: &mut App| {
         app.add_plugins(CoopPlugin { players })
-            .add_systems(PostStartup, capture.pipe(connect));
+            .add_systems(PostStartup, connect);
         install(app);
     }
 }
 
-pub(super) fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App) {
     app.add_systems(FixedFirst, transmit).add_systems(
         FixedLast,
         capture
@@ -20,16 +20,22 @@ pub(super) fn install(app: &mut App) {
     );
 }
 
-fn connect(
-    In(initial): In<Arc<Snapshot>>,
-    mut commands: Commands,
-    players: Query<(Entity, &PlayerId), With<Inbox>>,
-) {
-    for (entity, &id) in &players {
-        commands
-            .entity(entity)
-            .insert(Client::new(id, initial.clone()));
-    }
+/// The factory is populated at startup. A campaign first replaces the
+/// initial actor and imports all characters, then takes the same snapshot.
+pub(crate) fn connect(world: &mut World) {
+    let initial = snapshot(world);
+    world.resource_scope(|world, session: Mut<Session>| {
+        for &entity in session.seats.iter().flatten() {
+            // Joining mid-game must not reset a teammate's pending commands.
+            if world.get::<Client>(entity).is_some() {
+                continue;
+            }
+            let id = *world.get::<PlayerId>(entity).unwrap();
+            world
+                .entity_mut(entity)
+                .insert(Client::new(id, initial.clone()));
+        }
+    });
 }
 
 fn transmit(mut seats: Query<(&mut Client, &mut Inbox)>) {
@@ -57,8 +63,10 @@ fn acknowledge(
     handover: Option<Res<journey::active::Handover>>,
 ) {
     for mut client in &mut clients {
-        if client.seat() != PlayerId::HOST || !handover.as_ref().is_some_and(|p| p.pending()) {
-            client.receive(state.clone());
+        if client.seat() != PlayerId::HOST || handover.is_none() {
+            // An arriving guest may have been sampled in its old room at
+            // this same tick. The local room now owns the seat.
+            client.reconcile(state.clone());
         }
     }
 }

@@ -70,6 +70,7 @@ pub(crate) struct Pet {
 }
 
 impl Pet {
+    #[cfg(feature = "client")]
     pub(in crate::play) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
         self.order = match self.order {
             Order::Attack(old) => target(old).map(Order::Attack).unwrap_or_default(),

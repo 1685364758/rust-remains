@@ -14,10 +14,10 @@ mod radiation;
 pub(super) use radiation::Field as ExposureField;
 pub(crate) use radiation::Susceptible;
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct CriticalHealth(pub PlayerId);
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct Bubble(pub Vec2);
 
 /// Unit.checkWater counts source frames at swimming depth. Briefly
@@ -1068,19 +1068,12 @@ pub(super) fn award(
     room: Res<Room>,
     mut players: Query<(&PlayerId, &Player, &mut Vitals, &mut Focus)>,
     mut rewards: MessageReader<Experience>,
-    game: Option<Res<coop::Session>>,
     mut feedback: ExperienceFeedback,
 ) {
     // Quest and defeat events are room rewards. Grant each once to each
     // participant, but emit floating numbers and announcements only once.
     for reward in rewards.read() {
         for (&id, actor, mut stats, mut focus) in &mut players {
-            if game
-                .as_ref()
-                .is_some_and(|session| session.observing(id) != id)
-            {
-                continue;
-            }
             feedback.grant((id, actor, &mut stats, &mut focus), &pip, &room, reward);
         }
     }

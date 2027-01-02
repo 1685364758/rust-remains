@@ -11,7 +11,7 @@ pub use data::{ActorAction, GroupAction, StoryCommand};
 #[cfg(feature = "client")]
 mod view;
 #[cfg(feature = "client")]
-pub(crate) use view::{lesson::Lessons, player_name};
+pub(crate) use view::{StoryView, lesson::Lessons, player_name};
 
 use crate::{
     catalog::Catalog,
@@ -708,9 +708,13 @@ impl StoryState {
     }
 }
 
+pub(crate) fn install_mouse(app: &mut App) {
+    app.init_resource::<GameOptions>()
+        .add_systems(PreUpdate, mouse);
+}
+
 fn mouse(
     #[cfg(feature = "client")] capture: Option<Res<crate::input::UiCapture>>,
-    #[cfg(feature = "client")] guests: Query<(), With<crate::client::GuestView>>,
     mut events: MessageReader<WindowEvent>,
     mut state: ResMut<StoryState>,
     clock: Res<Time<Virtual>>,
@@ -734,8 +738,7 @@ fn mouse(
     let mut cursor = None;
     for (event, _id) in events.read_with_id() {
         #[cfg(feature = "client")]
-        if crate::input::event_window(event).is_some_and(|w| guests.contains(w))
-            || capture.as_ref().is_some_and(|c| c.consumed(_id.id))
+        if capture.as_ref().is_some_and(|c| c.consumed(_id.id))
             || help.consume(&mut state, event, &mut cursor)
         {
             continue;
@@ -869,8 +872,7 @@ pub(crate) fn install_simulation(app: &mut App) {
 pub struct StoryPlugin;
 impl Plugin for StoryPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<GameOptions>()
-            .add_systems(PreUpdate, mouse);
+        install_mouse(app);
         install_simulation(app);
         #[cfg(feature = "client")]
         if app.world().contains_resource::<AssetServer>() {
@@ -1364,20 +1366,6 @@ mod tests {
         app.world_mut()
             .write_message(StoryRequest::Dialog("begDialInvent".into()));
         assert_eq!(advance(&mut app, 1, None), Some(0));
-        #[cfg(feature = "client")]
-        {
-            let window = app
-                .world_mut()
-                .spawn(crate::client::GuestView(crate::play::PlayerId(1)))
-                .id();
-            app.world_mut()
-                .write_message(WindowEvent::MouseButtonInput(MouseButtonInput {
-                    button: Right,
-                    state: ButtonState::Pressed,
-                    window,
-                }));
-            assert_eq!(advance(&mut app, 1, None), Some(0));
-        }
         assert_eq!(advance(&mut app, 1, Some(Left)), Some(1));
         assert_eq!(advance(&mut app, 1, Some(Right)), None);
         assert!(app.world().resource::<StoryState>().control);

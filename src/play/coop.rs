@@ -11,13 +11,12 @@ use std::{
 
 #[cfg(feature = "client")]
 pub use crate::pip::{Trade, WorkAt, craft, spend_points};
-#[cfg(feature = "client")]
-pub(crate) use journey::active::Rooms;
-mod local;
+pub(crate) mod local;
 pub use local::local_players;
 mod retention;
-pub(super) use retention::disengage;
-pub use retention::{leave, resume, suspend};
+pub(crate) use retention::watch_finale;
+pub use retention::{cycle_observer, leave, resume, suspend, watch};
+pub(super) use retention::{disengage, rejoin_observers};
 
 /// The one local audio mix. This never selects a target for AI or gameplay.
 #[derive(Clone, Copy, Resource)]
@@ -126,8 +125,14 @@ pub(super) fn attach(
     let entity = world
         .spawn((id, crate::RemotePlayer, Inbox::new(visit), save, body))
         .id();
+    // Campaign guests arrive after PostStartup. The first frame (or a
+    // manual export) can run before the next fixed vision update.
+    world.run_system_cached(vision::start).unwrap();
     world.resource_mut::<Session>().seats.push(Some(entity));
     world.resource_mut::<journey::active::Rooms>().add_seat();
+    if world.get::<Client>(host).is_some() {
+        local::connect(world);
+    }
     Ok(id)
 }
 
@@ -169,7 +174,6 @@ pub(crate) struct Session {
     // Vacancies stay vacant. Projectiles and sleeping rooms retain PlayerIds.
     pub(super) seats: Vec<Option<Entity>>,
     away: BTreeMap<PlayerId, retention::Away>,
-    pub(super) watching: u32,
     pub(super) visit: RoomVisit,
     pub(super) tick: u64,
     ended: bool,
@@ -182,20 +186,12 @@ impl Session {
         self.ended = previous.ended;
     }
 
-    pub(crate) fn observing(&self, id: PlayerId) -> PlayerId {
-        if self.watching & (1 << id.0) != 0 {
-            PlayerId::HOST
-        } else {
-            id
-        }
+    pub(super) fn present(&self, id: PlayerId) -> bool {
+        self.seats.get(id.0 as usize).is_some_and(Option::is_some)
     }
 
-    pub(crate) fn set_spectating(&mut self, id: PlayerId, watching: bool) {
-        if watching {
-            self.watching |= 1 << id.0;
-        } else {
-            self.watching &= !(1 << id.0);
-        }
+    fn controls(&self, id: PlayerId) -> bool {
+        (id.0 as usize) < self.seats.len() && !self.away.contains_key(&id)
     }
 }
 
@@ -260,20 +256,22 @@ fn join(
     });
 }
 
-/// Advance a headless session by one fixed step after startup. A crossing
+/// Advance the simulation by one fixed step after startup. A crossing
 /// can change the current World, so keep seat IDs rather than ECS handles.
 pub fn advance(app: &mut App) {
-    use journey::active;
-    app.world_mut().init_resource::<active::Handover>();
     app.update();
-    active::handover(app.world_mut());
+    journey::active::handover(app.world_mut());
 }
 
-pub(super) fn acknowledge_host(world: &mut World) {
-    let host = world.resource::<Session>().seats[0].unwrap();
-    if world.get::<Client>(host).is_some() {
+// A secondary may already have acknowledged the departing actor this tick.
+// The local arrival is authoritative even at that same tick.
+pub(super) fn acknowledge_arrival(world: &mut World, id: PlayerId) {
+    let actor = world.resource::<Session>().seats[id.0 as usize].unwrap();
+    if let Some(client) = world.get::<Client>(actor)
+        && client.avatar().visit != world.get::<Inbox>(actor).unwrap().visit
+    {
         let update = snapshot(world);
-        world.get_mut::<Client>(host).unwrap().receive(update);
+        world.get_mut::<Client>(actor).unwrap().reconcile(update);
     }
 }
 
@@ -305,6 +303,26 @@ pub(super) struct Inbox {
     last: Step,
 }
 
+#[cfg(feature = "client")]
+pub(crate) use journey::active::find_room;
+
+#[cfg(feature = "client")]
+pub(crate) fn view_visit(room: &World, owner: PlayerId) -> Option<(PlayerId, RoomVisit)> {
+    let game = room.resource::<Session>();
+    let actor = game.seats[owner.0 as usize]?;
+    Some((owner, room.get::<Inbox>(actor)?.visit))
+}
+
+/// Visit the room shown to this player, including when spectating.
+pub(crate) fn observe<T>(
+    world: &mut World,
+    id: PlayerId,
+    run: impl FnOnce(&mut World) -> T,
+) -> Option<T> {
+    let owner = world.resource::<Session>().observing(id);
+    journey::active::for_seat(world, owner, run)
+}
+
 /// Execute an authority action beside the player, even when their room is
 /// separate from the host's. Entity handles must not escape the callback.
 pub fn with_player<T>(
@@ -312,8 +330,7 @@ pub fn with_player<T>(
     id: PlayerId,
     run: impl FnOnce(&mut World, Entity) -> T,
 ) -> Option<T> {
-    let game = world.resource::<Session>();
-    if id.0 as usize >= game.seats.len() || game.observing(id) != id {
+    if !world.resource::<Session>().controls(id) {
         return None;
     }
     journey::active::for_seat(world, id, |room| {
@@ -323,20 +340,8 @@ pub fn with_player<T>(
 }
 
 pub fn submit(world: &mut World, seat: PlayerId, cmd: &Command) -> bool {
-    let game = world.resource::<Session>();
-    let Some(&entity) = game.seats.get(seat.0 as usize) else {
-        return false;
-    };
-    if game.observing(seat) != seat {
-        return false;
-    }
-    if let Some(entity) = entity {
-        return world.get_mut::<Inbox>(entity).unwrap().accept(cmd);
-    }
-    world
-        .resource_mut::<journey::active::Rooms>()
-        .component::<Inbox>(seat)
-        .is_some_and(|mut inbox| inbox.accept(cmd))
+    world.resource::<Session>().controls(seat)
+        && journey::active::inbox(world, seat).is_some_and(|mut inbox| inbox.accept(cmd))
 }
 
 impl Inbox {
@@ -560,7 +565,7 @@ pub fn snapshot(world: &mut World) -> Arc<Snapshot> {
 
 /// Read the map and players visible to one seat, including after a split.
 pub fn snapshot_for(world: &mut World, id: PlayerId) -> Option<Arc<Snapshot>> {
-    journey::active::for_seat(world, id, snapshot)
+    observe(world, id, snapshot)
 }
 
 fn capture(
@@ -618,15 +623,7 @@ fn capture(
             },
         }
     };
-    let seats: Vec<_> = game
-        .seats
-        .iter()
-        .enumerate()
-        .map(|(index, seat)| {
-            let id = PlayerId(index as u32);
-            seat.filter(|_| game.observing(id) == id).map(observe)
-        })
-        .collect();
+    let seats: Vec<_> = game.seats.iter().map(|seat| seat.map(observe)).collect();
     Arc::new(Snapshot {
         tick: game.tick,
         visit: seats[0].as_ref().map_or(game.visit, |host| host.visit),
@@ -739,9 +736,12 @@ impl Client {
     }
 
     pub fn receive(&mut self, update: Arc<Snapshot>) {
-        if update.tick <= self.current.tick {
-            return;
+        if update.tick > self.current.tick {
+            self.reconcile(update);
         }
+    }
+
+    fn reconcile(&mut self, update: Arc<Snapshot>) {
         let Some(own) = update.actor(self.seat) else {
             return;
         };

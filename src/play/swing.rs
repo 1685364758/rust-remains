@@ -35,6 +35,7 @@ pub(crate) struct Swing {
 }
 
 impl Swing {
+    #[cfg(feature = "client")]
     pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
         if let Some(cycle) = &mut self.cycle {
             cycle.trace.designated = cycle.trace.designated.and_then(&target);

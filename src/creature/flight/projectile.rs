@@ -46,20 +46,10 @@ impl CrossingProjectile {
 
     // When the last player leaves, keep flying rounds with the background
     // simulation. Afterglows finish with the old scene.
-    pub(crate) fn drain(world: &mut World, only: Option<crate::room::RoomKey>) -> Vec<Self> {
+    pub(crate) fn drain(world: &mut World) -> Vec<Self> {
         let mut shots =
             world.query_filtered::<Entity, Or<(With<raider::Projectile>, With<Droplet>)>>();
-        let ids = shots
-            .iter(world)
-            .filter(|&id| {
-                only.is_none_or(|room| {
-                    world
-                        .get::<raider::Projectile>(id)
-                        .is_some_and(|p| p.room == room)
-                        || world.get::<Droplet>(id).is_some_and(|p| p.room == room)
-                })
-            })
-            .collect::<Vec<_>>();
+        let ids = shots.iter(world).collect::<Vec<_>>();
         let mut rounds = Vec::with_capacity(ids.len());
         for entity in ids {
             let mut shot = Self::take(world, entity);

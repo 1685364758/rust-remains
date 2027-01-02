@@ -511,17 +511,20 @@ pub(crate) struct ItemData<'w> {
 }
 
 impl ItemData<'_> {
-    fn reachable(
+    // Distance matters only when starting an interaction. An open page keeps
+    // its target even if the player gets knocked away.
+    fn service(
         &self,
         props: &Query<crate::play::TargetBody>,
         entity: Entity,
-        player: &Player,
+        approaching: Option<&Player>,
     ) -> Option<&crate::room::Object> {
         let body = props.get(entity).ok()?;
         let object = &self.room.objects[body.prop.0];
+        let target = body.pose(object)?;
         (object.offers_action(&self.journey)
-            && player.feet.distance(body.pose(object)?.feet) <= crate::play::REACH)
-            .then_some(object)
+            && approaching.is_none_or(|p| p.feet.distance(target.feet) <= crate::play::REACH))
+        .then_some(object)
     }
 
     pub(crate) fn entry(&self, id: Id) -> &Entry {
@@ -2028,19 +2031,19 @@ impl Interaction<'_, '_> {
         }
         // A live character or service can move between opening a page and
         // confirming it. The campaign can also grant a workbench by script.
-        let reachable = match m.hover {
+        let available = match m.hover {
             Target::Row(Line::Maintain(_) | Line::Recipe(_)) => match m.work.source {
                 Some(at) => at
-                    .resolve(c, &self.props, m.owner, player, bag)
+                    .resolve(c, &self.props, m.owner, None, bag)
                     .is_some_and(|station| Some(station) == m.work.at),
                 None => m.owner == PlayerId::HOST && m.work.at == Some(CraftStation::Workbench),
             },
             Target::Row(Line::Trade(_) | Line::Task(_))
             | Target::Transaction
-            | Target::Clinic(..) => m.trade.reachable(c, &self.props, m.owner, player),
+            | Target::Clinic(..) => m.trade.valid_for(c, &self.props, m.owner),
             _ => true,
         };
-        if !reachable {
+        if !available {
             focus.notify("info/noAct");
             m.close();
             return;

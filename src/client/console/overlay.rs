@@ -3,15 +3,8 @@ use super::UiFont;
 use bevy::{prelude::*, ui::FocusPolicy};
 use std::time::Duration;
 
-#[derive(Resource, Default)]
-pub(super) struct Enabled(pub(super) bool);
-
-pub(super) fn install(app: &mut App) {
-    app.init_resource::<Enabled>().add_systems(
-        Update,
-        display.run_if(|enabled: Res<Enabled>| enabled.0 || enabled.is_changed()),
-    );
-}
+#[derive(Default)]
+pub(super) struct Panel(Option<(Entity, Sample)>);
 
 #[derive(Default)]
 struct Sample {
@@ -47,48 +40,53 @@ impl Sample {
     }
 }
 
-fn display(
-    mut commands: Commands,
-    enabled: Res<Enabled>,
-    font: Res<UiFont>,
-    time: Res<Time<Real>>,
-    fixed: Res<Time<Fixed>>,
-    mut panel: Local<Option<(Entity, Sample)>>,
-) {
-    if !enabled.0 {
-        if let Some((entity, _)) = panel.take() {
-            commands.entity(entity).despawn();
+impl Panel {
+    pub(super) fn show(
+        &mut self,
+        commands: &mut Commands,
+        camera: Entity,
+        enabled: bool,
+        font: &UiFont,
+        delta: Duration,
+        fixed: &Time<Fixed>,
+    ) {
+        if !enabled {
+            if let Some((entity, _)) = self.0.take() {
+                commands.entity(entity).despawn();
+            }
+            return;
         }
-        return;
-    }
-    if let Some((entity, sample)) = panel.as_mut() {
-        if let Some(text) = sample.frame(time.delta(), &fixed) {
-            commands.entity(*entity).insert(Text::new(text));
+        if let Some((entity, sample)) = self.0.as_mut() {
+            if let Some(text) = sample.frame(delta, fixed) {
+                commands.entity(*entity).insert(Text::new(text));
+            }
+            return;
         }
-        return;
-    }
-    let entity = commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                right: px(12.),
-                bottom: px(42.),
-                padding: UiRect::axes(px(10.), px(6.)),
+        let entity = commands
+            .spawn((
+                UiTargetCamera(camera),
+                super::ViewOf(camera),
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(12.),
+                    bottom: px(42.),
+                    padding: UiRect::axes(px(10.), px(6.)),
+                    ..default()
+                },
+                FocusPolicy::Pass,
+                GlobalZIndex(999),
+                BackgroundColor(Color::srgba(0.005, 0.038, 0.021, 0.85)),
+                Text::new("FPS     --     TPS     --\nAvg     -- ms  Max     -- ms"),
+                font.prompt(super::FONT),
+                TextColor(Color::srgb_u8(108, 247, 146)),
+            ))
+            .id();
+        self.0 = Some((
+            entity,
+            Sample {
+                fixed_start: fixed.elapsed(),
                 ..default()
             },
-            FocusPolicy::Pass,
-            GlobalZIndex(999),
-            BackgroundColor(Color::srgba(0.005, 0.038, 0.021, 0.85)),
-            Text::new("FPS     --     TPS     --\nAvg     -- ms  Max     -- ms"),
-            font.prompt(super::FONT),
-            TextColor(Color::srgb_u8(108, 247, 146)),
-        ))
-        .id();
-    *panel = Some((
-        entity,
-        Sample {
-            fixed_start: fixed.elapsed(),
-            ..default()
-        },
-    ));
+        ));
+    }
 }

@@ -49,6 +49,8 @@ pub(crate) use resident::{ResidentField, ResidentMark};
 mod flight;
 pub(crate) use flight::{CrossingProjectile, entry_fraction};
 mod ghoul;
+#[cfg(feature = "client")]
+pub(crate) use ghoul::Wave as GhoulWave;
 mod ground;
 /// Untargetable by physical contacts while buried, or throughout a spectre's life.
 #[derive(Component)]
@@ -143,7 +145,7 @@ impl Death {
 /// One event per successful contact, including the final impact. The original
 /// damage determines particle density even if the victim had little HP left.
 #[cfg(feature = "client")]
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Burst {
     pub source: Entity,
     pub center: Vec2,
@@ -2461,7 +2463,7 @@ impl WoundFx {
 }
 
 #[cfg(feature = "client")]
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) enum HitFx {
     Contact {
         contact: Option<Vec2>,

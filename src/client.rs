@@ -36,6 +36,7 @@ pub(crate) mod particles;
 mod prop_motion;
 mod refraction;
 mod revisit;
+pub(crate) mod scene;
 mod scene_filter;
 mod screen;
 mod signposts;
@@ -50,8 +51,9 @@ mod water;
 pub use crate::hud::{Observation, ThrowArrow, ThrowTrail};
 pub use camera::GuestView;
 pub(crate) use camera::{MainCamera, PlayerView, Projected, WorldViews, view_layer};
-pub use duo::{enable_coop, enter_factory, guest_window};
+pub use duo::enter_factory;
 pub(crate) use prop_motion::PreviousPose;
+pub use scene::{Start, split_party};
 pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend};
 pub(crate) use target::TargetPart;
 pub(crate) use typography::{InkOutline, UiFont};
@@ -487,18 +489,62 @@ pub fn application_at(
     visible: bool,
     start: Option<[i32; 2]>,
 ) -> Result<App, Box<dyn Error>> {
+    build(root, lang, visible, start, None)
+}
+
+/// Factory test harness. A single seat can be used without a second window.
+pub fn coop_at(
+    root: &Path,
+    lang: &str,
+    visible: bool,
+    seat: Option<u8>,
+) -> Result<App, Box<dyn Error>> {
+    campaign_at(root, lang, visible, seat, Start::Factory)
+}
+
+pub fn campaign_at(
+    root: &Path,
+    lang: &str,
+    visible: bool,
+    seat: Option<u8>,
+    start: Start<'_>,
+) -> Result<App, Box<dyn Error>> {
+    if seat.is_some_and(|id| id > 1) {
+        return Err("expected seat 0 or 1".into());
+    }
+    build(
+        root,
+        lang,
+        visible,
+        None,
+        Some(scene::Windows {
+            start,
+            primary: PlayerId(seat.unwrap_or(0).into()),
+            dual: seat.is_none(),
+        }),
+    )
+}
+
+fn build(
+    root: &Path,
+    lang: &str,
+    visible: bool,
+    start: Option<[i32; 2]>,
+    windows: Option<scene::Windows<'_>>,
+) -> Result<App, Box<dyn Error>> {
+    let mut simulation = windows.as_ref().map(|_| App::new());
     let mut app = App::new();
     app.add_plugins(host::HostPlugin);
     let game = Pack::game(root)?;
     let language = Pack::language(root, lang)?;
-    let region = crate::play::save::install(&mut app, &game)?;
+    let region = crate::play::save::install(simulation.as_mut().unwrap_or(&mut app), &game)?;
     let creatures: crate::creature::CreatureData = game.decode("creatures")?;
     let pulses: crate::pulse::PulseData = game.decode("pulse")?;
     let room_loader = crate::content::mount(&mut app, root)?;
     let text: Language = language.decode("ui")?;
     let items = Catalog::decode(&game.read("inventory")?)?;
     let pip: crate::pip_data::PipData = game.decode("pip")?;
-    app.insert_resource(crate::inventory::quick::QuickItems::resolve(&items, &pip)?);
+    let quick = crate::inventory::quick::QuickItems::resolve(&items, &pip)?;
     for (_, item) in items.entries() {
         if let Some((_, symbol)) = pip.ranged_emitter(item)
             && pulses.emit(symbol).is_none()
@@ -544,60 +590,15 @@ pub fn application_at(
     .register_asset_loader(crate::content::BitmapLoader)
     .init_asset::<RoomImages>()
     .register_asset_loader(room_loader)
-    .init_resource::<RoomArt>()
     .insert_resource(game.decode::<crate::room::HudArt>("hud")?)
     .insert_resource(game.decode::<crate::room::HazardArt>("hazards")?)
-    .insert_resource(game.decode::<crate::room::picking::Silhouettes>("picking")?)
-    .insert_resource(pip)
-    .insert_resource(room)
-    .insert_resource(journey)
-    .insert_resource(creatures)
-    .insert_resource(pulses)
     .insert_resource(text)
-    .insert_resource(items)
     .insert_resource(ClearColor(Color::BLACK))
     .add_plugins((
-        SimulationPlugin,
-        PlayPlugin,
         screen::ScreenPlugin,
-        crate::creature::CreaturePlugin,
-        crate::checkpoint::CheckpointPlugin,
-        SoundPlugin,
-        crate::hud::HudPlugin,
-        crate::cursor::CursorPlugin,
-        crate::pip::PipPlugin {
-            watch_focus: visible,
-        },
-        crate::held::HeldPlugin,
-        crate::equipped::EquippedPlugin,
-        crate::pulse::PulsePlugin,
-        crate::play::sats::SatsView,
-        crate::play::vision::ExplorationView,
-        glow::GlowPlugin,
-    ))
-    .add_plugins((
-        target::TargetPlugin,
-        camera::CameraPlugin,
-        lift::LiftPlugin,
         refraction::RefractionPlugin,
         scene_filter::FilterPlugin,
-        paint::PaintPlugin,
-        signposts::Signposts,
     ))
-    .init_resource::<BodyMaterials>()
-    .add_observer(spawn_avatar)
-    .add_systems(Startup, hazards::preload)
-    .add_systems(
-        Last,
-        (
-            (|art: Res<Artwork>| art.release_unused()).run_if(after_land_change()),
-            revisit::remember_attachments.run_if(
-                resource_added::<title::Title>
-                    .or_eager(resource_exists_and_changed::<crate::play::RoomVisit>),
-            ),
-        ),
-    )
-    .add_systems(FixedLast, horn_light)
     .add_systems(PreUpdate, fullscreen.after(bevy::input::InputSystems))
     // Glyphs, vector canvases and the AP bar write textures at their final size.
     .configure_sets(
@@ -615,38 +616,7 @@ pub fn application_at(
                 lang.set_filter(options.filter_language);
             }
         },
-    )
-    .add_systems(
-        RunFixedMainLoop,
-        // The initial simulation room is a placeholder until the title
-        // commits a new game or save. Don't upload its planes behind the menu.
-        (backdrop, revisit::predict)
-            .chain_ignore_deferred()
-            .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop)
-            .run_if(not(resource_exists::<title::Title>)),
-    )
-    .add_systems(
-        Update,
-        (
-            (show_props, move_props, hazards::animate).chain(),
-            hazards::heal_bonuses.run_if(any_with_component::<crate::play::HealBonus>),
-            (
-                show_loot,
-                animate_loot_shine.run_if(any_with_component::<LootShine>),
-            )
-                .chain(),
-            signs,
-        ),
     );
-    // A committed destination takes priority over exit predictions.
-    // A paused frame goes straight to backdrop.
-    app.add_systems(
-        FixedFirst,
-        revisit::prepare_land
-            .after(crate::breakable::enter)
-            .run_if(on_message::<crate::play::save::Loaded>),
-    );
-    prop_motion::install(&mut app);
     app.sub_app_mut(RenderApp)
         .edit_schedule(First, crate::serial_executor)
         .edit_schedule(ExtractSchedule, |schedule| {
@@ -658,16 +628,117 @@ pub fn application_at(
         .edit_schedule(RenderGraph, crate::serial_executor)
         .edit_schedule(Core2d, crate::serial_executor);
     UiFont::install(&mut app)?;
-    console::install(&mut app);
     let graphics = app
         .world()
         .resource::<crate::content::Media>()
         .graphics
         .clone();
     crate::vector::install(&mut app, &graphics)?;
-    crate::story::load(&mut app, &game, &language)?;
     app.insert_resource(crate::sound::Music(music));
+    glow::materials(&mut app);
+    target::material(&mut app);
+    crate::play::vision::material(&mut app);
+    app.init_resource::<BodyMaterials>();
+    let sim = simulation.as_mut().unwrap_or(&mut app);
+    if windows.is_some() {
+        sim.add_plugins((MinimalPlugins, bevy::input::InputPlugin, TransformPlugin));
+    }
+    sim.insert_resource(game.decode::<crate::room::picking::Silhouettes>("picking")?)
+        .insert_resource(quick)
+        .insert_resource(pip)
+        .insert_resource(room)
+        .insert_resource(journey)
+        .insert_resource(creatures)
+        .insert_resource(pulses)
+        .insert_resource(items)
+        .add_plugins((
+            SimulationPlugin,
+            PlayPlugin,
+            crate::creature::CreaturePlugin,
+        ));
+    crate::story::load(sim, &game, &language)?;
+    if let (Some(sim), Some(windows)) = (simulation, windows) {
+        scene::install(&mut app, sim, windows)?;
+    } else {
+        app.add_plugins((
+            SoundPlugin,
+            crate::pip::PipPlugin {
+                watch_focus: visible,
+            },
+            camera::CameraPlugin,
+        ));
+        prop_motion::install(&mut app);
+        console::install(&mut app);
+        install_view(&mut app);
+        // A committed destination takes priority over exit predictions.
+        // A paused frame goes straight to backdrop.
+        app.add_systems(
+            FixedFirst,
+            revisit::prepare_land
+                .after(crate::breakable::enter)
+                .run_if(on_message::<crate::play::save::Loaded>),
+        );
+    }
     Ok(app)
+}
+
+fn install_view(app: &mut App) {
+    crate::breakable::install_view(app);
+    refraction::install(app);
+    scene_filter::install(app);
+    app.init_resource::<RoomArt>()
+        .add_plugins((
+            crate::checkpoint::CheckpointPlugin,
+            crate::hud::HudPlugin,
+            crate::cursor::CursorPlugin,
+            crate::held::HeldPlugin,
+            crate::equipped::EquippedPlugin,
+            crate::pulse::PulsePlugin,
+            crate::play::sats::SatsView,
+            crate::play::vision::ExplorationView,
+            glow::GlowPlugin,
+        ))
+        .add_plugins((
+            target::TargetPlugin,
+            lift::LiftPlugin,
+            paint::PaintPlugin,
+            signposts::Signposts,
+        ))
+        .add_observer(spawn_avatar)
+        .add_systems(Startup, hazards::preload)
+        .add_systems(
+            Last,
+            (
+                (|art: Res<Artwork>| art.release_unused()).run_if(after_land_change()),
+                revisit::remember_attachments.run_if(
+                    resource_added::<title::Title>
+                        .or_eager(resource_exists_and_changed::<crate::play::RoomVisit>),
+                ),
+            ),
+        )
+        .add_systems(FixedLast, horn_light)
+        .add_systems(
+            RunFixedMainLoop,
+            // The initial simulation room is a placeholder until the title
+            // commits a new game or save. Don't upload its planes behind the menu.
+            (backdrop, revisit::predict)
+                .chain_ignore_deferred()
+                .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop)
+                .run_if(not(resource_exists::<title::Title>)),
+        )
+        .add_systems(
+            Update,
+            (
+                (show_props, move_props, hazards::animate).chain(),
+                hazards::heal_bonuses.run_if(any_with_component::<crate::play::HealBonus>),
+                (
+                    show_loot,
+                    animate_loot_shine.run_if(any_with_component::<LootShine>),
+                )
+                    .chain(),
+                signs,
+            ),
+        );
 }
 
 // Despawning an outgoing sprite drops the material handle in Update. Its
@@ -768,7 +839,7 @@ pub(crate) struct RoomArt {
 
 // Separate material handles keep cached animation poses reusable across
 // status changes. Both reference the same textures and fragment pipeline.
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 struct BodyMaterials {
     normal: Handle<glow::Dash>,
     frozen: Handle<glow::Dash>,

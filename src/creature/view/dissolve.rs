@@ -12,7 +12,7 @@ enum Tint {
 }
 
 #[derive(Component)]
-#[require(crate::play::Terrain)]
+#[require(crate::client::scene::ViewEffect)]
 pub(super) struct Dissolve {
     moving: Option<(Entity, Box<Brain>)>,
     mass: f32,

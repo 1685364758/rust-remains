@@ -8,7 +8,7 @@ use bevy::{app::FixedMain, input::InputPlugin};
 pub(in crate::play) struct Secondary;
 
 #[derive(Resource, Default)]
-pub(crate) struct Rooms {
+pub(in crate::play) struct Rooms {
     pub(in crate::play) live: BTreeMap<RoomKey, World>,
     #[cfg(feature = "client")]
     pub(in crate::play) camps: BTreeMap<String, World>,
@@ -29,22 +29,6 @@ impl Rooms {
                 nested.add_seat();
             }
         }
-    }
-
-    /// Input and local views need only the player component, not a scene swap.
-    pub(crate) fn component<C: Component<Mutability = bevy::ecs::component::Mutable>>(
-        &mut self,
-        id: PlayerId,
-    ) -> Option<Mut<'_, C>> {
-        self.worlds_mut().find_map(|world| {
-            if let Some(entity) = world.resource::<coop::Session>().seats[id.0 as usize] {
-                return world.get_mut(entity);
-            }
-            world
-                .get_resource_mut::<Rooms>()?
-                .into_inner()
-                .component(id)
-        })
     }
 
     fn empty(&self) -> bool {
@@ -99,7 +83,6 @@ pub(in crate::play) fn install(app: &mut App) {
             .in_set(Campaign)
             .in_set(StoryStep)
             .after(crate::story::play)
-            .run_if(resource_exists::<Handover>)
             .run_if(resource_exists::<crate::story::Content>),
     );
     #[cfg(feature = "client")]
@@ -110,11 +93,11 @@ pub(in crate::play) fn install(app: &mut App) {
             transmit_form
                 .before(step)
                 .run_if(on_message::<StoryCommand>),
-            rejoin_observers
-                .after(health::award)
-                .run_if(|session: Option<Res<coop::Session>>| {
-                    session.is_some_and(|s| s.watching != 0)
-                }),
+            coop::rejoin_observers.after(health::award).run_if(
+                |session: Option<Res<coop::Session>>| {
+                    session.is_some_and(|s| s.fallen_observers().next().is_some())
+                },
+            ),
             share_experience
                 .after(quests::resolve)
                 .after(settle)
@@ -142,7 +125,8 @@ pub(in crate::play) fn install(app: &mut App) {
     );
 }
 
-fn simulate_room(count: usize, at: RoomKey) -> World {
+fn simulate_room(main: &World, at: RoomKey) -> World {
+    let count = main.resource::<coop::Session>().seats.len();
     let mut app = App::new();
     app.insert_resource(Secondary);
     app.add_plugins((
@@ -168,6 +152,8 @@ fn simulate_room(count: usize, at: RoomKey) -> World {
     app.world_mut().resource_mut::<Journey>().scene.at = at;
     #[cfg(feature = "client")]
     let _ = app.world_mut().query::<ActiveProp>();
+    #[cfg(feature = "client")]
+    crate::client::scene::inherit(main, &mut app);
     app.finish();
     app.cleanup();
     std::mem::take(app.world_mut())
@@ -219,6 +205,7 @@ fn lend_assets(from: &mut World, to: &mut World) {
     #[cfg(feature = "client")]
     {
         lend::<crate::play::save::Atlas>(from, to);
+        lend::<crate::play::CastOrigins>(from, to);
         lend::<crate::inventory::quick::QuickItems>(from, to);
     }
     lend::<CreatureData>(from, to);
@@ -270,75 +257,14 @@ fn transmit_form(mut events: MessageReader<StoryCommand>, mut rooms: ResMut<Room
     }
 }
 
-fn rejoin_observers(world: &mut World) {
-    if world.resource::<StoryState>().game_over() {
-        return;
-    }
-    let game = world.resource::<coop::Session>();
-    let host = game.seats[0].unwrap();
-    if world.get::<Vitals>(host).unwrap().alicorn {
-        return;
-    }
-    let mut watching = game.watching;
-    let feet = world.get::<Player>(host).unwrap().feet;
-    while watching != 0 {
-        let id = PlayerId(watching.trailing_zeros());
-        watching &= watching - 1;
-        let mut session = world.resource_mut::<coop::Session>();
-        session.set_spectating(id, false);
-        if let Some(entity) = session.seats[id.0 as usize] {
-            world
-                .entity_mut(entity)
-                .remove::<(bevy::ecs::entity_disabling::Disabled, ColliderDisabled)>();
-            world
-                .run_system_cached_with(restore_observer, (entity, feet))
-                .unwrap();
-        }
-    }
-}
-
-fn restore_observer(
-    In((entity, feet)): In<(Entity, Vec2)>,
-    mut actors: Query<(Passenger, &mut coop::Inbox, Option<&mut coop::Client>)>,
-    room: Res<Room>,
-    catalog: Res<Catalog>,
-    data: Res<PipData>,
-) {
-    let (mut actor, mut inbox, client) = actors.get_mut(entity).unwrap();
-    inbox.restart();
-    if let Some(mut client) = client {
-        client.release_buttons();
-        client.menu(false);
-    }
-    finale::sync_form(
-        false,
-        &mut actor.stats,
-        &mut actor.inventory,
-        &catalog,
-        &data,
-    );
-    actor.stats.resurrect();
-    actor.sats.refill_for_transition(&actor.stats);
-    actor.clear_input();
-    actor.rejoin(&room, feet);
-}
-
 fn sync_clock(main: &World, other: &mut World) {
     other.insert_resource(*main.resource::<coop::Rules>());
     other.insert_resource(*main.resource::<Time<Fixed>>());
     other.insert_resource(*main.resource::<Time>());
     other.insert_resource(*main.resource::<Time<Real>>());
     other.resource_mut::<coop::Session>().tick = coop::tick(main);
-}
-
-fn move_observers(from: &mut World, to: &mut World) {
-    let mut watching = std::mem::take(&mut from.resource_mut::<coop::Session>().watching);
-    while watching != 0 {
-        let id = PlayerId(watching.trailing_zeros());
-        watching &= watching - 1;
-        let body = PassengerBody::take(from, id);
-        to.resource_mut::<coop::Session>().set_spectating(id, true);
-        body.put(to, None);
+    if let Some(listener) = main.get_resource::<coop::Listening>() {
+        other.insert_resource(*listener);
     }
 }
 
@@ -358,7 +284,8 @@ fn step(world: &mut World) {
             relay::<quests::Change>(other, main);
             script::relay(other, main);
             relay::<loot::HostPickup>(other, main);
-            move_observers(other, main);
+            main.resource_mut::<coop::Session>()
+                .collect_observers(&mut other.resource_mut::<coop::Session>());
         }
     });
 }
@@ -441,28 +368,43 @@ fn sleep(
     );
 }
 
+// No map or asset loans are needed to deliver input or retire an old view.
+pub(crate) fn find_room(
+    world: &mut World,
+    matches: impl Fn(&World) -> bool + Copy,
+) -> Option<&mut World> {
+    if matches(world) {
+        return Some(world);
+    }
+    world
+        .get_resource_mut::<Rooms>()?
+        .into_inner()
+        .worlds_mut()
+        .find_map(|room| find_room(room, matches))
+}
+
+pub(in crate::play) fn inbox(world: &mut World, id: PlayerId) -> Option<Mut<'_, coop::Inbox>> {
+    let room = find_room(world, |room| room.resource::<coop::Session>().present(id))?;
+    let entity = room.resource::<coop::Session>().seats[id.0 as usize]?;
+    room.get_mut(entity)
+}
+
 pub(in crate::play) fn for_seat<T>(
     main: &mut World,
     id: PlayerId,
     run: impl FnOnce(&mut World) -> T,
 ) -> Option<T> {
-    fn occupied(world: &World, id: PlayerId) -> bool {
-        world
-            .resource::<coop::Session>()
-            .seats
-            .get(id.0 as usize)
-            .is_some_and(Option::is_some)
-    }
-    if occupied(main, id) {
+    let occupied = |world: &World| world.resource::<coop::Session>().present(id);
+    if occupied(main) {
         return Some(run(main));
     }
     main.get_resource::<Rooms>()?;
     main.resource_scope(|main, mut rooms: Mut<Rooms>| {
         let other = rooms.worlds_mut().find(|room| {
-            occupied(room, id)
+            occupied(room)
                 || room
                     .get_resource::<Rooms>()
-                    .is_some_and(|rooms| rooms.live.values().any(|child| occupied(child, id)))
+                    .is_some_and(|rooms| rooms.live.values().any(occupied))
         })?;
         in_room(main, other, |room| for_seat(room, id, run))
     })
@@ -510,17 +452,12 @@ fn settle(world: &mut World) {
                     .unwrap();
                 main.resource_mut::<Journey>()
                     .set_occupied(t.passage.to, true);
-            } else if let Some(mut pending) = main.get_resource_mut::<Handover>() {
-                pending.0 = Some((t, receipts));
             } else {
-                rooms.follow_view(main, t.passage);
+                main.insert_resource(Handover(t, receipts));
             }
         }
         main.resource_mut::<Journey>().transits = moves;
-        if !main
-            .get_resource::<Handover>()
-            .is_some_and(Handover::pending)
-        {
+        if !main.contains_resource::<Handover>() {
             rooms.sleep_vacant(main);
         }
     });
@@ -528,19 +465,11 @@ fn settle(world: &mut World) {
 
 // A World can only change roles outside its own schedules. During FixedLast
 // the host still receives this step's quest, experience and travel results.
-#[derive(Resource, Default)]
-pub(in crate::play) struct Handover(
-    Option<(Transit, bevy::ecs::message::MessageCursor<ItemTaken>)>,
-);
-
-impl Handover {
-    pub(in crate::play) fn pending(&self) -> bool {
-        self.0.is_some()
-    }
-}
+#[derive(Resource)]
+pub(in crate::play) struct Handover(Transit, bevy::ecs::message::MessageCursor<ItemTaken>);
 
 pub(in crate::play) fn handover(main: &mut World) {
-    let Some((t, mut receipts)) = main.resource_mut::<Handover>().0.take() else {
+    let Some(Handover(t, mut receipts)) = main.remove_resource::<Handover>() else {
         return;
     };
     let mut rooms = main.remove_resource::<Rooms>().unwrap();
@@ -572,17 +501,15 @@ pub(in crate::play) fn handover(main: &mut World) {
     relay::<LevelUp>(main, &mut next);
     lend_assets(main, &mut next);
     switch_scene(main, &mut next);
-    move_observers(main, &mut next);
+    sync_clock(main, &mut next);
     for body in escort {
         body.put(&mut next, Some((from, passage)));
     }
-    sync_clock(main, &mut next);
     next.resource_mut::<coop::Session>()
         .inherit(&mut main.resource_mut::<coop::Session>());
     next.remove_resource::<Secondary>();
     main.insert_resource(Secondary);
     next.insert_resource(std::mem::take(&mut *main.resource_mut::<StoryState>()));
-    lend::<Handover>(main, &mut next);
     std::mem::swap(
         &mut *main.resource_mut::<bevy::time::TimeUpdateStrategy>(),
         &mut *next.resource_mut::<bevy::time::TimeUpdateStrategy>(),
@@ -604,7 +531,7 @@ pub(in crate::play) fn handover(main: &mut World) {
     }
     rooms.sleep_vacant(main);
     main.insert_resource(rooms);
-    coop::acknowledge_host(main);
+    coop::acknowledge_arrival(main, PlayerId::HOST);
 }
 
 pub(in crate::play) fn retire_empty(world: &mut World) {
@@ -623,11 +550,10 @@ fn occupied(world: &World) -> bool {
         .any(Option::is_some)
 }
 
-// A room can go to sleep or be taken over by the primary view. In both
-// cases its in-flight projectiles stay on the map's simulation clock.
+// A vacant room's in-flight projectiles stay on the map's simulation clock.
 fn retire_room(main: &mut World, other: &mut World, trail: Option<Pursuit>) {
     let shots = in_room(main, other, |world| {
-        let shots = crate::creature::CrossingProjectile::drain(world, None);
+        let shots = crate::creature::CrossingProjectile::drain(world);
         world.run_system_cached_with(sleep, trail).unwrap();
         shots
     });
@@ -670,7 +596,7 @@ pub(in crate::play) struct PlayerBundle {
     aim: ranged::Aim,
     swing: swing::Swing,
     pub(in crate::play) sats: sats::Sats,
-    vision: vision::Vision,
+    pub(in crate::play) vision: vision::Vision,
     pub(in crate::play) inbox: coop::Inbox,
     #[cfg(feature = "client")]
     quick: crate::inventory::quick::QuickSlot,
@@ -748,16 +674,12 @@ impl PassengerBody {
         if crossing.is_some() {
             self.player.inbox.cross_room();
         }
-        let observing = world.resource::<coop::Session>().observing(id) != id;
         let physics = player_physics(world.resource(), &self.player.actor);
         let mut entity = if id == PlayerId::HOST {
             world.spawn((self.player, physics))
         } else {
             world.spawn((self.player, physics, crate::RemotePlayer))
         };
-        if observing {
-            entity.insert((bevy::ecs::entity_disabling::Disabled, ColliderDisabled));
-        }
         if let Some(downed) = self.downed {
             entity.insert(downed);
         }
@@ -783,6 +705,11 @@ impl PassengerBody {
             world
                 .run_system_cached_with(arrive, (entity, from, passage))
                 .unwrap();
+        }
+        // Secondary rooms have finished FixedLast. Refresh the local pose
+        // and input visit before the first frame or click in this room.
+        if id != PlayerId::HOST && world.contains_resource::<Secondary>() {
+            coop::acknowledge_arrival(world, id);
         }
         entity
     }
@@ -815,14 +742,15 @@ fn arrive(
     vision.enter(&room, passage.to, &player.actor);
 }
 
-// A room changing worlds keeps its prop slots and drop order. Rebind
-// only those references, never a raw Entity from the previous solver.
-#[derive(Default)]
+// Reopening a camp during travel preserves prop slots and drop order.
+// Rebind only those references, never a raw Entity from the previous solver.
+#[cfg(feature = "client")]
 struct Bindings {
     props: BTreeMap<usize, Entity>,
     floor: Vec<Entity>,
 }
 
+#[cfg(feature = "client")]
 impl Bindings {
     fn capture(world: &mut World) -> Self {
         let props = world
@@ -872,7 +800,6 @@ impl Bindings {
             if let Some((pet, _)) = &mut body.pet {
                 pet.rebind(target);
             }
-            #[cfg(feature = "client")]
             if let Some(trade) = &mut body.trade {
                 trade.source = trade.source.and_then(target);
             }
@@ -886,53 +813,12 @@ fn take_guests(world: &mut World) -> Vec<PassengerBody> {
     (1..count)
         .filter_map(|i| {
             world.resource::<coop::Session>().seats[i]?;
-            let id = PlayerId(i as u32);
-            (world.resource::<coop::Session>().observing(id) == id)
-                .then(|| PassengerBody::take(world, id))
+            Some(PassengerBody::take(world, PlayerId(i as u32)))
         })
         .collect()
 }
 
 impl Rooms {
-    // Windowed clients still own render entities in the original World.
-    fn follow_view(&mut self, main: &mut World, passage: Passage) {
-        let from = main.resource::<Journey>().scene.at;
-        let to = passage.to;
-        let left = take_guests(main);
-        let mut joining = None;
-        if let Some(mut other) = self.live.remove(&to) {
-            joining = Some((Bindings::capture(&mut other), take_guests(&mut other)));
-            retire_room(main, &mut other, None);
-        }
-        let together = main.resource::<Room>().guarded_entry();
-        let retained = !together && !left.is_empty();
-        main.resource_mut::<Journey>().set_occupied(from, retained);
-        let staying = retained.then(|| {
-            (
-                Bindings::capture(main),
-                crate::creature::CrossingProjectile::drain(main, Some(from)),
-            )
-        });
-        main.run_system_cached_with(enter_primary, passage).unwrap();
-        main.resource_mut::<Journey>().set_occupied(to, true);
-        if let Some((bindings, joining)) = joining {
-            bindings.restore(main, joining);
-        }
-        if together {
-            for body in left {
-                body.put(main, Some((from, passage)));
-            }
-        } else if let Some((bindings, rounds)) = staying {
-            self.visit(main, from, |room| {
-                for round in rounds {
-                    round.spawn(&mut room.commands());
-                }
-                room.flush();
-                bindings.restore(room, left);
-            });
-        }
-    }
-
     fn transfer(&mut self, main: &mut World, t: Transit) {
         let here = main.resource::<Journey>().scene.at;
         let to = t.passage.to;
@@ -962,10 +848,7 @@ impl Rooms {
         let mut journey = main.resource_mut::<Journey>();
         journey.set_occupied(here, true);
         journey.set_occupied(to, true);
-        let other = slot.insert(simulate_room(
-            main.resource::<coop::Session>().seats.len(),
-            to,
-        ));
+        let other = slot.insert(simulate_room(main, to));
         let tick = coop::tick(main) + 1;
         in_room(main, other, |world| {
             world.run_system_cached_with(start, tick).unwrap();
@@ -997,7 +880,6 @@ impl PassengerItem<'_, '_> {
         room: &Room,
         journey: &mut Journey,
         residents: &mut Residents,
-        session: &mut coop::Session,
         dt: f32,
         commands: &mut Commands,
         sounds: &mut MessageWriter<Cue>,
@@ -1018,10 +900,8 @@ impl PassengerItem<'_, '_> {
         self.leave_combat(journey, residents);
         self.actor.release_anchors();
         if self.stats.alicorn {
-            session.set_spectating(*self.id, true);
-            commands
-                .entity(self.entity)
-                .insert((bevy::ecs::entity_disabling::Disabled, ColliderDisabled));
+            let id = *self.id;
+            commands.queue(move |world: &mut World| coop::watch_finale(world, id));
         } else {
             commands.entity(self.entity).insert(Downed::default());
         }

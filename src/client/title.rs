@@ -77,7 +77,9 @@ pub fn check_startup(
 ) {
     let mut frames = 0;
     let mut committed = false;
-    let coop = app.is_plugin_added::<crate::play::coop::CoopPlugin>();
+    if super::scene::probe(app) {
+        return;
+    }
     let mut ready = false;
     // Only the command-line probe pays for the image census.
     let mark = move |phase: &str, images: &Assets<Image>| {
@@ -139,9 +141,7 @@ pub fn check_startup(
                 }
                 frames += 1;
             } else if room_ready && fixed.elapsed_secs() >= 0.5 {
-                let expected = if coop {
-                    "random_plant"
-                } else if skip_tutorial || debug_save {
+                let expected = if skip_tutorial || debug_save {
                     crate::play::Journey::HOME
                 } else {
                     "begin"

@@ -42,7 +42,7 @@ use std::{
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Loaded;
 
 /// Installed by the interactive client so a blocking load waits for a drawn frame.

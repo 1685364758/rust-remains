@@ -4,7 +4,7 @@ use crate::vector::{Artwork, PoseCanvas};
 
 pub(super) fn blast(commands: &mut Commands, origin: Vec2) {
     commands.spawn((
-        Terrain,
+        crate::client::scene::ViewEffect,
         Sprite::default(),
         Overlay::new(Kind::Blast { origin }),
     ));

@@ -34,8 +34,7 @@ impl Plugin for RefractionPlugin {
                         usage.0 |= TextureUsages::COPY_DST;
                     }
                 },
-            )
-            .add_systems(PostUpdate, project.in_set(Projected));
+            );
         let Some(render) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
@@ -62,7 +61,11 @@ struct Lens {
 #[derive(Component, Clone, ExtractComponent)]
 #[extract_app(RenderApp)]
 #[extract_component_sync_target((Self, Bindings))]
-struct Field(Vec<Projection>);
+pub(super) struct Field(Vec<Projection>);
+
+pub(super) fn install(app: &mut App) {
+    app.add_systems(PostUpdate, project.in_set(Projected));
+}
 
 #[derive(Clone)]
 struct Projection {
@@ -215,7 +218,7 @@ fn init(
 }
 
 #[derive(Component)]
-struct Bindings {
+pub(super) struct Bindings {
     pipeline: CachedRenderPipelineId,
     masks: Vec<MaskBinding>,
 }

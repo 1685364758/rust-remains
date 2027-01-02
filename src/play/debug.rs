@@ -13,6 +13,7 @@ pub(crate) struct FullVision(pub bool);
 
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<FullVision>()
+        .add_message::<Notice>()
         .add_message::<Teleport>()
         .add_systems(
             RunFixedMainLoop,
@@ -33,8 +34,7 @@ pub(crate) fn install(app: &mut App) {
         );
 }
 
-// The console pauses fixed ticks. Keep requests on their target entities
-// until play resumes. Resetting the room retires its pending executions.
+// Single-player pauses while typing. A reset retires pending executions.
 #[derive(Component)]
 pub(crate) struct Execute;
 
@@ -233,24 +233,28 @@ fn reset(
     data: Res<crate::pip_data::PipData>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
-    mut vision: crate::LocalActor<&mut vision::Vision>,
     story: Res<StoryState>,
     entities: Query<(Entity, Option<&Drop>), LocalEntities>,
     catalog: Res<Catalog>,
     mut rolls: ResMut<LootRolls>,
     real: Res<Time<Real>>,
-    player: crate::LocalActor<(
+    mut players: Query<(
         Entity,
+        &PlayerId,
         &mut Player,
         &mut Position,
         &mut Vitals,
         &mut Inventory,
+        &mut ranged::Aim,
+        &mut swing::Swing,
+        &mut sats::Sats,
+        &mut vision::Vision,
     )>,
-    mut aim: crate::LocalActor<&mut ranged::Aim>,
-    mut swing: crate::LocalActor<&mut swing::Swing>,
-    mut sats: crate::LocalActor<&mut sats::Sats>,
 ) {
-    let (entity, mut actor, mut position, mut stats, mut inventory) = player.into_inner();
+    let (_, _, actor, _, stats, mut inventory, ..) = players
+        .iter_mut()
+        .find(|(_, id, ..)| **id == PlayerId::HOST)
+        .unwrap();
     if !story.can_travel() || journey.travel.is_some() || stats.health <= 0. {
         commands.write_message(Notice("console/unavailable"));
         return;
@@ -287,22 +291,43 @@ fn reset(
     spawn_environment(&mut commands, &room, &journey, default());
     loot::restore_floor(&mut commands, fresh.floor);
 
-    actor.velocity = Vec2::ZERO;
-    actor.outward = Vec2::ZERO;
-    actor.strike = None;
-    actor.enter_room(&room, fresh.feet, None);
-    position.0 = actor.center(&room);
-    stats.enter_room();
-    inventory.reset_primary();
-    aim.move_to(position.0);
-    swing.move_to(position.0);
-    sats.clear();
-    commands
-        .entity(entity)
-        .insert(crate::creature::Senses::default());
-    commands.entity(entity).insert(Focus::default());
+    // Every occupant loses references to the old room. Restored terrain
+    // can also cover a guest whose feet were clear before the reset.
+    for (
+        entity,
+        id,
+        mut actor,
+        mut position,
+        mut stats,
+        mut bag,
+        mut aim,
+        mut swing,
+        mut sats,
+        mut vision,
+    ) in &mut players
+    {
+        let feet = if *id == PlayerId::HOST {
+            fresh.feet
+        } else {
+            room.safe_feet(actor.feet, actor.size(&room))
+                .unwrap_or(fresh.feet)
+        };
+        actor.velocity = Vec2::ZERO;
+        actor.outward = Vec2::ZERO;
+        actor.strike = None;
+        actor.enter_room(&room, feet, None);
+        position.0 = actor.center(&room);
+        stats.enter_room();
+        bag.reset_primary();
+        aim.move_to(position.0);
+        swing.move_to(position.0);
+        sats.clear();
+        commands
+            .entity(entity)
+            .insert((crate::creature::Senses::default(), Focus::default()));
+        vision.rediscover(&room, journey.scene.at, &actor);
+    }
     commands.insert_resource(ranged::Flights::default());
-    vision.rediscover(&room, journey.scene.at, &actor);
     // The room key has not changed. Explicitly invalidate the terrain,
     // lighting, hazard and camera views that key off an ordinary load.
     commands.write_message(save::Loaded);

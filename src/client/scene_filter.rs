@@ -18,14 +18,17 @@ use bevy::{
     shader::load_shader_library,
 };
 
+pub(super) fn install(app: &mut App) {
+    app.add_systems(PostUpdate, toggle.after(super::Projected));
+}
+
 pub(super) struct FilterPlugin;
 
 impl Plugin for FilterPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "sats_color.wesl");
         embedded_asset!(app, "scene_filter.wesl");
-        app.add_plugins(ExtractComponentPlugin::<SceneFilter>::default())
-            .add_systems(PostUpdate, toggle.after(super::Projected));
+        app.add_plugins(ExtractComponentPlugin::<SceneFilter>::default());
         let Some(render) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
@@ -44,7 +47,7 @@ impl Plugin for FilterPlugin {
 #[derive(Component, Clone, PartialEq, ExtractComponent)]
 #[extract_app(RenderApp)]
 #[extract_component_sync_target((Self, Bindings))]
-enum SceneFilter {
+pub(super) enum SceneFilter {
     Planning { blur: f32, ring: Vec3 },
     Color([[f32; 4]; 3]),
 }
@@ -177,7 +180,7 @@ impl<U: Send + Sync + 'static> SpecializedRenderPipeline for ScenePass<U> {
 }
 
 #[derive(Component)]
-struct Bindings {
+pub(super) struct Bindings {
     pipeline: CachedRenderPipelineId,
     effect: SceneFilter,
     groups: PostProcessBindGroupCache,

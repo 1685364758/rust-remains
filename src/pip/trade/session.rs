@@ -49,7 +49,7 @@ fn visit(
     let Ok((&owner, actor, bag, stats)) = players.get(player) else {
         return false;
     };
-    let Some(seller) = c.reachable(&vendors, vendor, actor) else {
+    let Some(seller) = c.service(&vendors, vendor, Some(actor)) else {
         return false;
     };
     let Some(shop) = seller.shop() else {
@@ -71,14 +71,7 @@ fn visit(
 fn order(
     In((player, tab, id, count)): In<(Entity, Tab, Id, u32)>,
     mut commands: Commands,
-    mut players: Query<(
-        &PlayerId,
-        &Player,
-        &mut Trade,
-        &mut Inventory,
-        &Vitals,
-        &mut Focus,
-    )>,
+    mut players: Query<(&PlayerId, &mut Trade, &mut Inventory, &Vitals, &mut Focus)>,
     vendors: Query<TargetBody>,
     c: ItemData,
     story: Res<StoryState>,
@@ -86,9 +79,9 @@ fn order(
     items: MessageWriter<ItemTaken>,
     triggers: MessageWriter<Trigger>,
 ) -> Result<u32, &'static str> {
-    let (&owner, actor, mut trade, mut bag, stats, mut focus) =
+    let (&owner, mut trade, mut bag, stats, mut focus) =
         players.get_mut(player).map_err(|_| "info/noAct")?;
-    if !can_manage(owner, &bag, stats, &story) || !trade.reachable(&c, &vendors, owner, actor) {
+    if !can_manage(owner, &bag, stats, &story) || !trade.valid_for(&c, &vendors, owner) {
         return Err("info/noAct");
     }
     if let Some(q) = trade.current_quote(tab, id, &c, &bag, stats) {

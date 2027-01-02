@@ -405,7 +405,7 @@ fn arrivals_receive_their_orders_once_before_the_fade() {
     assert_eq!(world.get::<Brain>(sent).unwrap().target, newer);
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
 pub(crate) struct Ripple {
     pub(crate) name: &'static str,

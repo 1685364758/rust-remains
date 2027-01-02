@@ -30,16 +30,18 @@ pub(super) struct GlowPlugin;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct FollowSprites;
 
+pub(super) fn materials(app: &mut App) {
+    embedded_asset!(app, "glow.wesl");
+    embedded_asset!(app, "dash.wesl");
+    app.add_plugins((
+        Material2dPlugin::<Aura>::default(),
+        SpriteMaterialPlugin::<Dash>::default(),
+    ));
+}
+
 impl Plugin for GlowPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "glow.wesl");
-        embedded_asset!(app, "dash.wesl");
-        app.add_plugins((
-            Material2dPlugin::<Aura>::default(),
-            SpriteMaterialPlugin::<Dash>::default(),
-        ))
-        .add_systems(Startup, setup)
-        .add_systems(
+        app.add_systems(Startup, setup).add_systems(
             PostUpdate,
             (
                 fade_arrivals.run_if(any_with_component::<Arriving>),
@@ -89,7 +91,7 @@ impl Dash {
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Default, PartialEq)]
 #[bind_group_data(bool)]
-struct Aura {
+pub(super) struct Aura {
     #[texture(0)]
     #[sampler(1)]
     image: Handle<Image>,

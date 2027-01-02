@@ -65,7 +65,7 @@ impl WallChanges {
 }
 
 #[cfg(feature = "client")]
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct DoorBreak {
     pub center: Vec2,
     pub size: Vec2,
@@ -107,10 +107,6 @@ impl Plugin for BreakablePlugin {
         app.add_message::<visual::Impact>()
             .add_message::<DoorBreak>()
             .init_resource::<visual::View>()
-            .add_systems(
-                Startup,
-                visual::load.run_if(resource_exists::<crate::client::RoomArt>),
-            )
             .add_systems(
                 Update,
                 (visual::effects, visual::foreground, visual::move_debris)
@@ -464,6 +460,10 @@ pub(crate) use visual::{Flash as TileFlash, Impact as TileImpact, reset_marks};
 
 #[cfg(feature = "client")]
 mod visual;
+#[cfg(feature = "client")]
+pub(crate) fn install_view(app: &mut App) {
+    app.add_systems(Startup, visual::load);
+}
 
 #[cfg(test)]
 mod tests {

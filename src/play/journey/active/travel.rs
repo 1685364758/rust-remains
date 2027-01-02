@@ -46,10 +46,7 @@ fn open_camp(main: &mut World, id: &str) -> Result<World, String> {
             main.resource(),
         )
     })?;
-    let mut camp = simulate_room(
-        main.resource::<coop::Session>().seats.len(),
-        journey.scene.at,
-    );
+    let mut camp = simulate_room(main, journey.scene.at);
     camp.init_resource::<Rooms>();
     camp.insert_resource(Camp {
         vision,

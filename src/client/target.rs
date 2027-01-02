@@ -14,10 +14,12 @@ use bevy::{
 pub(crate) struct TargetPart(pub Entity);
 
 pub(super) struct TargetPlugin;
+pub(super) fn material(app: &mut App) {
+    embedded_asset!(app, "target.wesl");
+    app.add_plugins(UiMaterialPlugin::<Target>::default());
+}
 impl Plugin for TargetPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "target.wesl");
-        app.add_plugins(UiMaterialPlugin::<Target>::default());
         app.add_systems(
             PostUpdate,
             highlight
@@ -29,7 +31,7 @@ impl Plugin for TargetPlugin {
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, PartialEq)]
-struct Target {
+pub(super) struct Target {
     #[texture(0)]
     #[sampler(1)]
     image: Handle<Image>,

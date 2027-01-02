@@ -59,6 +59,16 @@ fn custom_party_reopens_the_host_world_and_each_players_own_character() {
     .join(world)
     .unwrap();
     assert_eq!(world.resource::<Room>().region, Journey::HOME);
+    coop::with_player(world, id, |room, actor| {
+        let at = room.resource::<Journey>().scene.at;
+        assert!(
+            room.get::<vision::Vision>(actor)
+                .unwrap()
+                .snapshot(at)
+                .is_some()
+        );
+    })
+    .unwrap();
     world
         .resource_mut::<Journey>()
         .campaign

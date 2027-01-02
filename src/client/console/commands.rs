@@ -22,6 +22,7 @@ pub(super) struct Actions<'w, 's> {
             &'static mut Vitals,
             &'static mut Inventory,
             &'static mut crate::play::Focus,
+            &'static mut Sats,
         ),
         Without<crate::RemotePlayer>,
     >,
@@ -39,14 +40,17 @@ pub(super) struct Actions<'w, 's> {
         Without<crate::creature::Intangible>,
     >,
     pointer: Option<crate::LocalActor<'w, 's, &'static Pointer>>,
-    sats: crate::LocalActor<'w, 's, &'static mut Sats>,
-    vision: ResMut<'w, debug::FullVision>,
-    overlay: ResMut<'w, super::overlay::Enabled>,
     room: Res<'w, Room>,
     journey: Res<'w, Journey>,
     pip: Res<'w, crate::pip_data::PipData>,
     catalog: Res<'w, Catalog>,
     language: Res<'w, Language>,
+}
+
+pub(super) fn execute(In(line): In<String>, mut actions: Actions) -> String {
+    match actions.run(&line) {
+        Ok(reply) | Err(reply) => reply,
+    }
 }
 
 impl Actions<'_, '_> {
@@ -91,13 +95,9 @@ impl Actions<'_, '_> {
         if words.next().is_some() {
             return Err(invalid());
         }
-        if name == "debug" {
-            return switch(&name, arg, &mut self.overlay.0).ok_or_else(invalid);
-        }
-        let (mut player, mut stats, mut inventory, mut focus) =
+        let (mut player, mut stats, mut inventory, mut focus, mut sats) =
             self.player.single_mut().map_err(|_| unavailable())?;
         match name.as_str() {
-            "vision" => switch(&name, arg, &mut self.vision.0).ok_or_else(invalid),
             "room" if arg.is_none_or(|s| s.eq_ignore_ascii_case("info")) => {
                 let room = &self.room;
                 let [x, y, z] = self.journey.scene.at;
@@ -218,8 +218,8 @@ impl Actions<'_, '_> {
                 stats.mana = Vitals::MAX_MANA;
                 stats.magic_health = stats.max_magic_health;
                 stats.update_trauma();
-                let ap = ap_limit(&self.sats, &stats);
-                self.sats.set_available(ap);
+                let ap = ap_limit(&sats, &stats);
+                sats.set_available(ap);
                 Ok(format!(
                     "hp={}  mana={}  ap={}",
                     number(stats.health),
@@ -326,25 +326,15 @@ impl Actions<'_, '_> {
             "combat_mana" => meter(&name, arg, stats.mana, Vitals::MAX_MANA, |n| stats.mana = n)
                 .ok_or_else(invalid),
             "ap" => {
-                let limit = ap_limit(&self.sats, &stats);
-                meter(&name, arg, self.sats.available(), limit, |n| {
-                    self.sats.set_available(n)
+                let limit = ap_limit(&sats, &stats);
+                meter(&name, arg, sats.available(), limit, |n| {
+                    sats.set_available(n)
                 })
                 .ok_or_else(invalid)
             }
             _ => Err(invalid()),
         }
     }
-}
-
-fn switch(name: &str, arg: Option<&str>, value: &mut bool) -> Option<String> {
-    *value = match arg {
-        None => !*value,
-        Some("on") => true,
-        Some("off") => false,
-        _ => return None,
-    };
-    Some(format!("{name}={}", if *value { "on" } else { "off" }))
 }
 
 fn ap_limit(sats: &Sats, stats: &Vitals) -> f32 {
@@ -423,8 +413,6 @@ fn console_commands_update_live_player_state() {
     world.init_resource::<Messages<crate::play::CombatNumber>>();
     world.init_resource::<Messages<crate::play::LevelUp>>();
     world.init_resource::<Messages<crate::play::Cue>>();
-    world.init_resource::<debug::FullVision>();
-    world.init_resource::<super::overlay::Enabled>();
     let mut stats = Vitals::new(data.physiology);
     stats.radiation = 20.;
     stats.health = 40.;
@@ -435,7 +423,7 @@ fn console_commands_update_live_player_state() {
     let mut state = SystemState::<Actions>::new(&mut world);
     {
         let mut actions = state.get_mut(&mut world).unwrap();
-        for cmd in ["vision bad", "hp NaN", "mana 10%", "tp 1 NaN"] {
+        for cmd in ["hp NaN", "mana 10%", "tp 1 NaN"] {
             assert!(actions.run(cmd).is_err(), "{cmd}");
         }
         for cmd in [

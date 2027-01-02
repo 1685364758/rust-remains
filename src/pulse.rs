@@ -372,10 +372,6 @@ mod view {
 
     impl Plugin for PulsePlugin {
         fn build(&self, app: &mut App) {
-            // Headless simulation needs only PulseData::emit and PulseFx.
-            if app.get_sub_app(bevy::render::RenderApp).is_none() {
-                return;
-            }
             app.add_systems(Startup, prepare).add_systems(
                 Update,
                 (receive, weapons, flights, animate)
@@ -411,7 +407,7 @@ mod view {
     }
 
     #[derive(Component)]
-    #[require(crate::play::Terrain)]
+    #[require(crate::client::scene::ViewEffect)]
     struct Effect {
         clip: Clip,
         age: f32,

@@ -14,7 +14,7 @@ pub(super) struct Survey {
 #[cfg(feature = "client")]
 mod view;
 #[cfg(feature = "client")]
-pub(crate) use view::ExplorationView;
+pub(crate) use view::{ExplorationView, Shade, material};
 
 #[derive(Default, Clone, Copy)]
 struct Sample {

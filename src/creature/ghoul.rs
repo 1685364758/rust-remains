@@ -513,8 +513,8 @@ fn ghoul_pull_requires_a_seen_body_and_keeps_it_during_the_cast() {
     assert!(!power.pulling(player));
 }
 
-#[derive(Message)]
-pub(super) struct Wave {
+#[derive(Message, Clone)]
+pub(crate) struct Wave {
     pub(super) center: Vec2,
     heal: f32,
 }

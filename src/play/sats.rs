@@ -141,6 +141,7 @@ impl Default for Sats {
 }
 
 impl Sats {
+    #[cfg(any(feature = "client", test))]
     pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
         // None means an intentional point shot. A lost lock must be refunded
         // unless the shot is already in progress.

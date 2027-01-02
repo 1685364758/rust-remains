@@ -23,14 +23,14 @@ pub(crate) enum ElectricArc {
     Column { center: Vec2, height: f32 },
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Fleck {
     pub name: &'static str,
     pub position: Vec2,
 }
 
-#[derive(Message)]
-pub(super) struct Flash(pub &'static str, pub Vec2);
+#[derive(Message, Clone)]
+pub(crate) struct Flash(pub &'static str, pub Vec2);
 
 #[derive(Component)]
 pub(crate) struct Picture(pub Entity);
@@ -233,17 +233,17 @@ impl Picture {
     }
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct StatusParticle {
     pub source: Entity,
     pub position: Vec2,
     pub name: &'static str,
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct Metal(pub Vec2);
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) enum SummonBurst {
     Field { center: Vec2, size: Vec2 },
     Moon(Vec2),

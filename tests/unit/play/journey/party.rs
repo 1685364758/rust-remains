@@ -246,11 +246,54 @@ fn take_passage(world: &mut World, id: PlayerId, passage: Passage) {
 
 #[test]
 #[ignore = "requires the home camp"]
+fn a_local_guest_sees_the_arrival_and_can_click_before_the_next_step() {
+    use crate::input::InputButton;
+    use bevy::input::ButtonState;
+
+    let (mut app, guest, _) = party();
+    coop::local::install(&mut app);
+    coop::local::connect(app.world_mut());
+    let (entrance, side) = camp_passages(app.world_mut(), guest);
+    for passage in [side, entrance] {
+        if passage.to == entrance.to {
+            // Time the return so the room being left also sends its regular
+            // acknowledgement on the crossing step.
+            for _ in 0..3 {
+                coop::advance(&mut app);
+            }
+        }
+        take_passage(app.world_mut(), guest, passage);
+        coop::advance(&mut app);
+        let tick = coop::tick(app.world());
+        let click = coop::with_player(app.world_mut(), guest, |room, e| {
+            let feet = room.get::<Player>(e).unwrap().feet;
+            let mut client = room.get_mut::<coop::Client>(e).unwrap();
+            assert_eq!((client.state().tick, client.state().at), (tick, passage.to));
+            assert_eq!(client.player().feet, feet);
+            let point = Some(feet + Vec2::X);
+            let button = InputButton::Mouse(MouseButton::Left);
+            client.button(button, ButtonState::Pressed, point);
+            client.button(button, ButtonState::Released, point);
+            client.advance(point).clone()
+        })
+        .unwrap();
+        assert!(coop::submit(app.world_mut(), guest, &click));
+    }
+}
+
+#[test]
+#[ignore = "requires the home camp"]
 fn a_host_round_trip_keeps_guests_and_props_in_their_occupied_rooms() {
     let (mut app, visitor, scout) = party();
     let (entrance, side) = camp_passages(app.world_mut(), scout);
     take_passage(app.world_mut(), scout, side);
     coop::advance(&mut app);
+    let host = PlayerId::HOST;
+    coop::with_player(app.world_mut(), host, |room, e| {
+        let client = coop::Client::new(host, coop::snapshot(room));
+        room.entity_mut(e).insert(client);
+    })
+    .unwrap();
 
     let residents = |world: &mut World| {
         [(visitor, entrance.to), (scout, side.to)].map(|(id, at)| {
@@ -269,7 +312,7 @@ fn a_host_round_trip_keeps_guests_and_props_in_their_occupied_rooms() {
     };
     let before = residents(app.world_mut());
     let xp = |world: &mut World| {
-        [PlayerId::HOST, visitor, scout].map(|id| {
+        [host, visitor, scout].map(|id| {
             coop::with_player(world, id, |room, guest| {
                 room.get::<Vitals>(guest).unwrap().progress.xp
             })
@@ -284,14 +327,16 @@ fn a_host_round_trip_keeps_guests_and_props_in_their_occupied_rooms() {
     let folder = std::path::Path::new(".build/temp/tests/party");
     std::fs::create_dir_all(folder).unwrap();
     for passage in [side, entrance] {
-        take_passage(app.world_mut(), PlayerId::HOST, passage);
+        let tick = coop::tick(app.world()) + 1;
+        take_passage(app.world_mut(), host, passage);
         coop::advance(&mut app);
-        assert_eq!(
-            coop::with_player(app.world_mut(), PlayerId::HOST, |room, _| {
-                room.resource::<Journey>().scene.at
-            }),
-            Some(passage.to)
-        );
+        coop::with_player(app.world_mut(), host, |room, e| {
+            assert_eq!(room.resource::<Journey>().scene.at, passage.to);
+            // On return, the old room's regular snapshot is due this same step.
+            let view = room.get::<coop::Client>(e).unwrap().state();
+            assert_eq!((view.tick, view.at), (tick, passage.to));
+        })
+        .unwrap();
         assert_eq!(residents(app.world_mut()), before);
         assert_eq!(xp(app.world_mut()), expected);
         if passage.to == side.to {
@@ -299,8 +344,7 @@ fn a_host_round_trip_keeps_guests_and_props_in_their_occupied_rooms() {
             for _ in 0..3 {
                 coop::advance(&mut app);
             }
-            save::export_player(app.world_mut(), PlayerId::HOST, &folder.join("side.rrsav"))
-                .unwrap();
+            save::export_player(app.world_mut(), host, &folder.join("side.rrsav")).unwrap();
         }
     }
 }
@@ -456,12 +500,20 @@ fn the_host_opens_the_trial_and_settles_the_remaining_prize_once() {
 #[test]
 #[ignore = "requires the campaign and story weapons"]
 fn fallen_finale_guest_watches_without_rewards_until_the_form_ends() {
-    let (mut app, guest, other) = party();
+    let mut app = save::campaign_app();
     let world = app.world_mut();
-    let id = world.resource::<coop::Session>().seats[guest.0 as usize].unwrap();
+    let other = CoopStart::New(default()).join(world).unwrap();
+    coop::local::connect(world);
     world.write_message(StoryCommand::Alicorn(true));
     coop::advance(&mut app);
     let world = app.world_mut();
+    let seats = &world.resource::<coop::Session>().seats;
+    let team = seats[other.0 as usize].unwrap();
+    world.get_mut::<coop::Client>(team).unwrap().menu(true);
+    let guest = CoopStart::New(default()).join(world).unwrap();
+    assert!(world.get::<coop::Client>(team).unwrap().inspecting());
+    let id = world.resource::<coop::Session>().seats[guest.0 as usize].unwrap();
+    assert!(world.get::<coop::Client>(id).is_some());
     let mut stats = world.get_mut::<Vitals>(id).unwrap();
     assert!(stats.alicorn);
     stats.health = 0.;
@@ -474,17 +526,17 @@ fn fallen_finale_guest_watches_without_rewards_until_the_form_ends() {
     );
     assert!(coop::snapshot(world).actor(guest).is_none());
     assert!(coop::with_player(world, guest, |_, _| ()).is_none());
+    assert!(coop::watch(world, guest, other));
+    assert!(!coop::resume(world, guest));
     assert!(coop::suspend(world, guest));
     assert!(coop::resume(world, guest));
     assert!(coop::snapshot(world).actor(guest).is_none());
-    let id = world.resource::<coop::Session>().seats[guest.0 as usize].unwrap();
     world.write_message(Experience {
         amount: 11,
         center: None,
     });
     coop::advance(&mut app);
     let world = app.world_mut();
-    assert_eq!(world.get::<Vitals>(id).unwrap().progress.xp, before);
     assert_eq!(
         coop::with_player(world, other, |room, e| room
             .get::<Vitals>(e)
@@ -496,10 +548,53 @@ fn fallen_finale_guest_watches_without_rewards_until_the_form_ends() {
     world.write_message(StoryCommand::Alicorn(false));
     coop::advance(&mut app);
     let world = app.world_mut();
+    let id = world.resource::<coop::Session>().seats[guest.0 as usize].unwrap();
     let stats = world.get::<Vitals>(id).unwrap();
     assert!(!stats.alicorn && stats.health > 0.);
     assert_eq!(stats.progress.xp, before);
-    assert!(coop::snapshot(world).actor(guest).is_some());
+    world.write_message(Experience {
+        amount: 17,
+        center: None,
+    });
+    coop::advance(&mut app);
+    assert_eq!(
+        coop::with_player(app.world_mut(), guest, |room, e| {
+            room.get::<Vitals>(e).unwrap().progress.xp
+        }),
+        Some(before + 17)
+    );
+}
+
+#[test]
+#[ignore = "requires the home camp"]
+fn spectators_follow_another_room_without_borrowing_the_actor() {
+    let (mut app, viewer, scout) = party();
+    let world = app.world_mut();
+    let (_, side) = camp_passages(world, scout);
+    assert!(!coop::watch(world, viewer, PlayerId(3)));
+    assert!(coop::watch(world, viewer, scout));
+    assert!(!coop::watch(world, scout, viewer));
+    assert!(coop::with_player(world, viewer, |_, _| ()).is_none());
+    take_passage(world, scout, side);
+    coop::advance(&mut app);
+    let world = app.world_mut();
+    let view = coop::snapshot_for(world, viewer).unwrap();
+    assert_eq!(view.at, side.to);
+    assert!(view.actor(scout).is_some() && view.actor(viewer).is_none());
+    assert!(coop::cycle_observer(world, viewer, true));
+    assert_eq!(
+        world.resource::<coop::Session>().observing(viewer),
+        PlayerId::HOST
+    );
+    assert!(coop::cycle_observer(world, viewer, false));
+    assert_eq!(world.resource::<coop::Session>().observing(viewer), scout);
+    assert!(coop::leave(world, scout));
+    assert_eq!(
+        world.resource::<coop::Session>().observing(viewer),
+        PlayerId::HOST
+    );
+    assert!(coop::resume(world, viewer));
+    assert!(coop::snapshot(world).actor(viewer).is_some());
 }
 
 #[test]

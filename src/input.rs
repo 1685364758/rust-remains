@@ -642,7 +642,7 @@ pub(crate) struct Pending {
 
 // Camera.calc keeps running when S.A.T.S. has stopped the world clock.
 // Track its buttons in the original event stream, independently of fixed ticks.
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(crate) struct ViewButtons {
     down: HashMap<InputButton, Action>,
     pub(crate) zooms: usize,

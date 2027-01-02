@@ -45,7 +45,7 @@ fn make(
     if !can_manage(owner, &bag, stats, &story) {
         return None;
     }
-    let station = at.resolve(&c, &props, owner, player, &bag)?;
+    let station = at.resolve(&c, &props, owner, Some(player), &bag)?;
     let product = station.make(&c, recipe, &mut bag, stats, &mut focus, clock.elapsed())?;
     report_items(owner, [product], (&c.catalog, &c.data), items, triggers);
     Some(product)
@@ -57,11 +57,11 @@ impl WorkAt {
         c: &ItemData,
         props: &Query<crate::play::TargetBody>,
         owner: PlayerId,
-        player: &Player,
+        approaching: Option<&Player>,
         bag: &Inventory,
     ) -> Option<CraftStation> {
         match self {
-            Self::Station(entity) => c.reachable(props, entity, player)?.craft_station(),
+            Self::Station(entity) => c.service(props, entity, approaching)?.craft_station(),
             Self::Portable(id) => {
                 if bag.quantity(id) == 0 || c.journey.in_combat(owner) {
                     return None;

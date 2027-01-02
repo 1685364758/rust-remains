@@ -294,7 +294,7 @@ pub(super) fn draw(
 }
 
 #[derive(Component)]
-#[require(crate::play::Terrain)]
+#[require(crate::client::scene::ViewEffect)]
 pub(super) struct Sequence {
     feet: Vec2,
     start: f64,

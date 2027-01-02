@@ -133,7 +133,7 @@ pub struct ItemTaken {
     pub feet: Option<Vec2>,
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub enum PlayerEmission {
     Poison(Vec2),
     Flame(Vec2),
@@ -148,10 +148,10 @@ pub enum PlayerEmission {
 }
 
 /// Interact.shine follows the remotely unlocked object, not the terminal.
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct RemoteUnlock(pub Entity);
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct Freed(pub Entity);
 
 #[derive(Message)]
@@ -237,7 +237,7 @@ pub enum NumberKind {
 
 /// Damage is recorded before clamping HP. Timing belongs to the simulation
 /// so a slow render frame cannot merge unrelated hits.
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct CombatNumber {
     pub kind: NumberKind,
     pub center: Vec2,
@@ -271,7 +271,7 @@ pub struct Experience {
     pub center: Option<Vec2>,
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct LevelUp {
     pub owner: PlayerId,
     pub level: u32,

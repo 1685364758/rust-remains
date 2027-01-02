@@ -2008,7 +2008,7 @@ pub(super) fn cross(
     time: Res<Time<Fixed>>,
     mut story: ResMut<StoryState>,
     mut residents: Residents,
-    mut session: Option<ResMut<coop::Session>>,
+    session: Option<Res<coop::Session>>,
     mut players: Query<Passenger>,
 ) {
     let dt = time.delta_secs() * REFERENCE_HZ;
@@ -2024,10 +2024,7 @@ pub(super) fn cross(
         }
         let id = *player.id;
         let defeated = player.downed.is_some() || player.stats.health <= 0.;
-        if defeated
-            && let Some(session) = session.as_mut()
-            && !(player.stats.alicorn && id == PlayerId::HOST)
-        {
+        if defeated && multiplayer && !(player.stats.alicorn && id == PlayerId::HOST) {
             // Clinic travel uses the same owner and destination rules as a
             // terminal. A rejected transfer leaves the local revive clock intact.
             #[cfg(feature = "client")]
@@ -2046,7 +2043,6 @@ pub(super) fn cross(
                 &room,
                 &mut journey,
                 &mut residents,
-                session,
                 dt,
                 &mut commands,
                 &mut sounds,

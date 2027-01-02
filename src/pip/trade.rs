@@ -428,14 +428,13 @@ fn local_vendor(vendor: &str) -> bool {
 }
 
 impl Trade {
-    pub(super) fn reachable(
+    pub(super) fn valid_for(
         &self,
         c: &ItemData,
         props: &Query<crate::play::TargetBody>,
         owner: PlayerId,
-        player: &Player,
     ) -> bool {
-        let Some(actor) = self.source.and_then(|id| c.reachable(props, id, player)) else {
+        let Some(actor) = self.source.and_then(|id| c.service(props, id, None)) else {
             return false;
         };
         self.owner == owner
@@ -929,11 +928,9 @@ mod tests {
         });
         assert!(Trade::visit(world, guest, vendor.0, 0.));
         assert_eq!(world.get::<Trade>(guest).unwrap().available(ammo), 2);
-        // A moving shopkeeper can leave reach after the player opens a page.
-        world.get_mut::<Position>(vendor.0).unwrap().0.x = crate::play::REACH + 1.;
-        assert_eq!(Trade::buy(world, guest, potion, 1), Err("info/noAct"));
+        // Knockback prevents a new visit but doesn't cancel the open one.
+        world.get_mut::<Player>(guest).unwrap().feet.x = crate::play::REACH + 1.;
         assert!(!Trade::visit(world, guest, vendor.0, 0.));
-        world.get_mut::<Position>(vendor.0).unwrap().0.x = 0.;
         assert_eq!(
             world.get::<Inventory>(guest).unwrap().quantity(money),
             10_000
@@ -965,6 +962,7 @@ mod tests {
         assert_eq!(Trade::buy(world, host, potion, 2), Ok(2));
         assert_eq!(world.get::<Trade>(guest).unwrap().available(potion), 1);
         Trade::close(world, guest);
+        world.get_mut::<Player>(guest).unwrap().feet.x = 0.;
         assert!(Trade::visit(world, guest, vendor.0, 0.));
         assert_eq!(world.get::<Trade>(guest).unwrap().available(potion), 0);
         assert!(!world.resource::<Time<Virtual>>().is_paused());
