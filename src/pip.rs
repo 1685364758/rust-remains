@@ -1,5 +1,4 @@
-//! Inventory owns its input while the simulation is paused. The same
-//! physical event stream drives the menu and the world, in arrival order.
+//! Inventory owns its input. Only a solo campaign also pauses the world.
 use crate::{
     catalog::{Catalog, Id, Kind, Role},
     client::title::{Control as MirrorControl, Editor as Mirror},
@@ -9,7 +8,10 @@ use crate::{
     pip_data::{CraftStation, Entry, PipData},
     play::save::{Browser, MapTravel, Page, SaveRequest, SaveTarget},
     play::summon::pet::Kind as Pet,
-    play::{CombatNumber, Cue, Drop, Focus, Journey, LootRolls, NumberKind, Vitals},
+    play::{
+        CombatNumber, Cue, Drop, Focus, Journey, LandEntry, LootRolls, NumberKind, PlayerId,
+        QuestUpdate, Vitals,
+    },
     room::{Language, LootSpec, Quantity, Room},
     story::{Lessons, StoryCommand, StoryState},
 };
@@ -17,7 +19,7 @@ use bevy::{
     app::FixedMain,
     ecs::{schedule::ScheduleLabel, system::SystemParam},
     prelude::*,
-    window::{PrimaryWindow, WindowEvent},
+    window::WindowEvent,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -30,7 +32,7 @@ mod maps;
 mod options;
 mod scroll;
 mod selector;
-mod shortcut;
+pub(crate) mod shortcut;
 pub(crate) use selector::Selector;
 mod stand;
 mod status;
@@ -39,19 +41,29 @@ pub(crate) use trade::{OpenTrade, VendorLedger};
 mod vault;
 mod view;
 pub(crate) use view::{FitLine, save_preview};
+mod surface;
+#[cfg(feature = "coop")]
+mod window;
 mod work;
+pub use work::WorkAt;
+#[cfg(feature = "coop")]
+pub use {status::spend_points, trade::Trade, work::craft};
+#[cfg(feature = "coop")]
+pub(crate) use {view::stand::Silhouette, window::PipBuck};
 
-#[derive(Message)]
-pub(crate) struct OpenStation(pub CraftStation);
+#[derive(Clone, Copy)]
+pub(crate) enum Panel {
+    Station(CraftStation, WorkAt),
+    Map,
+    Stand,
+    Terminal(u8),
+}
 
-#[derive(Message)]
-pub(crate) struct OpenMap;
+#[derive(Message, Clone)]
+pub(crate) struct OpenPanel(pub PlayerId, pub Panel);
 
-#[derive(Message)]
-pub(crate) struct OpenStand;
-
-#[derive(Message)]
-struct OpenReturnRune(Id);
+#[derive(Message, Clone)]
+pub(crate) struct OpenReturnRune(PlayerId, Id);
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PipInput;
@@ -62,14 +74,14 @@ pub(crate) struct PipInput;
 pub(crate) struct OpenPanels;
 
 pub(crate) fn open_panels(world: &mut World) {
-    // All modal pages, including automatic lessons, must have a local
-    // pause owner. The factory session advances while either seat is idle.
-    if !world.contains_resource::<crate::play::coop::Session>() {
-        world.run_schedule(OpenPanels);
-    }
+    world.run_schedule(OpenPanels);
 }
 
 fn pause_between_steps(world: &mut World) {
+    #[cfg(feature = "coop")]
+    if world.contains_resource::<crate::play::coop::Session>() {
+        return;
+    }
     let fixed = world.resource::<Time<Fixed>>();
     let whole_steps = fixed.timestep() * fixed.overstep_fraction_f64() as u32;
     if whole_steps.is_zero() {
@@ -95,12 +107,12 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
         .insert_resource(fixed)
         .init_resource::<Menu>()
         .init_resource::<Lessons>()
-        .add_message::<OpenMap>()
+        .add_message::<OpenPanel>()
         .add_systems(
             FixedLast,
-            |clock: Res<Time<Fixed>>, mut pages: MessageWriter<OpenMap>| {
+            |clock: Res<Time<Fixed>>, mut pages: MessageWriter<OpenPanel>| {
                 if clock.elapsed() == clock.timestep() * 2 {
-                    pages.write(OpenMap);
+                    pages.write(OpenPanel(PlayerId::HOST, Panel::Map));
                 }
             },
         )
@@ -110,7 +122,7 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
         )
         .add_systems(
             OpenPanels,
-            |mut pages: MessageReader<OpenMap>, mut menu: ResMut<Menu>| {
+            |mut pages: MessageReader<OpenPanel>, mut menu: ResMut<Menu>| {
                 if pages.read().count() > 0 {
                     menu.open = true;
                 }
@@ -129,9 +141,24 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
     world.resource_mut::<Menu>().close();
     world.run_schedule(RunFixedMainLoop);
     assert!(!world.resource::<Menu>().open);
-    world.write_message(OpenMap);
+    world.write_message(OpenPanel(PlayerId::HOST, Panel::Map));
     world.run_schedule(RunFixedMainLoop);
     assert!(world.resource::<Menu>().open);
+    #[cfg(feature = "coop")]
+    {
+        world.init_resource::<crate::play::coop::Session>();
+        world.resource_mut::<Time<Virtual>>().advance_by(step * 4);
+        bevy::time::run_fixed_main_schedule(world);
+        assert_eq!(world.resource::<Time<Fixed>>().elapsed(), step * 6);
+    }
+}
+
+fn can_manage(id: PlayerId, bag: &Inventory, stats: &Vitals, story: &StoryState) -> bool {
+    stats.health > 0.
+        && !stats.pip_off()
+        && !bag.rat_form()
+        && !stats.rat_form()
+        && !story.for_actor(id).is_some_and(StoryState::input_blocked)
 }
 
 // UnitPlayer.changeWeapon checks attackForever even while autoAttack
@@ -208,68 +235,81 @@ impl PipData {
 pub(crate) struct PipPlugin {
     pub watch_focus: bool,
 }
+
+pub(crate) fn install_layout(app: &mut App) {
+    app.add_systems(
+        PostUpdate,
+        view::fit_lines
+            .after(bevy::ui::UiSystems::Content)
+            .before(bevy::ui::UiSystems::Layout),
+    );
+}
+
 impl Plugin for PipPlugin {
     fn build(&self, app: &mut App) {
-        view::stand::install(app);
+        install_layout(app);
+        material(app);
         shortcut::install(app);
-        app.insert_resource(Menu {
-            tab: 1,
-            watch_focus: self.watch_focus,
-            ..default()
-        })
-        .register_required_components::<Inventory, Selector>()
+        install_menu(app, self.watch_focus);
+    }
+}
+
+pub(crate) use view::stand::install as material;
+fn menu_systems(schedule: &mut Schedule) {
+    schedule.add_systems((
+        (view::draw, view::sync_rows, view::inspect, scroll::sync).chain(),
+        (maps::populate, maps::position).chain().after(view::draw),
+        options::sync.after(view::draw),
+        view::animate_signs.after(view::draw),
+        selector::draw,
+    ));
+}
+
+#[cfg(feature = "coop")]
+pub(crate) fn install_session(app: &mut App) {
+    app.init_resource::<Menu>()
         .init_resource::<crate::client::console::Console>()
-        .add_message::<OpenStation>()
-        .add_message::<OpenTrade>()
-        .add_message::<OpenMap>()
-        .add_message::<OpenStand>()
-        .add_message::<OpenReturnRune>()
-        .add_systems(FixedPreUpdate, work::rewards)
-        .add_systems(OpenPanels, scripted_page)
-        .edit_schedule(OpenPanels, crate::serial_executor)
-        .add_systems(
-            FixedMain,
-            pause_between_steps.after(FixedMain::run_fixed_main),
-        )
-        .add_systems(
-            First,
-            process
-                .in_set(PipInput)
-                .before(bevy::time::TimeSystems)
-                .run_if(not(any_with_component::<crate::input::Streamed>)),
-        )
-        // Resolve the final step's requests before any view samples the menu.
-        // This also runs on paused frames when gear can still change.
         .add_systems(
             RunFixedMainLoop,
-            (
-                (crate::magazine::initialize, crate::play::health::carried)
-                    .run_if(|menu: Res<Menu>| menu.open),
-                open_panels,
-            )
-                .chain()
-                .after(RunFixedMainLoopSystems::AfterFixedMainLoop),
-        )
-        .add_systems(
-            Update,
-            (
-                (view::draw, view::sync_rows, view::inspect, scroll::sync).chain(),
-                (maps::populate, maps::position).chain().after(view::draw),
-                options::sync.after(view::draw),
-                view::animate_signs.after(view::draw),
-                selector::draw,
-            ),
-        )
-        .add_systems(
-            PostUpdate,
-            (
-                view::fit_lines
-                    .after(bevy::ui::UiSystems::Content)
-                    .before(bevy::ui::UiSystems::Layout),
-                scroll::measure.after(bevy::ui::UiSystems::Layout),
-            ),
+            open_panels.after(RunFixedMainLoopSystems::AfterFixedMainLoop),
         );
-    }
+}
+
+fn install_menu(app: &mut App, watch_focus: bool) {
+    app.insert_resource(Menu {
+        tab: 1,
+        watch_focus,
+        ..default()
+    })
+    .init_resource::<crate::client::console::Console>()
+    .add_systems(FixedPreUpdate, work::rewards)
+    .add_systems(OpenPanels, scripted_page)
+    .edit_schedule(OpenPanels, crate::serial_executor)
+    .add_systems(
+        FixedMain,
+        pause_between_steps.after(FixedMain::run_fixed_main),
+    )
+    .add_systems(
+        First,
+        process.in_set(PipInput).before(bevy::time::TimeSystems),
+    )
+    // Resolve the final step's requests before any view samples the menu.
+    // This also runs on paused frames when gear can still change.
+    .add_systems(
+        RunFixedMainLoop,
+        (
+            (crate::magazine::initialize, crate::play::health::carried)
+                .run_if(|menu: Res<Menu>| menu.open),
+            open_panels,
+        )
+            .chain()
+            .after(RunFixedMainLoopSystems::AfterFixedMainLoop),
+    )
+    .edit_schedule(Update, menu_systems)
+    .add_systems(
+        PostUpdate,
+        scroll::measure.after(bevy::ui::UiSystems::Layout),
+    );
 }
 
 // PipPageInv.tips. The first name of each group is also the filter glyph.
@@ -414,8 +454,25 @@ enum MenuMode {
     Defeat,
 }
 
+// The standalone menu has a single operator. A local window names its
+// actor and window explicitly, even when two people share a room.
+fn selected<'w, 's, D: bevy::ecs::query::IterQueryData>(
+    query: Query<'w, 's, D>,
+    entity: Option<Entity>,
+) -> Option<D::Item<'w, 's>> {
+    match entity {
+        Some(id) => query.get_inner(id).ok(),
+        None => query.single_inner().ok(),
+    }
+}
+
 #[derive(Default, Resource)]
 pub(crate) struct Menu {
+    actor: Option<Entity>,
+    window: Option<Entity>,
+    pub(crate) owner: PlayerId,
+    pub(crate) camera: Option<Entity>,
+    panels: [u32; 2],
     pub(crate) saves: Option<Browser>,
     watch_focus: bool,
     mode: MenuMode,
@@ -458,48 +515,60 @@ pub(crate) struct Menu {
     log_len: usize,
     notice: Option<(&'static str, f64)>,
     confirm_title: bool,
+    toggle_fullscreen: bool,
 }
 
 #[derive(SystemParam)]
-pub(crate) struct Content<'w, 's> {
+pub(crate) struct ItemData<'w> {
     pub(crate) data: Res<'w, PipData>,
     pub(crate) catalog: Res<'w, Catalog>,
-    lang: Res<'w, Language>,
-    pub(crate) keys: Res<'w, Bindings>,
     journey: Res<'w, Journey>,
-    atlas: Res<'w, crate::play::save::Atlas>,
     room: Res<'w, Room>,
-    story: Res<'w, crate::story::Content>,
-    history: Single<'w, 's, &'static crate::hud::info::History, Without<crate::client::GuestView>>,
 }
 
-impl Entry {
-    // PipPage.infoStr shows the companion for both equipment and the
-    // Moonblade spell. Only equipment toggles its companion on use.
-    fn pet_info(&self) -> Option<Pet> {
-        match self.id.as_str() {
-            "whistle" => Some(Pet::Phoenix),
-            "owl" => Some(Pet::Owl),
-            "sp_moon" => Some(Pet::Moon),
-            _ => None,
-        }
+impl ItemData<'_> {
+    // Distance matters only when starting an interaction. An open page keeps
+    // its target even if the player gets knocked away.
+    fn service(
+        &self,
+        props: &Query<crate::play::TargetBody>,
+        entity: Entity,
+        approaching: Option<&Player>,
+    ) -> Option<&crate::room::Object> {
+        let body = props.get(entity).ok()?;
+        let object = &self.room.objects[body.prop.0];
+        let target = body.pose(object)?;
+        (object.offers_action(&self.journey)
+            && approaching.is_none_or(|p| p.feet.distance(target.feet) <= crate::play::REACH))
+        .then_some(object)
     }
-}
 
-impl Content<'_, '_> {
-    fn owned_owl(&self, bag: &Inventory) -> Option<Id> {
+    pub(crate) fn entry(&self, id: Id) -> &Entry {
+        self.data.entry(self.catalog.get(id))
+    }
+
+    fn key(&self, id: Id) -> String {
+        let it = self.entry(id);
+        let prefix = match it.kind {
+            Kind::Item if it.category != "e" => "item",
+            Kind::Weapon if self.catalog.get(id).role == Role::Spell => "item",
+            Kind::Armor => "armor",
+            _ => "weapon",
+        };
+        format!("{prefix}/{}", it.id)
+    }
+    fn count(&self, bag: &Inventory, key: &str) -> u32 {
         self.catalog
-            .find(Kind::Item, "owl", 0)
-            .filter(|&id| bag.quantity(id) > 0)
+            .find(Kind::Item, key, 0)
+            .map_or(0, |id| bag.quantity(id))
     }
 
-    fn map_travel(&self, id: &str) -> MapTravel {
-        self.atlas
-            .map_travel(id, &self.room.region, &self.journey, &self.data)
-    }
-
-    fn rune_target(&self, bag: &Inventory) -> Result<&str, &'static str> {
-        self.atlas
+    fn rune_target(
+        &self,
+        atlas: &crate::play::save::Atlas,
+        bag: &Inventory,
+    ) -> Result<&str, &'static str> {
+        atlas
             .rune_target(&self.journey, &self.room.region, bag, &self.catalog)
             .map(|(base, _)| base)
     }
@@ -519,6 +588,51 @@ impl Content<'_, '_> {
             && self.standard_armor(id)
             && stats.previous_armor.as_deref() != Some(self.catalog.get(id).name.as_ref())
     }
+}
+
+#[derive(SystemParam, Deref)]
+pub(crate) struct Content<'w, 's> {
+    #[deref]
+    items: ItemData<'w>,
+    atlas: Res<'w, crate::play::save::Atlas>,
+    lang: Res<'w, Language>,
+    pub(crate) keys: Res<'w, Bindings>,
+    story: Res<'w, crate::story::Content>,
+    history: Query<'w, 's, &'static crate::hud::info::History>,
+}
+
+impl Entry {
+    // PipPage.infoStr shows the companion for both equipment and the
+    // Moonblade spell. Only equipment toggles its companion on use.
+    fn pet_info(&self) -> Option<Pet> {
+        match self.id.as_str() {
+            "whistle" => Some(Pet::Phoenix),
+            "owl" => Some(Pet::Owl),
+            "sp_moon" => Some(Pet::Moon),
+            _ => None,
+        }
+    }
+}
+
+impl Content<'_, '_> {
+    fn history(&self, menu: &Menu) -> &[crate::hud::info::Line] {
+        let history = match menu.camera {
+            Some(id) => self.history.get(id).unwrap(),
+            None => self.history.single().unwrap(),
+        };
+        &history.0
+    }
+
+    fn owned_owl(&self, bag: &Inventory) -> Option<Id> {
+        self.catalog
+            .find(Kind::Item, "owl", 0)
+            .filter(|&id| bag.quantity(id) > 0)
+    }
+
+    fn map_travel(&self, id: &str) -> MapTravel {
+        self.atlas
+            .map_travel(id, &self.room.region, &self.journey, &self.data)
+    }
 
     fn character<'a>(&'a self, name: &'a str) -> &'a str {
         if name.is_empty() {
@@ -533,25 +647,12 @@ impl Content<'_, '_> {
     fn pip(&self, key: &str) -> &str {
         self.text(&format!("pip/{key}"))
     }
-    pub(crate) fn entry(&self, id: Id) -> &Entry {
-        self.data.entry(self.catalog.get(id))
-    }
     fn unavailable(&self, id: Id, bag: &Inventory, stats: &Vitals) -> bool {
         let item = self.entry(id);
         if item.kind != Kind::Weapon || self.catalog.get(id).role == Role::Spell {
             return false;
         }
         bag.durability(id).is_some_and(|hp| hp <= 0.) || weapon_restricted(&self.data, item, stats)
-    }
-    fn key(&self, id: Id) -> String {
-        let it = self.entry(id);
-        let prefix = match it.kind {
-            Kind::Item if it.category != "e" => "item",
-            Kind::Weapon if self.catalog.get(id).role == Role::Spell => "item",
-            Kind::Armor => "armor",
-            _ => "weapon",
-        };
-        format!("{prefix}/{}", it.id)
     }
     pub(crate) fn name(&self, id: Id) -> &str {
         let key = self.key(id);
@@ -579,12 +680,6 @@ impl Content<'_, '_> {
             cat
         }
     }
-    fn count(&self, bag: &Inventory, key: &str) -> u32 {
-        self.catalog
-            .find(Kind::Item, key, 0)
-            .map_or(0, |id| bag.quantity(id))
-    }
-
     /// Index only the ammunition families used by the displayed weapons.
     /// A weapon can consume crafting parts or scrap, so use the same
     /// base-to-ammo relation as magazine compatibility, independent of tab.
@@ -667,6 +762,14 @@ impl Browser {
 }
 
 impl Menu {
+    pub(crate) fn open_for(&self, seat: PlayerId) -> bool {
+        (self.open && self.owner == seat) || self.panels[0] & (1 << seat.0) != 0
+    }
+
+    pub(crate) fn covers_for(&self, seat: PlayerId) -> bool {
+        (self.covers_gameplay_hud() && self.owner == seat) || self.panels[1] & (1 << seat.0) != 0
+    }
+
     pub(crate) fn install_saves(&mut self, browser: Browser) {
         self.saves = Some(browser);
     }
@@ -952,7 +1055,7 @@ impl Menu {
         match section {
             Some(Section::Status) => self.status.refresh(c, bag, stats),
             Some(Section::Journal) => {
-                if let Some(index) = self.journal.refresh(c, stats) {
+                if let Some(index) = self.journal.refresh(c, self.owner, stats) {
                     self.inspect(Target::Row(Line::Journal(index)));
                 }
             }
@@ -962,7 +1065,7 @@ impl Menu {
             Some(Section::Trade) => self.trade.refresh(c, bag, stats, &mut self.rows),
             Some(Section::Inventory) => self.inventory_rows(c, bag, stats),
             Some(Section::Log) => {
-                self.log_len = c.history.0.len();
+                self.log_len = c.history(self).len();
                 self.offset = self.list_limit();
             }
             _ => {}
@@ -1270,6 +1373,7 @@ impl Menu {
             return Some((Target::ConfirmSlot, label));
         }
         Some(match self.section {
+            Section::Options if self.mode == MenuMode::Title => (Target::Close, "returnTitle"),
             Section::Options if self.mode == MenuMode::Game => {
                 let label = if self.confirm_title {
                     "confirmTitle"
@@ -1325,6 +1429,7 @@ impl Menu {
             8 if subpage <= 1 => Section::Appearance,
             9 if subpage <= 3 => {
                 self.work.at = None;
+                self.work.source = None;
                 self.trade = default();
                 Section::Vault
             }
@@ -1366,6 +1471,7 @@ impl Menu {
             self.section = Section::Inventory;
         }
         self.work.at = None;
+        self.work.source = None;
         self.trade = default();
         self.vault.available = false;
         self.mirror = None;
@@ -1526,11 +1632,20 @@ pub(crate) fn button_cue(n: u8) -> Cue {
     Cue(format!("pip{n}"), 0.25)
 }
 
-#[derive(SystemParam)]
+#[derive(SystemParam, Deref, DerefMut)]
 struct Interaction<'w, 's> {
-    commands: Commands<'w, 's>,
+    #[deref]
+    items: ItemEffects<'w, 's>,
+    props: Query<'w, 's, crate::play::TargetBody>,
+    story: Res<'w, StoryState>,
     mix: ResMut<'w, crate::sound::Mix>,
     options: ResMut<'w, crate::options::GameOptions>,
+}
+
+#[derive(SystemParam)]
+struct ItemEffects<'w, 's> {
+    commands: Commands<'w, 's>,
+    atlas: Res<'w, crate::play::save::Atlas>,
     sound: MessageWriter<'w, Cue>,
     numbers: MessageWriter<'w, CombatNumber>,
     fixed: Res<'w, Time<Fixed>>,
@@ -1538,24 +1653,29 @@ struct Interaction<'w, 's> {
     real: Res<'w, Time<Real>>,
 }
 impl Interaction<'_, '_> {
-    fn depart(&mut self, destination: String, via: crate::play::LandEntry) {
+    fn depart(&mut self, owner: PlayerId, destination: String, via: LandEntry) {
         self.commands.queue(move |world: &mut World| {
-            if !world.resource::<StoryState>().can_travel() {
-                return;
-            }
-            world.resource_mut::<Journey>().travel = Some((destination, via));
-            world.resource_mut::<StoryState>().depart();
+            world.resource_scope(|world, mut story: Mut<StoryState>| {
+                if story.for_actor(owner).is_none_or(StoryState::can_travel) {
+                    world
+                        .resource_mut::<Journey>()
+                        .depart(owner, destination, via, &mut story);
+                }
+            });
         });
     }
 
     fn cue(&mut self, n: u8) {
         self.sound.write(button_cue(n));
     }
+}
+
+impl ItemEffects<'_, '_> {
     fn activate(
         &mut self,
-        c: &Content,
+        c: &ItemData,
         (id, action): (Id, ItemUse),
-        player: &Player,
+        (owner, player): (PlayerId, &Player),
         bag: &mut Inventory,
         stats: &mut Vitals,
         focus: &mut Focus,
@@ -1567,8 +1687,10 @@ impl Interaction<'_, '_> {
             UpdateRow
         };
         match action {
+            // Only the host can start a campaign dialogue or script.
+            Read | Rollup if owner != PlayerId::HOST => return reject(focus, "info/coopItem"),
             ReturnRune => {
-                return match c.rune_target(bag) {
+                return match c.rune_target(&self.atlas, bag) {
                     Ok(_) => ConfirmReturn,
                     Err(reason) => {
                         focus.notify(reason);
@@ -1576,18 +1698,15 @@ impl Interaction<'_, '_> {
                     }
                 };
             }
-            Companion(_) if bag.quantity(id) == 0 => return Unchanged,
+            Companion(_) | Paint | Read | Station(_) if bag.quantity(id) == 0 => return Unchanged,
             Companion(_) | Paint | Armor if bag.alicorn() => {
                 return reject(focus, "info/alicornNot");
             }
             Companion(pet) => stats.call_pet(pet, &c.room, focus),
-            Read | Station(_) if c.journey.in_battle() => {
+            Read | Station(_) if c.journey.in_combat(owner) => {
                 return reject(focus, "info/noUseCombat");
             }
             Read => {
-                if bag.quantity(id) == 0 {
-                    return Unchanged;
-                }
                 let it = c.entry(id);
                 bag.read_mark(id);
                 self.commands
@@ -1600,9 +1719,10 @@ impl Interaction<'_, '_> {
                 return CloseMenu;
             }
             Station(station) => {
-                if bag.quantity(id) > 0 {
-                    self.commands.write_message(OpenStation(station));
-                }
+                self.commands.write_message(OpenPanel(
+                    owner,
+                    Panel::Station(station, WorkAt::Portable(id)),
+                ));
             }
             Paint => {
                 if !stats.can_attack() || bag.rat_form() {
@@ -1669,7 +1789,7 @@ impl Interaction<'_, '_> {
             }
             Armor => {
                 // UnitPlayer.changeArmor checks combat before either slot.
-                if c.journey.in_battle() {
+                if c.journey.in_combat(owner) {
                     return reject(focus, "info/noChArmor");
                 }
                 if c.armor_locked(id, stats) {
@@ -1695,13 +1815,18 @@ impl Interaction<'_, '_> {
             {
                 return reject(focus, "info/noBase");
             }
+            SkillBook if c.journey.in_combat(owner) => return reject(focus, "info/noUseCombat"),
             SkillBook => {
                 if let Some(reason) = self.read_book(c, id, bag, stats, focus) {
                     return reject(focus, reason);
                 }
             }
+            Consume if owner != PlayerId::HOST && c.entry(id).difficulty_card.is_some() => {
+                return reject(focus, "info/coopItem");
+            }
             Consume => {
-                let result = stats.consume(bag, &c.catalog, &c.data, id, c.journey.in_battle());
+                let result =
+                    stats.consume(bag, &c.catalog, &c.data, id, c.journey.in_combat(owner));
                 self.treatment_feedback(c, id, player, result, focus);
             }
             Ammo => bag.choose_ammo(&c.catalog, &c.data, id),
@@ -1712,7 +1837,7 @@ impl Interaction<'_, '_> {
 
     fn treatment_feedback(
         &mut self,
-        c: &Content,
+        c: &ItemData,
         id: Id,
         player: &Player,
         result: Result<crate::play::treatment::Recovery, crate::play::treatment::Refusal>,
@@ -1817,7 +1942,9 @@ impl Interaction<'_, '_> {
             });
         }
     }
+}
 
+impl Interaction<'_, '_> {
     fn toggle_menu(&mut self, c: &Content, m: &mut Menu, bag: &Inventory, stats: &Vitals) {
         if !m.showing(Section::Stand) {
             self.cue(3);
@@ -1869,7 +1996,7 @@ impl Interaction<'_, '_> {
             SelectionSource::Ordinary
         };
         let request = c.data.item_use(&c.catalog, id, source);
-        let result = self.activate(c, request, player, bag, stats, focus);
+        let result = self.activate(c, request, (m.owner, player), bag, stats, focus);
         if (matches!(request.1, ItemUse::Weapon(_)) || matches!(result, Activation::Painted))
             && sats.queued() > 0
         {
@@ -1913,8 +2040,35 @@ impl Interaction<'_, '_> {
     ) {
         let (player, bag, stats) = actor;
         let right = button == MouseButton::Right || m.control();
-        if (bag.rat_form() || stats.rat_form()) && m.blocked_in_rat_form() {
+        if m.blocked_in_rat_form() {
+            // Solo scripted pages can own input while the story is paused.
+            let allowed = if m.actor.is_some() {
+                can_manage(m.owner, bag, stats, &self.story)
+            } else {
+                !bag.rat_form() && !stats.rat_form()
+            };
+            if !allowed {
+                focus.notify("info/noAct");
+                return;
+            }
+        }
+        // A live character or service can move between opening a page and
+        // confirming it. The campaign can also grant a workbench by script.
+        let available = match m.hover {
+            Target::Row(Line::Maintain(_) | Line::Recipe(_)) => match m.work.source {
+                Some(at) => at
+                    .resolve(c, &self.props, m.owner, None, bag)
+                    .is_some_and(|station| Some(station) == m.work.at),
+                None => m.owner == PlayerId::HOST && m.work.at == Some(CraftStation::Workbench),
+            },
+            Target::Row(Line::Trade(_) | Line::Task(_))
+            | Target::Transaction
+            | Target::Clinic(..) => m.trade.valid_for(c, &self.props, m.owner),
+            _ => true,
+        };
+        if !available {
             focus.notify("info/noAct");
+            m.close();
             return;
         }
         match m.hover {
@@ -1930,7 +2084,7 @@ impl Interaction<'_, '_> {
                     _ if button != MouseButton::Left => return,
                     5 => {
                         if let Some(remedy) = m.status.rows[index].remedy(c, bag, stats) {
-                            self.treat(c, remedy, (player, bag, stats), focus);
+                            self.treat(c, remedy, (m.owner, player, bag, stats), focus);
                         }
                     }
                     6 => m.status.toggle_perk(index, &stats.progress),
@@ -1957,7 +2111,10 @@ impl Interaction<'_, '_> {
                 self.cue(2);
             }
             Target::Row(Line::Task(task)) => {
-                if button == MouseButton::Left && task.state.action().is_some() {
+                if m.owner == PlayerId::HOST
+                    && button == MouseButton::Left
+                    && task.state.action().is_some()
+                {
                     self.commands.write_message(crate::play::VendorQuest {
                         vendor: m.trade.vendor.clone(),
                         quest: c.data.quests[task.index].id.clone(),
@@ -2019,15 +2176,14 @@ impl Interaction<'_, '_> {
             }
             Target::SpendPoints => {
                 let new_perk = m.status.page == 6;
-                let result = stats.progress.spend(&c.data.progression, &m.status.pending);
-                if new_perk || result.is_none() {
+                let applied =
+                    stats.invest_points(&c.data, &m.status.pending, focus, &mut self.sound);
+                if new_perk || !applied {
                     m.reset_list();
                 } else {
                     m.status.cancel();
                 }
-                if let Some(learned) = result {
-                    focus.report_growth(learned, &mut self.sound);
-                    stats.recalculate(&c.data);
+                if applied {
                     if let Some(browser) = &mut m.saves {
                         browser.auto_requested = true;
                     }
@@ -2061,6 +2217,7 @@ impl Interaction<'_, '_> {
             }
             Target::Transaction => {
                 if let Err(key) = m.trade.transact(
+                    m.trade.tab,
                     c,
                     bag,
                     stats,
@@ -2085,9 +2242,10 @@ impl Interaction<'_, '_> {
                 }
             }
             Target::Row(Line::Recipe(index)) => {
-                if let Some(product) = m
-                    .work
-                    .make(c, index, bag, stats, focus, self.real.elapsed())
+                if m.work.page == 1
+                    && let Some(station) = m.work.at
+                    && let Some(product) =
+                        station.make(c, index, bag, stats, focus, self.real.elapsed())
                 {
                     m.received.push(product);
                     self.cue(1);
@@ -2126,7 +2284,9 @@ impl Interaction<'_, '_> {
                 self.cue(1);
             }
             Target::AcceptAll => {
-                self.commands.write_message(crate::play::AcceptAllQuests);
+                if m.owner == PlayerId::HOST {
+                    self.commands.write_message(crate::play::AcceptAllQuests);
+                }
                 return;
             }
             Target::Travel => {
@@ -2136,17 +2296,22 @@ impl Interaction<'_, '_> {
                 if !m.journal.travel || c.map_travel(&id) != MapTravel::Available {
                     return;
                 }
-                let impediment = stats.departure_error(&id, c.journey.base.as_deref(), || {
-                    bag.mass(&c.catalog, &c.data)
-                });
-                if let Some(key) = impediment {
-                    self.commands
-                        .write_message(crate::story::StoryRequest::Message {
-                            id: key.into(),
-                            down: false,
-                        });
-                } else {
-                    self.depart(id, crate::play::LandEntry::WorldMap);
+                let impediment =
+                    stats.departure_error(&id, c.journey.campaign.base.as_deref(), || {
+                        bag.mass(&c.catalog, &c.data)
+                    });
+                match impediment {
+                    Some(key) if m.owner == PlayerId::HOST => {
+                        self.commands
+                            .write_message(crate::story::StoryRequest::Message {
+                                id: key.into(),
+                                down: false,
+                            });
+                    }
+                    Some(_) => {
+                        focus.notify("info/noTravel");
+                    }
+                    None => self.depart(m.owner, id, LandEntry::WorldMap),
                 }
                 m.close();
                 self.cue(3);
@@ -2190,13 +2355,15 @@ impl Interaction<'_, '_> {
                 m.reset_list();
             }
             Target::Fullscreen => {
-                self.commands
-                    .run_system_cached(crate::client::toggle_fullscreen);
+                if m.actor.is_some() {
+                    m.toggle_fullscreen = !m.toggle_fullscreen;
+                } else {
+                    self.commands
+                        .run_system_cached(crate::client::toggle_fullscreen);
+                }
                 self.cue(2);
             }
-            Target::Preference(option, true) => {
-                option.toggle(&mut self.options);
-            }
+            Target::Preference(option, true) => option.toggle(&mut self.options),
             Target::Preference(_, false) | Target::Selector(_, None) => return,
             Target::Selector(selector, Some(step)) => {
                 selector.change(&mut self.options, step);
@@ -2225,8 +2392,8 @@ impl Interaction<'_, '_> {
                 self.cue(2);
             }
             Target::ReturnRune => {
-                if let Ok(target) = c.rune_target(bag) {
-                    self.depart(target.to_owned(), crate::play::LandEntry::ReturnRune);
+                if let Ok(target) = c.rune_target(&self.atlas, bag) {
+                    self.depart(m.owner, target.to_owned(), LandEntry::ReturnRune);
                     m.close();
                 } else {
                     m.inventory_action = default();
@@ -2236,6 +2403,11 @@ impl Interaction<'_, '_> {
                 let InventoryAction::Discard(items) = &m.inventory_action else {
                     return;
                 };
+                if bag.alicorn() || c.room.base {
+                    m.inventory_action = default();
+                    m.refresh(c, bag, stats);
+                    return;
+                }
                 let pos = player.center(&c.room);
                 for (&id, &count) in items {
                     let it = c.entry(id);
@@ -2252,8 +2424,8 @@ impl Interaction<'_, '_> {
                         fall_sound: it.fall.clone(),
                         quantity: Quantity::Fixed(n),
                     };
-                    self.commands
-                        .spawn(Drop::discarded(spec, pos, &mut self.rng.0));
+                    let drop = Drop::discarded(spec, pos, &mut self.rng.0);
+                    self.commands.spawn(drop);
                 }
                 m.close();
             }
@@ -2268,9 +2440,10 @@ impl Interaction<'_, '_> {
 
 #[derive(SystemParam)]
 struct WorldInput<'w, 's> {
+    ui: Res<'w, UiScale>,
     sats: crate::play::sats::Planner<'w, 's>,
     events: MessageReader<'w, 's, WindowEvent>,
-    window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
+    window: Query<'w, 's, &'static Window>,
     capture: ResMut<'w, UiCapture>,
     console: ResMut<'w, crate::client::console::Console>,
     lessons: ResMut<'w, Lessons>,
@@ -2285,14 +2458,10 @@ struct WorldInput<'w, 's> {
 struct PageRequests<'w, 's> {
     commands: Commands<'w, 's>,
     story: MessageReader<'w, 's, StoryCommand>,
-    conversations: MessageReader<'w, 's, crate::story::StoryRequest>,
-    tasks: MessageReader<'w, 's, crate::play::VendorQuest>,
-    accept_all: MessageReader<'w, 's, crate::play::AcceptAllQuests>,
-    stations: MessageReader<'w, 's, OpenStation>,
+    quests: MessageReader<'w, 's, QuestUpdate>,
+    panels: MessageReader<'w, 's, OpenPanel>,
     trades: MessageReader<'w, 's, OpenTrade>,
     vendors: Query<'w, 's, &'static crate::play::Prop>,
-    maps: MessageReader<'w, 's, OpenMap>,
-    stands: MessageReader<'w, 's, OpenStand>,
     runes: MessageReader<'w, 's, OpenReturnRune>,
 }
 
@@ -2301,40 +2470,61 @@ fn scripted_page(
     mut menu: ResMut<Menu>,
     mut clock: ResMut<Time<Virtual>>,
     c: Content,
-    actor: crate::LocalActor<(&Inventory, &Vitals, &mut Selector)>,
+    actor: Query<(&Inventory, &Vitals, &mut Selector)>,
 ) {
-    let (bag, stats, mut selector) = actor.into_inner();
-    let mut requested = false;
-    // First submits the click and PreUpdate settles it. Refresh from the
-    // resulting journey, or release the clock so a dialogue can actually run.
-    let dialogue = requests
-        .conversations
-        .read()
-        .filter(|request| matches!(request, crate::story::StoryRequest::Dialog(_)))
-        .last()
-        .is_some();
-    if requests.tasks.read().last().is_some() && menu.open && menu.showing(Section::Trade) {
-        if dialogue {
-            menu.close();
+    let Some((bag, stats, mut selector)) = selected(actor, menu.actor) else {
+        return;
+    };
+    let owner = menu.owner;
+    let mut sync_pause = |menu: &mut Menu| {
+        if menu.actor.is_none() {
             menu.pause(&mut clock, false);
-        } else {
-            menu.refresh(&c, bag, stats);
+        }
+    };
+    let mut requested = false;
+    // A display frame can run before the request settles or several steps
+    // later. Only a settled quest changes the host's page.
+    for &update in requests.quests.read() {
+        if owner != PlayerId::HOST || !menu.open {
+            continue;
+        }
+        match update {
+            QuestUpdate::Dialogue if menu.showing(Section::Trade) => {
+                menu.close();
+                sync_pause(&mut menu);
+            }
+            QuestUpdate::Trade if menu.showing(Section::Trade) => menu.refresh(&c, bag, stats),
+            QuestUpdate::Journal if menu.showing(Section::Journal) => {
+                // Accepting jobs re-sorts the journal.
+                menu.inspect(Target::Outside);
+                menu.refresh(&c, bag, stats);
+            }
+            _ => {}
         }
     }
-    if requests.accept_all.read().last().is_some() && menu.open && menu.showing(Section::Journal) {
-        // Accepting jobs re-sorts the journal. Its old row index can now
-        // point to an unrelated quest.
-        menu.inspect(Target::Outside);
-        menu.refresh(&c, bag, stats);
-    }
-    for cmd in requests.story.read() {
-        let &StoryCommand::Pip(page, subpage) = cmd else {
-            continue;
-        };
+    let panel = requests
+        .panels
+        .read()
+        .filter(|m| m.0 == owner)
+        .last()
+        .map(|m| m.1);
+    let terminal = match panel {
+        Some(Panel::Terminal(page)) => Some((page, 0)),
+        _ => None,
+    };
+    let scripts = requests
+        .story
+        .read()
+        .filter(|_| owner == PlayerId::HOST)
+        .filter_map(|cmd| match *cmd {
+            StoryCommand::Pip(page, subpage) => Some((page, subpage)),
+            _ => None,
+        });
+    for (page, subpage) in scripts.chain(terminal) {
         if (page, subpage) == (5, 1) {
             selector.close();
             menu.open_defeat_load(&c, bag, stats);
-            menu.pause(&mut clock, false);
+            sync_pause(&mut menu);
             return;
         }
         if !menu.script_page(page, subpage) {
@@ -2343,47 +2533,57 @@ fn scripted_page(
         }
         if menu.section == Section::Appearance {
             menu.work.at = None;
+            menu.work.source = None;
             menu.trade = default();
             menu.vault.available = false;
             menu.mirror = Some(Mirror::new(stats.appearance));
         }
         requested = true;
     }
-    if let Some(OpenStation(station)) = requests.stations.read().last() {
+    if let Some(Panel::Station(station, source)) = panel {
+        menu.work.source = Some(source);
         menu.trade = default();
-        menu.work.at = Some(*station);
+        menu.work.at = Some(station);
         let tab = *menu.work.tabs().start();
         menu.select_page(Section::Work, tab);
         requested = true;
     }
-    if let Some(&OpenTrade(entity, shop)) = requests.trades.read().last()
+    if let Some(&OpenTrade(entity, shop, id)) =
+        requests.trades.read().filter(|m| m.2 == owner).last()
         && let Ok(prop) = requests.vendors.get(entity)
         && menu.trade.open(
             &c.room.objects[prop.0],
             shop,
             &c,
-            stats,
+            (id, trade::host_barter(id, stats, &c.journey)),
             &mut requests.commands,
         )
     {
         menu.work.at = None;
+        menu.work.source = None;
+        menu.trade.source = Some(entity);
         menu.section = Section::Trade;
         requested = true;
     }
-    if requests.maps.read().last().is_some() {
+    if matches!(panel, Some(Panel::Map)) {
         menu.journal.travel = true;
         menu.select_page(Section::Journal, journal::Tab::World as u8);
         requested = true;
     }
-    if requests.stands.read().last().is_some() {
+    if matches!(panel, Some(Panel::Stand)) {
         menu.keys.clear();
         menu.section = Section::Stand;
         requested = true;
     }
     // A favorite requests the same confirmation as clicking the rune.
     // Never replace a scripted page with a shortcut from the same tick.
-    let rune = requests.runes.read().last().filter(|_| !requested);
-    if let Some(&OpenReturnRune(id)) = rune {
+    let rune = requests
+        .runes
+        .read()
+        .filter(|m| m.0 == owner)
+        .last()
+        .filter(|_| !requested);
+    if let Some(&OpenReturnRune(_, id)) = rune {
         menu.select_page(Section::Inventory, c.entry(id).tab);
         let filter = menu.tab as usize - 1;
         menu.filters[filter] = 0;
@@ -2391,14 +2591,14 @@ fn scripted_page(
     if requested || rune.is_some() {
         selector.close();
         menu.open(&c, bag, stats);
-        if let Some(&OpenReturnRune(id)) = rune {
+        if let Some(&OpenReturnRune(_, id)) = rune {
             menu.inventory_action = InventoryAction::ReturnRune;
             if let Some(index) = menu.rows.iter().position(|&row| row == id) {
                 menu.offset = index.min(menu.list_limit());
                 menu.point(&c.data);
             }
         }
-        menu.pause(&mut clock, false);
+        sync_pause(&mut menu);
     }
 }
 
@@ -2407,16 +2607,25 @@ fn process(
     mut state: ResMut<Menu>,
     mut io: Interaction,
     c: Content,
-    mut actor: crate::LocalActor<(
+    actor: Query<(
         &Player,
         &mut Inventory,
         &mut Vitals,
         &Controls,
         &mut Selector,
+        &mut Focus,
+        &mut crate::play::sats::Sats,
     )>,
 ) {
     let m = &mut *state;
-    let (player, bag, stats, controls, selector) = &mut *actor;
+    let Some(mut actor) = selected(actor, m.actor) else {
+        return;
+    };
+    let (player, bag, stats, controls, selector, focus, sats) = &mut actor;
+    let Some(window) = selected(input.window, m.window) else {
+        return;
+    };
+    let coop = m.actor.is_some();
     m.played_secs = io.real.elapsed().as_secs();
     input.capture.through = None;
     input.capture.selector_through = None;
@@ -2426,21 +2635,29 @@ fn process(
     }
     input.capture.console = input.console.open;
     let waiting = input.capture.streaming;
-    if !waiting && !m.unfocused && !input.console.open {
+    if m.owner == PlayerId::HOST && !waiting && !m.unfocused && !input.console.open {
         input.lessons.tick(io.real.delta_secs());
     }
-    if (input.story.input_blocked() && !m.open) || input.lessons.active() {
+    // In a live session death can interrupt a trade or an inventory screen.
+    let downed = coop && stats.health <= 0.;
+    if downed && m.open && m.mode == MenuMode::Game {
+        m.close();
+    }
+    let blocked = downed
+        || input
+            .story
+            .for_actor(m.owner)
+            .is_some_and(StoryState::input_blocked);
+    if (blocked && !m.open) || (m.owner == PlayerId::HOST && input.lessons.active()) {
         m.keys.clear();
         m.pressed = None;
     }
     let previous = m.inventory_scope();
-    let size = input.window.size();
-    if size.min_element() > 0.
-        && (m.stage.size != size || m.stage.dpi != input.window.scale_factor())
+    let size = window.size();
+    if m.stage
+        .resize(size, window.scale_factor(), coop.then_some(input.ui.0))
     {
-        m.stage = view::Stage::fit(size);
-        m.stage.dpi = input.window.scale_factor();
-        m.cursor = input.window.cursor_position().map(|p| m.stage.point(p));
+        m.cursor = window.cursor_position().map(|p| m.stage.point(p));
         if m.open {
             m.point(&c.data);
             m.dirty = true;
@@ -2453,8 +2670,8 @@ fn process(
         m.dirty = true;
     }
     for (event, id) in input.events.read_with_id() {
-        let lesson = input.lessons.blocks_play(&input.story);
-        if input.title.is_some() || m.open || input.sats.active() || lesson {
+        let lesson = m.owner == PlayerId::HOST && input.lessons.blocks_play(&input.story);
+        if input.title.is_some() || m.open || (!coop && sats.planning()) || lesson {
             input.capture.through = Some(id.id);
             selector.close();
         }
@@ -2468,7 +2685,7 @@ fn process(
                     m.pressed = None;
                 }
             }
-            WindowEvent::KeyboardFocusLost(_) => {
+            event if crate::input::lost_focus(event) => {
                 selector.close();
                 m.changed_items.extend(m.vault.editing.take());
                 scroll::cancel(m);
@@ -2484,8 +2701,9 @@ fn process(
                 }
                 continue;
             }
-            _ if input.console.open
-                || (input.title.is_none() && crate::client::console::toggle(event)) =>
+            _ if !coop
+                && (input.console.open
+                    || (input.title.is_none() && crate::client::console::toggle(event))) =>
             {
                 input.capture.through = Some(id.id);
                 input.capture.console = true;
@@ -2499,7 +2717,7 @@ fn process(
                 }
                 input.console.read(event);
                 if !input.console.open && m.open {
-                    m.cursor = input.window.cursor_position().map(|p| m.stage.point(p));
+                    m.cursor = window.cursor_position().map(|p| m.stage.point(p));
                     if stats
                         .progress
                         .allocation(&c.data.progression, &m.status.pending)
@@ -2511,9 +2729,10 @@ fn process(
                 }
                 continue;
             }
-            _ if m.listening.is_none()
+            _ if !coop
+                && m.listening.is_none()
                 && m.vault.editing.is_none()
-                && crate::client::display_shortcut(event, &input.window, &c.keys) =>
+                && crate::client::display_shortcut(event, window, &c.keys) =>
             {
                 io.commands
                     .run_system_cached(crate::client::toggle_fullscreen);
@@ -2532,7 +2751,9 @@ fn process(
                 if m.local_map() {
                     m.journal.map.motion(point);
                 }
-                input.sats.cursor(Some(p.position));
+                if !coop {
+                    input.sats.cursor(sats, Some(p.position));
+                }
                 if m.open {
                     m.point(&c.data);
                     io.drag_volume(m, &c.data);
@@ -2542,7 +2763,9 @@ fn process(
             WindowEvent::CursorLeft(_) => {
                 m.cursor = None;
                 scroll::cancel(m);
-                input.sats.cursor(None);
+                if !coop {
+                    input.sats.cursor(sats, None);
+                }
                 m.pressed = None;
                 if m.open {
                     m.point(&c.data);
@@ -2556,8 +2779,9 @@ fn process(
                     input.lessons.dismiss(&mut io.commands);
                 }
             }
-            _ if input.story.input_blocked() && !m.open => {
-                if input.story.can_reopen_load()
+            _ if blocked && !m.open => {
+                if m.owner == PlayerId::HOST
+                    && input.story.can_reopen_load()
                     && let Some((button, state)) = InputButton::event(event)
                     && state.is_pressed()
                     && c.keys.0.get(&button) == Some(&Action::Pip)
@@ -2624,13 +2848,7 @@ fn process(
                     m.pressed = Some((m.hover, button.button));
                     m.drag_swatch();
                 } else if m.pressed.take() == Some((m.hover, button.button)) {
-                    io.click(
-                        &c,
-                        m,
-                        button.button,
-                        (player, bag, stats),
-                        input.sats.inventory_controls(),
-                    );
+                    io.click(&c, m, button.button, (player, bag, stats), (focus, sats));
                 }
             }
             WindowEvent::KeyboardInput(key)
@@ -2667,13 +2885,16 @@ fn process(
                 if !pointer && !m.keys.insert(button) {
                     continue;
                 }
-                if !m.open
+                if coop && sats.planning() {
+                    continue;
+                }
+                if !coop
+                    && !m.open
                     && input.sats.press(
                         button,
                         m.cursor.map(|p| m.stage.pixel(p)),
-                        player,
-                        bag,
-                        stats,
+                        (player, bag, stats),
+                        (focus, sats),
                     )
                 {
                     continue;
@@ -2730,7 +2951,7 @@ fn process(
                             } else {
                                 "info/onlyExpl"
                             };
-                            input.sats.focus.notify(key);
+                            focus.notify(key);
                             continue;
                         }
                         let previous = bag.shortcut_items(slot);
@@ -2778,12 +2999,12 @@ fn process(
     } else {
         m.mark_timer = None;
     }
-    let lesson = input.lessons.blocks_play(&input.story);
+    let lesson = m.owner == PlayerId::HOST && input.lessons.blocks_play(&input.story);
     if m.open
-        || input.sats.active()
+        || sats.planning()
         || !stats.can_attack()
         || m.unfocused
-        || input.story.input_blocked()
+        || blocked
         || lesson
         || input.title.is_some()
     {
@@ -2794,11 +3015,13 @@ fn process(
     input.capture.selecting = selector.active();
     let overlay = input.title.is_some()
         || input.console.open
-        || input.story.can_reopen_load()
-        || input.sats.active()
+        || m.owner == PlayerId::HOST && input.story.can_reopen_load()
         || lesson
         || selector.active();
-    m.pause(&mut input.clock, waiting || overlay);
+    input.capture.modal = m.open || waiting || overlay;
+    if !coop {
+        m.pause(&mut input.clock, waiting || overlay || sats.planning());
+    }
 }
 
 #[test]
@@ -2913,7 +3136,7 @@ fn return_to_title_confirmation_stays_in_game_options() {
     menu.mode = MenuMode::Defeat;
     assert!(menu.confirmation().is_none());
     menu.open_title_options();
-    assert!(menu.confirmation().is_none());
+    assert!(menu.confirmation() == Some((Target::Close, "returnTitle")));
 }
 
 #[test]

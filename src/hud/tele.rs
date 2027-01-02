@@ -3,7 +3,7 @@
 use super::{HoverInfo, rect};
 use crate::{
     client::{FlashFill, Projected, ViewOf},
-    play::{TeleThrow, Terrain, ThrowAim, throw_aim},
+    play::{TeleThrow, ThrowAim, throw_aim},
     room::{HudArt, REFERENCE_HZ, TILE},
     vector::Artwork,
 };
@@ -16,7 +16,7 @@ struct PortMarker([Handle<FlashFill>; 3]);
 pub struct ThrowArrow([Handle<Image>; 2]);
 
 #[derive(Component)]
-#[require(Terrain)]
+#[require(crate::client::ViewEffect)]
 pub struct ThrowTrail {
     start: f64,
 }

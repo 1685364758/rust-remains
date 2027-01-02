@@ -176,13 +176,15 @@ impl Floor {
         at: RoomKey,
         origin: IVec2,
         vision: &Vision,
+        journey: &Journey,
         positions: &std::collections::HashMap<usize, Vec2>,
     ) {
         let offset =
             |x: i32, y: i32| ((origin.y + y) as usize * self.stride + (origin.x + x) as usize) * 4;
         for y in 0..room.rows {
             for x in 0..room.columns {
-                let alpha = vision.map_light(at, room.columns as usize, x as usize, y as usize);
+                let alpha =
+                    vision.map_light(journey, at, room.columns as usize, x as usize, y as usize);
                 if alpha == 0 {
                     continue;
                 }
@@ -224,19 +226,29 @@ impl Floor {
 pub(super) fn populate(
     mut commands: Commands,
     panels: Query<Entity, Added<Panel>>,
-    (room, journey, vision): (Res<Room>, Res<Journey>, crate::LocalActor<&Vision>),
-    player: crate::LocalActor<&Player>,
+    m: Res<Menu>,
+    surface: surface::Surface,
+    (room, journey): (Res<Room>, Res<Journey>),
+    players: Query<(&Player, &Vision)>,
     props: Query<(&Prop, &Position)>,
     art: Res<crate::vector::Artwork>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let Ok(panel) = panels.single() else { return };
+    let panel = if m.camera.is_some() {
+        panels.iter().find(|&id| surface.owns(&m, id))
+    } else {
+        panels.single().ok()
+    };
+    let Some(panel) = panel else { return };
+    let Some((player, vision)) = selected(players, m.actor) else {
+        return;
+    };
     let rooms = || {
-        std::iter::once((journey.at, room.as_ref()))
+        std::iter::once((journey.scene.at, room.as_ref()))
             .chain(journey.region.rooms.iter().map(|(at, r)| (*at, r)))
             .filter(|(at, r)| at[2] == 0 && r.trial.is_none())
     };
-    let [x, y, _] = journey.at;
+    let [x, y, _] = journey.scene.at;
     let mut min = ivec2(x, y);
     let mut max = min;
     let mut cell = IVec2::ZERO;
@@ -254,11 +266,15 @@ pub(super) fn populate(
     let resting = std::collections::HashMap::new();
     let origin = |[x, y, _]: RoomKey| (ivec2(x, y) - min) * cell;
     for (at, r) in rooms() {
-        let positions = if at == journey.at { &live } else { &resting };
-        floor.paint(r, at, origin(at), &vision, positions);
+        let positions = if at == journey.scene.at {
+            &live
+        } else {
+            &resting
+        };
+        floor.paint(r, at, origin(at), vision, &journey, positions);
     }
     let center = player.center(&room);
-    let at = origin(journey.at).as_vec2() + vec2(center.x, room.rows as f32 - center.y);
+    let at = origin(journey.scene.at).as_vec2() + vec2(center.x, room.rows as f32 - center.y);
     let mut texture = Image::new(
         Extent3d {
             width: size.x as u32,
@@ -294,11 +310,12 @@ pub(super) fn populate(
 
 pub(super) fn position(
     m: Res<Menu>,
+    surface: surface::Surface,
     data: Res<PipData>,
     time: Res<Time<Real>>,
-    mut tiles: Query<(&Terrain, &mut Node), Without<Animation>>,
-    mut icons: Query<(&Animation, &mut Node, &mut ImageNode)>,
-    mut buttons: Query<(&mut Button, &mut ImageNode), Without<Animation>>,
+    mut tiles: Query<(Entity, &Terrain, &mut Node), Without<Animation>>,
+    mut icons: Query<(Entity, &Animation, &mut Node, &mut ImageNode)>,
+    mut buttons: Query<(Entity, &mut Button, &mut ImageNode), Without<Animation>>,
     art: Res<crate::vector::Artwork>,
 ) {
     if !m.open || !m.showing(Section::Journal) {
@@ -308,7 +325,10 @@ pub(super) fn position(
     let map = &m.journal.map;
     let center = panel.size() * 0.5 + map.pan;
     // Replacing the map panel would also rasterize the whole floor again.
-    for (mut button, mut image) in &mut buttons {
+    for (id, mut button, mut image) in &mut buttons {
+        if !surface.owns(&m, id) {
+            continue;
+        }
         let hovered = m.hover == Target::MapButton(button.key);
         if hovered != button.hovered {
             button.hovered = hovered;
@@ -316,7 +336,10 @@ pub(super) fn position(
             image.image = art.load(format!("pip/{}{suffix}", button.key));
         }
     }
-    for (tile, mut node) in &mut tiles {
+    for (id, tile, mut node) in &mut tiles {
+        if !surface.owns(&m, id) {
+            continue;
+        }
         let size = tile.size * map.scale();
         node.set_if_neq(
             m.stage
@@ -324,7 +347,10 @@ pub(super) fn position(
         );
     }
     let tick = (time.elapsed_secs_f64() * f64::from(crate::room::REFERENCE_HZ)) as usize;
-    for (icon, mut node, mut image) in &mut icons {
+    for (id, icon, mut node, mut image) in &mut icons {
+        if !surface.owns(&m, id) {
+            continue;
+        }
         let (frame, size) = match icon {
             Animation::Destination => (tick % 40, 120.),
             Animation::Player => {

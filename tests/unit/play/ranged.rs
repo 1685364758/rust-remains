@@ -110,6 +110,60 @@ fn pistol_shot(world: &World, origin: Vec2) -> Flights {
 }
 
 #[cfg(feature = "client")]
+#[cfg(feature = "coop")]
+#[test]
+#[ignore = "requires the compiled player and pistol tables"]
+fn friendly_fire_only_hits_other_players_with_direct_player_shots() {
+    let (mut world, host, _) = firing_world();
+    world.init_resource::<Messages<crate::creature::HitFx>>();
+    world.resource_mut::<Room>().tiles.fill(default());
+    let feet = vec2(3., 3.);
+    world.get_mut::<Player>(host).unwrap().feet = feet;
+    let guest = strike::spawn_guest(&mut world, feet);
+    let mut step = Schedule::default();
+    // Ordinary rounds find targets before blink, piercing rounds at impact.
+    let blink = move |mut players: Query<&mut Player>| {
+        players.get_mut(guest).unwrap().feet = feet;
+    };
+    step.add_systems((advance, blink, strike::hit).chain());
+    for (friendly_fire, companion, pierce) in [
+        (true, true, 0.),
+        (true, false, 0.),
+        (false, false, 0.),
+        (true, false, 0.5),
+        (false, false, 0.5),
+    ] {
+        world.insert_resource(coop::Rules {
+            friendly_fire,
+            ..default()
+        });
+        let mut flights = pistol_shot(&world, feet + Vec2::Y);
+        let mut shot = flights.ordinary.pop().unwrap();
+        if !companion {
+            shot.effects.companion = None;
+            shot.effects.weapon = Some(strike::PlayerWeapon::Projectile);
+        }
+        shot.precision = 0.;
+        shot.path.dir = Vec2::X;
+        shot.path.span = 0.1;
+        shot.damage = 30.;
+        shot.pierce = pierce;
+        if pierce > 0. {
+            world.get_mut::<Player>(guest).unwrap().feet = feet + Vec2::X * 4.;
+        }
+        flights.launch(shot);
+        world.insert_resource(flights);
+        let before = world.get::<Vitals>(guest).unwrap().health;
+        step.run(&mut world);
+        assert_eq!(world.get::<Vitals>(host).unwrap().health, 100.);
+        assert_eq!(
+            world.get::<Vitals>(guest).unwrap().health < before,
+            friendly_fire && !companion
+        );
+    }
+}
+
+#[cfg(feature = "client")]
 #[test]
 #[ignore = "requires the compiled weapon and grenade rack tables"]
 fn shooting_an_armed_rack_detonates_its_actual_payload_once() {

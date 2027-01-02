@@ -7,6 +7,7 @@ struct Trace;
 
 #[derive(Default)]
 pub(super) struct Stroke {
+    trace: Option<Entity>,
     points: Vec<Vec2>,
     last_points: Vec<Vec2>,
     last_frame: Option<(URect, f32)>,
@@ -29,19 +30,21 @@ pub(super) struct StrokeView<'w, 's> {
 }
 
 impl StrokeView<'_, '_> {
-    pub(super) fn hide(&mut self) {
-        if let Ok((_, _, mut visible)) = self.trace.single_mut() {
+    pub(super) fn hide(&mut self, stroke: &Stroke) {
+        if let Some(id) = stroke.trace
+            && let Ok((_, _, mut visible)) = self.trace.get_mut(id)
+        {
             visible.set_if_neq(Visibility::Hidden);
         }
     }
 
     pub(super) fn draw(&mut self, stroke: &mut Stroke, canvas: &Canvas, path: &[Vec2], width: f32) {
-        let (camera, _) = *canvas.camera;
+        let camera = canvas.camera;
         let (Some(dpi), Some(viewport)) = (
             camera.target_scaling_factor(),
             camera.physical_viewport_rect(),
         ) else {
-            self.hide();
+            self.hide(stroke);
             return;
         };
 
@@ -49,14 +52,14 @@ impl StrokeView<'_, '_> {
         let scale = dpi * canvas.ui.0;
         let radius = 0.5 * width * scale;
         if !radius.is_finite() || radius <= 0. {
-            self.hide();
+            self.hide(stroke);
             return;
         }
         stroke.points.clear();
         let offset = viewport.min.as_vec2();
         for &world in path {
             let Some(p) = canvas.point(world).map(|p| p * scale - offset) else {
-                self.hide();
+                self.hide(stroke);
                 return;
             };
             if stroke.points.last() != Some(&p) {
@@ -64,7 +67,7 @@ impl StrokeView<'_, '_> {
             }
         }
         let Some(bounds) = stroke_bounds(&stroke.points, radius, viewport.size()) else {
-            self.hide();
+            self.hide(stroke);
             return;
         };
         let layout = rect(
@@ -73,7 +76,9 @@ impl StrokeView<'_, '_> {
         );
         let frame = Some((bounds, radius));
         let redraw = stroke.last_frame != frame || stroke.points != stroke.last_points;
-        if let Ok((mut node, image, mut visible)) = self.trace.single_mut() {
+        if let Some(id) = stroke.trace
+            && let Ok((mut node, image, mut visible)) = self.trace.get_mut(id)
+        {
             node.set_if_neq(layout);
             visible.set_if_neq(Visibility::Inherited);
             if redraw {
@@ -81,15 +86,25 @@ impl StrokeView<'_, '_> {
                     raster(&stroke.points, bounds, radius);
             }
         } else {
-            self.commands.spawn((
-                Trace,
-                GlobalZIndex(0),
-                layout,
-                ImageNode {
-                    image_mode: NodeImageMode::Stretch,
-                    ..ImageNode::new(self.images.add(raster(&stroke.points, bounds, radius)))
-                },
-            ));
+            stroke.trace = Some(
+                self.commands
+                    .spawn((
+                        Trace,
+                        ViewOf(canvas.id),
+                        UiTargetCamera(canvas.id),
+                        GlobalZIndex(0),
+                        layout,
+                        ImageNode {
+                            image_mode: NodeImageMode::Stretch,
+                            ..ImageNode::new(self.images.add(raster(
+                                &stroke.points,
+                                bounds,
+                                radius,
+                            )))
+                        },
+                    ))
+                    .id(),
+            );
         }
         if redraw {
             stroke.last_frame = frame;

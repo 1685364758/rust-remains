@@ -1,62 +1,72 @@
-//! Wire the two clients to a single simulation for the factory test.
-//! This path runs unchanged on desktop, in the browser and in the headless benchmark.
+//! In-process clients share the same authority, on desktop or in a headless test.
 use super::*;
 
-/// Use this plugin for local play. Transport tests install CoopPlugin
-/// alone and control packet delivery themselves.
-pub fn local_pair(app: &mut App) {
-    app.add_plugins(CoopPlugin)
-        .add_systems(PostStartup, capture.pipe(connect))
-        .add_systems(FixedFirst, transmit)
-        .add_systems(
-            FixedLast,
-            capture
-                .pipe(acknowledge)
-                .run_if(snapshot_due)
-                .after(finish_step),
-        );
+/// Tests that control delivery themselves can install just CoopPlugin.
+pub fn local_players(players: usize) -> impl Plugin {
+    move |app: &mut App| {
+        app.add_plugins(CoopPlugin { players })
+            .add_systems(PostStartup, connect);
+        install(app);
+    }
 }
 
-#[derive(Resource)]
-pub(crate) struct Pair {
-    pub clients: [Client; 2],
-    pub cursor: [Option<Vec2>; 2],
+pub(crate) fn install(app: &mut App) {
+    app.add_systems(FixedFirst, transmit).add_systems(
+        FixedLast,
+        capture
+            .pipe(acknowledge)
+            .run_if(snapshot_due)
+            .after(finish_step),
+    );
 }
 
-fn connect(In(initial): In<Arc<Snapshot>>, mut commands: Commands) {
-    commands.insert_resource(Pair {
-        clients: [PlayerId::HOST, GUEST].map(|id| Client::new(id, initial.clone())),
-        cursor: default(),
+/// The factory is populated at startup. A campaign first replaces the
+/// initial actor and imports all characters, then takes the same snapshot.
+pub(crate) fn connect(world: &mut World) {
+    let initial = snapshot(world);
+    world.resource_scope(|world, session: Mut<Session>| {
+        for &entity in session.seats.iter().flatten() {
+            // Joining mid-game must not reset a teammate's pending commands.
+            if world.get::<Client>(entity).is_some() {
+                continue;
+            }
+            let id = *world.get::<PlayerId>(entity).unwrap();
+            world
+                .entity_mut(entity)
+                .insert(Client::new(id, initial.clone()));
+        }
     });
 }
 
-fn transmit(
-    mut pair: ResMut<Pair>,
-    visit: Res<RoomVisit>,
-    mut seats: Query<(&PlayerId, &mut Inbox)>,
-) {
-    let Pair { clients, cursor } = &mut *pair;
-    for (id, mut inbox) in &mut seats {
-        let index = id.0 as usize;
-        let client = &mut clients[index];
-        if client.advance(cursor[index]).number.is_multiple_of(BATCH) {
+fn transmit(mut seats: Query<(&mut Client, &mut Inbox)>) {
+    for (mut client, mut inbox) in &mut seats {
+        let cursor = client.cursor;
+        if client.advance(cursor).number.is_multiple_of(BATCH) {
             for input in client.recent() {
-                inbox.accept(*visit, input);
+                inbox.accept(input);
             }
         }
     }
 }
 
-fn snapshot_due(pair: Res<Pair>, game: Res<Session>) -> bool {
-    let last = pair.clients[0].state();
-    game.ended || game.visit != last.visit || game.tick - last.tick >= 2 * BATCH
+fn snapshot_due(clients: Query<(&Client, &Inbox)>, game: Res<Session>) -> bool {
+    clients.iter().any(|(client, inbox)| {
+        game.ended
+            || inbox.visit != client.avatar().visit
+            || game.tick - client.state().tick >= 2 * BATCH
+    })
 }
 
-fn acknowledge(In(state): In<Arc<Snapshot>>, mut pair: ResMut<Pair>) {
-    if state.visit != pair.clients[0].state().visit {
-        pair.cursor = default();
-    }
-    for client in &mut pair.clients {
-        client.receive(state.clone());
+fn acknowledge(
+    In(state): In<Arc<Snapshot>>,
+    mut clients: Query<&mut Client>,
+    handover: Option<Res<journey::active::Handover>>,
+) {
+    for mut client in &mut clients {
+        if client.seat() != PlayerId::HOST || handover.is_none() {
+            // An arriving guest may have been sampled in its old room at
+            // this same tick. The local room now owns the seat.
+            client.reconcile(state.clone());
+        }
     }
 }

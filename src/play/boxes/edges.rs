@@ -134,7 +134,9 @@ pub(in crate::play) fn room_edges(
             let scale = (journey.room_difficulty(&room, &data), journey.loot_limit());
             let (mut collector, recipient) = loot::recover_at(
                 &mut players,
-                Some((&room, at)),
+                #[cfg(feature = "coop")]
+                loot::Pit::Here(&room, at),
+                #[cfg(feature = "coop")]
                 |id| fall.lifter.and_then(Lifter::player) == Some(id),
                 (&mut rolls, &data, &catalog),
             );
@@ -142,7 +144,7 @@ pub(in crate::play) fn room_edges(
                 &mut room,
                 prop.0,
                 scale,
-                &mut journey.book_drops,
+                &mut journey.campaign.book_drops,
                 &mut collector,
                 recipient,
             );

@@ -232,8 +232,10 @@ pub(super) fn scroll(
     let scale = area.inverse_scale_factor();
     let limit = (content - height) * scale;
     let mut offset = position.0.y;
-    for event in events.read() {
-        if let WindowEvent::MouseWheel(wheel) = event {
+    for (event, id) in events.read_with_id() {
+        if let WindowEvent::MouseWheel(wheel) = event
+            && !capture.consumed(id.id)
+        {
             let step = match wheel.unit {
                 MouseScrollUnit::Line => line.0 * 3.,
                 MouseScrollUnit::Pixel => scale,

@@ -4,9 +4,83 @@ use super::*;
 use crate::pip_data::Recipe;
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
+pub enum WorkAt {
+    Station(Entity),
+    Portable(Id),
+}
+
+impl crate::room::Object {
+    pub(crate) fn craft_station(&self) -> Option<CraftStation> {
+        if self.kind != crate::room::Kind::Station {
+            return None;
+        }
+        match self.all_action.as_str() {
+            "stove" => Some(CraftStation::Stove),
+            "lab" => Some(CraftStation::Lab),
+            "work" => Some(CraftStation::Workbench),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "coop")]
+/// Execute a recipe in the player's active room without opening a menu.
+pub fn craft(world: &mut World, player: Entity, at: WorkAt, recipe: usize) -> Option<(Id, u32)> {
+    world
+        .run_system_cached_with(make, (player, at, recipe))
+        .unwrap()
+}
+
+#[cfg(feature = "coop")]
+fn make(
+    In((actor, at, recipe)): In<(Entity, WorkAt, usize)>,
+    mut players: Query<(&PlayerId, &Player, &mut Inventory, &Vitals, &mut Focus)>,
+    props: Query<crate::play::TargetBody>,
+    c: ItemData,
+    story: Res<StoryState>,
+    clock: Res<Time<Real>>,
+    items: MessageWriter<crate::play::ItemTaken>,
+    triggers: MessageWriter<crate::play::Trigger>,
+) -> Option<(Id, u32)> {
+    let (&owner, player, mut bag, stats, mut focus) = players.get_mut(actor).ok()?;
+    if !can_manage(owner, &bag, stats, &story) {
+        return None;
+    }
+    let station = at.resolve(&c, &props, owner, Some(player), &bag)?;
+    let product = station.make(&c, recipe, &mut bag, stats, &mut focus, clock.elapsed())?;
+    report_items(owner, [product], (&c.catalog, &c.data), items, triggers);
+    Some(product)
+}
+
+impl WorkAt {
+    pub(super) fn resolve(
+        self,
+        c: &ItemData,
+        props: &Query<crate::play::TargetBody>,
+        owner: PlayerId,
+        approaching: Option<&Player>,
+        bag: &Inventory,
+    ) -> Option<CraftStation> {
+        match self {
+            Self::Station(entity) => c.service(props, entity, approaching)?.craft_station(),
+            Self::Portable(id) => {
+                if bag.quantity(id) == 0 || c.journey.in_combat(owner) {
+                    return None;
+                }
+                match c.data.item_use(&c.catalog, id, SelectionSource::Ordinary).1 {
+                    ItemUse::Station(station) => Some(station),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Station {
     pub at: Option<CraftStation>,
+    pub source: Option<WorkAt>,
     pub page: u8,
     pub recipes: Vec<usize>,
     pub jobs: Vec<Job>,
@@ -55,7 +129,7 @@ impl Recipe {
         })
     }
 
-    fn check(&self, c: &Content, bag: &Inventory, stats: &Vitals, focus: &mut Focus) -> bool {
+    fn check(&self, c: &ItemData, bag: &Inventory, stats: &Vitals, focus: &mut Focus) -> bool {
         if !self.meets_skill(stats) {
             focus.reward(
                 "info/needSkill",
@@ -76,7 +150,7 @@ impl Recipe {
         true
     }
 
-    fn spend(&self, c: &Content, bag: &mut Inventory) {
+    fn spend(&self, c: &ItemData, bag: &mut Inventory) {
         for (id, n) in self.materials(&c.catalog) {
             bag.spend_material(id, n);
         }
@@ -224,23 +298,6 @@ impl Station {
         true
     }
 
-    fn offers(&self, recipe: &Recipe, c: &Content, bag: &Inventory) -> bool {
-        let Some(station) = self.at else { return false };
-        let matches = station == recipe.station
-            || (station == CraftStation::Workbench && recipe.station == CraftStation::Explosives);
-        if self.page != 1 || !matches || c.count(bag, &recipe.plan) == 0 {
-            return false;
-        }
-        if !recipe.single {
-            return true;
-        }
-        let id = recipe.output_id(&c.catalog);
-        match recipe.output {
-            Kind::Item => bag.quantity(id) == 0,
-            _ => bag.owned_variant(id).is_none(),
-        }
-    }
-
     pub fn refresh(&mut self, c: &Content, bag: &Inventory, stats: &Vitals) {
         self.recipes.clear();
         self.jobs.clear();
@@ -269,9 +326,10 @@ impl Station {
             }
             return;
         }
+        let Some(station) = self.at else { return };
         let recipes = &c.data.recipes;
         for (i, recipe) in recipes.iter().enumerate() {
-            if self.offers(recipe, c, bag) {
+            if station.offers(recipe, c, bag) {
                 self.recipes.push(i);
             }
         }
@@ -281,10 +339,28 @@ impl Station {
             (!r.meets_skill(stats), &r.skill, r.rank)
         });
     }
+}
+
+impl CraftStation {
+    fn offers(self, recipe: &Recipe, c: &ItemData, bag: &Inventory) -> bool {
+        let matches = self == recipe.station
+            || (self == Self::Workbench && recipe.station == Self::Explosives);
+        if !matches || c.count(bag, &recipe.plan) == 0 {
+            return false;
+        }
+        if !recipe.single {
+            return true;
+        }
+        let id = recipe.output_id(&c.catalog);
+        match recipe.output {
+            Kind::Item => bag.quantity(id) == 0,
+            _ => bag.owned_variant(id).is_none(),
+        }
+    }
 
     pub(super) fn make(
-        &self,
-        c: &Content,
+        self,
+        c: &ItemData,
         index: usize,
         bag: &mut Inventory,
         stats: &Vitals,
@@ -292,10 +368,7 @@ impl Station {
         now: Duration,
     ) -> Option<(Id, u32)> {
         let recipe = c.data.recipes.get(index)?;
-        if !self.offers(recipe, c, bag) {
-            return None;
-        }
-        if !recipe.check(c, bag, stats, focus) {
+        if !self.offers(recipe, c, bag) || !recipe.check(c, bag, stats, focus) {
             return None;
         }
         let product = recipe.output_id(&c.catalog);
@@ -339,24 +412,37 @@ impl Station {
 // craft and purchase while the inventory pauses that schedule.
 pub(super) fn rewards(
     mut menu: ResMut<Menu>,
-    mut items: MessageWriter<crate::play::ItemTaken>,
-    mut triggers: MessageWriter<crate::play::Trigger>,
+    items: MessageWriter<crate::play::ItemTaken>,
+    triggers: MessageWriter<crate::play::Trigger>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
 ) {
     if menu.received.is_empty() {
         return;
     }
-    for (id, count) in menu.received.drain(..) {
+    report_items(
+        menu.owner,
+        menu.received.drain(..),
+        (&catalog, &data),
+        items,
+        triggers,
+    );
+}
+
+pub(super) fn report_items(
+    owner: crate::play::PlayerId,
+    received: impl IntoIterator<Item = (Id, u32)>,
+    (catalog, data): (&Catalog, &PipData),
+    mut items: MessageWriter<crate::play::ItemTaken>,
+    mut triggers: MessageWriter<crate::play::Trigger>,
+) {
+    for (id, count) in received {
         let entry = data.entry(catalog.get(id));
         if entry.category == "impl" {
-            triggers.write(crate::play::Trigger::Take(
-                entry.id.clone(),
-                crate::play::PlayerId::HOST,
-            ));
+            triggers.write(crate::play::Trigger::Take(entry.id.clone(), owner));
         }
         items.write(crate::play::ItemTaken {
-            owner: crate::play::PlayerId::HOST,
+            owner,
             id,
             count,
             feet: None,

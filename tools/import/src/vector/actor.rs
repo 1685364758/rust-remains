@@ -381,6 +381,10 @@ impl Actor {
                     4
                 } else if id == self.head && p.name == "morda" {
                     9
+                } else if p.name == "mark" || p.number == self.eye {
+                    // Stand hides the whole eye (including its static outline)
+                    // and flank mark embedded in otherwise wearable layers.
+                    10
                 } else {
                     return Ok(n);
                 };

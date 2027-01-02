@@ -133,8 +133,22 @@ impl ImpactBodyItem<'_, '_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Teammate {
+    pub id: PlayerId,
+    pub entity: Entity,
+    pub bounds: Rect,
+    pub dexterity: f32,
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Avoidance<'w, 's> {
+    #[cfg(feature = "coop")]
+    rules: Option<Res<'w, coop::Rules>>,
+    #[cfg(feature = "coop")]
+    story: Option<Res<'w, StoryState>>,
+    #[cfg(feature = "coop")]
+    team: Local<'s, Vec<Teammate>>,
     actors: Query<'w, 's, &'static mut Brain>,
     creatures: Res<'w, CreatureData>,
     data: Res<'w, crate::pip_data::PipData>,
@@ -194,6 +208,44 @@ impl Reaction {
     }
 }
 impl Avoidance<'_, '_> {
+    // Sample the stance at the sweep, including after a blink. Only bullets
+    // need the armor and dodge calculation; a melee sweep uses bounds alone.
+    #[cfg(feature = "coop")]
+    pub(super) fn sample_team<'a>(
+        &mut self,
+        room: &Room,
+        projectiles: Option<&Catalog>,
+        players: impl Iterator<Item = (Entity, PlayerId, &'a Player, &'a Vitals, &'a Inventory)>,
+    ) {
+        self.team.clear();
+        if !self.rules.as_ref().is_some_and(|r| r.friendly_fire) || room.protects_player() {
+            return;
+        }
+        for (entity, id, actor, stats, bag) in players {
+            if stats.health <= 0. || self.story.as_ref().is_some_and(|s| s.controls(id)) {
+                continue;
+            }
+            self.team.push(Teammate {
+                entity,
+                id,
+                bounds: Rect::from_center_size(actor.center(room), actor.size(room)),
+                dexterity: projectiles.map_or(0., |catalog| {
+                    let gear = health::Protection::equipped(bag, catalog, &self.data);
+                    crate::creature::projectile_dexterity(actor, stats, &gear)
+                }),
+            });
+        }
+        self.team.sort_unstable_by_key(|p| p.id);
+    }
+
+    pub(super) fn teammates(&self, owner: PlayerId) -> impl Iterator<Item = Teammate> + Clone {
+        #[cfg(feature = "coop")]
+        let team = self.team.as_slice();
+        #[cfg(not(feature = "coop"))]
+        let team: &[Teammate] = &[];
+        team.iter().copied().filter(move |p| p.id != owner)
+    }
+
     /// Unit.udarBullet runs once per crossed target, including a WClub
     /// sweep. Neither an immune swarm nor a sidestep stops that sweep.
     pub(super) fn assess(
@@ -541,6 +593,7 @@ fn contact<'a>(
     room: &'a Room,
     props: &Contacts<'_, '_>,
     bodies: &toss::Bodies<'_, '_>,
+    teammates: impl Iterator<Item = Teammate> + Clone,
 ) -> Vec<Impact> {
     let dir = strike.horizontal();
     let reach = strike.reach();
@@ -588,7 +641,10 @@ fn contact<'a>(
                 );
             }
         }
-        for (entity, bounds, _) in toss::living(bodies) {
+        for (entity, bounds) in toss::living(bodies)
+            .map(|(e, bounds, _)| (e, bounds))
+            .chain(teammates.clone().map(|p| (p.entity, p.bounds)))
+        {
             probe(
                 entity,
                 usize::MAX,
@@ -647,7 +703,7 @@ pub(super) fn spawn_guest(world: &mut World, feet: Vec2) -> Entity {
     world
         .spawn((
             crate::RemotePlayer,
-            coop::GUEST,
+            PlayerId(1),
             Player::new(feet),
             stats,
             Inventory::default(),
@@ -785,7 +841,6 @@ fn hit_material(material: u8, blocked: bool) -> u8 {
 // its modifiers even if the player changes equipment before contact.
 pub(crate) struct WeaponStats {
     pub confidence: f32,
-    #[cfg(feature = "client")]
     pub sats_proficiency: f32,
     pub skill: f32,
     #[cfg(feature = "client")]
@@ -795,7 +850,6 @@ pub(crate) struct WeaponStats {
     pub deviation: f32,
     pub speed: f32,
     pub knock: f32,
-    #[cfg(feature = "client")]
     pub cost: f32,
     pub effects: HitEffects,
     pub(super) damage_multiplier: f32,
@@ -809,7 +863,6 @@ impl WeaponStats {
     pub(super) fn support(scale: f32) -> Self {
         Self {
             confidence: 1.,
-            #[cfg(feature = "client")]
             sats_proficiency: 1.,
             skill: 1.,
             #[cfg(feature = "client")]
@@ -819,7 +872,6 @@ impl WeaponStats {
             deviation: 1.,
             speed: 1.,
             knock: 1.,
-            #[cfg(feature = "client")]
             cost: 1.,
             effects: HitEffects::plain(),
             damage_multiplier: scale,
@@ -867,7 +919,6 @@ impl WeaponStats {
         let nominal_precision = stats.parameter("allPrecMult") * modifier("Prec", 1.);
         Self {
             confidence,
-            #[cfg(feature = "client")]
             sats_proficiency: if thrown.is_some() {
                 stats.progress.weapon_confidence(entry.skill, entry.rank)
             } else {
@@ -881,7 +932,6 @@ impl WeaponStats {
             deviation: modifier("Dev", 1.),
             speed: modifier("Speed", 1.),
             knock: modifier("Knock", 1.),
-            #[cfg(feature = "client")]
             cost: b.value("satsMult", 1.) * modifier("Cons", 1.),
             effects,
             damage_multiplier: stats.parameter("allDamMult") * category * modifier("Dam", 1.),
@@ -1508,7 +1558,7 @@ impl Feedback<'_> {
             self.fx.write(effect);
         }
         if let Some((sample, volume, scenery)) =
-            self.journey.material_sounds.contact(blow, material)
+            self.journey.scene.material_sounds.contact(blow, material)
         {
             sound_at(&mut self.loot.spatial, point, sample, volume);
             if scenery {
@@ -1525,7 +1575,7 @@ pub(super) fn hit(
     mut players: Query<(
         Entity,
         &PlayerId,
-        &Player,
+        &mut Player,
         &mut Vitals,
         &mut Inventory,
         &mut Focus,
@@ -1539,6 +1589,19 @@ pub(super) fn hit(
     for mut senses in &mut targets.senses {
         senses.hoof_hits.clear();
     }
+    out.journey.scene.material_sounds.advance(frames);
+    let mut sweep = ranged::Sweep::new(&mut events.flights, frames);
+    if sweep.is_empty() && events.kicks.is_empty() && events.blows.is_empty() {
+        return;
+    }
+    #[cfg(feature = "coop")]
+    targets.avoidance.sample_team(
+        &room,
+        (!sweep.is_empty()).then_some(&targets.catalog),
+        players
+            .iter()
+            .map(|(e, &id, actor, stats, bag, _)| (e, id, actor, stats, bag)),
+    );
     let mut kicks = Vec::new();
     for &Kick(owner, strike) in events.kicks.read() {
         let Ok((_, &id, actor, vitals, ..)) = players.get(owner) else {
@@ -1575,6 +1638,7 @@ pub(super) fn hit(
                 &room,
                 &targets.props.as_readonly(),
                 &targets.bodies.as_readonly(),
+                targets.avoidance.teammates(id),
             )
             .into_iter()
             .map(move |target| Blow {
@@ -1588,9 +1652,7 @@ pub(super) fn hit(
             }),
         );
     }
-    out.journey.material_sounds.advance(frames);
     let mut queued = kicks.into_iter().chain(events.blows.read().copied());
-    let mut sweep = ranged::Sweep::new(&mut events.flights, frames);
     while let Some(blow) = queued.next().or_else(|| {
         sweep.next(
             &room,
@@ -1636,12 +1698,6 @@ pub(super) fn hit(
                 if room.camp_base() {
                     continue;
                 }
-                let opener = blow.effects.owner;
-                let Some((.., vitals, bag, mut focus)) =
-                    players.iter_mut().find(|(_, id, ..)| **id == opener)
-                else {
-                    continue;
-                };
                 let Ok(ContactTargetItem {
                     prop,
                     position,
@@ -1661,6 +1717,20 @@ pub(super) fn hit(
                 let ContainerHit::Broken = result else {
                     continue;
                 };
+                // A projectile may outlive the shooter's stay. As in a background
+                // room, use a present character to roll loot, without notifying them.
+                let opener = blow.effects.owner;
+                let (_, &id, _, vitals, bag, mut focus) = players
+                    .iter_mut()
+                    .min_by_key(|(_, id, ..)| (**id != opener, **id))
+                    .expect("a running room has a player");
+                let mut silent;
+                let focus = if id == opener {
+                    &mut *focus
+                } else {
+                    silent = Focus::default();
+                    &mut silent
+                };
                 if let Some(event) = TrapTriggered::breach(index, obj, position.0) {
                     focus.notify("info/remineZhopa").at = Some(position.0);
                     commands.write_message(event);
@@ -1675,7 +1745,7 @@ pub(super) fn hit(
                         bag: &bag,
                         catalog: &targets.catalog,
                     },
-                    (&mut out.loot, &mut focus),
+                    (&mut out.loot, focus),
                     &mut out.journey,
                 );
                 out.loot
@@ -1685,6 +1755,39 @@ pub(super) fn hit(
             }
         };
         let data = &*targets.avoidance.data;
+        #[cfg(feature = "coop")]
+        if !targets.avoidance.team.is_empty()
+            && let Ok((_, &id, mut actor, mut stats, mut bag, mut focus)) = players.get_mut(entity)
+        {
+            // A direct hit can spend armor and penetration. It never enters
+            // resident retaliation, pet targeting or faction propagation.
+            let gear = health::Protection::equipped(&bag, &targets.catalog, data);
+            let hit = health::DirectHit::projectile(
+                crate::creature::damage_roll(blow.damage),
+                blow.kind,
+                blow.effects,
+            );
+            let (result, number) = crate::creature::hit_player(
+                (&id, &mut actor, &mut stats, &mut bag, &mut focus),
+                &gear,
+                hit,
+                (contact, direction, 0.),
+                (now, &room, &mut commands),
+            );
+            gear.knockback(&mut actor, blow.impulse);
+            sweep.resolve(result.armor, result.wound.amount(), stats.max_health);
+            targets.avoidance.numbers.write(number);
+            out.contact(&blow, result.projectile_material(), contact);
+            if blow.effects.weapon == Some(PlayerWeapon::Melee)
+                && let Some(gear) = blow.effects.source_gear
+                && let Some((.., mut bag, _)) = players
+                    .iter_mut()
+                    .find(|(_, id, ..)| **id == blow.effects.owner)
+            {
+                bag.wear(&targets.catalog, data, gear, 1, room.practice());
+            }
+            continue;
+        }
         if room.unit_immunity(data, blow.kind) {
             continue;
         }
@@ -1695,15 +1798,13 @@ pub(super) fn hit(
             None
         };
         let recipient = shield.as_ref().map_or(blow.effects.owner, |s| s.body.owner);
-        let Some((owner, _, actor, mut vitals, mut bag, _)) =
-            players.iter_mut().find(|(_, id, ..)| **id == recipient)
-        else {
-            continue;
-        };
+        let player = players.iter_mut().find(|(_, id, ..)| **id == recipient);
         if let Some(mut target) = shield {
             let hit = health::DirectHit::projectile(blow.damage, blow.kind, blow.effects);
             // A queued swing may outlive the pet's owner.
-            if target.active(&room, (recipient, &vitals)) {
+            if let Some((.., mut vitals, _, _)) = player
+                && target.active(&room, (recipient, &vitals))
+            {
                 target.hurt(
                     &mut targets.defenses.commands,
                     &room,
@@ -1715,12 +1816,23 @@ pub(super) fn hit(
             }
             continue;
         }
+        // The hit is independent of its owner. Only a present attacker can
+        // trigger equipment wear, retaliation, or reflection in this room.
+        let (attacker, mut bag) = match player {
+            Some((entity, _, actor, stats, bag, _)) => {
+                let actor = Ref::from(actor).into_inner();
+                let stats = Ref::from(stats).into_inner();
+                (Some((entity, actor, stats)), Some(bag))
+            }
+            None => (None, None),
+        };
         // Bullet.run charges a single WClub.crash per contact, after
         // damage. A still-live mine costs only the ordinary point.
         let training_room = room.practice();
         let mut wear = |points| {
             if blow.effects.weapon == Some(PlayerWeapon::Melee)
                 && let Some(id) = blow.effects.source_gear
+                && let Some(bag) = &mut bag
             {
                 bag.wear(&targets.catalog, data, id, points, training_room);
             }
@@ -1796,6 +1908,7 @@ pub(super) fn hit(
         // Only a weapon can draw a counter. Environmental ticks cannot.
         if !postmortem
             && let Some(weapon) = effects.weapon
+            && let Some((_, actor, _)) = attacker
             && let Some(s) = species
             && s.stats.rig == crate::creature::Rig::Alicorn
             && let Some(brain) = brain.as_mut()
@@ -1848,7 +1961,7 @@ pub(super) fn hit(
                 // Use the ordinary passive target roll for follow-up hits.
                 brain.as_deref_mut().filter(|_| !collapsing),
                 mount.as_deref_mut(),
-                &vitals,
+                attacker.map(|(_, _, stats)| stats),
             )
         });
         if obj.device.is_some() && !obj.enabled && wound.is_some() {
@@ -1892,10 +2005,11 @@ pub(super) fn hit(
                 commands.trigger(event);
             }
             if threat.alert && effects.credits_player() && room.encounter_boss(index) {
-                out.journey.spotted(None);
+                out.journey.spotted(effects.owner, None);
             }
             if effects.weapon == Some(PlayerWeapon::Hoof)
                 && (mount.is_none() || wound.before_armor > 0.)
+                && let Some((owner, ..)) = attacker
                 && let Ok(mut senses) = targets.senses.get_mut(owner)
             {
                 senses.hoof_hits.push(entity);
@@ -1905,13 +2019,14 @@ pub(super) fn hit(
             if amount > 0.
                 && effects.weapon.is_some()
                 && !room.protects_player()
+                && let Some((owner, actor, vitals)) = attacker
                 && let reflect = vitals.bonuses.value("relat", 0.)
                 && reflect > 0.
             {
                 let reflected = amount * reflect;
                 let at = actor.center(&room);
                 commands.queue(move |world: &mut World| {
-                    if !world.resource::<StoryState>().control_locked()
+                    if !world.resource::<StoryState>().controls(recipient)
                         && let Some(mut stats) = world.get_mut::<Vitals>(owner)
                         && stats.health > 0.
                     {
@@ -2018,14 +2133,19 @@ pub(super) fn hit(
             obj.hp = 0.;
             let feet = center - Vec2::Y * obj.size[1] * 0.5;
             if !obj.severed() {
-                out.journey.enemy_died();
+                let target = mount.as_deref().and_then(|mount| mount.tracked_player());
+                out.journey.enemy_died(target.unwrap_or(effects.owner));
             }
+            let (_, _, _, vitals, ..) = players
+                .iter()
+                .min_by_key(|(_, id, ..)| (**id != recipient, **id))
+                .expect("a running room has a player");
             out.loot.rolls.actor(
                 &mut commands,
                 (&room, data),
                 index,
                 feet,
-                &vitals,
+                vitals,
                 &mut out.journey,
             );
             feet

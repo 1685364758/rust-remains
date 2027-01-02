@@ -6,13 +6,13 @@ use bevy::{
     shader::ShaderRef,
 };
 
-pub(in crate::pip) fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App) {
     embedded_asset!(app, "stand.wgsl");
     app.add_plugins(UiMaterialPlugin::<Silhouette>::default());
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
-struct Silhouette {
+pub(crate) struct Silhouette {
     #[texture(0)]
     #[sampler(1)]
     image: Handle<Image>,

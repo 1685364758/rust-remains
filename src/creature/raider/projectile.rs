@@ -23,9 +23,11 @@ pub(super) struct Volley {
 #[derive(Component)]
 #[cfg_attr(feature = "client", require(crate::play::Transient))]
 pub(crate) struct Projectile {
-    room: RoomKey,
+    pub(in crate::creature) room: RoomKey,
     evacuated: bool,
     path: Trajectory,
+    // Unspent time of the already integrated segment in shot.
+    tail: Option<f32>,
     shot: Shot,
     travel: Travel,
     destroy: f32,
@@ -124,6 +126,7 @@ impl Volley {
                 room: at,
                 evacuated: scene == ShotScene::Evacuated,
                 path,
+                tail: None,
                 shot: Shot {
                     from: muzzle,
                     to: muzzle,
@@ -166,20 +169,29 @@ pub(in crate::creature) fn advance_projectiles(
     }
     let dt = time.delta_secs() * REFERENCE_HZ;
     for (entity, mut round) in &mut rounds {
-        if !round.travel(
+        let alive = round.travel(
             dt,
             &room,
             &mut journey,
             &mut players,
             time.elapsed_secs_f64(),
             &mut world,
-        ) {
+        );
+        if !alive {
             world.out.commands.entity(entity).despawn();
+        } else if round.tail.is_some() {
+            CrossingProjectile::send(&mut world.out.commands, entity, round.room);
         }
     }
 }
 
 impl Projectile {
+    #[cfg(feature = "coop")]
+    pub(in crate::creature) fn retire(&mut self, world: &World) {
+        self.path.gunner = crate::pulse::Gunner::Fixed;
+        self.travel.retire(world);
+    }
+
     #[cfg(feature = "client")]
     pub(crate) fn visible_path(&self, room: RoomKey) -> Option<&Trajectory> {
         (!self.evacuated && self.room == room).then_some(&self.path)
@@ -187,7 +199,7 @@ impl Projectile {
 
     fn travel(
         &mut self,
-        mut dt: f32,
+        dt: f32,
         room: &Room,
         journey: &mut Journey,
         players: &mut ballistics::Victims,
@@ -209,98 +221,108 @@ impl Projectile {
         } else {
             return false;
         };
-        // The shot carries its remaining damage and local attacker across
-        // steps. Only the segment comes from the current trajectory.
-        self.shot.from = self.path.pos;
-        self.shot.to = self.path.destination(dt);
-        self.shot.distance = self.path.distance_at(0.);
-        if self.room != journey.at || active.is_none() {
-            let approach = self.shot.approach(
-                &mut self.room,
-                journey,
-                active,
-                &mut self.travel,
-                self.destroy,
-                (&world.obstacles, players.host()),
-            );
-            match approach {
-                ballistics::Approach::Stopped => return false,
-                ballistics::Approach::Flying => return self.path.advance_hidden(self.shot.to, dt),
-                ballistics::Approach::Entered(t) => {
-                    if !self.path.advance_hidden(self.shot.from, dt * t) {
-                        return false;
-                    }
-                    dt *= 1. - t;
-                }
-            }
-        }
-        let stopped = loop {
-            let hit = world.obstacles.trace(
-                room,
-                &mut self.shot,
-                &mut self.travel,
-                players,
-                &mut world.out.commands,
-            );
-            self.path.pos = hit.at;
-            match hit.contact {
-                Contact::Clear => break false,
-                Contact::Wall(mat) | Contact::Surface(mat) => {
-                    let force = matches!(hit.contact, Contact::Wall(_)).then_some(self.destroy);
-                    self.shot
-                        .contact(&mut world.out.commands, hit.at, mat, force);
-                    self.contact_fx(mat, self.shot.damage, world);
-                }
-                Contact::Player(id) => {
-                    let distance = self.path.distance_at(dt * hit.fraction);
-                    if !room.protects_player() {
-                        self.strike(players.get(id), world, distance, now, room);
-                    }
-                    if self.shot.damage > 0. {
-                        // Bullet.udar tests each unit once, including a dodge.
-                        // A surviving shot can still reach a shield or wall
-                        // in the unused part of this same fixed step.
-                        self.travel.passed.push(ballistics::Passed::Player(id));
-                        continue;
+        // An arrival first finishes the segment integrated on the other side.
+        // Its velocity, stream and acceleration have already advanced.
+        'segments: for pending in ballistics::segments(self.tail.take()) {
+            let mut dt = if let Some(left) = pending {
+                left
+            } else {
+                self.shot.from = self.path.pos;
+                self.shot.to = self.path.destination(dt);
+                self.shot.distance = self.path.distance_at(0.);
+                dt
+            };
+            let stopped = loop {
+                if self.room != journey.scene.at || active.is_none() {
+                    let approach = self.shot.approach(
+                        &mut self.room,
+                        journey,
+                        active,
+                        &mut self.travel,
+                        self.destroy,
+                        (&world.obstacles, players.campaign()),
+                    );
+                    match approach {
+                        ballistics::Approach::Stopped => return false,
+                        ballistics::Approach::Flying => {
+                            if !self.path.advance_hidden(self.shot.to, dt) {
+                                return false;
+                            }
+                            continue 'segments;
+                        }
+                        ballistics::Approach::Entered(t) => {
+                            if !self.path.advance_hidden(self.shot.from, dt * t) {
+                                return false;
+                            }
+                            dt *= 1. - t;
+                            if self.room != journey.scene.at {
+                                self.tail = Some(dt);
+                                return true;
+                            }
+                        }
                     }
                 }
-                // The trace already delivered the damage or switch activation.
-                // Only the terminal projectile visual belongs here.
-                Contact::Body(_, mat) => self.contact_fx(mat, self.shot.damage, world),
-                Contact::Switch(index) => {
-                    self.contact_fx(room.objects[index].mat, self.shot.damage, world)
-                }
-                Contact::Outside
-                    if self
-                        .shot
-                        .cross(&mut self.room, journey, active, &mut self.travel, hit) =>
-                {
-                    // Finish the visible trail even when an obstacle in the
-                    // next room absorbs the rest of this very same sweep.
-                    let elapsed = dt * hit.fraction;
-                    self.path
-                        .cross(hit.at, self.shot.from, elapsed, &mut world.fx);
-                    dt -= elapsed;
-                    if matches!(
-                        self.shot.approach(
+                let hit = world.obstacles.trace(
+                    room,
+                    &mut self.shot,
+                    &mut self.travel,
+                    players,
+                    &mut world.out.commands,
+                );
+                self.path.pos = hit.at;
+                match hit.contact {
+                    Contact::Clear => break false,
+                    Contact::Wall(mat) | Contact::Surface(mat) => {
+                        let force = matches!(hit.contact, Contact::Wall(_)).then_some(self.destroy);
+                        self.shot
+                            .contact(&mut world.out.commands, hit.at, mat, force);
+                        self.contact_fx(mat, self.shot.damage, world);
+                    }
+                    Contact::Player(id) => {
+                        let distance = self.path.distance_at(dt * hit.fraction);
+                        if !room.protects_player() {
+                            self.strike(players.get(id), world, distance, now, room);
+                        }
+                        if self.shot.damage > 0. {
+                            // Bullet.udar tests each unit once, including a dodge.
+                            // A surviving shot can still reach a shield or wall
+                            // in the unused part of this same fixed step.
+                            self.travel.passed.push(ballistics::Passed::Player(id));
+                            continue;
+                        }
+                    }
+                    // The trace already delivered the damage or switch activation.
+                    // Only the terminal projectile visual belongs here.
+                    Contact::Body(_, mat) => self.contact_fx(mat, self.shot.damage, world),
+                    Contact::Switch(index) => {
+                        self.contact_fx(room.objects[index].mat, self.shot.damage, world)
+                    }
+                    Contact::Outside
+                        if self.shot.cross(
                             &mut self.room,
                             journey,
                             active,
                             &mut self.travel,
-                            self.destroy,
-                            (&world.obstacles, players.host())
-                        ),
-                        ballistics::Approach::Stopped
-                    ) {
-                        return false;
+                            hit,
+                        ) =>
+                    {
+                        // Finish the visible trail even when an obstacle in the
+                        // next room absorbs the rest of this very same sweep.
+                        let elapsed = dt * hit.fraction;
+                        self.path
+                            .cross(hit.at, self.shot.from, elapsed, &mut world.fx);
+                        dt -= elapsed;
+                        continue;
                     }
-                    return self.path.advance_hidden(self.shot.to, dt);
+                    Contact::Outside | Contact::Steam => {}
                 }
-                Contact::Outside | Contact::Steam => {}
+                break true;
+            };
+            if !self.path.finish(self.shot.from, dt, stopped, &mut world.fx) {
+                return false;
             }
-            break true;
-        };
-        self.path.finish(self.shot.from, dt, stopped, &mut world.fx)
+        }
+        true
     }
 
     fn contact_fx(&self, material: u8, power: f32, world: &mut WorldContacts) {
@@ -322,7 +344,7 @@ impl Projectile {
         now: f64,
         room: &Room,
     ) {
-        let gear = Protection::equipped(bag, &world.catalog, &world.data).during(&world.story);
+        let gear = Protection::equipped(bag, &world.catalog, &world.data).during(&world.story, id);
         let out = &mut world.out;
         if ballistics::misses(
             player,
@@ -373,6 +395,81 @@ impl Projectile {
 }
 
 #[test]
+fn occupied_room_receives_the_unspent_sweep_and_can_hit_a_guest() {
+    use bevy::ecs::system::RunSystemOnce;
+    let east = [1, 0, 0];
+    let mut room = crate::creature::tests::arena();
+    room.player.height = 1.;
+    let scene = |id: PlayerId, x| {
+        let (mut world, _) = ballistics::empty_range();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(
+            1. / crate::SIMULATION_HZ as f32,
+        ));
+        world.insert_resource(time);
+        world.insert_resource(room.clone());
+        world.init_resource::<crate::story::StoryState>();
+        world.init_resource::<Messages<SpatialCue>>();
+        world.init_resource::<Messages<CombatNumber>>();
+        world.init_resource::<Messages<PulseFx>>();
+        #[cfg(feature = "client")]
+        world.init_resource::<Messages<HitFx>>();
+        let actor = world
+            .spawn((
+                id,
+                Player::new(vec2(x, 1.5)),
+                Vitals::new(default()),
+                Inventory::default(),
+            ))
+            .id();
+        (world, actor)
+    };
+    let (mut from, _) = scene(PlayerId::HOST, 4.);
+    let (mut to, guest) = scene(PlayerId(1), 1.);
+    let mut journey = Journey::default();
+    journey.region.rooms.insert(east, room);
+    journey.set_occupied(east, true);
+    from.insert_resource(journey);
+    // Two tiles per step. Only the lower pellet hits during the remaining
+    // 1.75 tiles. The other must travel exactly four tiles in two steps.
+    for y in [2., 3.] {
+        let muzzle = vec2(7.75, y);
+        let mut path = Trajectory::launch(
+            crate::pulse::Gunner::Fixed,
+            "",
+            &default(),
+            muzzle,
+            Vec2::X,
+            1.,
+            0,
+        );
+        path.span = 2. * crate::SIMULATION_HZ as f32 / REFERENCE_HZ;
+        from.spawn(Projectile {
+            room: [0; 3],
+            evacuated: false,
+            path,
+            tail: None,
+            shot: ballistics::test_shot(muzzle, muzzle, 2, Some(Group::Raiders), 0),
+            travel: default(),
+            destroy: 0.,
+        });
+    }
+    from.run_system_once(advance_projectiles).unwrap();
+    assert_eq!(from.query::<&Projectile>().iter(&from).count(), 0);
+    let mut journey = from.remove_resource::<Journey>().unwrap();
+    journey.scene.at = east;
+    let mut active = journey.region.rooms.remove(&east).unwrap();
+    journey.deliver(Some(&mut active), &mut to.commands());
+    to.flush();
+    to.insert_resource(journey);
+    to.resource_mut::<crate::story::StoryState>().defeat = 1.;
+    to.run_system_once(advance_projectiles).unwrap();
+    assert!(to.get::<Vitals>(guest).unwrap().health < 100.);
+    let survivor = to.query::<&Projectile>().single(&to).unwrap();
+    assert!((survivor.path.distance_at(0.) - 4.).abs() < 1e-5);
+}
+
+#[test]
 #[ignore = "requires the compiled weapon definitions"]
 fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
     use crate::play::summon::Shield;
@@ -398,6 +495,7 @@ fn shots_follow_the_segment_and_only_a_nearer_shield_intercepts() {
         Projectile {
             room: [0; 3],
             evacuated: false,
+            tail: None,
             path: Trajectory::launch(
                 crate::pulse::Gunner::Fixed,
                 "",

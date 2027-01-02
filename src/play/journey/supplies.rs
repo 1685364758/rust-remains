@@ -10,14 +10,19 @@ impl Journey {
     }
 
     pub(in crate::play) fn discovered(&self, region: &str) -> bool {
-        self.triggers
-            .contains(&Self::discovery_key(region, self.at))
+        self.campaign
+            .triggers
+            .contains(&Self::discovery_key(region, self.scene.at))
     }
 
     #[cfg(feature = "client")]
     pub(in crate::play) fn reset_floor_stock(&mut self, region: &str) {
-        Self::clear_floor(&mut self.vendors, &mut self.triggers, region);
-        self.last_spotted = None;
+        Self::clear_floor(
+            &mut self.campaign.vendors,
+            &mut self.campaign.triggers,
+            region,
+        );
+        self.scene.last_spotted = None;
     }
 
     #[cfg(feature = "client")]
@@ -37,7 +42,7 @@ impl Journey {
         active: &Room,
         live: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
     ) -> bool {
-        if !self.runs.contains_key(&active.region) {
+        if !self.campaign.runs.contains_key(&active.region) {
             return true;
         }
         // Live health is copied to Room only on departure. A floor exit
@@ -48,7 +53,10 @@ impl Journey {
             let i = p.prop.0;
             let obj = &active.objects[i];
             if obj.resident_xp() > 0 {
-                defeated.insert((self.at, i), obj.progress_hp(p.health, p.remains) <= 0.);
+                defeated.insert(
+                    (self.scene.at, i),
+                    obj.progress_hp(p.health, p.remains) <= 0.,
+                );
             }
         }
         // Land.allXp sums the primary rooms only. Defeats in attached rooms
@@ -59,7 +67,7 @@ impl Journey {
             .region
             .rooms
             .iter()
-            .chain(std::iter::once((&self.at, active)))
+            .chain(std::iter::once((&self.scene.at, active)))
         {
             for (index, unit) in room.objects.iter().enumerate() {
                 let xp = u64::from(unit.resident_xp());
@@ -97,12 +105,12 @@ impl Journey {
         stats: &Vitals,
     ) -> bool {
         let key = format!("refill/{}", room.region);
-        if self.triggers.contains(&key) || !self.earned_refill(room, live) {
+        if self.campaign.triggers.contains(&key) || !self.earned_refill(room, live) {
             return false;
         }
-        self.triggers.insert(key);
+        self.campaign.triggers.insert(key);
         #[cfg(feature = "client")]
-        self.vendors.refill(data, stats);
+        self.campaign.vendors.refill(data, stats);
         #[cfg(not(feature = "client"))]
         let _ = (data, stats);
         // Game.refillVendors replaces Velvet's allowance with Pers.goodHp.
@@ -114,13 +122,14 @@ impl Journey {
         bag.add_stack(kindness, 1000);
         // Game.refillVendors releases merchandise promised on the next shipment.
         let ready: Vec<_> = self
+            .campaign
             .triggers
             .iter()
             .filter_map(|flag| flag.strip_suffix("=wait").map(str::to_owned))
             .collect();
         for id in ready {
-            self.triggers.remove(&format!("{id}=wait"));
-            self.triggers.insert(id);
+            self.campaign.triggers.remove(&format!("{id}=wait"));
+            self.campaign.triggers.insert(id);
         }
         true
     }
@@ -142,7 +151,7 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     assert!(enemy.xp > 0 && enemy.hp > 0.);
     journey.region.rooms.clear();
     // One corpse and one live resident crossed into the current room.
-    let from = [journey.at[0] + 1, journey.at[1], 0];
+    let from = [journey.scene.at[0] + 1, journey.scene.at[1], 0];
     let mut neighbor = room.clone();
     neighbor.objects = vec![enemy.clone(); 2];
     neighbor.objects[0].remember_corpse();
@@ -150,12 +159,12 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     for (i, source) in neighbor.objects.iter_mut().enumerate() {
         journey
             .traffic
-            .install(&mut room, journey.at, (from, i), source.clone());
+            .install(&mut room, journey.scene.at, (from, i), source.clone());
         source.placement = BodyPlacement::Fallen;
         source.enabled = false;
     }
     journey.region.rooms.insert(from, neighbor);
-    journey.triggers.insert("pending=wait".into());
+    journey.campaign.triggers.insert("pending=wait".into());
     assert!(!journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 0);
     // A late spawn leaves only nine residents in the budget.
@@ -175,7 +184,7 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     assert_eq!(bag.remove_up_to(kindness, 400), 400);
     assert!(!journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 600);
-    assert!(journey.triggers.contains("pending"));
+    assert!(journey.campaign.triggers.contains("pending"));
     journey.reset_floor_stock(&room.region);
     assert!(journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 1000);

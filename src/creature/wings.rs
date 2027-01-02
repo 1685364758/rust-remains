@@ -620,7 +620,7 @@ impl Brain {
         {
             flight::throw_sticky(
                 ctx.commands,
-                ctx.journey.at,
+                ctx.journey.scene.at,
                 [origin, self.target],
                 (variant, grenade),
                 (species.stats.skill * self.level.skill(), self.level.value),
@@ -638,15 +638,19 @@ impl Brain {
         // A carried mine and a companion lock also belong to that visit.
         self.combat.forget_contacts();
         self.aimed_at_pet = false;
-        if let Some(Special::Magic { lift, gift, .. }) = self.wings.as_mut().map(|w| &mut w.special)
+        if let Some(Special::Magic { gift, .. }) = self.wings.as_mut().map(|w| &mut w.special)
+            && *gift == Gift::Spent
         {
-            if *gift == Gift::Spent {
-                *gift = Gift::Ready;
-            }
-            if matches!(lift, Lift::Holding { .. }) {
-                // Cached actors cannot carry an entity from a previous room.
-                *lift = Lift::ReadyIn(fastrand::u16(50..150));
-            }
+            *gift = Gift::Ready;
+        }
+        self.release_local_lift();
+    }
+
+    pub(super) fn release_local_lift(&mut self) {
+        if let Some(Special::Magic { lift, .. }) = self.wings.as_mut().map(|w| &mut w.special)
+            && matches!(lift, Lift::Holding { .. })
+        {
+            *lift = Lift::ReadyIn(fastrand::u16(50..150));
         }
     }
 
@@ -763,7 +767,7 @@ impl Brain {
             {
                 flight::cast(
                     commands,
-                    ctx.journey.at,
+                    ctx.journey.scene.at,
                     origin,
                     aim,
                     (variant, species),
@@ -1070,6 +1074,7 @@ fn psychic_attack_fires_at_the_remembered_point_after_losing_sight() {
         population: &mut default(),
         source: 0,
         actor: &Player::new(vec2(1., 6.)),
+        id: PlayerId::HOST,
         pet: None,
         vitals: &Vitals::new(pip.physiology),
         targets: &mut targets,

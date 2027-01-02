@@ -102,7 +102,7 @@ fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome
     world.init_resource::<Messages<CameraImpulse>>();
     let mut state = bevy::ecs::system::SystemState::<Effects>::new(&mut world);
     let mut effects = state.get_mut(&mut world).unwrap();
-    let (_, stats, _) = participant(&effects.players, PlayerId::HOST);
+    let stats = effects.participants().next().unwrap().1.stats;
     let out = Outcome {
         triggers: &mut default(),
         material_sounds: &mut default(),
@@ -117,13 +117,14 @@ fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome
     };
     let targets = Targets {
         drops: &mut [],
-        pacified: &|_| false,
         protected: false,
-        earshot: Some(Earshot {
-            room: [0; 3],
-            offset: Vec2::X * 8.,
-            listener: Vec2::ZERO,
-            scale: 8.,
+        earshot: Some(&Earshot {
+            routes: smallvec::smallvec![Neighbour {
+                key: [0; 3],
+                offset: Vec2::X * 8.,
+                main: true
+            }],
+            audio: None,
         }),
         room: &mut room,
         motion: &mut default(),
@@ -467,7 +468,7 @@ impl Targets<'_> {
                 burst::Splash::Container(_) => {
                     self.container(index, hit.force * exposure.scale, hit.effects.owner, out)
                 }
-                burst::Splash::Unit(_) => {
+                burst::Splash::Unit { .. } => {
                     self.resolve_hit(
                         index,
                         Contact::Burst {
@@ -525,11 +526,11 @@ impl Targets<'_> {
         entrance: Option<Pursuit>,
         out: &Outcome,
     ) {
-        let (Some(route), Some(ear)) = (entrance, self.earshot) else {
+        let Some(route) = entrance else { return };
+        let Some(neighbour) = self.earshot.and_then(|ear| ear.route(route.to)) else {
             return;
         };
-        if route.to != ear.room
-            || pixels <= 0.
+        if pixels <= 0.
             || self.protected
             || self.room.player_only_exits()
             || self.room.trial.is_some()
@@ -542,7 +543,7 @@ impl Targets<'_> {
             if !obj.combat_target()
                 || !unit.health.alive()
                 || unit.brain.following().is_some()
-                || !obj.is_boss() && (self.pacified)(Some(&unit.brain))
+                || !obj.is_boss() && out.effects.pacified(Some(neighbour), Some(&unit.brain))
             {
                 continue;
             }
@@ -553,8 +554,11 @@ impl Targets<'_> {
                     unit.brain
                         .hear((sound, None), (i, obj), stats, feet, out.ear_mult)
             {
-                unit.brain
-                    .respond_to_siren(obj, route, route.exit + ear.offset + (heard - at));
+                unit.brain.respond_to_siren(
+                    obj,
+                    route,
+                    route.exit + neighbour.offset + (heard - at),
+                );
             }
         }
     }
@@ -887,7 +891,10 @@ impl Targets<'_> {
                 (amount, direction),
                 brain.as_deref_mut(),
                 turret.as_deref_mut(),
-                participant(&out.effects.players, effects.owner).1,
+                out.effects
+                    .participants()
+                    .find(|(_, p)| *p.id == effects.owner)
+                    .map(|(_, p)| p.stats),
             )
         };
         let more = contact.pierce(obj, hit);
@@ -968,10 +975,10 @@ impl Targets<'_> {
                 if threat.alert
                     && hit.amount > 0.
                     && matches!(threat.offender(), Some(Offender::Player(_)))
-                    && let (Some(source), Some(ear)) = (contact.entrance(), self.earshot)
-                    && ear.room == source.to
+                    && let Some(source) = contact.entrance()
+                    && let Some(neighbour) = self.earshot.and_then(|ear| ear.route(source.to))
                 {
-                    b.respond_to_siren(obj, source, source.exit + ear.offset);
+                    b.respond_to_siren(obj, source, source.exit + neighbour.offset);
                 }
                 b.record_health_loss(remaining, obj, out.triggers);
             }

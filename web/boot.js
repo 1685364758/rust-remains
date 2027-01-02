@@ -1,6 +1,7 @@
 import { openSaves } from "./saves.js";
 import { bootSize, download, openPacks, reconnect } from "./packs.js";
 import "./audio.js";
+import "./input.js";
 
 const canvas = document.querySelector("#game");
 const boot = document.querySelector("#boot");

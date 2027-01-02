@@ -13,6 +13,13 @@ pub(crate) struct VendorQuest {
 #[derive(Message)]
 pub(crate) struct AcceptAllQuests;
 
+#[derive(Message, Clone, Copy)]
+pub(crate) enum QuestUpdate {
+    Trade,
+    Dialogue,
+    Journal,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskState {
     Available,
@@ -55,10 +62,13 @@ impl Quest {
             && self
                 .requires
                 .as_ref()
-                .is_none_or(|key| journey.triggers.contains(key))
+                .is_none_or(|key| journey.campaign.triggers.contains(key))
             && self.land.as_ref().is_none_or(|id| {
                 journey.visited_land(id)
-                    || journey.triggers.contains(&format!("openland_{id}"))
+                    || journey
+                        .campaign
+                        .triggers
+                        .contains(&format!("openland_{id}"))
                     || data
                         .destinations
                         .iter()
@@ -137,6 +147,7 @@ impl Rewards<'_, '_> {
                 let count = self.player.0.remove_up_to(shipment.item, shipment.count);
                 let delivered = shipment.paid + count;
                 journey
+                    .campaign
                     .objectives
                     .counts
                     .insert(stage.completion(), delivered);
@@ -155,7 +166,7 @@ impl Rewards<'_, '_> {
         }
         quest.refresh_stages(journey, catalog, &self.player.0);
         if let Some(report) = quest.report(|s| s.done(journey))
-            && journey.triggers.insert(report.completion())
+            && journey.campaign.triggers.insert(report.completion())
         {
             self.focus.notify("info/doneStage").name = Some(report.name_key());
         }
@@ -172,9 +183,12 @@ pub(in crate::play) fn transact(
     (data, catalog): (Res<PipData>, Res<Catalog>),
     options: Res<GameOptions>,
     mut dialogue: MessageWriter<StoryRequest>,
+    mut updates: MessageWriter<QuestUpdate>,
     mut rewards: Rewards,
 ) {
+    let mut trade = None;
     for visit in visits.read() {
+        trade.get_or_insert(QuestUpdate::Trade);
         let Some(quest) = data.quests.iter().find(|q| q.id == visit.quest) else {
             continue;
         };
@@ -205,7 +219,11 @@ pub(in crate::play) fn transact(
             && let Some(id) = line
         {
             dialogue.write(StoryRequest::Dialog(id.clone()));
+            trade = Some(QuestUpdate::Dialogue);
         }
+    }
+    if let Some(update) = trade {
+        updates.write(update);
     }
     if batch.read().count() > 0 {
         for quest in &data.quests {
@@ -213,6 +231,7 @@ pub(in crate::play) fn transact(
                 rewards.offer(quest, &mut journey, &catalog, false);
             }
         }
+        updates.write(QuestUpdate::Journal);
     }
 }
 

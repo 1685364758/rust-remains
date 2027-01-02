@@ -894,7 +894,7 @@ pub(crate) fn tick(
 }
 
 // Menu validation reports immediately. Reload cues originate in simulation time.
-fn feedback(
+pub(crate) fn feedback(
     mut players: Query<(&mut Inventory, &Aim, &mut Focus, Has<crate::RemotePlayer>)>,
     catalog: Res<Catalog>,
     data: Res<PipData>,

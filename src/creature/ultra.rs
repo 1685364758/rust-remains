@@ -288,7 +288,7 @@ impl Brain {
             || state.phase == Phase::Warn && state.pattern == Pattern::Sweep && state.ticks == 30
         {
             self.target = target;
-            journey.spotted(species.stats.combat_track.as_ref());
+            journey.spotted(self.quarry, species.stats.combat_track.as_ref());
         }
         if state.phase == Phase::Travel {
             let (x, y) = Ultra::PATH[state.waypoint];
@@ -354,7 +354,7 @@ impl Brain {
                     };
                     flight::cast(
                         commands,
-                        journey.at,
+                        journey.scene.at,
                         origin,
                         dir,
                         (variant, species),

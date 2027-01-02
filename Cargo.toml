@@ -4,7 +4,7 @@ default-members = ["."]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 
 [workspace.dependencies]
 bevy = { version = "0.20.1", default-features = false }
@@ -28,7 +28,8 @@ rust-version = "1.101"
 publish = false
 
 [features]
-default = ["client"]
+default = ["client", "coop"]
+coop = ["physics"]
 physics = ["dep:avian2d", "dep:smallvec"]
 client = [
     "physics",

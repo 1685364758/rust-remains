@@ -4,6 +4,7 @@ param(
     [string] $Packs = '.build/play',
     [string] $Bindgen = '.tool/wasm-bindgen.exe',
     [string] $Site = '.build/site',
+    [switch] $Solo,
     [switch] $Optimized
 )
 $ErrorActionPreference = 'Stop'
@@ -26,6 +27,7 @@ try {
     $target = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
     $profileArgs = @()
     if ($Optimized) { $profileArgs = @('--config', 'profile.release.codegen-units=1') }
+    if ($Solo) { $profileArgs += @('--no-default-features', '--features', 'client') }
     cargo build --locked --release @profileArgs --bin rust-remains --target wasm32-unknown-unknown
     cargo build --locked --release -p rr-pack -p rr-web-fonts
 

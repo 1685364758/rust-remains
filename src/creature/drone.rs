@@ -207,7 +207,7 @@ impl Scout {
             flight::Volley::mounted(species, shooter, variant).launch(
                 demask,
                 context.commands,
-                context.journey.at,
+                context.journey.scene.at,
                 origin,
                 self.weapon.aim,
                 spec.warmup == 0,
@@ -438,7 +438,7 @@ impl Brain {
                 flight::Volley::primary(species, shooter).launch(
                     &mut self.demask,
                     context.commands,
-                    context.journey.at,
+                    context.journey.scene.at,
                     origin,
                     (self.target - origin).normalize_or_zero(),
                     true,
@@ -452,7 +452,7 @@ impl Brain {
             // raising owner.weaponSkill for the secondary WThrow action.
             flight::throw_sticky(
                 context.commands,
-                context.journey.at,
+                context.journey.scene.at,
                 [origin, self.target],
                 (1, spec),
                 (stats.skill, self.level.value),

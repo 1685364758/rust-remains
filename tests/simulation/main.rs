@@ -1,4 +1,5 @@
 // Link Bevy and Avian once for all public simulation tests.
+#[cfg(feature = "coop")]
 mod coop;
 mod input;
 mod interaction;

@@ -375,6 +375,86 @@ fn flight_moves_each_physics_step_but_expires_on_the_authored_arc() {
     assert!(end.distance(expected) < 1e-5);
 }
 
+fn charge_scene(room: Room) -> App {
+    let mut app = crate::physics::test_app();
+    spawn_static_terrain(&mut app.world_mut().commands(), &room);
+    app.world_mut().flush();
+    app.insert_resource(room)
+        .add_message::<SpatialCue>()
+        .add_systems(FixedUpdate, rigid::prepare)
+        .add_systems(FixedPostUpdate, rigid::finish.after(PhysicsSystems::Last));
+    app.finish();
+    app.cleanup();
+    app
+}
+
+#[test]
+fn remote_charge_rolls_down_both_stair_directions() {
+    for dx in [1_i32, -1] {
+        let mut room = crate::creature::tests::arena();
+        for n in 0..2 {
+            room.tiles[((1 + n) * 8 + 3 + n * dx) as usize].slope = dx as i8;
+        }
+        let mut app = charge_scene(room);
+        let mut charge = test_toss("x37", TossMotion::Remote);
+        let x = 3.5 + dx as f32 * 0.6;
+        charge.path.pos = vec2(x, 3.3);
+        let id = app.world_mut().spawn(charge).id();
+        for _ in 0..crate::SIMULATION_HZ / 2 {
+            app.update();
+        }
+        let charge = app.world().get::<Toss>(id).unwrap();
+        assert!(
+            (x - charge.center().x) * dx as f32 > 0.25,
+            "{dx} {:?}",
+            charge.center()
+        );
+    }
+}
+
+#[test]
+fn remote_charge_settles_on_its_hull_and_can_be_pushed_by_a_crate() {
+    let mut app = charge_scene(crate::creature::tests::arena());
+    let mut charge = test_toss("x37", TossMotion::Remote);
+    charge.angle = 0.48;
+    charge.angular_speed = -0.3;
+    charge.path.pos = vec2(3., 2.);
+    let id = app.world_mut().spawn(charge).id();
+    let mut mine = test_toss("mine", TossMotion::Proximity);
+    mine.path.body.grounded = true;
+    let mine_at = mine.center();
+    let passive = app.world_mut().spawn(mine).id();
+    for _ in 0..2 * crate::SIMULATION_HZ {
+        app.update();
+    }
+    let charge = app.world().get::<Toss>(id).unwrap();
+    assert_eq!(app.world().get::<Toss>(passive).unwrap().center(), mine_at);
+    assert!((charge.foot().y - 1.).abs() < 0.02);
+    assert!(charge.angle.abs() < 0.03, "tilt {}", charge.angle);
+    let x = charge.center().x;
+    app.world_mut().spawn((
+        Layer::movable(Collider::rectangle(1., 1.)),
+        Position::from_xy(x - 1., 1.5),
+        LinearVelocity(Vec2::X * 5.),
+    ));
+    for _ in 0..crate::SIMULATION_HZ / 4 {
+        app.update();
+    }
+    let pushed = app.world().get::<Toss>(id).unwrap();
+    assert!(pushed.center().x > x + 0.25);
+    assert!(pushed.foot().y > 0.97);
+
+    // A telekinetic throw can roll along a wall, but cannot leave sideways.
+    let mut thrown = test_toss("x37", TossMotion::Remote);
+    thrown.path.pos = vec2(0.6, 2.);
+    thrown.launch(Vec2::NEG_X * (4. * REFERENCE_HZ), 45);
+    let thrown = app.world_mut().spawn(thrown).id();
+    app.update();
+    let thrown = app.world().get::<Toss>(thrown).unwrap();
+    assert!(thrown.bounds().min.x >= -1e-5 && thrown.path.body.velocity.x >= 0.);
+    assert!(thrown.outward().is_none() && thrown.waiting.is_some());
+}
+
 #[test]
 fn toss_pointer_follows_flight_and_rotated_shells() {
     let grenade = test_toss("grenade", TossMotion::Free);
@@ -588,19 +668,6 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
                 },
             )
         };
-    // A stack can land on this X-37 on the first physics step.
-    let mut falling = make(remote);
-    falling.path.pos.y += 1. / TILE;
-    falling.launch(Vec2::NEG_Y * 10., 0);
-    falling.angular_speed = 2.;
-    let mut falling = falling.for_departure().unwrap();
-    let dt = 1. / crate::SIMULATION_HZ as f32;
-    advance(&mut falling, hp, &room, dt * REFERENCE_HZ, &clear);
-    assert!(falling.path.resting());
-    let (center, rotation) = falling.shell_pose(shell("x37"));
-    assert!(center.distance(start) < 1e-6);
-    assert!((rotation.as_radians() - 2. * dt).abs() < 1e-6);
-
     let mut mine = make(remote);
     mine.trigger();
     let mut mine = mine.for_departure().unwrap();
@@ -643,13 +710,5 @@ fn departed_grenade_expires_at_the_edge_and_remote_fuse_waits_for_reload() {
     let burst = advance(&mut contact, None, &room, STEP, &opponent).unwrap();
     assert_eq!(burst.center, sent.center());
 
-    let mut remote_mine = make(remote);
-    remote_mine.launch(Vec2::NEG_X * (4. * REFERENCE_HZ), 45);
-    advance(&mut remote_mine, hp, &room, 1., &clear);
-    assert!(
-        remote_mine.outward().is_none() && !remote_mine.spent() && remote_mine.waiting.is_some()
-    );
-    assert!(remote_mine.foot().x > 0.);
-    assert_eq!(remote_mine.path.body.velocity.x, 0.);
     assert_eq!(warnings, 1);
 }

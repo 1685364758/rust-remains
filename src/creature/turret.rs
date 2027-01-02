@@ -185,7 +185,6 @@ impl Turret {
         self.perception
     }
 
-    #[cfg(feature = "client")]
     pub(crate) fn demask(&self) -> f32 {
         self.demask.0
     }
@@ -234,6 +233,17 @@ impl Turret {
             mount.player_locked = None;
             mount.check = 0;
         }
+        mount
+    }
+
+    // Room-local handles need reacquisition. A player lock already uses a
+    // stable seat, so a handoff can keep the barrel in mid-turn.
+    pub(crate) fn handoff(&self) -> Self {
+        if self.mine.is_some() || self.unit_target.is_some() {
+            return self.for_return();
+        }
+        let mut mount = self.clone();
+        mount.chassis.held = false;
         mount
     }
 
@@ -1001,6 +1011,7 @@ impl Turret {
             visible_from: origin,
             stream: crate::pulse::Stream::from_kind(shot.stream),
             travel: ballistics::Travel::launched(false, aim.and_then(|(_, rival)| rival)),
+            tail: None,
             linger: None,
             kind: shot.id.clone(),
             room,
@@ -1047,7 +1058,10 @@ pub(super) fn update(
     mut actors: Turrets,
     mut sounds: MessageWriter<SpatialCue>,
 ) {
-    let at = journey.at;
+    let at = journey.scene.at;
+    let guests = players.iter().any(|(_, &id, ..)| id != PlayerId::HOST);
+    let defeated = !guests && story.defeat > 0.;
+    let protected = |id| guests && story.controls(id);
     for (entity, prop, position, health, mut turret, emergence, scripted) in &mut actors {
         if scripted {
             commands.entity(entity).remove::<ScriptedShot>();
@@ -1059,10 +1073,10 @@ pub(super) fn update(
         let sleeping = !obj.enabled || obj.turret_sleeping();
         let mut targets_player = false;
         for (target, &id, _, vitals, mut senses) in &mut players {
-            if vitals.health <= 0. {
+            if vitals.health <= 0. || protected(id) {
                 turret.player_vanished(id);
             }
-            let enemy = hostile && turret.can_target_player(id, vitals, &senses);
+            let enemy = hostile && !protected(id) && turret.can_target_player(id, vitals, &senses);
             targets_player |= enemy;
             if !enemy || !health.alive() || sleeping {
                 senses.suspicion.remove(&Some(entity));
@@ -1126,7 +1140,7 @@ pub(super) fn update(
                 },
             );
         };
-        let active = story.control || sleeping || room.base;
+        let active = guests || story.control || sleeping || room.base;
         let aim = if active {
             turret.advance_barrel(time.delta_secs() * REFERENCE_HZ)
         } else {
@@ -1137,7 +1151,7 @@ pub(super) fn update(
         // A switch can fire the mounted weapon without a hostile target.
         if scripted && obj.enabled && !room.base {
             fire(&mut turret, &mut commands, None);
-        } else if aim.is_some() && !sleeping && !room.base && !(hostile && story.defeat > 0.) {
+        } else if aim.is_some() && !sleeping && !room.base && !(hostile && defeated) {
             fire(&mut turret, &mut commands, aim);
         }
         if !turret.advance_clock(time.delta_secs(), active) {
@@ -1164,7 +1178,7 @@ pub(super) fn update(
         }
         // Safe areas suppress targeting and firing, not the powered
         // mount's idle sweep. Security shutdown still takes priority.
-        if hostile && story.defeat > 0. {
+        if hostile && defeated {
             turret.stand_down();
             continue;
         }
@@ -1221,6 +1235,7 @@ pub(super) fn update(
                 let entity = lift.enemy_mine(4)?;
                 (spec.body != 5
                     && targets_player
+                    && !protected(id)
                     && turret.can_target_player(id, vitals, senses)
                     && retaliate.is_none()
                     && (turret.mine == Some(entity) || turret.state <= 1 && check_lift)
@@ -1262,7 +1277,7 @@ pub(super) fn update(
             acquired = players
                 .iter_mut()
                 .filter_map(|(target, &id, actor, vitals, mut senses)| {
-                    if !turret.can_target_player(id, vitals, &senses) {
+                    if protected(id) || !turret.can_target_player(id, vitals, &senses) {
                         return None;
                     }
                     senses.observer = Some(entity);
@@ -1315,9 +1330,9 @@ pub(super) fn update(
         };
         turret.mine = mine.map(|(_, entity)| entity);
         turret.player_locked = acquired.map(|(_, id, _)| id);
-        if let Some((target, _, _)) = acquired {
+        if let Some((target, id, _)) = acquired {
             if !stunned {
-                journey.spotted(spec.combat_track.as_ref());
+                journey.spotted(id, spec.combat_track.as_ref());
             }
             if spec.damage > 0. {
                 let (_, _, actor, _, mut senses) = players.get_mut(target).unwrap();

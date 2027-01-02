@@ -361,9 +361,13 @@ pub(super) fn draw(parent: &mut ChildSpawnerCommands, rail: Rail) {
 /// ComputedNode is physical, while ScrollPosition is in logical pixels.
 pub(super) fn measure(
     mut m: ResMut<Menu>,
-    panes: Query<(&Pane, &ComputedNode), Changed<ComputedNode>>,
+    surface: surface::Surface,
+    panes: Query<(Entity, &Pane, &ComputedNode), Changed<ComputedNode>>,
 ) {
-    for (pane, node) in &panes {
+    for (id, pane, node) in &panes {
+        if !surface.owns(&m, id) {
+            continue;
+        }
         // A snapped viewport and its text can round to adjacent physical pixels.
         let excess =
             (node.content_size().y - node.size().y - 1.).max(0.) * node.inverse_scale_factor();
@@ -381,17 +385,18 @@ pub(super) fn measure(
 pub(super) fn sync(
     mut commands: Commands,
     mut m: ResMut<Menu>,
+    surface: surface::Surface,
     data: Res<PipData>,
     server: Res<crate::vector::Artwork>,
-    mut panes: Query<(Ref<Pane>, &mut ScrollPosition)>,
+    mut panes: Query<(Entity, Ref<Pane>, &mut ScrollPosition)>,
     mut rails: Query<(Entity, Ref<Rail>, Option<&Children>, &mut Visibility)>,
     mut images: Query<(&mut Node, &mut ImageNode, &mut Skin)>,
 ) {
     if !m.open {
         return;
     }
-    for (pane, mut position) in &mut panes {
-        if pane.is_added() || m.detail.state.changed {
+    for (id, pane, mut position) in &mut panes {
+        if (pane.is_added() || m.detail.state.changed) && surface.owns(&m, id) {
             let y = pane.0 * m.detail.offset as f32;
             if position.0.y != y {
                 position.0.y = y;
@@ -403,7 +408,7 @@ pub(super) fn sync(
             Rail::List => (&m.scroll, m.list_limit(), m.offset),
             Rail::Detail => (&m.detail.state, m.detail.max, m.detail.offset),
         };
-        if !rail.is_added() && !state.changed {
+        if (!rail.is_added() && !state.changed) || !surface.owns(&m, entity) {
             continue;
         }
         if max == 0 {
@@ -439,6 +444,47 @@ pub(super) fn sync(
     }
     m.scroll.changed = false;
     m.detail.state.changed = false;
+}
+
+#[test]
+fn each_camera_measures_and_closes_only_its_own_detail_pane() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    let views = [2, 7].map(|lines| {
+        let camera = world.spawn_empty().id();
+        let menu = Menu {
+            camera: Some(camera),
+            ..default()
+        };
+        let root = world.spawn(Node::default()).id();
+        menu.bind_root(&mut world.commands(), root);
+        let panel = world.spawn((ChildOf(root), Node::default())).id();
+        let pane = world
+            .spawn((
+                ChildOf(panel),
+                Pane(10.),
+                ComputedNode {
+                    size: vec2(100., 50.),
+                    content_size: vec2(100., 50. + 10. * lines as f32),
+                    inverse_scale_factor: 1.,
+                    ..default()
+                },
+            ))
+            .id();
+        (camera, pane, lines)
+    });
+    world.flush();
+    for (camera, _, lines) in views {
+        world.insert_resource(Menu {
+            camera: Some(camera),
+            ..default()
+        });
+        world.run_system_once(measure).unwrap();
+        assert_eq!(world.resource::<Menu>().detail.max, lines);
+    }
+    world.despawn(views[0].0);
+    assert!(world.get_entity(views[0].1).is_err());
+    assert!(world.get_entity(views[1].1).is_ok());
 }
 
 #[test]

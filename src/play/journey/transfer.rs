@@ -18,6 +18,7 @@ enum Cargo {
     Shot(Box<ranged::IncomingShot>),
     Toss(Box<ParkedToss>),
     Resident(Box<Traveler>),
+    Projectile(Box<crate::creature::CrossingProjectile>),
 }
 
 struct Traveler {
@@ -41,6 +42,11 @@ impl Traffic {
 
     pub(super) fn pending(&self) -> bool {
         !self.incoming.is_empty()
+    }
+
+    #[cfg(feature = "coop")]
+    pub(super) fn has_destination(&self, at: RoomKey) -> bool {
+        self.incoming.iter().any(|(to, _)| *to == at)
     }
 
     pub(super) fn send(
@@ -123,7 +129,7 @@ pub(in crate::play) fn creatures(
     mut players: Query<&mut Focus, With<Player>>,
     mut actors: Query<(&Prop, &Health, &Position, Option<&Remains>, Controller)>,
 ) {
-    let from = journey.at;
+    let from = journey.scene.at;
     let mut requests = std::mem::take(&mut journey.traffic.departing);
     requests.sort_unstable_by_key(|r| actors.get(r.entity).map(|t| t.0.0).unwrap_or(usize::MAX));
     for Departing {
@@ -174,7 +180,7 @@ impl Journey {
     pub(crate) fn original_room(&self, index: usize) -> Option<RoomKey> {
         self.traffic
             .origins
-            .get(&(self.at, index))
+            .get(&(self.scene.at, index))
             .map(|&(key, _)| key)
     }
     pub(crate) fn passage(
@@ -184,7 +190,7 @@ impl Journey {
         size: Vec2,
         outward: IVec2,
     ) -> Option<Boundary> {
-        self.passage_at(Some(room), self.at, center, size, outward)
+        self.passage_at(Some(room), self.scene.at, center, size, outward)
     }
 
     pub(crate) fn projectile_passage(
@@ -200,13 +206,32 @@ impl Journey {
         }
     }
 
+    pub(crate) fn occupied(&self, key: RoomKey) -> bool {
+        self.scene.at == key || self.schedule.occupied(key)
+    }
+
+    #[cfg(any(test, feature = "coop"))]
+    pub(crate) fn set_occupied(&mut self, key: RoomKey, live: bool) {
+        self.schedule.set_occupied(key, live);
+    }
+
     pub(crate) fn simulating(&self, key: RoomKey) -> bool {
-        self.at == key || self.schedule.contains(key)
+        self.occupied(key) || self.schedule.contains(key)
+    }
+
+    pub(crate) fn queue_projectile(
+        &mut self,
+        to: RoomKey,
+        shot: crate::creature::CrossingProjectile,
+    ) {
+        self.traffic
+            .incoming
+            .push((to, Cargo::Projectile(Box::new(shot))));
     }
 
     pub(crate) fn accept_round(&mut self, key: RoomKey) {
         // During evacuation even the former player room is cached here.
-        if self.region.rooms.contains_key(&key) {
+        if self.region.rooms.contains_key(&key) && !self.schedule.occupied(key) {
             self.wake_room(key);
         }
     }
@@ -220,7 +245,7 @@ impl Journey {
         outward: IVec2,
     ) -> Option<Boundary> {
         let lookup = |key| {
-            if key == self.at && active.is_some() {
+            if key == self.scene.at && active.is_some() {
                 active
             } else {
                 self.region.rooms.get(&key)
@@ -297,15 +322,24 @@ impl Journey {
         (&self.region.rooms[&to], self.rooms.entry(to).or_default())
     }
 
-    pub(super) fn deliver(&mut self, mut active: Option<&mut Room>, commands: &mut Commands) {
+    pub(crate) fn deliver(&mut self, mut active: Option<&mut Room>, commands: &mut Commands) {
         // During evacuation even the former player room receives a cached
         // delivery. No entrance then leads to a player in the same land.
-        let here = active.as_ref().map(|_| self.at);
-        let direct = |route: &Pursuit| Some(route.to) == here;
+        let here = active.as_ref().map(|_| self.scene.at);
         let mut pending = std::mem::take(&mut self.traffic.incoming);
         for (to, cargo) in pending.drain(..) {
             let live = here == Some(to);
+            // The destination runs its own collision and AI systems. It must
+            // receive the crossing after its turn, never via a sleeping copy.
+            if !live && self.schedule.occupied(to) {
+                self.traffic.incoming.push((to, cargo));
+                continue;
+            }
             let actor = match cargo {
+                Cargo::Projectile(shot) => {
+                    shot.spawn(commands);
+                    continue;
+                }
                 Cargo::Shot(shot) if live => {
                     commands.queue(move |world: &mut World| {
                         world.resource_mut::<ranged::Flights>().resume(*shot)
@@ -313,8 +347,10 @@ impl Journey {
                     continue;
                 }
                 Cargo::Shot(mut shot) => {
+                    let entrance = shot
+                        .entrance()
+                        .filter(|route| here.is_some() && self.occupied(route.to));
                     let after = &mut self.wake_room(to).1.after;
-                    let entrance = shot.entrance().filter(direct);
                     shot.set_entrance(entrance);
                     if let Some(route) = entrance
                         && shot.noise > 0.
@@ -326,7 +362,9 @@ impl Journey {
                 }
                 Cargo::Toss(mut toss) => {
                     if !live {
-                        toss.entrance = toss.entrance.filter(direct);
+                        toss.entrance = toss
+                            .entrance
+                            .filter(|route| here.is_some() && self.occupied(route.to));
                         self.wake_room(to).1.motion.projectiles.push(*toss);
                     } else if let Some(hp) = toss.hp {
                         commands.spawn((Terrain, toss.item, hp));
@@ -346,10 +384,10 @@ impl Journey {
             let center = Vec2::from(object.center);
             if live
                 && remains.is_none()
-                && unit.brain.following().is_some_and(Pursuit::follows_player)
+                && let Some(id) = unit.brain.pursuing_player()
             {
                 // The pursuer still has to see the player in this room.
-                self.engage(None);
+                self.engage(id, None);
             }
             if remains.is_some() {
                 object.remember_corpse();
@@ -380,6 +418,8 @@ impl Journey {
                 }
             }
         }
-        self.traffic.incoming = pending;
+        if self.traffic.incoming.is_empty() {
+            self.traffic.incoming = pending;
+        }
     }
 }

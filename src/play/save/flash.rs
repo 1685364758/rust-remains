@@ -1,4 +1,4 @@
-//! External save interchange. All gameplay restoration stays in Session.
+//! External save interchange. Both formats feed the same player and world restoration.
 use super::*;
 use crate::progression::{GrowthData, Rules};
 use crate::room::{DeviceKind, Object};
@@ -11,25 +11,6 @@ mod tasks;
 pub(super) fn matches(path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("sav"))
-}
-impl Session<'_, '_> {
-    pub(super) fn read_save(
-        &self,
-        storage: &Storage,
-        path: &Path,
-        slot: Option<usize>,
-    ) -> Result<Save, String> {
-        if !matches(path) {
-            return storage
-                .read(path, slot, self.resources())
-                .map_err(|e| e.to_string());
-        }
-        let bytes = platform::read_bytes(path).map_err(|e| e.to_string())?;
-        let save = import(&bytes, &self.catalog, &self.data, &self.atlas)?;
-        storage
-            .check_binding(path, slot, save, self.resources())
-            .map_err(|e| e.to_string())
-    }
 }
 pub(super) fn export(
     path: &Path,
@@ -380,7 +361,7 @@ pub(super) fn import(
             .region
             .rooms
             .iter_mut()
-            .chain(std::iter::once((&journey.at, &mut room)))
+            .chain(std::iter::once((&journey.scene.at, &mut room)))
             .filter(|(_, r)| r.trial.is_none())
         {
             for (obj, original) in r.objects.iter_mut().zip(&base.rooms[&key].objects) {
@@ -626,7 +607,9 @@ pub(super) fn encode(
                         if !o.opened {
                             continue;
                         }
-                        let active = journey.checkpoint.is_some_and(|(at, _)| at == journey.at)
+                        let active = journey
+                            .checkpoint
+                            .is_some_and(|(at, _)| at == journey.scene.at)
                             && r.name == room.name
                             && world.checkpoint.as_ref().map(|(_, key)| key.as_str())
                                 == Some(o.code.as_str());

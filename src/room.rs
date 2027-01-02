@@ -192,7 +192,7 @@ pub struct ActorSpec {
     pub brood: Brood,
     /// Lifetime number of Vortices available to this placement.
     pub deployments: u8,
-    /// Reconstructed from the placement that owns this deployment slot.
+    /// Combat allegiance supplied by a garrison or a deploying unit.
     #[cfg(feature = "physics")]
     #[serde(skip)]
     pub deployed_by: Option<crate::creature::Group>,

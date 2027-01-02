@@ -60,7 +60,7 @@ impl Canvas<'_, '_, '_, '_> {
         let journal = &m.journal;
         self.numbered_tabs(c, m, journal.tab as u8, "info");
         if journal.tab == Tab::Local {
-            if !maps::allowed(&c.room, c.journey.at) {
+            if !maps::allowed(&c.room, c.journey.scene.at) {
                 self.label("journal_empty", Vec2::ZERO, c.pip("emptymap"));
                 return;
             }

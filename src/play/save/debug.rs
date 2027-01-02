@@ -117,21 +117,22 @@ pub(super) fn fixture(
         }
     }
     let (mut journey, room) = Journey::enter_with_triggers(baseline()?, None, &flags)?;
-    journey.triggers.extend(flags);
-    journey.objectives.reputation = reputation;
-    journey.triggers.insert("dial_dialCalam2".into());
-    journey.triggers.insert("firstroom".into());
-    journey.loot_level = travel::loot_level(level, &journey.triggers);
+    journey.campaign.triggers.extend(flags);
+    journey.campaign.objectives.reputation = reputation;
+    journey.campaign.triggers.insert("dial_dialCalam2".into());
+    journey.campaign.triggers.insert("firstroom".into());
+    journey.loot_level = travel::loot_level(level, &journey.campaign.triggers);
     for destination in &data.destinations {
         if atlas.includes(&destination.id) {
             journey
+                .campaign
                 .triggers
                 .insert(format!("openland_{}", destination.id));
         }
     }
     let (actor, _) = arrival(&journey, &room, false)?;
     let mut sight = vision::Vision::default();
-    sight.enter(&room, journey.at, &actor);
+    sight.enter(&room, journey.scene.at, &actor);
 
     let mut stats = Vitals::new(data.physiology);
     stats.name = if ending { "Ending" } else { "Debug" }.into();
@@ -166,13 +167,13 @@ pub(super) fn fixture(
         growth: default(),
         memory: Memory {
             routes: Routes {
-                runs: journey.runs,
+                runs: journey.campaign.runs,
                 stages: default(),
-                base: journey.base,
-                expedition: journey.expedition,
+                base: journey.campaign.base,
+                expedition: journey.campaign.expedition,
             },
 
-            objectives: journey.objectives,
+            objectives: journey.campaign.objectives,
             ..default()
         },
     })
@@ -207,7 +208,7 @@ pub fn write_debug_save(
     {
         let at = hub
             .region
-            .trial_destination(hub.at, &door.label)
+            .trial_destination(hub.scene.at, &door.label)
             .ok_or("unlinked trial door")?;
         let room = &hub.region.rooms[&at];
         if !data.loot_pools.contains_key(room.loot_region()) {
@@ -412,9 +413,20 @@ fn debug_save_restores_without_completing_quests() {
         .iter()
         .filter(|land| atlas.includes(&land.id))
     {
-        assert!(journey.triggers.contains(&format!("openland_{}", land.id)));
+        assert!(
+            journey
+                .campaign
+                .triggers
+                .contains(&format!("openland_{}", land.id))
+        );
     }
-    assert!(!journey.triggers.iter().any(|id| id.starts_with("prob_")));
+    assert!(
+        !journey
+            .campaign
+            .triggers
+            .iter()
+            .any(|id| id.starts_with("prob_"))
+    );
 
     // An unlocked map still observes the finale's travel restrictions.
     use super::MapTravel::{Available, Finale, Unavailable};
@@ -423,14 +435,14 @@ fn debug_save_restores_without_completing_quests() {
         ("fin=2", [Available, Finale, Available]),
         ("fin=3", [Finale, Finale, Available]),
     ] {
-        journey.triggers.insert(flag.into());
+        journey.campaign.triggers.insert(flag.into());
         let destinations = ["covert", "art", "stable_pi"];
         assert_eq!(
             destinations.map(|land| atlas.map_travel(land, Journey::HOME, &journey, data)),
             expected,
             "{flag}"
         );
-        journey.triggers.remove(flag);
+        journey.campaign.triggers.remove(flag);
     }
     assert_eq!(atlas.map_travel("art", "grave", &journey, data), Finale);
     assert_eq!(atlas.map_travel("art", "art", &journey, data), Unavailable);

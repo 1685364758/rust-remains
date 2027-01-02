@@ -19,7 +19,7 @@ pub(in crate::play) struct Exposure {
 pub(in crate::play) enum Splash {
     Switch(Vec2),
     Container(Vec2),
-    Unit(Vec2),
+    Unit { center: Vec2, size: Vec2 },
 }
 
 impl Wave {
@@ -209,23 +209,23 @@ impl Wave {
         if hit.cloud() && !unit {
             return None;
         }
+        let (at, size) = bounds()?;
         let target = if switch {
-            Splash::Switch
+            Splash::Switch(at)
         } else if unit {
-            Splash::Unit
+            Splash::Unit { center: at, size }
         } else if obj.kind == Kind::Container && !obj.opened && !obj.prize {
-            Splash::Container
+            Splash::Container(at)
         } else {
             return None;
         };
-        let (at, size) = bounds()?;
         let mut exposure = self.contact(hit, room, at, size, !hit.residue() || standing());
         // Dynamic bodies have already been pushed at their rotated bounds.
         if obj.has_body() {
             exposure.impulse = Vec2::ZERO;
         }
         exposure.scale = hit.hit_effects().blast_scale(exposure.scale);
-        (exposure.scale > 0.).then_some((target(at), exposure))
+        (exposure.scale > 0.).then_some((target, exposure))
     }
 }
 

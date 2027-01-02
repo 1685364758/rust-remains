@@ -133,7 +133,7 @@ impl Preload<'_> {
 }
 
 pub(super) fn prepare_land(room: Res<Room>, journey: Res<Journey>, mut preload: Preload) {
-    preload.room(&room, journey.region.skies.get(&journey.at));
+    preload.room(&room, journey.region.skies.get(&journey.scene.at));
 }
 
 // Room entities, including carried weapons, can disappear in FixedUpdate,
@@ -240,7 +240,7 @@ impl Visit<'_, '_> {
         };
         // The camera keeps a shared sky alive even when its tint changes.
         // Only charge the previous room for a sky the camera will release.
-        let next_sky = self.journey.region.skies.get(&self.journey.at);
+        let next_sky = self.journey.region.skies.get(&self.journey.scene.at);
         if let Some((sky, sprite)) = self.sky.iter().next()
             && next_sky.is_none_or(|next| next.image != sky.0)
         {
@@ -268,26 +268,34 @@ impl Visit<'_, '_> {
 
 pub(super) fn predict(
     room: Res<Room>,
-    actor: crate::LocalActor<&Player>,
+    actors: Query<(&Player, &Focus)>,
+    views: Query<&PlayerView>,
     clock: Res<Time<Virtual>>,
-    focus: crate::LocalActor<&Focus>,
     entering: Query<&Prop, With<Entering>>,
     journey: Res<Journey>,
     mut preload: Preload,
 ) {
     if room.open_sky
         || room.trial.is_some()
-        || actor.fetter.is_some()
         || journey.travel.is_some()
         || journey.room_locked()
         || clock.is_paused()
     {
         return;
     }
-    let next = if let Some(work) = &focus.working
-        && let Ok(p) = entering.get(work.entity)
-        && room.objects[p.0].kind == Kind::Passage
-    {
+    let viewers = || {
+        views
+            .iter()
+            .filter_map(|view| actors.get(view.owner).ok())
+            .filter(|(actor, _)| actor.fetter.is_none())
+    };
+    let next = if viewers().any(|(_, focus)| {
+        focus
+            .working
+            .as_ref()
+            .and_then(|work| entering.get(work.entity).ok())
+            .is_some_and(|p| room.objects[p.0].kind == Kind::Passage)
+    }) {
         journey.region.rooms.get_key_value(&journey.other_floor())
     } else {
         // Explicit doors and committed destinations can replace a running prediction.
@@ -301,7 +309,7 @@ pub(super) fn predict(
         {
             return;
         }
-        approaching_edge(&room, &journey, &actor)
+        viewers().find_map(|(actor, _)| approaching_edge(&room, &journey, actor))
     };
     if let Some((at, room)) = next {
         preload.room(room, journey.region.skies.get(at));

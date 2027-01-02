@@ -14,7 +14,7 @@ use bevy::{
 
 pub(super) struct CameraPlugin;
 
-/// Attach to a secondary Window. Its camera follows this player's seat.
+/// The seat sending input stays fixed even while spectating another actor.
 #[derive(Component, Clone, Copy)]
 pub struct GuestView(pub PlayerId);
 
@@ -28,9 +28,11 @@ pub(crate) fn view_layer(guest: bool) -> RenderLayers {
     RenderLayers::layer(if guest { 2 } else { 1 })
 }
 
-/// The window keeps its seat when loading replaces the player entity.
+/// Observation redirects the camera, combat HUD and sight mask only.
 #[derive(Component, Clone, Copy, PartialEq)]
 pub(crate) struct PlayerView {
+    pub seat: PlayerId,
+    pub operator: Entity,
     pub owner: Entity,
 }
 
@@ -69,21 +71,24 @@ pub(crate) struct Projected;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Quake>().add_systems(
+        app.add_systems(
             Startup,
             |mut commands: Commands, window: Single<Entity, With<PrimaryWindow>>| {
                 spawn_camera(&mut commands, *window, None);
             },
-        )
-        .add_systems(
-            PreUpdate,
-            |mut commands: Commands,
-             windows: Query<(Entity, &GuestView), (With<Window>, Added<GuestView>)>| {
-                for (window, &owner) in &windows {
-                    spawn_camera(&mut commands, window, Some(owner));
-                }
-            },
-        )
+        );
+        install(app);
+        app.add_systems(
+            PostUpdate,
+            retarget
+                .after(CameraUpdateSystems)
+                .after(TransformSystems::Propagate)
+                .before(Projected),
+        );
+    }
+}
+pub(super) fn install(app: &mut App) {
+    app.init_resource::<Quake>()
         .add_systems(
             FixedFirst,
             track_aim.run_if(resource_exists::<crate::play::RoomVisit>),
@@ -97,13 +102,6 @@ impl Plugin for CameraPlugin {
         )
         .add_systems(FixedLast, shake.after(crate::play::RoomTransition))
         .add_systems(Update, (sky, room_borders, super::animate))
-        .add_systems(
-            PostUpdate,
-            retarget
-                .after(CameraUpdateSystems)
-                .after(TransformSystems::Propagate)
-                .before(Projected),
-        )
         // The caption and work meter change together. Propagating visibility
         // before projection leaves the old children's state for one frame.
         .configure_sets(
@@ -112,10 +110,13 @@ impl Plugin for CameraPlugin {
                 .before(UiSystems::Prepare)
                 .before(VisibilitySystems::VisibilityPropagate),
         );
-    }
 }
 
-fn spawn_camera(commands: &mut Commands, window: Entity, guest: Option<GuestView>) {
+pub(super) fn spawn_camera(
+    commands: &mut Commands,
+    window: Entity,
+    guest: Option<GuestView>,
+) -> Entity {
     // Terrain, actors and effects stay on shared layer 0. The sky, border
     // and exploration mask each cover exactly one viewer's projection.
     commands.entity(window).insert(ViewButtons::default());
@@ -123,8 +124,13 @@ fn spawn_camera(commands: &mut Commands, window: Entity, guest: Option<GuestView
     let mut camera = commands.spawn((
         ViewOf(window),
         Camera2d,
-        Tracking::default(),
+        Tracking {
+            target: GuestView::seat(guest.as_ref()),
+            ..default()
+        },
         PlayerView {
+            seat: GuestView::seat(guest.as_ref()),
+            operator: Entity::PLACEHOLDER,
             owner: Entity::PLACEHOLDER,
         },
         layer.clone().with(0),
@@ -151,6 +157,7 @@ fn spawn_camera(commands: &mut Commands, window: Entity, guest: Option<GuestView
         Sprite::default(),
         Visibility::Hidden,
     ));
+    owner
 }
 
 // Mask the world once, including sprites crossing an exit and the player
@@ -217,7 +224,7 @@ fn sky(
     images: Res<Assets<Image>>,
 ) {
     for (owner, mut sky, mut sprite, mut pose, mut visibility) in &mut layers {
-        let Some(backdrop) = journey.region.skies.get(&journey.at) else {
+        let Some(backdrop) = journey.region.skies.get(&journey.scene.at) else {
             if !sky.0.is_empty() {
                 sky.0.clear();
                 sprite.image = default();
@@ -275,9 +282,13 @@ fn sky(
 
 // The planning cursor can stay still while the view underneath it moves.
 // Clicks are already resolved in First using the view the player clicked on.
-fn retarget(input: Single<&ViewButtons, With<PrimaryWindow>>, mut planner: Planner) {
-    if planner.active() {
-        planner.cursor(input.cursor);
+fn retarget(
+    input: Single<&ViewButtons, With<PrimaryWindow>>,
+    planner: Planner,
+    mut sats: Single<&mut crate::play::sats::Sats>,
+) {
+    if sats.planning() {
+        planner.cursor(&mut sats, input.cursor);
     }
 }
 
@@ -295,8 +306,9 @@ impl Zoom {
 }
 
 #[derive(Component, Default, Clone, Copy)]
-struct Tracking {
-    zoom: Option<Zoom>,
+pub(super) struct Tracking {
+    pub(super) target: PlayerId,
+    pub(super) zoom: Option<Zoom>,
     look: f32,
     last_y: Option<f32>,
     last_tile: f32,
@@ -304,7 +316,7 @@ struct Tracking {
 }
 
 #[derive(Resource, Default)]
-struct Quake {
+pub(super) struct Quake {
     offset: Vec2,
     frames: f32,
 }
@@ -463,15 +475,29 @@ struct ViewTarget<'w, 's> {
 }
 
 impl ViewTarget<'_, '_> {
-    fn owner(&self, guest: Option<&GuestView>) -> Option<Entity> {
-        let seat = GuestView::seat(guest);
+    fn actor(&self, seat: PlayerId) -> Option<Entity> {
         self.players
             .iter()
             .find_map(|(entity, &id, ..)| (id == seat).then_some(entity))
     }
 
-    fn subject(&self, fraction: f32) -> Option<Vec2> {
-        let target = self.story.camera_target()?;
+    fn view(&self, guest: Option<&GuestView>, watching: PlayerId) -> PlayerView {
+        let seat = GuestView::seat(guest);
+        let operator = self.actor(seat).unwrap_or(Entity::PLACEHOLDER);
+        let owner = if watching == seat {
+            operator
+        } else {
+            self.actor(watching).unwrap_or(Entity::PLACEHOLDER)
+        };
+        PlayerView {
+            seat,
+            operator,
+            owner,
+        }
+    }
+
+    fn subject(&self, seat: PlayerId, fraction: f32) -> Option<Vec2> {
+        let target = self.story.for_actor(seat)?.camera_target()?;
         self.props
             .iter()
             .find_map(|(prop, pos, revealed, prev, brain)| {
@@ -485,7 +511,7 @@ impl ViewTarget<'_, '_> {
         &self,
         camera: &mut Tracking,
         source: Entity,
-        owner: Entity,
+        view: PlayerView,
         zoom: Zoom,
         fraction: f32,
         seconds: f32,
@@ -494,14 +520,18 @@ impl ViewTarget<'_, '_> {
         if window.size().min_element() <= 0. {
             return None;
         }
-        let (_, _, player, motion) = self.players.get(owner).ok()?;
+        let (_, &id, player, motion) = self.players.get(view.owner).ok()?;
         let extent = vec2(self.room.columns as f32, self.room.rows as f32);
         let look = (buttons.looking(), buttons.cursor);
         let tile = camera
             .zoom
             .unwrap_or(zoom)
             .tile(window, extent, self.room.open_sky);
-        let subject = self.subject(fraction);
+        let subject = if view.owner == view.operator {
+            self.subject(id, fraction)
+        } else {
+            None
+        };
         let feet = subject.unwrap_or_else(|| LocalMotion::feet_at(player, motion, fraction));
         let center = camera.center(
             feet,
@@ -523,11 +553,12 @@ fn change_zoom(
 ) {
     for (source, guest, mut tracking) in &mut views {
         let (_, buttons) = target.windows.get(source.0).unwrap();
+        let seat = GuestView::seat(guest);
         let steps = buttons.zooms;
-        if steps == 0 || target.room.open_sky || target.subject(1.).is_some() {
+        if steps == 0 || target.room.open_sky || target.subject(seat, 1.).is_some() {
             continue;
         }
-        let Some(owner) = target.owner(guest) else {
+        let Some(owner) = target.actor(seat) else {
             continue;
         };
         let (mut focus, streamed) = players.get_mut(owner).unwrap();
@@ -559,18 +590,16 @@ fn track_aim(
         if visit.is_changed() {
             camera.last_y = None;
         }
-        let Some(owner) = target.owner(guest) else {
-            continue;
-        };
+        let view = target.view(guest, camera.target);
         if let Some((center, tile)) = target.project(
             &mut camera,
             source.0,
-            owner,
+            view,
             options.zoom,
             1.,
             fixed.delta_secs(),
         ) && guest.is_none()
-            && let Ok(mut pointer) = pointer.single_mut()
+            && let Ok(mut pointer) = pointer.get_mut(view.operator)
         {
             let (window, buttons) = target.windows.get(source.0).unwrap();
             pointer.0 = buttons
@@ -596,18 +625,18 @@ fn follow(
     (fixed, time, sats): (
         Res<Time<Fixed>>,
         Res<Time<Real>>,
-        crate::LocalActor<&crate::play::sats::Sats>,
+        Query<&crate::play::sats::Sats, Without<crate::input::Streamed>>,
     ),
 ) {
     for (source, guest, mut player, mut tracking, mut projection, mut transform) in &mut cameras {
-        let owner = target.owner(guest).unwrap_or(Entity::PLACEHOLDER);
-        if player.set_if_neq(PlayerView { owner }) || visit.is_changed() {
+        if player.set_if_neq(target.view(guest, tracking.target)) || visit.is_changed() {
             tracking.last_y = None;
         }
         // Paused targeting still pans. Ordinary display frames sample the
         // intervening fraction without advancing the fixed tracking state.
         let mut sample = *tracking;
-        let (view, seconds) = if sats.planning() && !menu.open && !menu.unfocused {
+        let planning = sats.get(player.operator).is_ok_and(|s| s.planning());
+        let (view, seconds) = if planning && !menu.open && !menu.unfocused {
             (&mut *tracking, time.delta_secs())
         } else {
             (&mut sample, fixed.overstep().as_secs_f32())
@@ -615,7 +644,7 @@ fn follow(
         let Some((center, tile)) = target.project(
             view,
             source.0,
-            owner,
+            *player,
             options.zoom,
             fixed.overstep_fraction(),
             seconds,
@@ -637,6 +666,7 @@ fn follow(
     }
 }
 
+#[cfg(feature = "coop")]
 #[test]
 fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     use bevy::ecs::system::RunSystemOnce;
@@ -664,14 +694,18 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     let main = world
         .spawn((Player::new(vec2(47., 1.)), prediction(1.)))
         .id();
-    world.spawn((
-        crate::RemotePlayer,
-        PlayerId(1),
-        Player::new(vec2(1., 1.)),
-        prediction(47.),
-    ));
+    let teammate = world
+        .spawn((
+            crate::RemotePlayer,
+            crate::input::Streamed,
+            PlayerId(1),
+            Player::new(vec2(1., 1.)),
+            prediction(47.),
+        ))
+        .id();
     world.run_schedule(Startup);
-    world.run_schedule(PreUpdate);
+    spawn_camera(&mut world.commands(), guest, Some(GuestView(PlayerId(1))));
+    world.flush();
     world.run_system_once(follow).unwrap();
     world.run_system_once(room_borders).unwrap();
     let (host_x, host_layers) = world
@@ -686,8 +720,31 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     assert!(host_x < pose.translation.x);
     assert!(layers.intersects(&host_layers));
     assert!(!layers.clone().without(0).intersects(&host_layers));
-    world.entity_mut(main).insert(crate::play::Downed);
+    // The spectator sees the host but view commands still belong to the guest.
+    world.get_mut::<Tracking>(other).unwrap().target = PlayerId::HOST;
     world.run_system_once(follow).unwrap();
+    assert_eq!(world.get::<PlayerView>(other).unwrap().owner, main);
+    assert_eq!(world.get::<PlayerView>(other).unwrap().operator, teammate);
+    assert_eq!(world.get::<Transform>(other).unwrap().translation.x, host_x);
+    world.get_mut::<ViewButtons>(guest).unwrap().zooms = 1;
+    world.run_system_once(change_zoom).unwrap();
+    assert!(world.get::<Focus>(main).unwrap().notices.is_empty());
+    assert_eq!(world.get::<Focus>(teammate).unwrap().notices.len(), 1);
+    // A dead spectator has no enabled actor to receive input.
+    use bevy::ecs::entity_disabling::Disabled;
+    world.entity_mut(teammate).insert(Disabled);
+    world.run_system_once(follow).unwrap();
+    let spectator = world.get::<PlayerView>(other).unwrap();
+    assert_eq!(spectator.seat, PlayerId(1));
+    assert_eq!(spectator.owner, main);
+    assert_eq!(spectator.operator, Entity::PLACEHOLDER);
+    world.entity_mut(teammate).remove::<Disabled>();
+    world.get_mut::<Tracking>(other).unwrap().target = PlayerId(1);
+    world
+        .entity_mut(main)
+        .insert(crate::play::Downed::default());
+    world.run_system_once(follow).unwrap();
+    assert_eq!(world.get::<PlayerView>(other).unwrap().owner, teammate);
     let (players, transform) = world
         .query_filtered::<(&PlayerView, &Transform), MainCamera>()
         .single(world)
@@ -709,7 +766,7 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     let Projection::Orthographic(view) = &mut *projection else {
         unreachable!()
     };
-    view.scale *= 0.5;
+    view.scale = 0.5 / TILE;
     assert_eq!(world.run_system_once(density).unwrap(), 4);
     world.despawn(guest);
     assert_eq!(world.run_system_once(density).unwrap(), 2);

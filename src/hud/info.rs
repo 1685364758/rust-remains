@@ -106,7 +106,11 @@ fn recorded(key: &str) -> bool {
             | "noDrop2"
             | "noMana"
             | "noOutLoc"
-            | "partyExit"
+            | "coopItem"
+            | "coopStory"
+            | "coopFirst"
+            | "coopFloor"
+            | "coopTravel"
             | "noPetCall"
             | "noPoss"
             | "noSpells"
@@ -220,7 +224,6 @@ pub(super) fn setup(
             ViewOf(camera),
             UiTargetCamera(camera),
             Feed::default(),
-            History::default(),
             GlobalZIndex(101),
             Node {
                 position_type: PositionType::Absolute,
@@ -257,7 +260,7 @@ pub(super) struct Screen<'w> {
 pub(super) fn update(
     (mut commands, mut feedback): (Commands, MessageWriter<pickup::Response>),
     screen: Screen,
-    views: Query<(&PlayerView, &Sightline)>,
+    mut views: Query<(&PlayerView, &Sightline, &mut History)>,
     mut players: Query<(&crate::play::PlayerId, &mut Focus)>,
     mut loaded: MessageReader<crate::play::save::Loaded>,
     new_player: Query<(), Added<Player>>,
@@ -267,15 +270,15 @@ pub(super) fn update(
         &TextFont,
         &mut Visibility,
         &mut Feed,
-        &mut History,
         Option<&Children>,
     )>,
     mut ink: Query<&mut TextColor>,
 ) {
     let reset = loaded.read().count() > 0;
-    for (root, camera, font, mut visible, mut feed, mut history, children) in &mut panels {
-        let (actors, sight) = views.get(camera.entity()).unwrap();
-        let Ok((&seat, mut focus)) = players.get_mut(actors.owner) else {
+    for (root, camera, font, mut visible, mut feed, children) in &mut panels {
+        let (actors, sight, mut history) = views.get_mut(camera.entity()).unwrap();
+        let Ok((&seat, mut focus)) = players.get_mut(actors.operator) else {
+            visible.set_if_neq(Visibility::Hidden);
             continue;
         };
         let mut changed = reset;
@@ -288,9 +291,10 @@ pub(super) fn update(
         }
         let frames = screen.time.delta_secs() * REFERENCE_HZ;
         // GUI.step still runs over the Pip-Buck while simulation is paused.
-        let hidden =
-            screen.title.is_some() || screen.menu.covers_gameplay_hud() || screen.story.speaking();
-        if !hidden && !screen.lessons.active() && !screen.menu.unfocused {
+        let host = screen.story.for_actor(seat);
+        let hidden = screen.menu.covers_for(seat)
+            || host.is_some_and(|story| screen.title.is_some() || story.speaking());
+        if !hidden && (host.is_none() || !screen.lessons.active() && !screen.menu.unfocused) {
             changed |= feed.tick(frames);
         }
         while let Some(notice) = focus.notices.pop_front() {

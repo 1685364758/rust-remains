@@ -73,7 +73,7 @@ pub(super) fn observe(
     }
     // WThrow also registers grenades thrown by mercenaries and soldiers.
     for item in &sticky {
-        if item.room == journey.at {
+        if item.room == journey.scene.at {
             population.grenades.push(item.position);
         }
     }

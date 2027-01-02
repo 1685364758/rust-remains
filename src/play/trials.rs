@@ -254,7 +254,7 @@ pub(super) fn check(
     room: &mut Room,
     journey: &mut Journey,
     index: usize,
-    focus: &mut Focus,
+    focus: Option<&mut Focus>,
     props: &interaction::Props,
     sound: &mut MessageWriter<SpatialCue>,
     commands: &mut Commands,
@@ -292,8 +292,13 @@ pub(super) fn check(
         }
     }
     trial.closed = true;
-    let first = journey.triggers.insert(format!("prob_{}", trial.id));
-    focus.notify("info/closeProb").name = Some(format!("map/{}", trial.id));
+    let first = journey
+        .campaign
+        .triggers
+        .insert(format!("prob_{}", trial.id));
+    if let Some(focus) = focus {
+        focus.notify("info/closeProb").name = Some(format!("map/{}", trial.id));
+    }
     sound_at(sound, room.objects[index].center.into(), "quest_ok", 1.);
     for (entity, body, _) in props {
         let object = &mut room.objects[body.prop.0];
@@ -402,7 +407,7 @@ impl Journey {
             },
             (bag, now),
             (&self.region, scale),
-            (&mut self.book_drops, &mut self.triggers),
+            (&mut self.campaign.book_drops, &mut self.campaign.triggers),
             |item| {
                 commands.write_message(item);
             },
@@ -578,7 +583,7 @@ fn first_clear_recovers_only_outstanding_trial_deliveries() {
             1
         );
         let mut replay = template.clone();
-        prepare(&mut replay, &world.resource::<Journey>().triggers);
+        prepare(&mut replay, &world.resource::<Journey>().campaign.triggers);
         assert!(replay.objects[side].pool.is_some());
         assert!(replay.objects[side].contents.iter().all(|i| i.id != id));
     }
@@ -611,7 +616,13 @@ fn trial_group_waits_for_last_resident_and_releases_rewards_once() {
     assert!(!world.resource::<Room>().objects[reward].interactive);
     assert!(!world.resource::<Room>().objects[exit].enabled);
     defeat(&mut world, last, |i| i == last);
-    assert!(world.resource::<Journey>().triggers.contains(&flag));
+    assert!(
+        world
+            .resource::<Journey>()
+            .campaign
+            .triggers
+            .contains(&flag)
+    );
     assert!(world.resource::<Room>().objects[exit].enabled);
     let safe = &world.resource::<Room>().objects[reward];
     assert!(safe.interactive && !safe.opened);

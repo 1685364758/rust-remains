@@ -95,7 +95,7 @@ impl Status {
                 });
             }
         }
-        if c.journey.triggers.contains("pet_phoenix") {
+        if c.journey.campaign.triggers.contains("pet_phoenix") {
             let pet = v.pet_stats(Pet::Phoenix);
             self.push(
                 "phoenix",
@@ -171,12 +171,12 @@ impl Row {
     }
 }
 
-impl Interaction<'_, '_> {
+impl ItemEffects<'_, '_> {
     pub(in crate::pip) fn treat(
         &mut self,
-        c: &Content,
+        c: &ItemData,
         remedy: Remedy,
-        (player, bag, stats): (&Player, &mut Inventory, &mut Vitals),
+        (owner, player, bag, stats): (PlayerId, &Player, &mut Inventory, &mut Vitals),
         focus: &mut Focus,
     ) {
         let (group, need, pending) = match remedy {
@@ -206,7 +206,7 @@ impl Interaction<'_, '_> {
             bag.healing_item(&c.catalog, &c.data, group, need, pending, stats.heal_mult)
         {
             let request = c.data.item_use(&c.catalog, id, SelectionSource::Ordinary);
-            self.activate(c, request, player, bag, stats, focus);
+            self.activate(c, request, (owner, player), bag, stats, focus);
         } else {
             focus.notify("info/noSuitablePot");
         }

@@ -46,7 +46,7 @@ pub(super) fn step(
     let dt = time.delta_secs() * REFERENCE_HZ;
     let mut frames = 0_f32;
     for (entity, mut quake) in &mut quakes {
-        if quake.room != journey.at || quake.left <= 0. {
+        if quake.room != journey.scene.at || quake.left <= 0. {
             commands.entity(entity).despawn();
             continue;
         }

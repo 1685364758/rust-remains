@@ -65,7 +65,7 @@ impl Repair {
 }
 
 impl Trade {
-    pub fn repair_quote(
+    pub(in crate::pip) fn repair_quote(
         &self,
         c: &Content,
         bag: &Inventory,
@@ -127,7 +127,13 @@ impl Trade {
         rows.extend(damaged.into_iter().map(|(_, id)| id));
     }
 
-    pub fn repair(&self, c: &Content, bag: &mut Inventory, stats: &mut Vitals, id: Id) -> u32 {
+    pub(super) fn repair(
+        &self,
+        c: &Content,
+        bag: &mut Inventory,
+        stats: &mut Vitals,
+        id: Id,
+    ) -> u32 {
         let Some(quote) = self.repair_quote(c, bag, stats, id) else {
             return 0;
         };

@@ -7,7 +7,7 @@ use crate::{
     motor::Player,
     pip_data::{HeldPose, Model, PipData, SwingMotion, SwingSpec},
     play::{
-        Pointer,
+        PlayerId, Pointer,
         ranged::{Aim, anchor},
         swing::{self, Swing},
         toss::Toss,
@@ -386,7 +386,7 @@ fn airborne(
 
 fn attach(
     story: Res<crate::story::StoryState>,
-    players: Query<(&Player, &Inventory, Has<crate::play::Downed>)>,
+    players: Query<(&Player, &PlayerId, &Inventory, Has<crate::play::Downed>)>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
     server: Res<crate::vector::Artwork>,
@@ -399,10 +399,13 @@ fn attach(
         &mut LevitationMask,
     )>,
 ) {
-    let visible = story.control && story.pose().is_none();
     for (owner, mut held, mut sprite, mut visibility, mut mask) in &mut views {
-        let (player, inventory, down) = players.get(owner.0).unwrap();
-        if !visible || down {
+        let (player, &id, inventory, down) = players.get(owner.0).unwrap();
+        if down
+            || story
+                .for_actor(id)
+                .is_some_and(|s| !s.control || s.pose().is_some())
+        {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         }
@@ -551,7 +554,7 @@ fn follow(
 
 fn draw(
     players: Query<(
-        &crate::play::PlayerId,
+        &PlayerId,
         Option<&crate::creature::Senses>,
         &Swing,
         &crate::play::sats::Sats,
@@ -641,7 +644,7 @@ pub(crate) fn trail_bounds(art: &HudArt, length_tiles: f32) -> (Vec2, Vec2) {
 
 fn trail(
     time: Res<Time<Fixed>>,
-    players: Query<(&crate::play::PlayerId, &Swing)>,
+    players: Query<(&PlayerId, &Swing)>,
     art: Res<HudArt>,
     frames: Res<TrailFrames>,
     weapons: Query<(&ViewOf, &Held, &Visibility), Without<Trail>>,

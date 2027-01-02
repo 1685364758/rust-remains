@@ -137,7 +137,7 @@ impl Cycle {
         &mut self,
         owner: PlayerId,
         sample: &str,
-        x: f32,
+        position: Vec2,
         charge: Option<f32>,
         dt: f32,
     ) -> Option<MotorCue> {
@@ -151,7 +151,7 @@ impl Cycle {
         (start || before < self.sound_tick.floor()).then(|| MotorCue {
             owner,
             sample: sample.to_owned(),
-            x,
+            position,
             // Weapon.actions spends one reference frame after attack
             // added two, before seeking the sound at t_prep * 30 ms.
             start_charge: start.then_some((charge - 1.).max(0.)),
@@ -784,6 +784,7 @@ pub(super) fn route(
 
 pub(super) fn advance(
     mut players: Query<(
+        Entity,
         &PlayerId,
         &Player,
         &mut Inventory,
@@ -803,7 +804,7 @@ pub(super) fn advance(
 ) {
     let data = &*tick.data;
     let world_dt = tick.time.delta_secs() * REFERENCE_HZ;
-    for (&owner, actor, mut bag, mut vitals, mut aim, mut sats, mut input, pointer, mut focus) in
+    for (_, &owner, actor, mut bag, mut vitals, mut aim, mut sats, mut input, pointer, mut focus) in
         &mut players
     {
         let primary_dt = aim.hands[0]
@@ -919,11 +920,14 @@ pub(super) fn advance(
                 && (casting || condition > 0.);
             let charge = aim.cycle.pull_charge(spec.warmup);
             if !spec.prepare.is_empty() {
-                let x = aim.origin.x;
-                if let Some(cue) =
-                    aim.cycle
-                        .preparation(owner, &spec.prepare, x, preparing.then_some(charge), dt)
-                {
+                let origin = aim.origin;
+                if let Some(cue) = aim.cycle.preparation(
+                    owner,
+                    &spec.prepare,
+                    origin,
+                    preparing.then_some(charge),
+                    dt,
+                ) {
                     out.preparation.write(cue);
                 }
             }
@@ -1156,6 +1160,17 @@ pub(super) fn advance(
             }
         }
     }
+    if flights.ordinary.is_empty() {
+        return;
+    }
+    #[cfg(feature = "coop")]
+    out.avoidance.sample_team(
+        &room,
+        Some(&catalog),
+        players
+            .iter()
+            .map(|(e, &id, actor, bag, stats, ..)| (e, id, actor, stats, bag)),
+    );
     flights
         .ordinary
         .retain_mut(|shot| shot.travel(world_dt, &room, &props, &mut out));

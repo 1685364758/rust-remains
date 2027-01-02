@@ -775,12 +775,12 @@ fn loot_limits_restore_only_collected_stacks_and_surviving_rolls() {
     book.origin = LootOrigin::Limited("book".into());
     let discarded = Drop::discarded(spec, Vec2::ZERO, &mut rng);
     let mut loaded = Journey::default();
-    loaded.book_drops.insert("book".into(), 5);
-    journey::record_limited_pickup(&mut loaded.triggers, "book");
-    assert!(loaded.triggers.contains("book"));
-    journey::record_limited_pickup(&mut loaded.triggers, "book");
-    assert!(!loaded.triggers.contains("book"));
-    assert_eq!(loaded.book_drops["book"], 5);
+    loaded.campaign.book_drops.insert("book".into(), 5);
+    journey::record_limited_pickup(&mut loaded.campaign.triggers, "book");
+    assert!(loaded.campaign.triggers.contains("book"));
+    journey::record_limited_pickup(&mut loaded.campaign.triggers, "book");
+    assert!(!loaded.campaign.triggers.contains("book"));
+    assert_eq!(loaded.campaign.book_drops["book"], 5);
     // Two unclaimed books belonged to a discarded map. One remains
     // on the saved floor, and two have been collected.
     let mut floor = [book, discarded];
@@ -788,10 +788,10 @@ fn loot_limits_restore_only_collected_stacks_and_surviving_rolls() {
     loaded.restore_loot_limits(&pip, &mut floor);
     assert!(matches!(floor[1].origin, LootOrigin::Ordinary));
     assert_eq!(floor[1].count, 2);
-    assert_eq!(loaded.book_drops["book"], 3);
+    assert_eq!(loaded.campaign.book_drops["book"], 3);
     assert_eq!(loaded.trigger_value("book"), 2);
     loaded.restore_loot_limits(&pip, &mut []);
-    assert_eq!(loaded.book_drops["book"], 2);
+    assert_eq!(loaded.campaign.book_drops["book"], 2);
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -838,6 +838,6 @@ fn books_share_one_limit_and_restore_without_becoming_discardable() {
     }
     let mut loaded = Journey::default();
     loaded.restore_loot_limits(pip, &mut floor);
-    assert_eq!(loaded.book_drops["book"], 5);
+    assert_eq!(loaded.campaign.book_drops["book"], 5);
     assert_eq!(loaded.trigger_value("book"), 0);
 }

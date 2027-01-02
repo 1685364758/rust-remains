@@ -109,7 +109,6 @@ fn an_inverted_couch_hits_with_its_back_before_the_background_solver_starts() {
     room.objects = vec![couch, target];
     let mut targets = Targets {
         drops: &mut [],
-        pacified: &|_| false,
         protected: false,
         earshot: None,
         room: &mut room,
@@ -151,7 +150,6 @@ fn launch_overlaps_end_on_separation_even_during_a_slow_step() {
     room.objects[1].size = [1., 1.];
     let mut targets = Targets {
         drops: &mut [],
-        pacified: &|_| false,
         protected: false,
         earshot: None,
         room: &mut room,

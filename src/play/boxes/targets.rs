@@ -111,6 +111,18 @@ impl Targets<'_, '_> {
         let origin = body.position.0;
         let contact =
             |at, size| source.body_contact(|| body.collider, origin, *body.rotation, at, size);
+        let solved_damage = |body: &MovingBoxItem, entity, barrel: Option<&GunBarrel>| {
+            // A hinged gun can touch with either part, but takes or deals one hit.
+            let mut speed = 0_f32;
+            for part in body.parts() {
+                for target in std::iter::once(entity).chain(barrel.map(GunBarrel::entity)) {
+                    if let Some(pair) = contacts.get(part, target) {
+                        speed = speed.max(collision_speed(pair, part, body.fall.approach));
+                    }
+                }
+            }
+            box_damage(mass, speed * speed)
+        };
         self.recovering.retain(|&(_, until)| now < until);
         let mut wound =
             |recovering: &mut Vec<_>, entity, center, damage, owner: Option<PlayerId>| {
@@ -140,16 +152,7 @@ impl Targets<'_, '_> {
                 continue;
             }
             let raw = if physical {
-                // A hinged gun can touch with either part, but takes or deals one hit.
-                let mut speed = 0_f32;
-                for part in body.parts() {
-                    for target in std::iter::once(entity).chain(barrel.map(GunBarrel::entity)) {
-                        if let Some(pair) = contacts.get(part, target) {
-                            speed = speed.max(collision_speed(pair, part, body.fall.approach));
-                        }
-                    }
-                }
-                box_damage(mass, speed * speed)
+                solved_damage(body, entity, barrel)
             } else {
                 let Some(normal) = contact(pos.0, unit.size.into()) else {
                     continue;
@@ -196,18 +199,24 @@ impl Targets<'_, '_> {
                 wound(&mut self.recovering, entity, pos.0, raw, thrower);
             }
         }
-        if faction == Some(hazards::proximity::PLAYER)
-            || speed2 <= crate::creature::BOX_DAMAGE_SPEED2
-        {
+        if faction == Some(hazards::proximity::PLAYER) {
             return;
         }
         for (entity, hp, mut mine) in &mut self.charges {
+            if !hp.alive() || self.recovering.iter().any(|&(id, _)| id == entity) {
+                continue;
+            }
             let bounds = mine.bounds();
-            if hp.alive()
+            let raw = if mine.rigid() {
+                solved_damage(body, entity, None)
+            } else if speed2 > crate::creature::BOX_DAMAGE_SPEED2
                 && contact(bounds.center(), bounds.size()).is_some()
-                && !self.recovering.iter().any(|&(id, _)| id == entity)
             {
-                let raw = mine.box_contact(mass, speed2, &mut body.velocity.0);
+                mine.box_contact(mass, speed2, &mut body.velocity.0)
+            } else {
+                continue;
+            };
+            if raw > 0. {
                 wound(&mut self.recovering, entity, bounds.center(), raw, None);
             }
         }

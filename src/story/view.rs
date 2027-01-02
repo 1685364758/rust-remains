@@ -20,7 +20,7 @@ mod scene;
 pub(super) mod trial;
 use dialog::Dialog;
 
-pub(super) struct StoryView;
+pub(crate) struct StoryView;
 
 impl Plugin for StoryView {
     fn build(&self, app: &mut App) {
@@ -604,11 +604,13 @@ fn animate(
         .set_if_neq(BackgroundColor(Color::BLACK.with_alpha(state.blackout())));
     black.1.set_if_neq(GlobalZIndex(curtain_layer(&state)));
     for mut visible in &mut captions {
-        visible.set_if_neq(if menu.open || sats.planning() || lessons.active() {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        });
+        visible.set_if_neq(
+            if menu.open_for(crate::play::PlayerId::HOST) || sats.planning() || lessons.active() {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            },
+        );
     }
     let alpha = f32::from(state.hint.alpha).lerp(f32::from(state.hint.next_alpha()), state.phase);
     for mut hint in &mut hints {

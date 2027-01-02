@@ -324,7 +324,7 @@ impl Grip {
                 actor.support = None;
                 actor.ladder = 0;
                 battle.commands.entity(entity).insert(Thrown {
-                    room: battle.journey.at,
+                    room: battle.journey.scene.at,
                     force: damage * 0.5,
                     remaining: 30.,
                 });
@@ -424,7 +424,7 @@ pub(in crate::creature) fn wall_damage(
     )>,
 ) {
     for (entity, &id, mut flight, mut player, mut stats, mut bag, mut focus) in &mut players {
-        if !flight.active_in(journey.at) || stats.health <= 0. {
+        if !flight.active_in(journey.scene.at) || stats.health <= 0. {
             commands.entity(entity).remove::<Thrown>();
             continue;
         }
@@ -443,7 +443,7 @@ pub(in crate::creature) fn wall_damage(
         if room.protects_player() || flight.force <= 0. {
             continue;
         }
-        let protection = Protection::equipped(&bag, &catalog, &pip).during(&story);
+        let protection = Protection::equipped(&bag, &catalog, &pip).during(&story, id);
         let raw = scale * flight.force;
         let amount =
             protection.hit_with_impact(&mut player, &mut stats, raw, 2, &mut bag, &mut focus);

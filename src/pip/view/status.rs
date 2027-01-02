@@ -28,11 +28,15 @@ impl PlayedClock {
 
 pub(in crate::pip) fn animate_signs(
     menu: Res<Menu>,
-    mut clocks: Query<(&mut PlayedClock, &mut Text)>,
+    surface: surface::Surface,
+    mut clocks: Query<(Entity, &mut PlayedClock, &mut Text)>,
     time: Res<Time<Real>>,
-    mut signs: Query<(&Sign, &mut ImageNode)>,
+    mut signs: Query<(Entity, &Sign, &mut ImageNode)>,
 ) {
-    for (mut clock, mut text) in &mut clocks {
+    for (id, mut clock, mut text) in &mut clocks {
+        if !surface.owns(&menu, id) {
+            continue;
+        }
         let now = menu
             .saves
             .as_ref()
@@ -43,7 +47,10 @@ pub(in crate::pip) fn animate_signs(
         }
     }
     let frame = (time.elapsed_secs_f64() * f64::from(crate::room::REFERENCE_HZ)) as usize;
-    for (sign, mut image) in &mut signs {
+    for (id, sign, mut image) in &mut signs {
+        if !surface.owns(&menu, id) {
+            continue;
+        }
         let start = Vec2::Y * sign.size.y * (frame % sign.frames) as f32;
         let next = Some(Rect::from_corners(start, start + sign.size));
         if image.rect != next {

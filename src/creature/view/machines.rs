@@ -14,8 +14,8 @@ pub(super) fn attach(
     commands: &mut Commands,
     source: Entity,
     stats: &Stats,
-    arriving: bool,
     blend: &ScreenBlend,
+    appearance: impl Fn(&mut EntityCommands),
 ) -> bool {
     let rig = stats.rig;
     if stats.arm.is_empty()
@@ -49,8 +49,8 @@ pub(super) fn attach(
             part.insert(SpriteMaterial(blend.0.clone()));
         } else if rig == Rig::Bossdron {
             part.insert(PictureFilter::Discharge);
-        } else if arriving {
-            part.insert(Arriving(source));
+        } else {
+            appearance(&mut part);
         }
     };
     spawn(false);
@@ -277,12 +277,9 @@ pub(super) fn draw(
             Vec2::splat(scale * fx.scale / TILE),
         );
         frame.update(&mut sprite);
-        let tint = if part.field || carried {
-            Color::WHITE
-        } else {
-            room_tint
-        }
-        .with_alpha(alpha);
+        let tint = brain
+            .unit_tint(room_tint, carried || part.field)
+            .with_alpha(alpha);
         flip_and_tint(&mut sprite, facing < 0., tint);
         pose.set_if_neq(mounted(
             pivot.extend(z),
@@ -294,7 +291,7 @@ pub(super) fn draw(
 }
 
 #[derive(Component)]
-#[require(crate::play::Terrain)]
+#[require(crate::client::ViewEffect)]
 pub(super) struct Sequence {
     feet: Vec2,
     start: f64,

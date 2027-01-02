@@ -405,7 +405,7 @@ fn arrivals_receive_their_orders_once_before_the_fade() {
     assert_eq!(world.get::<Brain>(sent).unwrap().target, newer);
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
 pub(crate) struct Ripple {
     pub(crate) name: &'static str,
@@ -918,10 +918,7 @@ pub(super) fn alarms(
             Some(hostility),
         )
     };
-    let difficulty = players
-        .iter()
-        .find(|p| *p.0 == PlayerId::HOST)
-        .map_or(1., |(_, p, ..)| p.exertion.ear_mult);
+    let difficulty = players.first().map_or(1., |(_, p, ..)| p.exertion.ear_mult);
     for &event in events.read() {
         calls.broadcast(event);
     }

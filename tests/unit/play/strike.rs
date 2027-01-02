@@ -57,7 +57,7 @@ fn rear_kick_selects_wood_above_indestructible_steel() {
         elapsed: 0.,
     };
     let (props, bodies) = state.get(&world).unwrap();
-    let hit = contact(&actor, strike, room, &props, &bodies)
+    let hit = contact(&actor, strike, room, &props, &bodies, std::iter::empty())
         .first()
         .copied();
     assert!(
@@ -92,11 +92,11 @@ fn low_front_strike_samples_contact_again_after_windup() {
     let swing = actor.strike.unwrap();
     assert!(swing.low());
     assert!(
-        matches!(contact(&actor,swing,&room,&props,&bodies).first().copied(), Some(Impact::Creature{entity,..}) if entity == target)
+        matches!(contact(&actor,swing,&room,&props,&bodies,std::iter::empty()).first().copied(), Some(Impact::Creature{entity,..}) if entity == target)
     );
     world.get_mut::<Position>(target).unwrap().0.x = 6.;
     let (props, bodies) = state.get(&world).unwrap();
-    assert!(contact(&actor, swing, &room, &props, &bodies).is_empty());
+    assert!(contact(&actor, swing, &room, &props, &bodies, std::iter::empty()).is_empty());
 
     let data = &crate::content::CREATURES;
     let (body, pos) = fallen_target(data, vec2(2.35, 1.));
@@ -123,7 +123,14 @@ fn low_front_strike_samples_contact_again_after_windup() {
         .id();
     let (props, bodies) = state.get(&world).unwrap();
     aim_front(&mut actor, &room, &props);
-    let hits = contact(&actor, actor.strike.unwrap(), &room, &props, &bodies);
+    let hits = contact(
+        &actor,
+        actor.strike.unwrap(),
+        &room,
+        &props,
+        &bodies,
+        std::iter::empty(),
+    );
     assert_eq!(hits.len(), 3);
     assert!(hits.iter().any(|hit| matches!(hit, Impact::Switch(3, _))));
     world.despawn(switch);
@@ -153,7 +160,7 @@ fn low_front_strike_samples_contact_again_after_windup() {
     let swing = actor.strike.unwrap();
     assert!(!swing.low());
     assert!(
-        matches!(contact(&actor,swing,&room,&props,&bodies).first().copied(),Some(Impact::Creature{entity,..}) if entity == upper)
+        matches!(contact(&actor,swing,&room,&props,&bodies,std::iter::empty()).first().copied(),Some(Impact::Creature{entity,..}) if entity == upper)
     );
 }
 
@@ -192,7 +199,7 @@ fn a_closed_grate_stops_movement_but_leaves_the_target_exposed() {
     assert!(!room.clear_for(rail, Vec2::splat(0.5)));
     assert!(room.line_open(eye, point) && room.line_open(point, eye));
     let kick = |room: &Room| {
-        contact(&actor, strike, room, &props, &bodies)
+        contact(&actor, strike, room, &props, &bodies, std::iter::empty())
             .first()
             .copied()
     };
@@ -569,7 +576,10 @@ fn a_wild_phoenix_flees_from_a_small_hit_without_triggering_its_perch_or_rewardi
     let room = world.resource::<Room>().clone();
     // The active world and a newly loaded save may disagree about this perch.
     let mut loaded = Journey::default();
-    loaded.triggers.insert(format!("perch/{}/0", room.name));
+    loaded
+        .campaign
+        .triggers
+        .insert(format!("perch/{}/0", room.name));
     summon::wild::place(
         &mut world.commands(),
         &room,
@@ -586,7 +596,7 @@ fn a_wild_phoenix_flees_from_a_small_hit_without_triggering_its_perch_or_rewardi
             .next()
             .is_none()
     );
-    loaded.triggers.clear();
+    loaded.campaign.triggers.clear();
     summon::wild::place(
         &mut world.commands(),
         &room,
@@ -696,8 +706,12 @@ fn breaking_a_snare_releases_another_players_grip() {
 #[cfg(feature = "client")]
 #[test]
 #[ignore = "requires the compiled creatures and character rules"]
-fn environment_and_afflictions_both_award_enemy_xp() {
+fn environment_and_afflictions_both_award_enemy_xp_without_the_owner_present() {
     let (mut world, mut step, target, pos) = mortal_target();
+    *world
+        .query::<&mut PlayerId>()
+        .single_mut(&mut world)
+        .unwrap() = PlayerId(1);
     let obj = world.resource::<Room>().objects[0].clone();
     let xp = obj.defeat_xp();
     let other = spawn_target(&mut world, obj, pos, 1.);
@@ -952,7 +966,7 @@ fn recoverable_body_defers_xp_and_script_until_final_conversion() {
     world.resource_mut::<Room>().objects[0].id = "zombie9".into();
     spawn_guest(&mut world, pos);
     HitEffects {
-        owner: coop::GUEST,
+        owner: PlayerId(1),
         ..HitEffects::plain()
     }
     .silent_damage(&mut world.commands(), target, pos, 2., 100);
@@ -970,7 +984,7 @@ fn recoverable_body_defers_xp_and_script_until_final_conversion() {
     assert_eq!(events.len(), 1);
     assert!(matches!(
         events.iter_current_update_messages().next(),
-        Some(Trigger::Destroy(0, coop::GUEST))
+        Some(Trigger::Destroy(0, PlayerId(1)))
     ));
 
     // A trial wave keeps the physical death effect but skips revival.

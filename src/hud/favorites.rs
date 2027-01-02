@@ -4,7 +4,7 @@ use super::{PlayerId, PlayerView, UiFont, ViewOf, rect, spawn_readout};
 use crate::{
     catalog::{Id, Role},
     client::GuestView,
-    input::{SHORTCUT_ACTIONS, ViewButtons, rebind::shortcut_label},
+    input::{Bindings, SHORTCUT_ACTIONS, ViewButtons, rebind::shortcut_label},
     inventory::Inventory,
     pip::{Content, FitLine, Selector},
     pip_data::Align,
@@ -61,7 +61,9 @@ fn shortcut_banks_clear_the_injury_diagram_and_bottom_readouts() {
 pub(super) struct Overview(pub bool);
 
 #[derive(Component, Default)]
-struct Rows([Option<Cached>; SLOTS]);
+struct Rows {
+    entries: [Option<Cached>; SLOTS],
+}
 
 #[derive(Component, Default)]
 pub(crate) struct BottomReadout;
@@ -123,7 +125,8 @@ pub(super) fn visibility(
         let Ok((window, input)) = windows.get(view.0) else {
             continue;
         };
-        let Ok((&seat, sats, stats, selector)) = players.get(actors.owner) else {
+        let Ok((&seat, sats, stats, selector)) = players.get(actors.operator) else {
+            overview.set_if_neq(Overview(false));
             continue;
         };
         let edge = options.show_favorites
@@ -132,10 +135,11 @@ pub(super) fn visibility(
                 .cursor
                 .is_some_and(|p| free_edge(p, window, ui.0, &readouts, seat));
         overview.set_if_neq(Overview(
-            (edge || !hud.menu.open && selector.showing_gear())
-                && hud.controls_visible(stats)
-                && !hud.menu.unfocused
-                && !lessons.active()
+            actors.operator == actors.owner
+                && (edge || selector.showing_gear())
+                && hud.controls_visible(seat, stats)
+                && (edge || !hud.menu.open_for(seat))
+                && (seat != PlayerId::HOST || !hud.menu.unfocused && !lessons.active())
                 && !sats.planning(),
         ));
     }
@@ -205,20 +209,25 @@ fn draw(
     server: Res<Artwork>,
     font: Res<UiFont>,
 ) {
-    let keys_changed = c.keys.is_changed();
     for (camera, actors, overview, mut rows) in &mut views {
-        if !overview.0 && !overview.is_changed() {
+        if !overview.0 {
+            if overview.is_changed() {
+                for cached in rows.entries.iter_mut().filter_map(Option::take) {
+                    commands.entity(cached.root).despawn();
+                }
+            }
             continue;
         }
-        let Ok((bag, stats)) = players.get(actors.owner) else {
+        let Ok((bag, stats)) = players.get(actors.operator) else {
             continue;
         };
-        let cooldowns_only = !overview.is_changed() && !bag.is_changed() && !keys_changed;
+        let keys = c.keys.as_ref();
+        let cooldowns_only = !overview.is_changed() && !bag.is_changed() && !c.keys.is_changed();
         if cooldowns_only && !stats.is_changed() {
             continue;
         }
         let quantities = c.item_counts(&bag, (1..=SLOTS as u8).filter_map(|slot| bag.slot(slot)));
-        for (i, previous) in rows.0.iter_mut().enumerate() {
+        for (i, previous) in rows.entries.iter_mut().enumerate() {
             if cooldowns_only
                 && !matches!(
                     previous.as_ref().and_then(|row| row.count),
@@ -228,7 +237,7 @@ fn draw(
                 continue;
             }
             let slot = i as u8 + 1;
-            let next = overview.0.then(|| bag.slot(slot)).flatten().map(|id| {
+            let next = bag.slot(slot).map(|id| {
                 let row = Row {
                     id,
                     slot: Some(slot),
@@ -241,7 +250,7 @@ fn draw(
                 };
                 (row, count)
             });
-            if !keys_changed
+            if !c.keys.is_changed()
                 && previous.as_ref().map(|old| (old.id, old.count))
                     == next.as_ref().map(|(row, count)| (row.id, *count))
             {
@@ -259,7 +268,7 @@ fn draw(
                 origin.left = Val::Auto;
             }
             let root = spawn_readout(&mut commands, camera, (origin, GlobalZIndex(19)))
-                .with_children(|parent| row.paint(parent, &c, &server, &font, count, false))
+                .with_children(|parent| row.paint(parent, (&c, keys), &server, &font, count, false))
                 .id();
             *previous = Some(Cached {
                 root,
@@ -285,13 +294,20 @@ impl Row {
         server: &Artwork,
         font: &UiFont,
     ) {
-        self.paint(parent, c, server, font, count.map(Readout::Quantity), true);
+        self.paint(
+            parent,
+            (c, &c.keys),
+            server,
+            font,
+            count.map(Readout::Quantity),
+            true,
+        );
     }
 
     fn paint(
         &self,
         parent: &mut ChildSpawnerCommands,
-        c: &Content,
+        (c, keys): (&Content, &Bindings),
         server: &Artwork,
         font: &UiFont,
         count: Option<Readout>,
@@ -352,7 +368,7 @@ impl Row {
         };
         label(c.name(self.id), -117.55, name_width, Align::Left, mint);
         if let Some(slot) = self.slot {
-            let key = shortcut_label(&c.keys, slot);
+            let key = shortcut_label(keys, slot);
             label(&key, -218.5, 63., Align::Right, Color::srgb_u8(255, 255, 0));
         }
         if let Some(count) = count {

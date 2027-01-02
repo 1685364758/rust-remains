@@ -88,7 +88,9 @@ impl Settings {
         app.insert_resource(self.bindings.clone())
             .insert_resource(self.game)
             .insert_resource(self.audio);
-        app.world_mut().resource_mut::<Menu>().new_game_appearance = self.appearance;
+        if let Some(mut menu) = app.world_mut().get_resource_mut::<Menu>() {
+            menu.new_game_appearance = self.appearance;
+        }
         // A command-line language only lasts for this run. Persist actual menu choices.
         let mut active = app
             .world()
@@ -98,7 +100,7 @@ impl Settings {
             Last,
             move |mut commands: Commands,
                   files: Option<Res<Files>>,
-                  menu: Res<Menu>,
+                  menu: Option<Res<Menu>>,
                   bindings: Res<Bindings>,
                   game: Res<GameOptions>,
                   audio: Res<Mix>,
@@ -116,21 +118,27 @@ impl Settings {
                     self.bindings.clone_from(&bindings);
                     changed = true;
                 }
-                if (quitting || !menu.open) && self.game != *game {
+                if (quitting || menu.as_ref().is_none_or(|m| !m.open)) && self.game != *game {
                     self.game = *game;
                     changed = true;
                 }
-                if (quitting || !menu.adjusting()) && self.audio != *audio {
+                if (quitting || menu.as_ref().is_none_or(|m| !m.adjusting()))
+                    && self.audio != *audio
+                {
                     self.audio = *audio;
                     changed = true;
                 }
-                if self.appearance != menu.new_game_appearance {
+                if let Some(menu) = &menu
+                    && self.appearance != menu.new_game_appearance
+                {
                     self.appearance = menu.new_game_appearance;
                     changed = true;
                 }
                 if changed && let Err(error) = self.write(&path) {
                     warn!("Unable to write {}: {error}", path.display());
-                    commands.queue(report_write_failure);
+                    if menu.is_some() {
+                        commands.queue(report_write_failure);
+                    }
                 }
             },
         );

@@ -372,7 +372,7 @@ pub(super) fn animate(
                 players.iter().any(|(.., f)| f.carried == Some(entity)),
                 players
                     .iter()
-                    .filter(|_| !story.control_locked())
+                    .filter(|(id, ..)| !story.controls(**id))
                     .map(|(id, actor, stats, _)| (**id, &**actor, &**stats)),
             ) else {
                 continue;
@@ -542,7 +542,7 @@ fn a_departed_mine_finishes_its_fuse_or_chains_once_from_a_lethal_hit() {
                 (blast.damage * effects.blast_scale(1.), Vec2::ZERO),
                 None,
                 None,
-                &stats,
+                Some(&stats),
             )
             .map_or(0., |hit| hit.amount)
     };
@@ -690,10 +690,10 @@ pub(super) fn step(
             }
             // Self-levitation (levit) still makes contact. Only true flight
             // (isFly) bypasses spikes.
-            if out.story.control_locked() {
-                continue;
-            }
             for (player, senses) in &mut players {
+                if out.story.controls(*player.id) {
+                    continue;
+                }
                 let actor = &player.actor;
                 let stats = &player.stats;
                 if actor.flying() || stats.health <= 0. || stats.trap_tier() == 0 {
@@ -748,13 +748,11 @@ pub(super) fn step(
             unit.at(unit.position.0, &room, species, (&out.data, &out.catalog))
                 .caught(&mut out.commands, time.elapsed_secs_f64(), &mut jaws);
         } else {
-            if out.story.control_locked() {
-                continue;
-            }
             let Some((player, senses)) = players
                 .iter_mut()
                 .filter(|(p, senses)| {
-                    p.stats.health > 0.
+                    !out.story.controls(*p.id)
+                        && p.stats.health > 0.
                         && senses.accepts_box()
                         && jaws.overlaps(p.actor.bounds(&room))
                         && jaws.catches(proximity::PLAYER, p.stats.trap_tier())
@@ -796,8 +794,8 @@ pub(super) fn step(
 }
 
 impl Feedback<'_, '_> {
-    pub(super) fn protection(&self, bag: &Inventory) -> health::Protection<'_> {
-        health::Protection::equipped(bag, &self.catalog, &self.data).during(&self.story)
+    pub(super) fn protection(&self, id: PlayerId, bag: &Inventory) -> health::Protection<'_> {
+        health::Protection::equipped(bag, &self.catalog, &self.data).during(&self.story, id)
     }
 
     pub(super) fn hurt(
@@ -819,7 +817,9 @@ impl Feedback<'_, '_> {
             focus,
         } = target;
         let middle = actor.center(room);
-        let wound = self.protection(bag).hit(actor, stats, hit, bag, focus);
+        let wound = self
+            .protection(**id, bag)
+            .hit(actor, stats, hit, bag, focus);
         let amount = wound.amount();
         self.numbers.write(CombatNumber {
             kind: hit.number(**id),

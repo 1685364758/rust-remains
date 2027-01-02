@@ -567,14 +567,14 @@ fn summoned_moon_waits_outside_restricted_rooms_without_taking_hits() {
     assert!(world.run_system_once(touch).unwrap().is_some());
     assert_eq!(health(&world), hp - 6.);
     world.resource_mut::<Room>().pet_off = true;
-    world.resource_mut::<Journey>().at = [1, 0, 0];
+    world.resource_mut::<Journey>().scene.at = [1, 0, 0];
     world.run_system_once(pet::enter).unwrap();
     assert_eq!(ray(&mut world), None);
     assert_eq!(world.run_system_once(touch).unwrap(), None);
     detonate(&mut world, vec2(3., 2.), 0.);
     assert_eq!(health(&world), hp - 6.);
     let notices = crate::local::<Focus>(&world).notices.len();
-    world.resource_mut::<Journey>().at = [2, 0, 0];
+    world.resource_mut::<Journey>().scene.at = [2, 0, 0];
     world.run_system_once(pet::enter).unwrap();
     assert_eq!(crate::local::<Focus>(&world).notices.len(), notices);
 
@@ -582,7 +582,7 @@ fn summoned_moon_waits_outside_restricted_rooms_without_taking_hits() {
     // must still place it by its owner, even after multiple forbidden rooms.
     world.run_system_once(call_moon).unwrap();
     world.resource_mut::<Room>().pet_off = false;
-    world.resource_mut::<Journey>().at = [0, 0, 0];
+    world.resource_mut::<Journey>().scene.at = [0, 0, 0];
     world.get_mut::<Player>(player).unwrap().feet.x = 4.;
     world.run_system_once(pet::enter).unwrap();
     let body = world.get::<Shield>(pet).unwrap();
