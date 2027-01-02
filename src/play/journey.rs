@@ -901,6 +901,7 @@ impl Journey {
                 obj.trap = Some(crate::room::Trap::mine(rank));
             }
             obj.initialize_unit(None);
+            obj.assign_garrison(&room.region);
             if let Some(actor) = &mut obj.actor {
                 actor.choose_gear(rng);
                 // Location.createUnit checks @trigger when generating the

@@ -52,6 +52,16 @@ pub(crate) struct Hostility {
 }
 
 impl Object {
+    // Fort Rocks deploys Legion zebras and Rangers alongside its security.
+    pub(crate) fn assign_garrison(&mut self, region: &str) {
+        if region == "art"
+            && matches!(Group::of_id(&self.id), Some(Group::Zebras | Group::Rangers))
+            && let Some(actor) = &mut self.actor
+        {
+            actor.deployed_by = Some(Group::FortGuard);
+        }
+    }
+
     // Direct fire, weapon strokes and targeting use the same allegiance.
     // Blasts and environmental hazards resolve their own area effects.
     pub(crate) fn direct_player_target(&self) -> bool {
@@ -132,6 +142,7 @@ pub enum Group {
     Zebras,
     Enclave,
     Rangers,
+    FortGuard,
     Robots,
     Turrets,
 }
@@ -183,8 +194,7 @@ impl Group {
             | (_, Residents)
             | (Player, Companions)
             | (Companions, Player)
-            | (Robots, Turrets)
-            | (Turrets, Robots) => Allied,
+            | (FortGuard | Robots | Turrets, FortGuard | Robots | Turrets) => Allied,
             (Player, _) | (_, Player) => Rival,
             (TrainingTargets, _) | (_, TrainingTargets) => Neutral,
             (Companions, _) | (_, Companions) => Rival,
@@ -214,11 +224,11 @@ impl Group {
                         | Fish
                         | Ghouls
                         | Occult,
-                    Raiders | Slavers | Griffons | Zebras | Enclave | Rangers
+                    Raiders | Slavers | Griffons | Zebras | Enclave | Rangers | FortGuard
                 )
-                | (Raiders | Slavers, Zebras | Enclave | Rangers)
+                | (Raiders | Slavers, Zebras | Enclave | Rangers | FortGuard)
                 | (Zebras, Enclave | Rangers)
-                | (Enclave, Rangers)
+                | (Enclave, Rangers | FortGuard)
         )
     }
 

@@ -1046,6 +1046,38 @@ pub(super) fn test_shot(
 }
 
 #[test]
+#[ignore = "requires the compiled Fort Rocks map"]
+fn fort_rocks_guards_ally_with_security_without_sharing_robot_sight() {
+    use Group::*;
+    let (journey, entry) =
+        crate::play::Journey::enter(crate::content::test_land("art"), None).unwrap();
+    let placements = std::iter::once(&entry)
+        .chain(journey.region.rooms.values())
+        .flat_map(|room| &room.objects);
+    for species in [Zebras, Rangers] {
+        let guard = placements
+            .clone()
+            .find(|o| Group::of_id(&o.id) == Some(species))
+            .unwrap();
+        let group = Group::of(guard).unwrap();
+        assert_eq!(group, FortGuard);
+        assert!(group.rival(Group::Player));
+        for security in [Robots, Turrets] {
+            assert!(security.allied(group));
+            assert!(!security.shares_sight_with(group));
+            let shot = test_shot(Vec2::ZERO, Vec2::X, 4, Some(security), 0);
+            assert!(!shot.can_hit_living(
+                0,
+                guard,
+                Some(guard.offender(0)),
+                &crate::content::CREATURES
+            ));
+        }
+    }
+    assert!(Zebras.rival(Rangers));
+}
+
+#[test]
 fn incoming_fire_reaches_the_facing_edge_only_after_clearing_both_rooms() {
     let (mut world, mut state) = empty_range();
     let obstacles = state.get_mut(&mut world).unwrap();

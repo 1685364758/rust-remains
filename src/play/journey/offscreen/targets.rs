@@ -468,7 +468,7 @@ impl Targets<'_> {
                 burst::Splash::Container(_) => {
                     self.container(index, hit.force * exposure.scale, hit.effects.owner, out)
                 }
-                burst::Splash::Unit(_) => {
+                burst::Splash::Unit { .. } => {
                     self.resolve_hit(
                         index,
                         Contact::Burst {

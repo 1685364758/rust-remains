@@ -167,6 +167,7 @@ impl Room {
     pub(crate) fn prepare_arrival(&self, obj: &mut Object, difficulty: f32) {
         self.roll_arrival(obj, difficulty);
         obj.initialize_unit(Some(difficulty));
+        obj.assign_garrison(&self.region);
         if let Some(actor) = &mut obj.actor {
             actor.gear.retain(|choice| choice.difficulty <= difficulty);
         }

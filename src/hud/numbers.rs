@@ -1,5 +1,4 @@
-//! Unit.damage and visualNumb. Keep the first hit's world position while
-//! the text, in screen units, accumulates damage to the same target.
+//! Unit.damage and visualNumb. Accumulate hits at the first visible contact.
 use crate::{
     options::{DamageDisplay, GameOptions},
     pip_data::PipData,
@@ -144,7 +143,13 @@ impl Number {
 
     // A later critical can enlarge a label, but never changes the first
     // hit's frame (and therefore its normal or sneak color).
-    fn accumulate(&mut self, hit: &CombatNumber) -> bool {
+    fn accumulate(&mut self, hit: &CombatNumber, in_view: impl Fn(Vec2) -> bool) -> bool {
+        // A moving target can keep a group alive after the first hit scrolls
+        // away. Only a new visible hit can bring the total back on screen.
+        if !in_view(self.point(hit.time)) && in_view(hit.center) {
+            self.origin = hit.center;
+            self.born = hit.time;
+        }
         self.total += hit.amount;
         self.last = hit.time;
         self.contact = hit.time;
@@ -263,7 +268,11 @@ pub(super) fn draw(
                 if !hit.kind.direct_damage() {
                     continue;
                 }
-                let enlarge = number.accumulate(hit);
+                let enlarge = number.accumulate(hit, |point| {
+                    camera
+                        .world_to_ndc(tr, point.extend(0.))
+                        .is_some_and(|p| p.truncate().abs().max_element() <= 1.)
+                });
                 let mut label = commands.entity(number.entity);
                 label.insert(Text::new(number.total.round().to_string()));
                 if enlarge {
@@ -385,7 +394,7 @@ fn blocked_damage_extends_the_group_without_repainting_a_sneak_hit() {
     assert_eq!(number.last, first.time);
     assert_eq!(number.kind, first.kind);
     assert!(number.groups(&next));
-    assert!(number.accumulate(&next));
+    assert!(number.accumulate(&next, |_| true));
     assert_eq!(number.total, 9.);
     assert_eq!(number.kind.style(), "numb2");
 
@@ -426,13 +435,38 @@ fn a_player_critical_enlarges_the_same_damage_group_only_once() {
     ] {
         let next = hit(kind, frame);
         assert!(number.groups(&next));
-        assert_eq!(number.accumulate(&next), enlarge);
+        assert_eq!(number.accumulate(&next, |_| true), enlarge);
         assert!(number.kind.critical());
         assert_eq!(number.kind.style(), "numb2");
     }
     assert_eq!(number.total, 20.);
     assert!(number.groups(&hit(Miss(id), 32.)));
     assert!(!number.groups(&hit(Player(id), 35.)));
+}
+
+#[test]
+fn a_visible_hit_recovers_an_offscreen_total_without_tracking_each_shot() {
+    let mut hit = CombatNumber {
+        kind: NumberKind::Creature {
+            target: Entity::PLACEHOLDER,
+            critical: false,
+            sneak: false,
+        },
+        center: vec2(150., 30.),
+        time: 0.,
+        amount: 800.,
+    };
+    let mut number = Number::new(Entity::PLACEHOLDER, &hit, Vec2::ZERO, Vec2::ZERO);
+    let visible = |p: Vec2| p.x < 144.;
+    for x in [149., 120., 115.] {
+        hit.time += 0.2;
+        hit.center.x = x;
+        hit.amount = 20.;
+        assert!(number.groups(&hit));
+        number.accumulate(&hit, visible);
+    }
+    assert_eq!(number.origin.x, 120.);
+    assert_eq!(number.total, 860.);
 }
 
 #[test]

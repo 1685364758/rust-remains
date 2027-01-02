@@ -1591,6 +1591,7 @@ impl JourneySave {
             if room.trial.is_none() {
                 for obj in &mut room.objects {
                     obj.initialize_unit(None);
+                    obj.assign_garrison(&room.region);
                 }
             }
         }
