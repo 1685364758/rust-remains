@@ -388,7 +388,7 @@ pub(super) fn advance(
     key: RoomKey,
     motion: &mut RoomMotion,
     dt: f32,
-    ear: Option<offscreen::Earshot>,
+    ear: Option<&offscreen::Earshot>,
     sounds: &mut Vec<SpatialCue>,
     data: &crate::pip_data::PipData,
 ) {
@@ -506,7 +506,15 @@ fn a_cached_pickup_uses_the_new_impulse_for_its_landing_sound() {
         offscreen::Earshot::between(&journey, Some(&active), key, (journey.scene.at, Vec2::ZERO));
     let mut sounds = Vec::new();
     let dt = 1. / crate::SIMULATION_HZ as f32;
-    advance(&mut journey, key, &mut motion, dt, ear, &mut sounds, &data);
+    advance(
+        &mut journey,
+        key,
+        &mut motion,
+        dt,
+        ear.as_ref(),
+        &mut sounds,
+        &data,
+    );
     assert!(
         sounds
             .iter()

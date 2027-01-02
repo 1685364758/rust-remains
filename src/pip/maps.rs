@@ -228,8 +228,8 @@ pub(super) fn populate(
     panels: Query<Entity, Added<Panel>>,
     m: Res<Menu>,
     surface: surface::Surface,
-    (room, journey, vision): (Res<Room>, Res<Journey>, Operator<&Vision>),
-    player: Operator<&Player>,
+    (room, journey): (Res<Room>, Res<Journey>),
+    players: Query<(&Player, &Vision)>,
     props: Query<(&Prop, &Position)>,
     art: Res<crate::vector::Artwork>,
     mut images: ResMut<Assets<Image>>,
@@ -240,6 +240,9 @@ pub(super) fn populate(
         panels.single().ok()
     };
     let Some(panel) = panel else { return };
+    let Some((player, vision)) = selected(players, m.actor) else {
+        return;
+    };
     let rooms = || {
         std::iter::once((journey.scene.at, room.as_ref()))
             .chain(journey.region.rooms.iter().map(|(at, r)| (*at, r)))
@@ -268,7 +271,7 @@ pub(super) fn populate(
         } else {
             &resting
         };
-        floor.paint(r, at, origin(at), &vision, &journey, positions);
+        floor.paint(r, at, origin(at), vision, &journey, positions);
     }
     let center = player.center(&room);
     let at = origin(journey.scene.at).as_vec2() + vec2(center.x, room.rows as f32 - center.y);

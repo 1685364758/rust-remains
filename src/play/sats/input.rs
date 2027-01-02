@@ -92,12 +92,16 @@ impl Sats {
 #[cfg(feature = "client")]
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Planner<'w, 's> {
-    state: crate::pip::Operator<'w, 's, &'static mut Sats>,
-    pub(crate) focus: crate::pip::Operator<'w, 's, &'static mut Focus>,
     keys: Res<'w, Bindings>,
-    vision: crate::pip::Operator<'w, 's, &'static vision::Vision>,
-    aim: crate::pip::Operator<'w, 's, &'static ranged::Aim>,
-    swing: crate::pip::Operator<'w, 's, &'static swing::Swing>,
+    aim: Query<
+        'w,
+        's,
+        (
+            &'static vision::Vision,
+            &'static ranged::Aim,
+            &'static swing::Swing,
+        ),
+    >,
     camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), crate::client::MainCamera>,
     targets: Targets<'w, 's>,
 }
@@ -118,49 +122,38 @@ pub(super) struct Targets<'w, 's> {
 
 #[cfg(feature = "client")]
 impl Planner<'_, '_> {
-    pub(crate) fn inventory_controls(&mut self) -> (&mut Focus, &mut Sats) {
-        (&mut self.focus, &mut self.state)
-    }
-
-    pub(crate) fn active(&self) -> bool {
-        self.state.planning
-    }
-
-    pub(crate) fn cursor(&mut self, pos: Option<Vec2>) {
-        if self.active() {
+    pub(crate) fn cursor(&self, state: &mut Sats, pos: Option<Vec2>) {
+        if state.planning {
             let point = pos.and_then(|pos| {
                 let (camera, tr) = self.camera.single().ok()?;
                 camera.viewport_to_world_2d(tr, pos).ok()
             });
-            self.state.screen.point_at(point);
+            state.screen.point_at(point);
         }
     }
 
+    // In co-op the simulation plans shots from the actor's command stream.
     pub(crate) fn press(
         &mut self,
         button: InputButton,
         cursor: Option<Vec2>,
-        player: &Player,
-        bag: &Inventory,
-        stats: &Vitals,
+        actor: (&Player, &Inventory, &Vitals),
+        (focus, state): (&mut Focus, &mut Sats),
     ) -> bool {
         let action = self.keys.0.get(&button).copied();
-        if !self.active() {
+        if !state.planning {
             if action != Some(Action::Sats) {
                 return false;
             }
-            if let Some((id, screen)) = self.targets.scan(
-                (player, bag, stats),
-                (&self.vision, &self.aim, &self.swing),
-                &mut self.focus,
-            ) {
-                self.state.open(id, screen, &mut self.focus);
+            if let Some((id, screen)) = self.targets.scan(actor, self.aim.single().unwrap(), focus)
+            {
+                state.open(id, screen, focus);
             }
-            self.cursor(cursor);
-            return self.active();
+            self.cursor(state, cursor);
+            return state.planning;
         }
-        self.cursor(cursor);
-        self.state.command(action, &mut self.focus);
+        self.cursor(state, cursor);
+        state.command(action, focus);
         true
     }
 }

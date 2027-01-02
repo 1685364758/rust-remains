@@ -1317,6 +1317,8 @@ fn activate(
         (Kind::Terminal, "prob_help") => {
             if owner == PlayerId::HOST {
                 commands.write_message(crate::story::StoryRequest::TrialHelp);
+            } else {
+                focus.notify("info/coopStory");
             }
             return;
         }

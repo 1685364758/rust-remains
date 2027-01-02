@@ -213,11 +213,13 @@ pub(super) fn draw(
     menu: Res<Menu>,
     surface: surface::Surface,
     c: Content,
-    actor: Operator<(&Inventory, &mut Selector)>,
+    actor: Query<(&Inventory, &mut Selector)>,
     font: Res<UiFont>,
     server: Res<crate::vector::Artwork>,
 ) {
-    let (bag, mut selector) = actor.into_inner();
+    let Some((bag, mut selector)) = selected(actor, menu.actor) else {
+        return;
+    };
     if !selector.dirty {
         return;
     }

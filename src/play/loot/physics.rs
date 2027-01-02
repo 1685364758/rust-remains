@@ -204,7 +204,7 @@ pub(in crate::play) fn pit_receipts(
     for (entity, drop) in &fallen {
         let (mut collector, recipient) = recover_at(
             &mut players,
-            Some((&room, drop.center())),
+            Pit::Here(&room, drop.center()),
             |id| drop.requested(id),
             (&mut rolls, &data, &catalog),
         );

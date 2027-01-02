@@ -329,6 +329,62 @@ fn missed_shot_brings_a_listener_to_the_exit_without_spotting_the_player() {
 }
 
 #[test]
+#[ignore = "requires the compiled inventory"]
+fn guest_in_another_room_keeps_shot_ownership_and_requested_pit_loot() {
+    let (mut main, ..) = strike::mortal_target();
+    let host = main
+        .query_filtered::<Entity, With<Player>>()
+        .single(&main)
+        .unwrap();
+    main.entity_mut(host)
+        .insert(crate::creature::Senses::with_socks());
+    let key = [3, 0, 0];
+    let owner = PlayerId(1);
+    let mut other = World::new();
+    let guest = other
+        .spawn((
+            owner,
+            Player::new(Vec2::X),
+            Vitals::new(main.resource::<PipData>().physiology),
+            Inventory::default(),
+        ))
+        .id();
+    other.init_resource::<coop::Session>();
+    other.resource_mut::<coop::Session>().seats = vec![None, Some(guest)];
+    main.init_resource::<active::Rooms>();
+    main.resource_mut::<active::Rooms>().live.insert(key, other);
+    let mut state = bevy::ecs::system::SystemState::<Effects>::new(&mut main);
+    let fx = &mut state.get_mut(&mut main).unwrap();
+    let (at, shooter) = participant(&fx.players, fx.rooms.as_deref(), owner);
+    assert_eq!((at, shooter.actor.feet), (Some(key), Vec2::X));
+    let route = Neighbour {
+        key,
+        offset: Vec2::ZERO,
+        main: false,
+    };
+    assert!(!fx.pacified(Some(&route), None));
+    assert!(!fx.pacified(None, None));
+    let mut drop = Drop::discarded(
+        crate::room::LootSpec::test_item("potion_rat", [0.5; 2]),
+        Vec2::ZERO,
+        &mut fx.rolls.0,
+    );
+    drop.take(owner);
+    let drop = drop.retire(false, false);
+    let id = drop.item(&fx.catalog);
+    let (mut collector, recipient) = loot::recover_at(
+        &mut fx.players,
+        loot::Pit::Away(fx.rooms.as_deref_mut()),
+        |id| drop.requested(id),
+        (&mut fx.rolls, &fx.data, &fx.catalog),
+    );
+    fx.receipts.recover_drop(&drop, &mut collector, recipient);
+    assert_eq!(main.get::<Inventory>(host).unwrap().quantity(id), 0);
+    let world = &main.resource::<active::Rooms>().live[&key];
+    assert_eq!(world.get::<Inventory>(guest).unwrap().quantity(id), 1);
+}
+
+#[test]
 #[ignore = "requires the compiled creature tables"]
 fn exposure_reaches_its_next_tick_across_a_live_to_scheduled_crossing() {
     use bevy::ecs::system::RunSystemOnce;

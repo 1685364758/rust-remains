@@ -186,8 +186,12 @@ impl Session {
         self.ended = previous.ended;
     }
 
+    pub(crate) fn entity(&self, id: PlayerId) -> Option<Entity> {
+        self.seats.get(id.0 as usize).copied().flatten()
+    }
+
     pub(super) fn present(&self, id: PlayerId) -> bool {
-        self.seats.get(id.0 as usize).is_some_and(Option::is_some)
+        self.entity(id).is_some()
     }
 
     fn controls(&self, id: PlayerId) -> bool {
@@ -309,7 +313,7 @@ pub(crate) use journey::active::find_room;
 #[cfg(feature = "client")]
 pub(crate) fn view_visit(room: &World, owner: PlayerId) -> Option<(PlayerId, RoomVisit)> {
     let game = room.resource::<Session>();
-    let actor = game.seats[owner.0 as usize]?;
+    let actor = game.entity(owner)?;
     Some((owner, room.get::<Inbox>(actor)?.visit))
 }
 
@@ -585,8 +589,9 @@ fn capture(
 ) -> Arc<Snapshot> {
     // Doors, terrain edits and water use the same revision as sleeping rooms.
     // All clients reuse this map across acknowledgements and input replays.
-    game.collision
-        .take_if(|r| r.sight.revision != room.sight.revision);
+    game.collision.take_if(|r| {
+        r.sight.revision != room.sight.revision || r.objects.len() != room.objects.len()
+    });
     let map = game
         .collision
         .get_or_insert_with(|| Arc::new(room.clone()))
@@ -639,7 +644,7 @@ fn capture(
 #[derive(Component)]
 pub struct Client {
     pub(crate) cursor: Option<Vec2>,
-    pub bindings: Bindings,
+    pub(crate) separate_hover: bool,
     pub pickups: crate::options::PickupFilter,
     seat: PlayerId,
     buttons: Pending,
@@ -658,7 +663,7 @@ impl Client {
             seat,
             cursor: None,
             buttons: default(),
-            bindings: default(),
+            separate_hover: false,
             pickups: avatar.motor.input.pickups,
             sent: avatar.confirmed,
             menu: false,
@@ -682,10 +687,21 @@ impl Client {
     }
 
     pub fn button(&mut self, button: InputButton, state: ButtonState, cursor: Option<Vec2>) {
+        // Scripted controls and the second keyboard layout use the stock keys.
+        static DEFAULT: std::sync::LazyLock<Bindings> = std::sync::LazyLock::new(Bindings::default);
+        self.bound_button(button, state, cursor, &DEFAULT);
+    }
+
+    pub(crate) fn bound_button(
+        &mut self,
+        button: InputButton,
+        state: ButtonState,
+        cursor: Option<Vec2>,
+        keys: &Bindings,
+    ) {
         if !self.menu {
             let when = Duration::from_secs_f64(self.sent as f64 * f64::from(STEP));
-            self.buttons
-                .button(button, state, &self.bindings, when, cursor);
+            self.buttons.button(button, state, keys, when, cursor);
         }
     }
 
@@ -709,8 +725,8 @@ impl Client {
         self.pending.iter()
     }
 
-    /// At 64 Hz send this pair and two preceding pairs. Acknowledged
-    /// inputs have already left the queue.
+    /// Include the most recent unconfirmed steps so a lost input can be
+    /// recovered without waiting for a retransmission request.
     pub fn recent(&self) -> impl Iterator<Item = &Command> {
         self.pending
             .iter()
@@ -718,7 +734,7 @@ impl Client {
     }
 
     pub fn advance(&mut self, cursor: Option<Vec2>) -> &Command {
-        let hover = self.bindings.separate_hover();
+        let hover = self.separate_hover;
         let actions =
             self.buttons
                 .take_step(if self.menu { None } else { cursor }, hover, self.pickups);

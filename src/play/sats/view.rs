@@ -57,7 +57,6 @@ struct Overlay {
     last: Option<(Entity, u64)>,
     hovered: Option<Entity>,
     help_top: Option<f32>,
-    bindings: Option<Bindings>,
     panel: Option<Entity>,
     names: Vec<Entity>,
     analysis: Option<Entity>,
@@ -552,7 +551,7 @@ fn panel(
 
 fn overlay(
     mut commands: Commands,
-    players: Query<(&Sats, Option<&crate::play::coop::Client>)>,
+    players: Query<&Sats>,
     labels: Labels,
     layout: Layout,
     ui: Res<UiScale>,
@@ -571,8 +570,8 @@ fn overlay(
         let planning = players
             .get(actors.operator)
             .ok()
-            .filter(|(sats, _)| sats.planning());
-        let Some(((sats, client), origin, tile)) = planning
+            .filter(|sats| sats.planning());
+        let Some((sats, origin, tile)) = planning
             .and_then(|actor| Some((actor, canvas.point(Vec2::ZERO)?, canvas.tile_size()?)))
         else {
             if let Some(root) = overlay.panel.take() {
@@ -587,19 +586,13 @@ fn overlay(
             .find(|(_, parent)| roots.get(parent.parent()).is_ok_and(|v| v.0 == id))
             .map_or(Visibility::Hidden, |(v, _)| *v);
         let top = help_top(&layout.hud, boss);
-        let keys = client.map_or(labels.keys.as_ref(), |client| &client.bindings);
-        let rebound = if client.is_some() {
-            overlay.bindings.as_ref() != Some(keys)
-        } else {
-            labels.keys.is_changed()
-        };
-        if top != overlay.help_top || rebound || layout.language.is_changed() {
+        let keys = labels.keys.as_ref();
+        if top != overlay.help_top || labels.keys.is_changed() || layout.language.is_changed() {
             if let Some(root) = overlay.panel {
                 commands.entity(root).despawn();
             }
             *overlay = Overlay {
                 help_top: top,
-                bindings: client.map(|client| client.bindings.clone()),
                 ..default()
             };
         }

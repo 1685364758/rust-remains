@@ -547,7 +547,7 @@ impl ResidentsAtRest {
         key: RoomKey,
         room: &Room,
         frame: &mut dynamics::Step,
-        listener: Option<Earshot>,
+        listener: Option<&Earshot>,
         pulse: bool,
     ) {
         if pulse {
@@ -757,66 +757,70 @@ pub(in crate::play) fn active(journey: Res<Journey>) -> bool {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(in crate::play) struct Effects<'w, 's> {
     pub(super) players: loot::Recipients<'w, 's>,
+    pub(super) rooms: Option<ResMut<'w, active::Rooms>>,
     pub(super) data: Res<'w, PipData>,
     pub(super) catalog: Res<'w, Catalog>,
     art: Option<Res<'w, crate::pulse::PulseData>>,
     pub(super) species: Res<'w, CreatureData>,
     pub(super) rolls: ResMut<'w, LootRolls>,
     pub(super) sounds: MessageWriter<'w, SpatialCue>,
-    pub(super) camera: MessageWriter<'w, CameraImpulse>,
     pub(super) commands: Commands<'w, 's>,
     pub(super) receipts: loot::Receipts<'w>,
 }
 
+impl Effects<'_, '_> {
+    fn participants(&self) -> impl Iterator<Item = loot::Participant<'_>> {
+        loot::participants(&self.players, self.rooms.as_deref())
+    }
+
+    // A gunshot identifies the occupied room it came from. With no such
+    // route, an unattended siren can alert enemies to any party on the land.
+    fn pacified(&self, route: Option<&Neighbour>, brain: Option<&Brain>) -> bool {
+        let players = self.participants().filter_map(|(at, p)| {
+            route
+                .is_none_or(|r| at == r.remote())
+                .then_some((p.id, p.stats, p.senses))
+        });
+        crate::creature::Senses::party_pacifies(players, brain.map(|b| &b.hostility))
+    }
+}
+
 pub(super) fn participant<'a>(
     players: &'a loot::Recipients,
+    rooms: Option<&'a active::Rooms>,
     owner: PlayerId,
-) -> (&'a Player, &'a Vitals, &'a Inventory) {
-    let p = players
-        .iter()
-        .min_by_key(|p| (*p.id != owner, *p.id))
-        .expect("a running room has a player");
-    (p.actor, p.stats, p.bag)
+) -> loot::Participant<'a> {
+    loot::participants(players, rooms)
+        .min_by_key(|(_, p)| (*p.id != owner, *p.id))
+        .expect("a running land has a player")
 }
 
 pub(in crate::play) fn step(
     time: Res<Time<Fixed>>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
-    senses: Query<(&PlayerId, &Vitals, &crate::creature::Senses)>,
     live: Query<(&Brain, &Health)>,
     mut effects: Effects,
     mut sounds: Local<Vec<SpatialCue>>,
     seat: Option<Res<coop::Listening>>,
-    party: Option<Res<coop::Session>>,
-    mut rooms: Option<ResMut<active::Rooms>>,
     mut mines: Local<MineSamples>,
     mut field: Local<health::ExposureField>,
 ) {
     let journey = &mut *journey;
     // The local audio mix must not change how far the simulation hears alarms.
-    let lead = effects
-        .players
-        .iter()
-        .min_by_key(|p| (p.stats.health <= 0., *p.id))
-        .expect("a running room has a player");
+    let Some((here, lead)) = effects.participants().next() else {
+        return;
+    };
     let ear_mult = lead.stats.ear_mult();
     let hardcore = lead.stats.difficulty == 4;
-    let mut listener = (journey.scene.at, lead.actor.feet);
-    if let (Some(seat), Some(party)) = (seat, party) {
-        let id = party.observing(seat.0);
-        if let Some(p) = effects.players.iter().find(|p| *p.id == id) {
-            listener.1 = p.actor.feet;
-        } else if let Some((at, feet)) = rooms.as_ref().and_then(|rooms| {
-            rooms.live.iter().find_map(|(&at, room)| {
-                let actor = room.resource::<coop::Session>().seats[id.0 as usize]?;
-                Some((at, room.get::<Player>(actor)?.feet))
-            })
-        }) {
-            listener = (at, feet);
-        }
+    let mut listener = (here.unwrap_or(journey.scene.at), lead.actor.feet);
+    if let Some(seat) = seat
+        && let Some((at, p)) = effects.participants().find(|(_, p)| *p.id == seat.0)
+    {
+        listener = (at.unwrap_or(journey.scene.at), p.actor.feet);
     }
     let dt = time.delta_secs();
+    let mut recovered = effects.receipts.taken.get_cursor_current();
     let batch = journey.schedule.begin(journey.scene.at);
     let mut simulate = |land: &mut Journey, active: Option<&mut Room>, batch: &scheduler::Batch| {
         let frame = dynamics::Step {
@@ -824,7 +828,6 @@ pub(in crate::play) fn step(
             active,
             ear_mult,
             hardcore,
-            pacified: &|brain| traps::pacified(&senses, brain),
             listener,
             effects: &mut effects,
             sounds: &mut sounds,
@@ -837,8 +840,22 @@ pub(in crate::play) fn step(
     journey.step_evacuation(scheduler::OTHER_ROOMS - batch.keys().len(), |old, batch| {
         simulate(old, None, batch);
     });
+    if let Some(rooms) = effects.rooms.as_deref_mut() {
+        // The campaign consumes the trigger here; the recipient's HUD and
+        // shortcut selection consume the pickup in their own room.
+        for item in recovered.read(&effects.receipts.taken) {
+            if let Some(world) = rooms
+                .live
+                .values_mut()
+                .find(|w| w.resource::<coop::Session>().present(item.owner))
+            {
+                world.write_message(item.clone());
+            }
+        }
+    }
     if !sounds.is_empty() {
-        if let Some(room) = rooms
+        if let Some(room) = effects
+            .rooms
             .as_mut()
             .and_then(|rooms| rooms.live.get_mut(&listener.0))
         {
@@ -903,7 +920,8 @@ fn simulate_rooms(
         let mut residents = std::mem::take(entry);
         let first_event = residents.motion.pending.len();
         let mut impacts = std::mem::take(&mut residents.after.impacts);
-        let earshot = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
+        let edges = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
+        let earshot = edges.as_ref();
         let source = ScheduledRoom { key, earshot };
         with_targets(
             journey,
@@ -919,18 +937,27 @@ fn simulate_rooms(
         *journey.rooms.get_mut(&key).unwrap() = residents;
     }
     let mut pursuers = dynamics::Pursuers::default();
+    let frames = frame.dt * REFERENCE_HZ;
     for &key in batch.keys() {
-        let earshot = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
-        let Some(room) = journey.region.rooms.get_mut(&key) else {
+        let edges = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
+        let earshot = edges.as_ref();
+        let Some(entry) = journey.rooms.get_mut(&key) else {
             continue;
         };
-        let Some(entry) = journey.rooms.get_mut(&key) else {
+        entry.after.bells.retain_mut(|bell| {
+            if bell.pulse(frames)
+                && let Some(listener) = earshot
+            {
+                listener.siren(&mut frame, &journey.region, bell.origin);
+            }
+            bell.active()
+        });
+        let Some(room) = journey.region.rooms.get_mut(&key) else {
             continue;
         };
         if entry.motion.revision.is_none() {
             entry.motion.start_unvisited(room);
         }
-        let frames = frame.dt * REFERENCE_HZ;
         // As in the live room, the last fade tick consumes the unit's turn.
         // A fresh reserve or breach guard starts counting on the next step.
         let existing = room.objects.len();
@@ -951,14 +978,6 @@ fn simulate_rooms(
                 .arrivals
                 .insert(room.objects.len() - 1, Emergence::unalerted());
         }
-        entry.after.bells.retain_mut(|bell| {
-            if bell.pulse(frames)
-                && let Some(listener) = earshot
-            {
-                listener.siren(&mut frame, bell.origin);
-            }
-            bell.active()
-        });
         let pulse = entry.motion.status_clock.sample(frames, 1.);
         let active = frame.active.is_some();
         let scan = active && entry.after.scanned_objects < room.objects.len();
@@ -1075,7 +1094,7 @@ impl Window {
             },
         );
         if let Some(listener) = earshot {
-            listener.siren(frame, bell.origin);
+            listener.siren(frame, &journey.region, bell.origin);
         }
         if let Some(active) = frame.active.as_deref() {
             let effects = &frame.effects;
@@ -1085,23 +1104,43 @@ impl Window {
                 bell.origin,
                 &effects.species,
                 frame.hardcore,
-                frame.pacified,
+                |brain| effects.pacified(None, brain),
             );
         }
     }
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ScheduledRoom {
+pub(super) struct ScheduledRoom<'a> {
     pub(super) key: RoomKey,
-    pub(super) earshot: Option<Earshot>,
+    pub(super) earshot: Option<&'a Earshot>,
 }
 
-/// The active simulation and the listener need not be in the same room.
-#[derive(Clone, Copy)]
+/// Simulate every occupied neighbour, mix only for the current listener.
 pub(super) struct Earshot {
-    route: Option<(RoomKey, Vec2)>,
+    routes: smallvec::SmallVec<[Neighbour; 4]>,
     audio: Option<Projection>,
+}
+
+struct Neighbour {
+    key: RoomKey,
+    offset: Vec2,
+    main: bool,
+}
+
+impl Neighbour {
+    fn remote(&self) -> Option<RoomKey> {
+        (!self.main).then_some(self.key)
+    }
+
+    fn send(&self, effects: &mut Effects, event: impl Message) {
+        if self.main {
+            effects.commands.write_message(event);
+        } else {
+            let rooms = effects.rooms.as_mut().unwrap();
+            rooms.live.get_mut(&self.key).unwrap().write_message(event);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1120,37 +1159,44 @@ fn a_guest_hears_their_neighbour_without_rerouting_the_alarm() {
             .rooms
             .insert([x, 0, 0], crate::creature::tests::arena());
     }
+    map.set_occupied([3, 0, 0], true);
     let mix = |x| Earshot::between(&map, Some(&main), [x, 0, 0], ([3, 0, 0], Vec2::ZERO)).unwrap();
     let mut cues = Vec::new();
     let near_host = mix(1);
     near_host.play(&mut cues, Vec2::ZERO, "shot", 1.);
-    assert!(near_host.route.is_some() && cues.is_empty());
+    assert!(near_host.route([0; 3]).is_some() && cues.is_empty());
     for x in [2, 4] {
         let near_guest = mix(x);
-        assert!(near_guest.route.is_none());
+        assert!(near_guest.route([0; 3]).is_none());
+        assert!(near_guest.route([3, 0, 0]).is_some());
         near_guest.play(&mut cues, Vec2::ZERO, "shot", 1.);
     }
     assert!(cues[0].1.x < 0. && cues[1].1.x > 0.);
 }
 
 impl Earshot {
-    fn siren(self, frame: &mut dynamics::Step, origin: Vec2) {
+    fn route(&self, at: RoomKey) -> Option<&Neighbour> {
+        self.routes.iter().find(|r| r.key == at)
+    }
+
+    fn siren(&self, frame: &mut dynamics::Step, region: &Region, origin: Vec2) {
         let (sample, reach) = TrapVisual::Alarm.feedback();
         self.play(frame.sounds, origin, sample, 1.);
-        // The occupied neighbour hears a sound across the edge. It must
-        // not inherit the other room's alarm clock or reinforcement gates.
-        if let Some((_, offset)) = self.route
-            && frame.active.as_deref().is_some_and(|room| {
-                !room.base
-                    && !room.player_only_exits()
-                    && room.trial.is_none()
-                    && !room.has_live_boss()
-            })
-        {
-            frame
-                .effects
-                .commands
-                .write_message(crate::creature::Alarm::at(origin + offset, reach));
+        // Project only the sound. Leave the alarm clock and reserves in the source room.
+        for r in &self.routes {
+            let room = if r.main {
+                frame.active.as_deref().unwrap()
+            } else {
+                &region.rooms[&r.key]
+            };
+            if room.base || room.player_only_exits() || room.trial.is_some() || room.has_live_boss()
+            {
+                continue;
+            }
+            r.send(
+                frame.effects,
+                crate::creature::Alarm::at(origin + r.offset, reach),
+            );
         }
     }
 
@@ -1161,42 +1207,43 @@ impl Earshot {
         (at, listener): (RoomKey, Vec2),
     ) -> Option<Self> {
         let current = active?;
-        let main = journey.scene.at;
-        let [nx, ny, nz] = key;
-        let edge = |[x, y, z]: RoomKey, room: &Room| {
-            if nz != z {
-                return None;
+        let source = journey.region.rooms.get(&key)?;
+        let [x, y, z] = key;
+        let mut routes = smallvec::SmallVec::new();
+        let mut audio = None;
+        for dest in [[x - 1, y, z], [x + 1, y, z], [x, y - 1, z], [x, y + 1, z]] {
+            if !journey.occupied(dest) {
+                continue;
             }
-            match (nx - x, ny - y) {
-                (-1, 0) => Some(Vec2::NEG_X * journey.region.rooms.get(&key)?.columns as f32),
-                (1, 0) => Some(Vec2::X * room.columns as f32),
-                (0, -1) => Some(Vec2::Y * room.rows as f32),
-                (0, 1) => Some(Vec2::NEG_Y * journey.region.rooms.get(&key)?.rows as f32),
-                _ => None,
+            let main = dest == journey.scene.at;
+            let room = if main {
+                current
+            } else {
+                &journey.region.rooms[&dest]
+            };
+            let offset = match (x - dest[0], y - dest[1]) {
+                (-1, 0) => Vec2::NEG_X * source.columns as f32,
+                (1, 0) => Vec2::X * room.columns as f32,
+                (0, -1) => Vec2::Y * room.rows as f32,
+                _ => Vec2::NEG_Y * source.rows as f32,
+            };
+            routes.push(Neighbour {
+                key: dest,
+                offset,
+                main,
+            });
+            if dest == at {
+                audio = Some(Projection {
+                    offset,
+                    listener,
+                    scale: room.columns.max(room.rows) as f32,
+                });
             }
-        };
-        let offset = edge(main, current);
-        let audio = if at == main {
-            offset.map(|d| (d, current))
-        } else {
-            journey
-                .region
-                .rooms
-                .get(&at)
-                .and_then(|r| edge(at, r).map(|d| (d, r)))
         }
-        .map(|(offset, room)| Projection {
-            offset,
-            listener,
-            scale: room.columns.max(room.rows) as f32,
-        });
-        (offset.is_some() || audio.is_some()).then_some(Self {
-            route: offset.map(|d| (main, d)),
-            audio,
-        })
+        (!routes.is_empty()).then_some(Self { routes, audio })
     }
 
-    pub(super) fn play(self, out: &mut Vec<SpatialCue>, point: Vec2, key: &str, gain: f32) {
+    pub(super) fn play(&self, out: &mut Vec<SpatialCue>, point: Vec2, key: &str, gain: f32) {
         let Some(Projection {
             offset,
             listener,
@@ -1413,7 +1460,7 @@ fn contact_hazards(
 fn advance_timers(
     room: &mut Room,
     residents: &mut ResidentsAtRest,
-    earshot: Option<Earshot>,
+    earshot: Option<&Earshot>,
     frame: &mut dynamics::Step,
 ) {
     let after = &mut residents.after;
@@ -1541,10 +1588,11 @@ fn resolve_impacts(
                         .offscreen_feedback(bodies.room, &mut |sample, volume| {
                             listener.play(out.sounds, blast.hit.center, sample, volume)
                         });
-                    if shake > 0. && listener.route.is_some() {
-                        out.effects
-                            .camera
-                            .write(CameraImpulse(vec2(fastrand::f32() * 8. - 4., 0.8) * shake));
+                    if shake > 0. {
+                        let impulse = vec2(fastrand::f32() * 8. - 4., 0.8) * shake;
+                        for r in &listener.routes {
+                            r.send(out.effects, CameraImpulse(impulse));
+                        }
                     }
                 }
                 if !blast.hit.repeat && blast.hit.effects.credits_player() {
@@ -1597,7 +1645,6 @@ fn with_targets(
     let mut floor = Vec::new();
     let mut defeated = Vec::new();
     let mut bodies = Targets {
-        pacified: frame.pacified,
         earshot,
         protected: room.has_live_boss(),
         drops: journey
@@ -1628,7 +1675,7 @@ fn with_targets(
         let difficulty = journey.difficulty_at(&journey.region.rooms[&key], key, &effects.data);
         let room = journey.region.rooms.get_mut(&key).unwrap();
         for (index, center, owner) in defeated {
-            let (_, stats, bag) = participant(&effects.players, owner);
+            let (_, player) = participant(&effects.players, effects.rooms.as_deref(), owner);
             if let Some(request) = loot::offscreen_loot(
                 room,
                 index,
@@ -1638,8 +1685,8 @@ fn with_targets(
                 &mut effects.rolls,
                 &effects.data,
                 loot::Opener {
-                    stats,
-                    bag,
+                    stats: player.stats,
+                    bag: player.bag,
                     catalog: &effects.catalog,
                 },
                 &mut floor,
@@ -1661,9 +1708,8 @@ fn with_targets(
 
 struct Targets<'a> {
     drops: &'a mut [Drop],
-    pacified: &'a dyn Fn(Option<&Brain>) -> bool,
     protected: bool,
-    earshot: Option<Earshot>,
+    earshot: Option<&'a Earshot>,
     room: &'a mut Room,
     motion: &'a mut RoomMotion,
     units: &'a mut BTreeMap<usize, SleepingCreature>,

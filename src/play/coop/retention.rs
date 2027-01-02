@@ -230,7 +230,6 @@ pub fn resume(world: &mut World, id: PlayerId) -> bool {
     let entity = body.put(world, None);
     if let Some(local) = world.entity_mut(entity).take::<Client>() {
         let mut client = Client::new(id, snapshot(world));
-        client.bindings = local.bindings;
         client.pickups = local.pickups;
         world.entity_mut(entity).insert(client);
     }

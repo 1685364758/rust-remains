@@ -447,13 +447,22 @@ enum MenuMode {
     Defeat,
 }
 
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-pub(crate) struct OtherOperator;
-pub(crate) type Operator<'w, 's, D> = Single<'w, 's, D, Without<OtherOperator>>;
+// The standalone menu has a single operator. A local window names its
+// actor and window explicitly, even when two people share a room.
+fn selected<'w, 's, D: bevy::ecs::query::IterQueryData>(
+    query: Query<'w, 's, D>,
+    entity: Option<Entity>,
+) -> Option<D::Item<'w, 's>> {
+    match entity {
+        Some(id) => query.get_inner(id).ok(),
+        None => query.single_inner().ok(),
+    }
+}
 
 #[derive(Default, Resource)]
 pub(crate) struct Menu {
+    actor: Option<Entity>,
+    window: Option<Entity>,
     pub(crate) owner: PlayerId,
     pub(crate) camera: Option<Entity>,
     panels: [u32; 2],
@@ -1613,6 +1622,7 @@ struct Interaction<'w, 's> {
     #[deref]
     items: ItemEffects<'w, 's>,
     props: Query<'w, 's, crate::play::TargetBody>,
+    clients: Query<'w, 's, &'static mut crate::play::coop::Client>,
     story: Res<'w, StoryState>,
     session: Option<Res<'w, Session>>,
     mix: ResMut<'w, crate::sound::Mix>,
@@ -1665,7 +1675,7 @@ impl ItemEffects<'_, '_> {
         };
         match action {
             // Only the host can start a campaign dialogue or script.
-            Read | Rollup if owner != PlayerId::HOST => return Unchanged,
+            Read | Rollup if owner != PlayerId::HOST => return reject(focus, "info/coopItem"),
             ReturnRune => {
                 return match c.rune_target(&self.atlas, bag) {
                     Ok(_) => ConfirmReturn,
@@ -1799,7 +1809,7 @@ impl ItemEffects<'_, '_> {
                 }
             }
             Consume if owner != PlayerId::HOST && c.entry(id).difficulty_card.is_some() => {
-                return reject(focus, "info/noPoss");
+                return reject(focus, "info/coopItem");
             }
             Consume => {
                 let result =
@@ -2341,7 +2351,11 @@ impl Interaction<'_, '_> {
                 self.cue(2);
             }
             Target::Preference(option, true) => {
-                option.toggle(&mut self.options);
+                if let (options::Toggle::Pickup(rule), Some(actor)) = (option, m.actor) {
+                    self.clients.get_mut(actor).unwrap().pickups.toggle(rule);
+                } else {
+                    option.toggle(&mut self.options);
+                }
             }
             Target::Preference(_, false) | Target::Selector(_, None) => return,
             Target::Selector(selector, Some(step)) => {
@@ -2422,7 +2436,7 @@ struct WorldInput<'w, 's> {
     ui: Res<'w, UiScale>,
     sats: crate::play::sats::Planner<'w, 's>,
     events: MessageReader<'w, 's, WindowEvent>,
-    window: Operator<'w, 's, &'static Window>,
+    window: Query<'w, 's, &'static Window>,
     capture: ResMut<'w, UiCapture>,
     console: ResMut<'w, crate::client::console::Console>,
     lessons: ResMut<'w, Lessons>,
@@ -2451,9 +2465,11 @@ fn scripted_page(
     mut clock: ResMut<Time<Virtual>>,
     session: Option<Res<Session>>,
     c: Content,
-    actor: Operator<(&Inventory, &Vitals, &mut Selector)>,
+    actor: Query<(&Inventory, &Vitals, &mut Selector)>,
 ) {
-    let (bag, stats, mut selector) = actor.into_inner();
+    let Some((bag, stats, mut selector)) = selected(actor, menu.actor) else {
+        return;
+    };
     let owner = menu.owner;
     let mut sync_pause = |menu: &mut Menu| {
         if session.is_none() {
@@ -2586,17 +2602,24 @@ fn process(
     mut state: ResMut<Menu>,
     mut io: Interaction,
     c: Content,
-    mut actor: Operator<(
+    actor: Query<(
         &Player,
         &mut Inventory,
         &mut Vitals,
         &Controls,
         &mut Selector,
+        &mut Focus,
+        &mut crate::play::sats::Sats,
     )>,
 ) {
     let m = &mut *state;
-    let (player, bag, stats, controls, selector) = &mut *actor;
-    let window = *input.window;
+    let Some(mut actor) = selected(actor, m.actor) else {
+        return;
+    };
+    let (player, bag, stats, controls, selector, focus, sats) = &mut actor;
+    let Some(window) = selected(input.window, m.window) else {
+        return;
+    };
     let coop = input.session.is_some();
     m.played_secs = io.real.elapsed().as_secs();
     input.capture.through = None;
@@ -2643,7 +2666,7 @@ fn process(
     }
     for (event, id) in input.events.read_with_id() {
         let lesson = m.owner == PlayerId::HOST && input.lessons.blocks_play(&input.story);
-        if input.title.is_some() || m.open || (!coop && input.sats.active()) || lesson {
+        if input.title.is_some() || m.open || (!coop && sats.planning()) || lesson {
             input.capture.through = Some(id.id);
             selector.close();
         }
@@ -2724,7 +2747,7 @@ fn process(
                     m.journal.map.motion(point);
                 }
                 if !coop {
-                    input.sats.cursor(Some(p.position));
+                    input.sats.cursor(sats, Some(p.position));
                 }
                 if m.open {
                     m.point(&c.data);
@@ -2736,7 +2759,7 @@ fn process(
                 m.cursor = None;
                 scroll::cancel(m);
                 if !coop {
-                    input.sats.cursor(None);
+                    input.sats.cursor(sats, None);
                 }
                 m.pressed = None;
                 if m.open {
@@ -2820,13 +2843,7 @@ fn process(
                     m.pressed = Some((m.hover, button.button));
                     m.drag_swatch();
                 } else if m.pressed.take() == Some((m.hover, button.button)) {
-                    io.click(
-                        &c,
-                        m,
-                        button.button,
-                        (player, bag, stats),
-                        input.sats.inventory_controls(),
-                    );
+                    io.click(&c, m, button.button, (player, bag, stats), (focus, sats));
                 }
             }
             WindowEvent::KeyboardInput(key)
@@ -2863,7 +2880,7 @@ fn process(
                 if !pointer && !m.keys.insert(button) {
                     continue;
                 }
-                if coop && input.sats.active() {
+                if coop && sats.planning() {
                     continue;
                 }
                 if !coop
@@ -2871,9 +2888,8 @@ fn process(
                     && input.sats.press(
                         button,
                         m.cursor.map(|p| m.stage.pixel(p)),
-                        player,
-                        bag,
-                        stats,
+                        (player, bag, stats),
+                        (focus, sats),
                     )
                 {
                     continue;
@@ -2930,7 +2946,7 @@ fn process(
                             } else {
                                 "info/onlyExpl"
                             };
-                            input.sats.focus.notify(key);
+                            focus.notify(key);
                             continue;
                         }
                         let previous = bag.shortcut_items(slot);
@@ -2980,7 +2996,7 @@ fn process(
     }
     let lesson = m.owner == PlayerId::HOST && input.lessons.blocks_play(&input.story);
     if m.open
-        || input.sats.active()
+        || sats.planning()
         || !stats.can_attack()
         || m.unfocused
         || blocked
@@ -2999,7 +3015,7 @@ fn process(
         || selector.active();
     input.capture.modal = m.open || waiting || overlay;
     if !coop {
-        m.pause(&mut input.clock, waiting || overlay || input.sats.active());
+        m.pause(&mut input.clock, waiting || overlay || sats.planning());
     }
 }
 

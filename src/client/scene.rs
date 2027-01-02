@@ -3,7 +3,7 @@
 //! their World. Window-side objects contain just the data Bevy extracts.
 use super::*;
 use crate::{
-    input::ViewButtons,
+    input::{Bindings, ViewButtons},
     options::GameOptions,
     play::{RoomVisit, coop},
 };
@@ -71,6 +71,7 @@ pub(super) fn install(shell: &mut App, mut sim: App, windows: Windows<'_>) -> Re
     crate::sound::install_client(shell);
     shell
         .init_resource::<crate::input::UiCapture>()
+        .init_resource::<Bindings>()
         .init_resource::<GameOptions>()
         .insert_resource(Time::<Fixed>::from_hz(crate::SIMULATION_HZ.into()))
         .add_systems(PostStartup, move |world: &mut World| {
@@ -167,6 +168,7 @@ struct Drawing {
     schedules: Schedules,
     started: bool,
     language: Option<bevy::ecs::change_detection::Tick>,
+    keys: Option<bevy::ecs::change_detection::Tick>,
 }
 
 fn install_room(app: &mut App, materials: BodyMaterials, listener: coop::Listening) {
@@ -227,6 +229,7 @@ fn install_room(app: &mut App, materials: BodyMaterials, listener: coop::Listeni
         schedules,
         started: false,
         language: None,
+        keys: None,
     });
 }
 
@@ -415,12 +418,22 @@ fn draw_room(shell: &mut World, room: &mut World, draw: impl FnOnce(&mut World, 
         if drawing.language.replace(revision) != Some(revision) {
             room.resource_mut::<Language>().set_changed();
         }
+        // Local windows share one keyboard. Refresh a room only on entry or rebind.
+        let keys = shell.get_resource_ref::<Bindings>().unwrap();
+        if drawing.keys.replace(keys.last_changed()) != Some(keys.last_changed()) {
+            room.insert_resource((*keys).clone());
+        }
+        let before = room.get_resource_ref::<Bindings>().unwrap().last_changed();
         if !drawing.started {
             room.run_schedule(Startup);
             room.run_schedule(PostStartup);
             drawing.started = true;
         }
         draw(shell, room);
+        let keys = room.get_resource_ref::<Bindings>().unwrap();
+        if keys.last_changed() != before {
+            shell.resource_mut::<Bindings>().set_if_neq((*keys).clone());
+        }
         mem::swap(
             &mut *room.resource_mut::<Schedules>(),
             &mut drawing.schedules,

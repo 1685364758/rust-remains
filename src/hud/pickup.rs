@@ -419,13 +419,7 @@ fn draw(
         MessageReader<SpeakerLine>,
     ),
     mut views: Query<(Entity, &PlayerView, &Camera, &GlobalTransform, &mut Stack)>,
-    mut players: Query<(
-        &PlayerId,
-        &crate::motor::Player,
-        &Vitals,
-        &mut Focus,
-        Option<&crate::play::coop::Client>,
-    )>,
+    mut players: Query<(&PlayerId, &crate::motor::Player, &Vitals, &mut Focus)>,
     view: Source,
 ) {
     let now = view.time.elapsed_secs_f64();
@@ -492,7 +486,7 @@ fn draw(
             }
             true
         });
-        let Ok((&seat, player, stats, mut focus, client)) = operator else {
+        let Ok((&seat, player, stats, mut focus)) = operator else {
             continue;
         };
         let pickups = items
@@ -544,9 +538,7 @@ fn draw(
             .iter()
             .filter(|_| seat == PlayerId::HOST)
             .filter_map(|&(id, origin)| {
-                let text =
-                    view.story
-                        .remark(id, super::bindings(client, &view.bindings), &stats.name)?;
+                let text = view.story.remark(id, &view.bindings, &stats.name)?;
                 Some((text, SPEAKER, origin, Style::Remark))
             });
         // Both windows hear the same line with their own character's name.

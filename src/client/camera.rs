@@ -287,9 +287,13 @@ fn sky(
 
 // The planning cursor can stay still while the view underneath it moves.
 // Clicks are already resolved in First using the view the player clicked on.
-fn retarget(input: Single<&ViewButtons, With<PrimaryWindow>>, mut planner: Planner) {
-    if planner.active() {
-        planner.cursor(input.cursor);
+fn retarget(
+    input: Single<&ViewButtons, With<PrimaryWindow>>,
+    planner: Planner,
+    mut sats: Single<&mut crate::play::sats::Sats>,
+) {
+    if sats.planning() {
+        planner.cursor(&mut sats, input.cursor);
     }
 }
 

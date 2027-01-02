@@ -1,6 +1,10 @@
 kind,id,text
 info,takeStack,Found: @1 (@2)
-info,partyExit,Gather at the same exit.
+info,coopItem,Only the host can use this item.
+info,coopStory,Only the host can advance the story.
+info,coopFirst,Wait for the host to enter this room first.
+info,coopFloor,Only the host can take the team to the next floor.
+info,coopTravel,You can only travel to unlocked camps or the host’s current location.
 pip,currency,caps
 info_armor,socks,"Enemies other than bosses won't attack you unless provoked."
 pip,drugDuration,Chem duration

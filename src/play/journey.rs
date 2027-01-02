@@ -1968,6 +1968,9 @@ fn activate(
         journey.scene.last_spotted = visit.last_spotted;
         journey.scene.surface_ambush = visit.ambush;
     } else {
+        if let Some(floor) = journey.drops.get_mut(&journey.scene.at) {
+            floor.iter_mut().for_each(Drop::cancel_pickup);
+        }
         room.refresh_residents(journey, backtracking);
         journey.scene.surface_ambush = false;
         for unit in returning.creatures.values_mut() {
@@ -2074,7 +2077,7 @@ pub(super) fn cross(
         }
         if falling {
             if journey.boss_fight() && !room.camp_challenge() {
-                player.block_exit(&room, true);
+                player.block_exit(&room, true, "info/noOutLoc");
                 continue;
             }
             let Some((to, feet)) = journey.recall_point(&room) else {
@@ -2276,15 +2279,19 @@ impl PassengerItem<'_, '_> {
         };
         // Only the host may start an encounter. A guest leaving it does not
         // close its gates or settle it for the remaining players.
-        if journey.room_locked() && !matches!(passage.arrival, Arrival::Script)
-            || !host
-                && !journey.occupied(passage.to)
-                && journey.region.rooms[&passage.to].guarded_entry()
-        {
-            if host && !matches!(passage.arrival, Arrival::Crossing) {
-                self.focus.notify("info/noOutLoc");
+        let wait_for_host = !host
+            && !journey.occupied(passage.to)
+            && journey.region.rooms[&passage.to].guarded_entry();
+        if wait_for_host || journey.room_locked() && !matches!(passage.arrival, Arrival::Script) {
+            let reason = if wait_for_host {
+                "info/coopFirst"
             } else {
-                self.block_exit(room, passage.to[1] > journey.scene.at[1]);
+                "info/noOutLoc"
+            };
+            if host && !matches!(passage.arrival, Arrival::Crossing) {
+                self.focus.notify(reason);
+            } else {
+                self.block_exit(room, passage.to[1] > journey.scene.at[1], reason);
             }
             return None;
         }
@@ -2316,11 +2323,11 @@ impl PassengerItem<'_, '_> {
         Some(passage)
     }
 
-    fn block_exit(&mut self, room: &Room, descending: bool) {
+    fn block_exit(&mut self, room: &Room, descending: bool, reason: &'static str) {
         // A locked exit bounces a fall, but lets a climber wait or reverse.
         let hanging = descending && self.actor.ladder != 0;
         if !hanging || self.actor.previous.y > 0. || self.input.pressed(Action::Down) {
-            self.focus.notify("info/noOutLoc");
+            self.focus.notify(reason);
         }
         if descending && !hanging {
             self.actor.jump_from_edge(room);

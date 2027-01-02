@@ -642,12 +642,15 @@ pub(super) fn resolve(
                         };
                         (id, LandEntry::Checkpoint)
                     } else {
-                        if owner != PlayerId::HOST
-                            || !journey
-                                .campaign
-                                .runs
-                                .get(&room.region)
-                                .is_some_and(|r| r.cleared)
+                        if owner != PlayerId::HOST {
+                            player.focus.notify("info/coopFloor");
+                            continue;
+                        }
+                        if !journey
+                            .campaign
+                            .runs
+                            .get(&room.region)
+                            .is_some_and(|r| r.cleared)
                         {
                             player.focus.notify("info/noPoss");
                             continue;
@@ -709,20 +712,21 @@ pub(super) fn resolve(
                         // Guests can use the same merchants but never choose dialogue
                         // from their own inventory or accept story rewards.
                         let repair = obj.all_action == "adoc" && !journey.autodoc_repaired();
+                        let conversation = checkpoint.story.as_ref().and_then(|content| {
+                            content.conversation(
+                                &obj.id,
+                                &journey,
+                                &player.stats.progress,
+                                &player.inventory,
+                                &checkpoint.catalog,
+                            )
+                        });
                         if !guest_service {
                             // NPC.patient opens the eyes after recovery, not during treatment.
                             if obj.all_action == "patient" && journey.patient_recovered() {
                                 obj.opened = true;
                             }
-                            if let Some(content) = &checkpoint.story
-                                && let Some(id) = content.conversation(
-                                    &obj.id,
-                                    &journey,
-                                    &player.stats.progress,
-                                    &player.inventory,
-                                    &checkpoint.catalog,
-                                )
-                            {
+                            if let Some(id) = conversation {
                                 queue(id, Some(player));
                                 continue;
                             }
@@ -749,7 +753,7 @@ pub(super) fn resolve(
                                 continue;
                             }
                         } else if repair {
-                            // Only the host can repair a broken clinic.
+                            player.focus.notify("info/coopStory");
                             continue;
                         }
                         #[cfg(feature = "client")]
@@ -768,6 +772,9 @@ pub(super) fn resolve(
                             continue;
                         }
                         if guest_service {
+                            if !obj.script.is_empty() || conversation.is_some() {
+                                player.focus.notify("info/coopStory");
+                            }
                             continue;
                         }
                         // NPC.activate falls back to a "dial" remark. When a

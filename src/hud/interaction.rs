@@ -30,7 +30,7 @@ pub(super) fn describe(
     feet: Vec2,
     verb: &str,
 ) -> Caption {
-    let keys = bindings(viewer.client, &info.keys);
+    let keys = info.keys.as_ref();
     let tr = |key: &str| translate(&info.language, key, keys);
     let mut text = Caption {
         color: message_color(2),

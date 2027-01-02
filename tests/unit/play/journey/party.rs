@@ -131,7 +131,15 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
         .campaign
         .triggers
         .insert(format!("openland_{field}"));
-    assert!(move_one(app.world_mut(), scout, field, &LandEntry::WorldMap).is_err());
+    let world = app.world_mut();
+    move_one(world, scout, field, &LandEntry::WorldMap).unwrap();
+    assert_eq!(location(world, scout), Journey::HOME);
+    #[cfg(feature = "client")]
+    {
+        let actor = world.resource::<coop::Session>().entity(scout).unwrap();
+        let notices = &world.get::<Focus>(actor).unwrap().notices;
+        assert_eq!(notices.back().unwrap().key, "info/coopTravel");
+    }
     travel(&mut app, field, LandEntry::WorldMap);
     let world = app.world_mut();
     assert_eq!(location(world, trader), Journey::HOME);

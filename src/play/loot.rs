@@ -1,6 +1,7 @@
 //! Floor pickups share a center and orientation with their rigid body.
 //! The save, room and pickup logic use the projected bottom as the origin.
 use super::*;
+use bevy::ecs::query::ReleaseStateQueryData;
 mod autotake;
 mod physics;
 mod pools;
@@ -9,7 +10,7 @@ pub(super) use pools::detected_metal;
 mod shape;
 use crate::catalog::{Id, Role};
 use crate::pip_data::PipData;
-use crate::room::{LootOrigin, LootSpec, Quantity, loot_art_name};
+use crate::room::{LootOrigin, LootSpec, Quantity, RoomKey, loot_art_name};
 pub(super) use physics::{body, finish, finish_free, pit_receipts, prepare, prepare_free};
 use pools::{Destination, Search};
 pub(super) use shape::Profiles;
@@ -66,7 +67,9 @@ impl Drop {
     /// the old room. Move the owned data once, including the collision hull.
     pub(super) fn retire(&mut self, held: bool, live: bool) -> Self {
         if !live {
-            self.cancel_pickup();
+            // Stop attraction immediately but retain the claimant for a fall
+            // before the room is entered again.
+            self.attraction = 0.;
         }
         if held {
             self.angular_velocity = 0.;
@@ -482,7 +485,7 @@ impl Drop {
             .then_some(PickupAction::Attract(delta))
     }
 
-    fn cancel_pickup(&mut self) {
+    pub(super) fn cancel_pickup(&mut self) {
         self.attraction = 0.;
         self.requests.clear();
     }
@@ -1106,7 +1109,7 @@ impl Drop {
 pub(super) struct Receipts<'w> {
     time: Option<Res<'w, Time<Real>>>,
     pub(super) triggers: ResMut<'w, Messages<Trigger>>,
-    taken: MessageWriter<'w, ItemTaken>,
+    pub(super) taken: ResMut<'w, Messages<ItemTaken>>,
     host: Option<ResMut<'w, Messages<HostPickup>>>,
 }
 
@@ -1115,6 +1118,7 @@ pub(super) struct Receipts<'w> {
 pub(super) struct Recipient {
     pub id: &'static PlayerId,
     pub actor: &'static Player,
+    pub senses: &'static crate::creature::Senses,
     pub bag: &'static mut Inventory,
     pub stats: &'static Vitals,
     pub focus: &'static mut Focus,
@@ -1147,19 +1151,50 @@ impl RecipientItem<'_, '_> {
     }
 }
 
+/// None identifies a player in the current ECS world. Only seats on this
+/// land participate, excluding other camps and spectators.
+pub(super) type Participant<'a> = (Option<RoomKey>, RecipientReadOnlyItem<'a, 'static>);
+
+pub(super) fn participants<'a>(
+    players: &'a Recipients,
+    rooms: Option<&'a journey::active::Rooms>,
+) -> impl Iterator<Item = Participant<'a>> {
+    let local = players
+        .iter()
+        .map(|p| (None, RecipientReadOnly::release_state(p)));
+    let remote = rooms
+        .into_iter()
+        .flat_map(|r| &r.live)
+        .flat_map(|(&key, world)| {
+            let seats = &world.resource::<coop::Session>().seats;
+            seats.iter().flatten().map(move |&id| {
+                let player = world.entity(id).components::<RecipientReadOnly>();
+                (Some(key), player)
+            })
+        });
+    local.chain(remote)
+}
+
+pub(super) enum Pit<'a, 'r> {
+    Here(&'r Room, Vec2),
+    Away(Option<&'a mut journey::active::Rooms>),
+}
+
 /// A pit pays out once. In a scheduled room no player is physically nearby.
 pub(super) fn recover_at<'a>(
     players: &'a mut Recipients,
-    location: Option<(&Room, Vec2)>,
+    site: Pit<'a, '_>,
     requested: impl Fn(PlayerId) -> bool,
     (rolls, data, catalog): (&'a mut LootRolls, &'a PipData, &'a Catalog),
 ) -> (Collector<'a>, (&'a mut Inventory, &'a mut Focus)) {
-    let player = players
-        .iter_mut()
-        .min_by_key(|p| {
+    let (location, rooms) = match site {
+        Pit::Here(room, point) => (Some((room, point)), None),
+        Pit::Away(rooms) => (None, rooms),
+    };
+    let (key, owner) = participants(players, rooms.as_deref())
+        .min_by_key(|(_, p)| {
             let distance = location.map_or(0., |(room, point)| {
-                let torso = p.actor.center(room);
-                torso.distance_squared(point)
+                p.actor.center(room).distance_squared(point)
             });
             (
                 p.stats.health <= 0.,
@@ -1168,7 +1203,18 @@ pub(super) fn recover_at<'a>(
                 *p.id,
             )
         })
-        .expect("a running room has a player");
+        .map(|(key, p)| (key, *p.id))
+        .expect("a running land has a player");
+    let player = if let Some(key) = key {
+        let world = rooms.unwrap().live.get_mut(&key).unwrap();
+        let id = world.resource::<coop::Session>().seats[owner.0 as usize].unwrap();
+        world
+            .entity_mut(id)
+            .into_components_mut::<Recipient>()
+            .unwrap()
+    } else {
+        Recipient::release_state(players.iter_mut().find(|p| *p.id == owner).unwrap())
+    };
     (
         Collector {
             owner: *player.id,

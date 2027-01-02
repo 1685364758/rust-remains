@@ -8,7 +8,7 @@ use crate::{
     inventory::Inventory,
     pip::{Content, FitLine, Selector},
     pip_data::Align,
-    play::{Vitals, coop::Client, sats::Sats},
+    play::{Vitals, sats::Sats},
     story::Lessons,
     vector::Artwork,
 };
@@ -63,7 +63,6 @@ pub(super) struct Overview(pub bool);
 #[derive(Component, Default)]
 struct Rows {
     entries: [Option<Cached>; SLOTS],
-    bindings: Option<Bindings>,
 }
 
 #[derive(Component, Default)]
@@ -206,7 +205,7 @@ fn draw(
     mut commands: Commands,
     mut views: Query<(Entity, &PlayerView, Ref<Overview>, &mut Rows)>,
     c: Content,
-    players: Query<(Ref<Inventory>, Ref<Vitals>, Option<&Client>)>,
+    players: Query<(Ref<Inventory>, Ref<Vitals>)>,
     server: Res<Artwork>,
     font: Res<UiFont>,
 ) {
@@ -219,22 +218,11 @@ fn draw(
             }
             continue;
         }
-        let Ok((bag, stats, client)) = players.get(actors.operator) else {
+        let Ok((bag, stats)) = players.get(actors.operator) else {
             continue;
         };
-        // Switching the active menu touches the room's Bindings resource
-        // every frame. Keep the rows until this player's keys actually change.
-        let keys = super::bindings(client, &c.keys);
-        let keys_changed = if client.is_some() {
-            let changed = rows.bindings.as_ref() != Some(keys);
-            if changed {
-                rows.bindings = Some(keys.clone());
-            }
-            changed
-        } else {
-            c.keys.is_changed()
-        };
-        let cooldowns_only = !overview.is_changed() && !bag.is_changed() && !keys_changed;
+        let keys = c.keys.as_ref();
+        let cooldowns_only = !overview.is_changed() && !bag.is_changed() && !c.keys.is_changed();
         if cooldowns_only && !stats.is_changed() {
             continue;
         }
@@ -262,7 +250,7 @@ fn draw(
                 };
                 (row, count)
             });
-            if !keys_changed
+            if !c.keys.is_changed()
                 && previous.as_ref().map(|old| (old.id, old.count))
                     == next.as_ref().map(|(row, count)| (row.id, *count))
             {

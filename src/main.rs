@@ -114,9 +114,17 @@ fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
     }
     let solo = start.is_none();
     let mut app = if let Some(start) = start {
-        let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
+        let settings = if probe {
+            Settings::default()
+        } else {
+            Settings::load(&profile)
+        };
+        let code = lang.unwrap_or(settings.language());
         let seat = value("--seat")?.map(|id| id.parse()).transpose()?;
         let mut app = rust_remains::client::campaign_at(&directory, code, !probe, seat, start)?;
+        if !probe {
+            settings.enable(&mut app, &profile);
+        }
         if let Some(folder) = export {
             Start::enable_export(&mut app, folder.into());
         }

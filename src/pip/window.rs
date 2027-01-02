@@ -64,24 +64,13 @@ impl PipBuck {
         }
     }
 
-    fn exchange(&mut self, world: &mut World, actor: Entity) {
+    fn exchange(&mut self, world: &mut World) {
         mem::swap(
             &mut *world.resource_mut::<Messages<WindowEvent>>(),
             &mut self.events,
         );
         mem::swap(&mut *world.resource_mut::<UiCapture>(), &mut self.capture);
         mem::swap(&mut *world.resource_mut::<Menu>(), &mut self.menu);
-        world.resource_scope(|world, mut bindings: Mut<Bindings>| {
-            world.resource_scope(|world, mut options: Mut<crate::options::GameOptions>| {
-                let mut client = world.get_mut::<Client>(actor).unwrap();
-                let client = client.bypass_change_detection();
-                mem::swap(bindings.bypass_change_detection(), &mut client.bindings);
-                mem::swap(
-                    &mut options.bypass_change_detection().pickups,
-                    &mut client.pickups,
-                );
-            });
-        });
     }
 
     pub(crate) fn update(
@@ -92,26 +81,11 @@ impl PipBuck {
         audible: bool,
     ) -> bool {
         let owner = self.menu.owner;
-        let mut actor = None;
-        // Scope the existing single-operator UI to its actor, history and
-        // input. No campaign ownership or gameplay component changes hands.
-        let mut others = smallvec::SmallVec::<[Entity; 5]>::new();
-        for (id, &seat) in world.query::<(Entity, &PlayerId)>().iter(world) {
-            if seat == owner {
-                actor = Some(id);
-            } else {
-                others.push(id);
-            }
-        }
-        let Some(actor) = actor else { return false };
-        for id in world.query_filtered::<Entity, With<Window>>().iter(world) {
-            if id != window {
-                others.push(id);
-            }
-        }
-        for &id in &others {
-            world.entity_mut(id).insert(OtherOperator);
-        }
+        let Some(actor) = world.resource::<crate::play::coop::Session>().entity(owner) else {
+            return false;
+        };
+        self.menu.actor = Some(actor);
+        self.menu.window = Some(window);
         let mut quiet = Messages::<Cue>::default();
         if !audible {
             mem::swap(&mut *world.resource_mut::<Messages<Cue>>(), &mut quiet);
@@ -119,16 +93,13 @@ impl PipBuck {
         self.events.update();
         let fresh = self.events.get_cursor_current();
         self.events.write_batch(events.drain(..));
-        self.exchange(world, actor);
+        self.exchange(world);
         self.systems.run(world);
-        self.exchange(world, actor);
+        self.exchange(world);
         if !audible {
             mem::swap(&mut *world.resource_mut::<Messages<Cue>>(), &mut quiet);
         }
         self.story_input(world, fresh);
-        for id in others {
-            world.entity_mut(id).remove::<OtherOperator>();
-        }
         let mut client = world.get_mut::<Client>(actor).unwrap();
         client.menu(self.menu.open || self.capture.modal);
         let panel = &mut world.resource_mut::<Menu>().panels;
@@ -176,10 +147,9 @@ fn guest_pickup_filter_reaches_only_their_input_stream() {
     room.run_schedule(PostStartup);
     let rule = PickupRule::AmmoAll;
     coop::with_player(room, coop::GUEST, |room, actor| {
-        let mut window = PipBuck::new(coop::GUEST, Entity::PLACEHOLDER);
-        window.exchange(room, actor);
-        options::Toggle::Pickup(rule).toggle(&mut room.resource_mut::<GameOptions>());
-        window.exchange(room, actor);
+        let mut query = room.query::<&mut Client>();
+        let client = selected(query.query_mut(room), Some(actor)).unwrap();
+        client.into_inner().pickups.toggle(rule);
     })
     .unwrap();
     assert!(room.resource::<GameOptions>().pickups.enabled(rule));

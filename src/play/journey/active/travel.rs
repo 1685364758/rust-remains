@@ -173,7 +173,13 @@ fn move_one(main: &mut World, id: PlayerId, target: &str, via: &LandEntry) -> Re
         main.resource(),
         main.resource(),
     ) {
-        return Err("unavailable destination".into());
+        coop::with_player(main, id, |world, entity| {
+            world
+                .get_mut::<Focus>(entity)
+                .unwrap()
+                .notify("info/coopTravel");
+        });
+        return Ok(());
     }
     if target != host_region && !main.resource::<Rooms>().camps.contains_key(target) {
         let camp = open_camp(main, target)?;

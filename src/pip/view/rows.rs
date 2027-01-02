@@ -86,7 +86,7 @@ pub(in crate::pip) fn sync_rows(
     server: Res<crate::vector::Artwork>,
     font: Res<UiFont>,
     mut portraits: crate::client::title::PortraitView,
-    actor: Operator<(&Inventory, &Vitals)>,
+    actor: Query<(&Inventory, &Vitals)>,
 ) {
     let rows = if m.camera.is_some() {
         rows.iter_mut().find(|(id, ..)| surface.owns(&m, *id))
@@ -102,7 +102,9 @@ pub(in crate::pip) fn sync_rows(
     } else if !rows.is_added() && rows.first == m.offset && m.changed_items.is_empty() {
         return;
     }
-    let (bag, stats) = *actor;
+    let Some((bag, stats)) = selected(actor, m.actor) else {
+        return;
+    };
     let edge = rows.inventory_edge;
     {
         let counts = c.item_counts(
@@ -137,7 +139,7 @@ pub(in crate::pip) fn sync_rows(
                         &c,
                         &m,
                         id,
-                        *actor,
+                        (bag, stats),
                         edge.expect("inventory header"),
                         &counts,
                     ),

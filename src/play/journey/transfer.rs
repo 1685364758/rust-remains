@@ -324,7 +324,6 @@ impl Journey {
         // During evacuation even the former player room receives a cached
         // delivery. No entrance then leads to a player in the same land.
         let here = active.as_ref().map(|_| self.scene.at);
-        let direct = |route: &Pursuit| Some(route.to) == here;
         let mut pending = std::mem::take(&mut self.traffic.incoming);
         for (to, cargo) in pending.drain(..) {
             let live = here == Some(to);
@@ -346,8 +345,10 @@ impl Journey {
                     continue;
                 }
                 Cargo::Shot(mut shot) => {
+                    let entrance = shot
+                        .entrance()
+                        .filter(|route| here.is_some() && self.occupied(route.to));
                     let after = &mut self.wake_room(to).1.after;
-                    let entrance = shot.entrance().filter(direct);
                     shot.set_entrance(entrance);
                     if let Some(route) = entrance
                         && shot.noise > 0.
@@ -359,7 +360,9 @@ impl Journey {
                 }
                 Cargo::Toss(mut toss) => {
                     if !live {
-                        toss.entrance = toss.entrance.filter(direct);
+                        toss.entrance = toss
+                            .entrance
+                            .filter(|route| here.is_some() && self.occupied(route.to));
                         self.wake_room(to).1.motion.projectiles.push(*toss);
                     } else if let Some(hp) = toss.hp {
                         commands.spawn((Terrain, toss.item, hp));

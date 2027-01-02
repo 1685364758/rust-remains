@@ -55,7 +55,6 @@ pub(super) struct Step<'a, 'w, 's> {
     pub active: Option<&'a mut Room>,
     pub ear_mult: f32,
     pub hardcore: bool,
-    pub pacified: &'a dyn Fn(Option<&Brain>) -> bool,
     pub listener: (RoomKey, Vec2),
     pub effects: &'a mut offscreen::Effects<'w, 's>,
     pub sounds: &'a mut Vec<SpatialCue>,
@@ -271,7 +270,7 @@ impl Step<'_, '_, '_> {
                 motion.sensors.remove(&index);
                 let (mut collector, recipient) = loot::recover_at(
                     &mut fx.players,
-                    None,
+                    loot::Pit::Away(fx.rooms.as_deref_mut()),
                     |id| owner == Some(id),
                     (&mut fx.rolls, &fx.data, &fx.catalog),
                 );
@@ -294,7 +293,7 @@ impl Step<'_, '_, '_> {
                 }
                 let (mut collector, recipient) = loot::recover_at(
                     &mut fx.players,
-                    None,
+                    loot::Pit::Away(fx.rooms.as_deref_mut()),
                     |id| drop.requested(id),
                     (&mut fx.rolls, &fx.data, &fx.catalog),
                 );
@@ -314,7 +313,7 @@ impl Step<'_, '_, '_> {
     ) {
         let fx = &mut self.effects;
         let owner = unit.brain.fall_owner(unit.health);
-        let (actor, stats, bag) = offscreen::participant(&fx.players, owner);
+        let (at, player) = offscreen::participant(&fx.players, fx.rooms.as_deref(), owner);
         let scale = (
             journey.difficulty_at(&journey.region.rooms[&key], key, &fx.data),
             journey.loot_limit(),
@@ -340,15 +339,20 @@ impl Step<'_, '_, '_> {
             &mut fx.rolls,
             &fx.data,
             loot::Opener {
-                stats,
-                bag,
+                stats: player.stats,
+                bag: player.bag,
                 catalog: &fx.catalog,
             },
             &mut drops,
         );
-        for mut item in drops {
-            item.feet = actor.feet;
-            fx.commands.spawn(item);
+        for item in &mut drops {
+            item.feet = player.actor.feet;
+        }
+        if let Some(at) = at {
+            let rooms = fx.rooms.as_mut().unwrap();
+            rooms.live.get_mut(&at).unwrap().spawn_batch(drops);
+        } else {
+            fx.commands.spawn_batch(drops);
         }
     }
 }

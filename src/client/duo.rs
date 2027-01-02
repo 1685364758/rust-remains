@@ -109,6 +109,7 @@ pub(super) fn capture(
         &mut Controls,
     )>,
     keys: Res<ButtonInput<KeyCode>>,
+    bindings: Res<crate::input::Bindings>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -199,6 +200,7 @@ pub(super) fn capture(
         // Resolve each edge against the sending window's cursor at that instant.
         let point = project(parts, view.cursor);
         if let InputButton::Key(key) = button
+            && !bindings.0.contains_key(&button)
             && let Some(mapped) = other_key(key)
             && let Some(target) = other(world, seat.0, &seats)
         {
@@ -206,7 +208,7 @@ pub(super) fn capture(
             continue;
         }
         with_client(world, seat.0, |client| {
-            if super::display_shortcut(event, &source, &client.bindings) {
+            if super::display_shortcut(event, &source, &bindings) {
                 super::toggle_window(&mut source);
                 controls.events.pop();
                 return;
@@ -214,7 +216,7 @@ pub(super) fn capture(
             if client.inspecting()
                 || button == InputButton::Key(KeyCode::Escape)
                 || matches!(
-                    client.bindings.0.get(&button),
+                    bindings.0.get(&button),
                     Some(
                         Action::Pip
                             | Action::Inventory
@@ -228,13 +230,16 @@ pub(super) fn capture(
             {
                 return;
             }
-            view.button(button, state, &client.bindings);
-            client.button(button, state, point);
+            view.button(button, state, &bindings);
+            client.bound_button(button, state, point, &bindings);
         });
     }
     // A held keypad attack borrows the sending camera's world point only.
     // Never give the other window its pixel coordinates or its UI events.
-    let shared = if keys.any_pressed([KeyCode::Numpad2, KeyCode::Numpad3]) {
+    let shared = if [KeyCode::Numpad2, KeyCode::Numpad3]
+        .into_iter()
+        .any(|key| keys.pressed(key) && !bindings.0.contains_key(&InputButton::Key(key)))
+    {
         windows
             .iter()
             .find(|(_, _, window, _, _, c)| window.focused && !c.console.open)
@@ -244,12 +249,14 @@ pub(super) fn capture(
     } else {
         None
     };
+    let separate_hover = bindings.separate_hover();
     for (_, seat, _, parts, mut view, _) in &mut windows {
         let point = match shared {
             Some((id, point)) if id == seat.0 => point,
             _ => project(parts, view.cursor),
         };
         let inspecting = with_client(world, seat.0, |client| {
+            client.separate_hover = separate_hover;
             client.cursor = point;
             client.inspecting()
         });
@@ -343,6 +350,7 @@ mod tests {
         shell
             .add_message::<WindowEvent>()
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::input::Bindings>()
             .add_systems(PreUpdate, capture);
         let world = shell.world_mut();
         world.insert_non_send(Campaign::new(sim));
@@ -394,11 +402,15 @@ mod tests {
     fn a_tap_between_steps_reaches_only_the_sending_seat_once() {
         let (mut app, [guest, host]) = pair();
         let shell = app.world_mut();
-        shell.write_message(key(guest, KeyCode::KeyF, Pressed));
+        shell
+            .resource_mut::<crate::input::Bindings>()
+            .0
+            .insert(InputButton::Key(KeyCode::ArrowRight), Action::Punch);
+        shell.write_message(key(guest, KeyCode::ArrowRight, Pressed));
         assert!(frame(shell, 0).is_empty());
         assert_eq!(shell.get::<Controls>(guest).unwrap().events.len(), 1);
         assert!(shell.get::<Controls>(host).unwrap().events.is_empty());
-        shell.write_message(key(guest, KeyCode::KeyF, Released));
+        shell.write_message(key(guest, KeyCode::ArrowRight, Released));
         let edges: Vec<_> = [1, 4, 8, 0]
             .into_iter()
             .flat_map(|n| frame(shell, n))

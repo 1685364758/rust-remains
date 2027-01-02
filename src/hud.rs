@@ -6,7 +6,7 @@ use crate::{
     motor::Player,
     pip::FitLine,
     pip_data::Align,
-    play::{CriticalHealth, Drop, Focus, Journey, PlayerId, TargetBody, Vitals, coop::Client},
+    play::{CriticalHealth, Drop, Focus, Journey, PlayerId, TargetBody, Vitals},
     room::{HudArt, Kind as ObjectKind, Language, REFERENCE_HZ, Room},
     story::{Content, StoryState},
 };
@@ -579,7 +579,6 @@ type WorkBars<'w, 's> = Query<
 #[derive(bevy::ecs::query::QueryData)]
 struct Viewer {
     id: &'static PlayerId,
-    client: Option<&'static Client>,
     bag: &'static Inventory,
     stats: &'static Vitals,
     actor: &'static Player,
@@ -704,7 +703,7 @@ fn hover(
             hide();
             continue;
         };
-        let keys = bindings(viewer.client, &info.keys);
+        let keys = info.keys.as_ref();
         let tr = |key: &str| translate(&info.language, key, keys);
         let mut drop_top = None;
         let mut warning = false;
@@ -962,10 +961,6 @@ fn progress(bars: &mut WorkBars, target: &Target, focus: &Focus, ui: f32) {
         transform.set_if_neq(placement);
         display.set_if_neq(Visibility::Inherited);
     }
-}
-
-fn bindings<'a>(client: Option<&'a Client>, fallback: &'a Bindings) -> &'a Bindings {
-    client.map_or(fallback, |client| &client.bindings)
 }
 
 fn translate(language: &Language, key: &str, keys: &Bindings) -> String {
@@ -1407,7 +1402,6 @@ fn update(
     hud: PipDisplay,
     cameras: Query<&PlayerView>,
     players: Query<(&Vitals, &Inventory, &Player, &Focus)>,
-    clients: Query<&Client>,
     language: Res<Language>,
     keys: Res<Bindings>,
 ) {
@@ -1448,8 +1442,7 @@ fn update(
                 if color.0.alpha() != alpha {
                     color.0.set_alpha(alpha);
                 }
-                let keys = bindings(clients.get(actors.operator).ok(), &keys);
-                reading.display(|key| translate(&language, key, keys))
+                reading.display(|key| translate(&language, key, &keys))
             }
         };
         text.set_if_neq(Text::new(value));
