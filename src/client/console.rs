@@ -1,7 +1,7 @@
 //! Each window owns its prompt. Only the host submits commands to gameplay.
 mod commands;
 mod overlay;
-use super::{PlayerId, UiFont, ViewOf, duo};
+use super::{PlayerId, UiFont, ViewOf};
 use crate::{
     play::debug::{self, ResetRoom},
     room::Language,
@@ -108,6 +108,7 @@ impl Console {
         self.caret = 0;
     }
 
+    #[cfg(feature = "coop")]
     pub(super) fn capture(&mut self, seat: PlayerId, event: &WindowEvent) -> bool {
         if !self.open && !toggle(event) {
             return false;
@@ -372,7 +373,8 @@ fn display(
     fixed: Res<Time<Fixed>>,
     font: Res<UiFont>,
     mut single: Option<ResMut<Console>>,
-    mut windows: Query<(&Window, Option<&mut duo::Controls>)>,
+    windows: Query<&Window>,
+    #[cfg(feature = "coop")] mut controls: Query<&mut super::duo::Controls>,
     scale: Res<UiScale>,
     mut panels: Query<(
         &Prompt,
@@ -384,11 +386,15 @@ fn display(
     mut texts: Query<&mut Text>,
 ) {
     for (prompt, target, mut node, mut visibility, children) in &mut panels {
-        let (window, controls) = windows.get_mut(prompt.0).unwrap();
-        let console = match controls {
-            Some(controls) => &mut controls.into_inner().console,
-            None => single.as_deref_mut().unwrap(),
-        };
+        let window = windows.get(prompt.0).unwrap();
+        let console = single.as_deref_mut();
+        #[cfg(feature = "coop")]
+        let console = controls
+            .get_mut(prompt.0)
+            .ok()
+            .map(|c| &mut c.into_inner().console)
+            .or(console);
+        let console = console.unwrap();
         console.panel.show(
             &mut commands,
             target.0,

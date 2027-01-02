@@ -24,6 +24,7 @@ impl crate::room::Object {
     }
 }
 
+#[cfg(feature = "coop")]
 /// Execute a recipe in the player's active room without opening a menu.
 pub fn craft(world: &mut World, player: Entity, at: WorkAt, recipe: usize) -> Option<(Id, u32)> {
     world
@@ -31,6 +32,7 @@ pub fn craft(world: &mut World, player: Entity, at: WorkAt, recipe: usize) -> Op
         .unwrap()
 }
 
+#[cfg(feature = "coop")]
 fn make(
     In((actor, at, recipe)): In<(Entity, WorkAt, usize)>,
     mut players: Query<(&PlayerId, &Player, &mut Inventory, &Vitals, &mut Focus)>,

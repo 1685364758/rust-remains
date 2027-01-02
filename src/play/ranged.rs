@@ -1160,6 +1160,7 @@ pub(super) fn advance(
     if flights.ordinary.is_empty() {
         return;
     }
+    #[cfg(feature = "coop")]
     out.avoidance.sample_team(
         &room,
         Some(&catalog),

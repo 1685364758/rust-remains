@@ -10,8 +10,10 @@ pub mod data;
 pub use data::{ActorAction, GroupAction, StoryCommand};
 #[cfg(feature = "client")]
 mod view;
+#[cfg(all(feature = "client", feature = "coop"))]
+pub(crate) use view::StoryView;
 #[cfg(feature = "client")]
-pub(crate) use view::{StoryView, lesson::Lessons, player_name};
+pub(crate) use view::{lesson::Lessons, player_name};
 
 use crate::{
     catalog::Catalog,
@@ -38,7 +40,9 @@ pub enum StoryRequest {
 /// The host runs the timeline, even when an action originated elsewhere.
 #[derive(Debug)]
 pub struct RoomScript {
+    #[cfg(feature = "coop")]
     pub(crate) region: String,
+    #[cfg(feature = "coop")]
     pub(crate) at: crate::room::RoomKey,
     pub(crate) request: StoryRequest,
 }
@@ -767,7 +771,7 @@ pub(crate) fn play(
     mut requests: MessageReader<StoryRequest>,
     levels: Option<MessageReader<crate::play::LevelUp>>,
     (journey, room): (Option<Res<Journey>>, Option<Res<crate::room::Room>>),
-    session: Option<Res<crate::play::coop::Session>>,
+    #[cfg(feature = "coop")] session: Option<Res<crate::play::coop::Session>>,
     mut commands: MessageWriter<StoryCommand>,
 ) {
     // Pers.repGood controls both the graveyard score and the epilogue.
@@ -850,6 +854,7 @@ pub(crate) fn play(
     }
     // A clinic transfer can start while the host is reading a guest's
     // pickup dialogue. Keep the scene visible until the host answers.
+    #[cfg(feature = "coop")]
     if session.is_some()
         && state.departure.is_some()
         && state.caption.is_some()
@@ -864,7 +869,7 @@ pub(crate) fn install_simulation(app: &mut App) {
     app.add_systems(
         FixedUpdate,
         play.in_set(StoryStep)
-            .in_set(crate::play::coop::Authority::Campaign)
+            .in_set(crate::play::Authority::Campaign)
             .run_if(resource_exists::<Content>),
     );
 }
@@ -920,6 +925,7 @@ mod tests {
         (world, schedule)
     }
 
+    #[cfg(feature = "coop")]
     #[test]
     fn a_guest_script_waits_for_the_host_and_sends_only_the_switch_back() {
         let mut programs = Programs::default();

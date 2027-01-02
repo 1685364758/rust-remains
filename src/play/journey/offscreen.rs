@@ -757,6 +757,7 @@ pub(in crate::play) fn active(journey: Res<Journey>) -> bool {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(in crate::play) struct Effects<'w, 's> {
     pub(super) players: loot::Recipients<'w, 's>,
+    #[cfg(feature = "coop")]
     pub(super) rooms: Option<ResMut<'w, active::Rooms>>,
     pub(super) data: Res<'w, PipData>,
     pub(super) catalog: Res<'w, Catalog>,
@@ -770,7 +771,11 @@ pub(in crate::play) struct Effects<'w, 's> {
 
 impl Effects<'_, '_> {
     fn participants(&self) -> impl Iterator<Item = loot::Participant<'_>> {
-        loot::participants(&self.players, self.rooms.as_deref())
+        loot::participants(
+            &self.players,
+            #[cfg(feature = "coop")]
+            self.rooms.as_deref(),
+        )
     }
 
     // A gunshot identifies the occupied room it came from. With no such
@@ -787,12 +792,16 @@ impl Effects<'_, '_> {
 
 pub(super) fn participant<'a>(
     players: &'a loot::Recipients,
-    rooms: Option<&'a active::Rooms>,
+    #[cfg(feature = "coop")] rooms: Option<&'a active::Rooms>,
     owner: PlayerId,
 ) -> loot::Participant<'a> {
-    loot::participants(players, rooms)
-        .min_by_key(|(_, p)| (*p.id != owner, *p.id))
-        .expect("a running land has a player")
+    loot::participants(
+        players,
+        #[cfg(feature = "coop")]
+        rooms,
+    )
+    .min_by_key(|(_, p)| (*p.id != owner, *p.id))
+    .expect("a running land has a player")
 }
 
 pub(in crate::play) fn step(
@@ -802,7 +811,7 @@ pub(in crate::play) fn step(
     live: Query<(&Brain, &Health)>,
     mut effects: Effects,
     mut sounds: Local<Vec<SpatialCue>>,
-    seat: Option<Res<coop::Listening>>,
+    #[cfg(feature = "coop")] seat: Option<Res<coop::Listening>>,
     mut mines: Local<MineSamples>,
     mut field: Local<health::ExposureField>,
 ) {
@@ -813,13 +822,15 @@ pub(in crate::play) fn step(
     };
     let ear_mult = lead.stats.ear_mult();
     let hardcore = lead.stats.difficulty == 4;
-    let mut listener = (here.unwrap_or(journey.scene.at), lead.actor.feet);
-    if let Some(seat) = seat
-        && let Some((at, p)) = effects.participants().find(|(_, p)| *p.id == seat.0)
-    {
-        listener = (at.unwrap_or(journey.scene.at), p.actor.feet);
-    }
+    let listener = (here.unwrap_or(journey.scene.at), lead.actor.feet);
+    #[cfg(feature = "coop")]
+    let listener = seat
+        .and_then(|seat| effects.participants().find(|(_, p)| *p.id == seat.0))
+        .map_or(listener, |(at, p)| {
+            (at.unwrap_or(journey.scene.at), p.actor.feet)
+        });
     let dt = time.delta_secs();
+    #[cfg(feature = "coop")]
     let mut recovered = effects.receipts.taken.get_cursor_current();
     let batch = journey.schedule.begin(journey.scene.at);
     let mut simulate = |land: &mut Journey, active: Option<&mut Room>, batch: &scheduler::Batch| {
@@ -840,6 +851,7 @@ pub(in crate::play) fn step(
     journey.step_evacuation(scheduler::OTHER_ROOMS - batch.keys().len(), |old, batch| {
         simulate(old, None, batch);
     });
+    #[cfg(feature = "coop")]
     if let Some(rooms) = effects.rooms.as_deref_mut() {
         // The campaign consumes the trigger here; the recipient's HUD and
         // shortcut selection consume the pickup in their own room.
@@ -854,15 +866,16 @@ pub(in crate::play) fn step(
         }
     }
     if !sounds.is_empty() {
+        #[cfg(feature = "coop")]
         if let Some(room) = effects
             .rooms
             .as_mut()
             .and_then(|rooms| rooms.live.get_mut(&listener.0))
         {
             room.write_message_batch(sounds.drain(..));
-        } else {
-            effects.sounds.write_batch(sounds.drain(..));
+            return;
         }
+        effects.sounds.write_batch(sounds.drain(..));
     }
 }
 
@@ -1134,12 +1147,13 @@ impl Neighbour {
     }
 
     fn send(&self, effects: &mut Effects, event: impl Message) {
-        if self.main {
-            effects.commands.write_message(event);
-        } else {
+        #[cfg(feature = "coop")]
+        if !self.main {
             let rooms = effects.rooms.as_mut().unwrap();
             rooms.live.get_mut(&self.key).unwrap().write_message(event);
+            return;
         }
+        effects.commands.write_message(event);
     }
 }
 
@@ -1675,7 +1689,12 @@ fn with_targets(
         let difficulty = journey.difficulty_at(&journey.region.rooms[&key], key, &effects.data);
         let room = journey.region.rooms.get_mut(&key).unwrap();
         for (index, center, owner) in defeated {
-            let (_, player) = participant(&effects.players, effects.rooms.as_deref(), owner);
+            let (_, player) = participant(
+                &effects.players,
+                #[cfg(feature = "coop")]
+                effects.rooms.as_deref(),
+                owner,
+            );
             if let Some(request) = loot::offscreen_loot(
                 room,
                 index,

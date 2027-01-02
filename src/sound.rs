@@ -13,7 +13,9 @@ use std::{
     num::NonZeroU16,
 };
 
+#[cfg(feature = "coop")]
 mod client;
+#[cfg(feature = "coop")]
 pub(crate) use client::{collect, install_client, install_room, listen};
 mod mixer;
 #[cfg(not(target_arch = "wasm32"))]

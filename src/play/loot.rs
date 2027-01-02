@@ -1011,29 +1011,29 @@ impl ItemTaken {
     }
 }
 
+#[cfg(feature = "coop")]
 /// Only forward the stack. Its pickup script and source index belong to
 /// the room where the guest found it.
 #[derive(Message)]
 pub(super) struct HostPickup(Id, u32);
 
+#[cfg(feature = "coop")]
 pub(super) fn install(app: &mut App) {
     app.add_message::<HostPickup>();
-    app.add_systems(
-        FixedFirst,
-        share_host_access.in_set(coop::Authority::Campaign),
-    )
-    .add_systems(
-        FixedLast,
-        give_host_pickups
-            .after(journey::offscreen::step)
-            .before(quests::resolve)
-            .in_set(coop::Authority::Campaign)
-            .run_if(on_message::<HostPickup>),
-    );
+    app.add_systems(FixedFirst, share_host_access.in_set(Authority::Campaign))
+        .add_systems(
+            FixedLast,
+            give_host_pickups
+                .after(journey::offscreen::step)
+                .before(quests::resolve)
+                .in_set(Authority::Campaign)
+                .run_if(on_message::<HostPickup>),
+        );
 }
 
 // Journey visits every active room. Guests can use the host's keys and
 // roll a new field shop from the host's barter level even in another room.
+#[cfg(feature = "coop")]
 fn share_host_access(
     host: crate::LocalActor<&Inventory>,
     #[cfg(feature = "client")] stats: crate::LocalActor<&Vitals>,
@@ -1060,6 +1060,7 @@ fn share_host_access(
         .extend(keys.iter().copied().filter(|&id| host.quantity(id) > 0));
 }
 
+#[cfg(feature = "coop")]
 fn give_host_pickups(
     mut pending: ResMut<Messages<HostPickup>>,
     host: crate::LocalActor<(&Player, &Vitals, &mut Inventory, &mut Focus)>,
@@ -1089,6 +1090,7 @@ fn give_host_pickups(
     }
 }
 
+#[cfg(feature = "coop")]
 impl Drop {
     fn belongs_to_host(&self, data: &PipData) -> bool {
         if self.kind != GoodKind::Item {
@@ -1110,6 +1112,7 @@ pub(super) struct Receipts<'w> {
     time: Option<Res<'w, Time<Real>>>,
     pub(super) triggers: ResMut<'w, Messages<Trigger>>,
     pub(super) taken: ResMut<'w, Messages<ItemTaken>>,
+    #[cfg(feature = "coop")]
     host: Option<ResMut<'w, Messages<HostPickup>>>,
 }
 
@@ -1157,11 +1160,12 @@ pub(super) type Participant<'a> = (Option<RoomKey>, RecipientReadOnlyItem<'a, 's
 
 pub(super) fn participants<'a>(
     players: &'a Recipients,
-    rooms: Option<&'a journey::active::Rooms>,
+    #[cfg(feature = "coop")] rooms: Option<&'a journey::active::Rooms>,
 ) -> impl Iterator<Item = Participant<'a>> {
     let local = players
         .iter()
         .map(|p| (None, RecipientReadOnly::release_state(p)));
+    #[cfg(feature = "coop")]
     let remote = rooms
         .into_iter()
         .flat_map(|r| &r.live)
@@ -1172,9 +1176,12 @@ pub(super) fn participants<'a>(
                 (Some(key), player)
             })
         });
-    local.chain(remote)
+    #[cfg(feature = "coop")]
+    let local = local.chain(remote);
+    local
 }
 
+#[cfg(feature = "coop")]
 pub(super) enum Pit<'a, 'r> {
     Here(&'r Room, Vec2),
     Away(Option<&'a mut journey::active::Rooms>),
@@ -1183,37 +1190,42 @@ pub(super) enum Pit<'a, 'r> {
 /// A pit pays out once. In a scheduled room no player is physically nearby.
 pub(super) fn recover_at<'a>(
     players: &'a mut Recipients,
-    site: Pit<'a, '_>,
-    requested: impl Fn(PlayerId) -> bool,
+    #[cfg(feature = "coop")] site: Pit<'a, '_>,
+    #[cfg(feature = "coop")] requested: impl Fn(PlayerId) -> bool,
     (rolls, data, catalog): (&'a mut LootRolls, &'a PipData, &'a Catalog),
 ) -> (Collector<'a>, (&'a mut Inventory, &'a mut Focus)) {
-    let (location, rooms) = match site {
-        Pit::Here(room, point) => (Some((room, point)), None),
-        Pit::Away(rooms) => (None, rooms),
-    };
-    let (key, owner) = participants(players, rooms.as_deref())
-        .min_by_key(|(_, p)| {
-            let distance = location.map_or(0., |(room, point)| {
-                p.actor.center(room).distance_squared(point)
-            });
-            (
-                p.stats.health <= 0.,
-                !requested(*p.id),
-                bevy::math::FloatOrd(distance),
-                *p.id,
-            )
-        })
-        .map(|(key, p)| (key, *p.id))
-        .expect("a running land has a player");
-    let player = if let Some(key) = key {
-        let world = rooms.unwrap().live.get_mut(&key).unwrap();
-        let id = world.resource::<coop::Session>().seats[owner.0 as usize].unwrap();
-        world
-            .entity_mut(id)
-            .into_components_mut::<Recipient>()
-            .unwrap()
-    } else {
-        Recipient::release_state(players.iter_mut().find(|p| *p.id == owner).unwrap())
+    #[cfg(not(feature = "coop"))]
+    let player = Recipient::release_state(players.single_mut().expect("one local player"));
+    #[cfg(feature = "coop")]
+    let player = {
+        let (location, rooms) = match site {
+            Pit::Here(room, point) => (Some((room, point)), None),
+            Pit::Away(rooms) => (None, rooms),
+        };
+        let (key, owner) = participants(players, rooms.as_deref())
+            .min_by_key(|(_, p)| {
+                let distance = location.map_or(0., |(room, point)| {
+                    p.actor.center(room).distance_squared(point)
+                });
+                (
+                    p.stats.health <= 0.,
+                    !requested(*p.id),
+                    bevy::math::FloatOrd(distance),
+                    *p.id,
+                )
+            })
+            .map(|(key, p)| (key, *p.id))
+            .expect("a running land has a player");
+        if let Some(key) = key {
+            let world = rooms.unwrap().live.get_mut(&key).unwrap();
+            let id = world.resource::<coop::Session>().seats[owner.0 as usize].unwrap();
+            world
+                .entity_mut(id)
+                .into_components_mut::<Recipient>()
+                .unwrap()
+        } else {
+            Recipient::release_state(players.iter_mut().find(|p| *p.id == owner).unwrap())
+        }
     };
     (
         Collector {
@@ -1350,12 +1362,19 @@ impl Receipts<'_> {
         id: Id,
         reveal_hidden: bool,
     ) -> bool {
-        if collector.owner != PlayerId::HOST
+        #[cfg(feature = "coop")]
+        let forwarded = if collector.owner != PlayerId::HOST
             && let Some(host) = &mut self.host
             && drop.belongs_to_host(collector.data)
         {
             host.write(HostPickup(id, drop.count));
+            true
         } else {
+            false
+        };
+        #[cfg(not(feature = "coop"))]
+        let forwarded = false;
+        if !forwarded {
             let now = self
                 .time
                 .as_deref()

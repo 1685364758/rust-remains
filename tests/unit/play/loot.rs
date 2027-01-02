@@ -297,6 +297,7 @@ fn pickup_world(journey: Journey, room: Room) -> World {
     world
 }
 
+#[cfg(feature = "coop")]
 #[test]
 #[ignore = "requires compiled inventory"]
 fn guests_deliver_world_items_and_borrow_keys_only_from_the_host() {

@@ -129,7 +129,7 @@ fn recess(room: &Room, feet: Vec2) -> bool {
 
 impl Player {
     /// Platform and cover handles are local to the physics world.
-    #[cfg(feature = "client")]
+    #[cfg(all(feature = "client", feature = "coop"))]
     pub(crate) fn remap_support(&mut self, mut id: impl FnMut(Entity) -> Entity) {
         if let Some((entity, _)) = &mut self.riding {
             *entity = id(*entity);

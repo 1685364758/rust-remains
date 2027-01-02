@@ -328,6 +328,7 @@ fn missed_shot_brings_a_listener_to_the_exit_without_spotting_the_player() {
     }
 }
 
+#[cfg(feature = "coop")]
 #[test]
 #[ignore = "requires the compiled inventory"]
 fn guest_in_another_room_keeps_shot_ownership_and_requested_pit_loot() {

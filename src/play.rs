@@ -497,6 +497,15 @@ pub enum Loadout {
     SkipTraining,
 }
 
+/// Only co-op installs conditions on these sets. An occupied camp
+/// schedules its own land while the host advances the shared campaign.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Authority {
+    Land,
+    Campaign,
+}
+
+#[cfg(feature = "coop")]
 pub mod coop;
 
 pub struct PlayPlugin;
@@ -796,14 +805,14 @@ impl Plugin for PlayPlugin {
         app.add_systems(
             FixedLast,
             (
-                background.in_set(coop::Authority::Land),
+                background.in_set(Authority::Land),
                 (
                     quests::resolve
                         .after(journey::offscreen::step)
                         .before(journey::track_encounter),
                     health::award.after(journey::cross),
                 )
-                    .in_set(coop::Authority::Campaign),
+                    .in_set(Authority::Campaign),
             ),
         );
     }

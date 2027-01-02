@@ -141,7 +141,7 @@ impl Default for Sats {
 }
 
 impl Sats {
-    #[cfg(any(feature = "client", test))]
+    #[cfg(any(all(feature = "client", feature = "coop"), test))]
     pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
         // None means an intentional point shot. A lost lock must be refunded
         // unless the shot is already in progress.
@@ -403,6 +403,7 @@ fn permitted(room: &Room, stats: &Vitals) -> bool {
     !room.base && !stats.alicorn
 }
 
+#[cfg(feature = "coop")]
 pub(super) fn install(app: &mut App) {
     app.add_systems(
         FixedUpdate,

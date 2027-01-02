@@ -265,13 +265,15 @@ impl Step<'_, '_, '_> {
                 journey.loot_limit(),
             );
             let room = journey.region.rooms.get_mut(&key).unwrap();
-            for (index, owner) in fallen {
+            for (index, _owner) in fallen {
                 motion.remove_body(index);
                 motion.sensors.remove(&index);
                 let (mut collector, recipient) = loot::recover_at(
                     &mut fx.players,
+                    #[cfg(feature = "coop")]
                     loot::Pit::Away(fx.rooms.as_deref_mut()),
-                    |id| owner == Some(id),
+                    #[cfg(feature = "coop")]
+                    |id| _owner == Some(id),
                     (&mut fx.rolls, &fx.data, &fx.catalog),
                 );
                 fx.receipts.lose_object(
@@ -293,7 +295,9 @@ impl Step<'_, '_, '_> {
                 }
                 let (mut collector, recipient) = loot::recover_at(
                     &mut fx.players,
+                    #[cfg(feature = "coop")]
                     loot::Pit::Away(fx.rooms.as_deref_mut()),
+                    #[cfg(feature = "coop")]
                     |id| drop.requested(id),
                     (&mut fx.rolls, &fx.data, &fx.catalog),
                 );
@@ -313,7 +317,12 @@ impl Step<'_, '_, '_> {
     ) {
         let fx = &mut self.effects;
         let owner = unit.brain.fall_owner(unit.health);
-        let (at, player) = offscreen::participant(&fx.players, fx.rooms.as_deref(), owner);
+        let (_at, player) = offscreen::participant(
+            &fx.players,
+            #[cfg(feature = "coop")]
+            fx.rooms.as_deref(),
+            owner,
+        );
         let scale = (
             journey.difficulty_at(&journey.region.rooms[&key], key, &fx.data),
             journey.loot_limit(),
@@ -348,12 +357,13 @@ impl Step<'_, '_, '_> {
         for item in &mut drops {
             item.feet = player.actor.feet;
         }
-        if let Some(at) = at {
+        #[cfg(feature = "coop")]
+        if let Some(at) = _at {
             let rooms = fx.rooms.as_mut().unwrap();
             rooms.live.get_mut(&at).unwrap().spawn_batch(drops);
-        } else {
-            fx.commands.spawn_batch(drops);
+            return;
         }
+        fx.commands.spawn_batch(drops);
     }
 }
 

@@ -44,6 +44,7 @@ impl Traffic {
         !self.incoming.is_empty()
     }
 
+    #[cfg(feature = "coop")]
     pub(super) fn has_destination(&self, at: RoomKey) -> bool {
         self.incoming.iter().any(|(to, _)| *to == at)
     }
@@ -209,6 +210,7 @@ impl Journey {
         self.scene.at == key || self.schedule.occupied(key)
     }
 
+    #[cfg(any(test, feature = "coop"))]
     pub(crate) fn set_occupied(&mut self, key: RoomKey, live: bool) {
         self.schedule.set_occupied(key, live);
     }

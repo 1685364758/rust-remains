@@ -58,21 +58,23 @@ pub(crate) fn rescale_difficulty(world: &mut World) {
         .difficulty;
     // Update each live body before its room definition is rescaled as part
     // of the land. Otherwise change_difficulty sees an already updated actor.
-    let mut apply = |room: &mut World| {
-        let land = !room.contains_resource::<active::Secondary>()
-            || room.contains_resource::<active::Rooms>();
+    let apply = |room: &mut World, land: bool| {
         room.run_system_cached_with(rescale_room, (difficulty, land))
             .unwrap();
     };
-    active::for_each_room(world, &mut apply);
-    apply(world);
+    #[cfg(feature = "coop")]
+    active::for_each_room(world, &mut |room| {
+        let land = room.contains_resource::<active::Rooms>();
+        apply(room, land);
+    });
+    apply(world, true);
 }
 
 fn rescale_room(
     In((difficulty, land)): In<(u8, bool)>,
     data: Res<CreatureData>,
-    pip: Res<crate::pip_data::PipData>,
-    mut guests: Query<&mut Vitals, With<crate::RemotePlayer>>,
+    #[cfg(feature = "coop")] pip: Res<crate::pip_data::PipData>,
+    #[cfg(feature = "coop")] mut guests: Query<&mut Vitals, With<crate::RemotePlayer>>,
     mut journey: ResMut<Journey>,
     mut room: ResMut<Room>,
     mut live: Query<(
@@ -83,6 +85,7 @@ fn rescale_room(
         Option<&mut health::Susceptible>,
     )>,
 ) {
+    #[cfg(feature = "coop")]
     for mut guest in &mut guests {
         guest.difficulty = difficulty;
         guest.recalculate(&pip);
@@ -190,24 +193,28 @@ fn difficulty_change_preserves_live_wounds_but_reload_heals() {
     let player = world.spawn(Vitals::new(default())).id();
     let enemy = world.spawn((Prop(slot), live.brain, Health(12.))).id();
     let dead = world.spawn((Prop(slot + 1), Health(0.))).id();
-    let away = [90, 0, 0];
-    let mut remote = World::new();
-    remote.insert_resource(active::Secondary);
-    remote.insert_resource(Journey {
-        scene: RoomState {
-            at: away,
+    #[cfg(feature = "coop")]
+    let (away, guest, away_enemy) = {
+        let away = [90, 0, 0];
+        let mut remote = World::new();
+        remote.insert_resource(active::Secondary);
+        remote.insert_resource(Journey {
+            scene: RoomState {
+                at: away,
+                ..default()
+            },
             ..default()
-        },
-        ..default()
-    });
-    let guest = remote
-        .spawn((crate::RemotePlayer, Vitals::new(pip.physiology)))
-        .id();
-    let away_enemy = remote.spawn((Prop(slot), Health(12.))).id();
-    journey.region.rooms.insert(away, room.clone());
-    let mut rooms = active::Rooms::default();
-    rooms.live.insert(away, remote);
-    world.insert_resource(rooms);
+        });
+        let guest = remote
+            .spawn((crate::RemotePlayer, Vitals::new(pip.physiology)))
+            .id();
+        let away_enemy = remote.spawn((Prop(slot), Health(12.))).id();
+        journey.region.rooms.insert(away, room.clone());
+        let mut rooms = active::Rooms::default();
+        rooms.live.insert(away, remote);
+        world.insert_resource(rooms);
+        (away, guest, away_enemy)
+    };
     world.insert_resource(pip);
     world.insert_resource(room);
     world.insert_resource(data);
@@ -223,12 +230,15 @@ fn difficulty_change_preserves_live_wounds_but_reload_heals() {
             world.get::<Brain>(enemy).unwrap().combat_level(),
             obj.encounter_level()
         );
-        let remote = &world.resource::<active::Rooms>().live[&away];
-        assert_eq!(remote.get::<Vitals>(guest).unwrap().difficulty, difficulty);
-        assert_eq!(
-            remote.get::<Health>(away_enemy).unwrap().0,
-            world.get::<Health>(enemy).unwrap().0
-        );
+        #[cfg(feature = "coop")]
+        {
+            let remote = &world.resource::<active::Rooms>().live[&away];
+            assert_eq!(remote.get::<Vitals>(guest).unwrap().difficulty, difficulty);
+            assert_eq!(
+                remote.get::<Health>(away_enemy).unwrap().0,
+                world.get::<Health>(enemy).unwrap().0
+            );
+        }
         let journey = world.resource::<Journey>();
         let sleeping = &journey.rooms[&key].creatures[&index];
         let obj = &journey.region.rooms[&key].objects[index];

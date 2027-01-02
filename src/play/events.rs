@@ -33,6 +33,7 @@ pub(crate) enum Trigger {
     ReleaseBarrier(usize),
     PushDoor(usize),
     Apply(Effect),
+    #[cfg(feature = "coop")]
     ResumeScript(Box<StoryCommand>),
 }
 
@@ -336,6 +337,7 @@ pub(super) struct Operator {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Checkpoint<'w> {
+    #[cfg(feature = "coop")]
     coop: Option<Res<'w, super::coop::Session>>,
     #[cfg(feature = "client")]
     panels: Option<ResMut<'w, Messages<crate::pip::OpenPanel>>>,
@@ -363,13 +365,12 @@ impl Checkpoint<'_> {
         story: &mut MessageWriter<StoryRequest>,
     ) -> bool {
         // The standalone factory experiment has no campaign atlas.
-        #[cfg(not(feature = "client"))]
+        #[cfg(feature = "coop")]
         let available = self.coop.is_none();
+        #[cfg(not(feature = "coop"))]
+        let available = true;
         #[cfg(feature = "client")]
-        let available = self
-            .atlas
-            .as_ref()
-            .map_or(self.coop.is_none(), |a| a.includes(id));
+        let available = self.atlas.as_ref().map_or(available, |a| a.includes(id));
         if !available {
             player.focus.notify("info/noPoss");
             return false;
@@ -928,6 +929,7 @@ pub(super) fn resolve(
                 }
                 (obj.on_die.clone(), Some(index))
             }
+            #[cfg(feature = "coop")]
             Trigger::ResumeScript(command) => {
                 commands.write(*command);
                 continue;

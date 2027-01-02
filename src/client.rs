@@ -15,9 +15,10 @@ use crate::{
     },
 };
 use avian2d::prelude::{Position, Rotation};
+#[cfg(feature = "coop")]
+use bevy::ecs::entity_disabling::Disabled;
 use bevy::{
     core_pipeline::Core2d,
-    ecs::entity_disabling::Disabled,
     prelude::*,
     render::{ExtractSchedule, Render, RenderApp, renderer::RenderGraph},
     window::{MonitorSelection, PrimaryWindow, WindowMode},
@@ -27,6 +28,7 @@ use std::{error::Error, path::Path};
 mod camera;
 pub(crate) mod console;
 mod diagnostics;
+#[cfg(feature = "coop")]
 mod duo;
 mod glow;
 mod hazards;
@@ -36,6 +38,7 @@ pub(crate) mod particles;
 mod prop_motion;
 mod refraction;
 mod revisit;
+#[cfg(feature = "coop")]
 pub(crate) mod scene;
 mod scene_filter;
 mod screen;
@@ -51,9 +54,11 @@ mod water;
 pub use crate::hud::{Observation, ThrowArrow, ThrowTrail};
 pub use camera::GuestView;
 pub(crate) use camera::{MainCamera, PlayerView, Projected, WorldViews, view_layer};
+#[cfg(feature = "coop")]
 pub use duo::enter_factory;
 pub(crate) use prop_motion::PreviousPose;
-pub use scene::{Start, split_party};
+#[cfg(feature = "coop")]
+pub use scene::{Start, campaign_at, coop_at, split_party};
 pub(crate) use screen::{FlashFill, FlashSprites, Screen, ScreenBlend, set_blend};
 pub(crate) use target::TargetPart;
 pub(crate) use typography::{InkOutline, UiFont};
@@ -312,6 +317,12 @@ impl LocalMotion {
     }
 }
 
+/// A one-shot drawn in this room. It must not resume when a hidden room
+/// becomes visible again, even if its simulation never stopped.
+#[derive(Component, Default)]
+#[require(crate::play::Terrain)]
+pub(crate) struct ViewEffect;
+
 // World-space sprites and camera layers share the lifetime of their
 // owner without inheriting its transform.
 #[derive(Component)]
@@ -489,40 +500,26 @@ pub fn application_at(
     visible: bool,
     start: Option<[i32; 2]>,
 ) -> Result<App, Box<dyn Error>> {
-    build(root, lang, visible, start, None)
-}
-
-/// Factory test harness. A single seat can be used without a second window.
-pub fn coop_at(
-    root: &Path,
-    lang: &str,
-    visible: bool,
-    seat: Option<u8>,
-) -> Result<App, Box<dyn Error>> {
-    campaign_at(root, lang, visible, seat, Start::Factory)
-}
-
-pub fn campaign_at(
-    root: &Path,
-    lang: &str,
-    visible: bool,
-    seat: Option<u8>,
-    start: Start<'_>,
-) -> Result<App, Box<dyn Error>> {
-    if seat.is_some_and(|id| id > 1) {
-        return Err("expected seat 0 or 1".into());
-    }
-    build(
-        root,
-        lang,
-        visible,
-        None,
-        Some(scene::Windows {
-            start,
-            primary: PlayerId(seat.unwrap_or(0).into()),
-            dual: seat.is_none(),
-        }),
-    )
+    let mut app = build(root, lang, visible, start, None)?;
+    app.add_plugins((
+        SoundPlugin,
+        crate::pip::PipPlugin {
+            watch_focus: visible,
+        },
+        camera::CameraPlugin,
+    ));
+    prop_motion::install(&mut app);
+    console::install(&mut app);
+    install_view(&mut app);
+    // A committed destination takes priority over exit predictions.
+    // A paused frame goes straight to backdrop.
+    app.add_systems(
+        FixedFirst,
+        revisit::prepare_land
+            .after(crate::breakable::enter)
+            .run_if(on_message::<crate::play::save::Loaded>),
+    );
+    Ok(app)
 }
 
 fn build(
@@ -530,14 +527,13 @@ fn build(
     lang: &str,
     visible: bool,
     start: Option<[i32; 2]>,
-    windows: Option<scene::Windows<'_>>,
+    mut simulation: Option<&mut App>,
 ) -> Result<App, Box<dyn Error>> {
-    let mut simulation = windows.as_ref().map(|_| App::new());
     let mut app = App::new();
     app.add_plugins(host::HostPlugin);
     let game = Pack::game(root)?;
     let language = Pack::language(root, lang)?;
-    let region = crate::play::save::install(simulation.as_mut().unwrap_or(&mut app), &game)?;
+    let region = crate::play::save::install(simulation.as_deref_mut().unwrap_or(&mut app), &game)?;
     let creatures: crate::creature::CreatureData = game.decode("creatures")?;
     let pulses: crate::pulse::PulseData = game.decode("pulse")?;
     let room_loader = crate::content::mount(&mut app, root)?;
@@ -639,10 +635,12 @@ fn build(
     target::material(&mut app);
     crate::play::vision::material(&mut app);
     app.init_resource::<BodyMaterials>();
-    let sim = simulation.as_mut().unwrap_or(&mut app);
-    if windows.is_some() {
+    // Initialize the render app's task pools before a detached simulation.
+    #[cfg(feature = "coop")]
+    if let Some(sim) = simulation.as_deref_mut() {
         sim.add_plugins((MinimalPlugins, bevy::input::InputPlugin, TransformPlugin));
     }
+    let sim = simulation.unwrap_or(&mut app);
     sim.insert_resource(game.decode::<crate::room::picking::Silhouettes>("picking")?)
         .insert_resource(quick)
         .insert_resource(pip)
@@ -657,28 +655,6 @@ fn build(
             crate::creature::CreaturePlugin,
         ));
     crate::story::load(sim, &game, &language)?;
-    if let (Some(sim), Some(windows)) = (simulation, windows) {
-        scene::install(&mut app, sim, windows)?;
-    } else {
-        app.add_plugins((
-            SoundPlugin,
-            crate::pip::PipPlugin {
-                watch_focus: visible,
-            },
-            camera::CameraPlugin,
-        ));
-        prop_motion::install(&mut app);
-        console::install(&mut app);
-        install_view(&mut app);
-        // A committed destination takes priority over exit predictions.
-        // A paused frame goes straight to backdrop.
-        app.add_systems(
-            FixedFirst,
-            revisit::prepare_land
-                .after(crate::breakable::enter)
-                .run_if(on_message::<crate::play::save::Loaded>),
-        );
-    }
     Ok(app)
 }
 
@@ -859,6 +835,7 @@ fn spawn_avatar(event: On<Add<Player>>, commands: Commands, materials: Res<BodyM
     attach_avatar(event.entity, commands, materials.normal.clone());
 }
 
+#[cfg(feature = "coop")]
 fn retire_avatar(
     event: On<Add<Disabled>>,
     players: Query<(), (With<Player>, With<Disabled>)>,
@@ -872,6 +849,7 @@ fn retire_avatar(
     }
 }
 
+#[cfg(feature = "coop")]
 fn restore_avatar(
     event: On<Remove<Disabled>>,
     players: Query<(), (With<Player>, With<Disabled>)>,
@@ -910,6 +888,7 @@ fn attach_avatar(owner: Entity, mut commands: Commands, material: Handle<glow::D
     });
 }
 
+#[cfg(feature = "coop")]
 #[test]
 fn replacing_one_player_retires_only_their_sprites_and_weapon() {
     use bevy::ecs::system::RunSystemOnce;

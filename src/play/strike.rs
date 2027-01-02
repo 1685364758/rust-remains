@@ -143,8 +143,11 @@ pub(super) struct Teammate {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Avoidance<'w, 's> {
+    #[cfg(feature = "coop")]
     rules: Option<Res<'w, coop::Rules>>,
+    #[cfg(feature = "coop")]
     story: Option<Res<'w, StoryState>>,
+    #[cfg(feature = "coop")]
     team: Local<'s, Vec<Teammate>>,
     actors: Query<'w, 's, &'static mut Brain>,
     creatures: Res<'w, CreatureData>,
@@ -207,6 +210,7 @@ impl Reaction {
 impl Avoidance<'_, '_> {
     // Sample the stance at the sweep, including after a blink. Only bullets
     // need the armor and dodge calculation; a melee sweep uses bounds alone.
+    #[cfg(feature = "coop")]
     pub(super) fn sample_team<'a>(
         &mut self,
         room: &Room,
@@ -235,7 +239,11 @@ impl Avoidance<'_, '_> {
     }
 
     pub(super) fn teammates(&self, owner: PlayerId) -> impl Iterator<Item = Teammate> + Clone {
-        self.team.iter().copied().filter(move |p| p.id != owner)
+        #[cfg(feature = "coop")]
+        let team = self.team.as_slice();
+        #[cfg(not(feature = "coop"))]
+        let team: &[Teammate] = &[];
+        team.iter().copied().filter(move |p| p.id != owner)
     }
 
     /// Unit.udarBullet runs once per crossed target, including a WClub
@@ -695,7 +703,7 @@ pub(super) fn spawn_guest(world: &mut World, feet: Vec2) -> Entity {
     world
         .spawn((
             crate::RemotePlayer,
-            coop::GUEST,
+            PlayerId(1),
             Player::new(feet),
             stats,
             Inventory::default(),
@@ -1586,6 +1594,7 @@ pub(super) fn hit(
     if sweep.is_empty() && events.kicks.is_empty() && events.blows.is_empty() {
         return;
     }
+    #[cfg(feature = "coop")]
     targets.avoidance.sample_team(
         &room,
         (!sweep.is_empty()).then_some(&targets.catalog),
@@ -1746,6 +1755,7 @@ pub(super) fn hit(
             }
         };
         let data = &*targets.avoidance.data;
+        #[cfg(feature = "coop")]
         if !targets.avoidance.team.is_empty()
             && let Ok((_, &id, mut actor, mut stats, mut bag, mut focus)) = players.get_mut(entity)
         {

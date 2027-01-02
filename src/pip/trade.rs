@@ -9,6 +9,7 @@ use std::time::Duration;
 mod flash;
 mod menu;
 mod repair;
+#[cfg(feature = "coop")]
 mod session;
 mod tasks;
 pub(super) use tasks::Task;
@@ -16,12 +17,12 @@ pub(super) use tasks::Task;
 #[derive(Message, Clone, Copy)]
 pub(crate) struct OpenTrade(pub Entity, pub Shop, pub PlayerId);
 
-pub(super) fn host_barter(owner: PlayerId, stats: &Vitals, journey: &Journey) -> f32 {
-    if owner == PlayerId::HOST {
-        stats.bonuses.value("barterLvl", 0.)
-    } else {
-        journey.campaign.host_barter
+pub(super) fn host_barter(_owner: PlayerId, stats: &Vitals, _journey: &Journey) -> f32 {
+    #[cfg(feature = "coop")]
+    if _owner != PlayerId::HOST {
+        return _journey.campaign.host_barter;
     }
+    stats.bonuses.value("barterLvl", 0.)
 }
 
 #[derive(Clone, Copy)]
@@ -893,6 +894,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "coop")]
     #[test]
     #[ignore = "requires compiled field shops"]
     fn guest_checks_out_against_personal_stock_until_reopening() {

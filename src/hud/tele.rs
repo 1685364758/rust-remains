@@ -16,7 +16,7 @@ struct PortMarker([Handle<FlashFill>; 3]);
 pub struct ThrowArrow([Handle<Image>; 2]);
 
 #[derive(Component)]
-#[require(crate::client::scene::ViewEffect)]
+#[require(crate::client::ViewEffect)]
 pub struct ThrowTrail {
     start: f64,
 }

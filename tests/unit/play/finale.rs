@@ -72,7 +72,7 @@ fn only_present_participants_receive_the_one_time_transformation() {
     world.init_resource::<Messages<StoryCommand>>();
     world.init_resource::<Messages<PlayerEmission>>();
     world.init_resource::<Messages<SpatialCue>>();
-    let [host, guest] = [PlayerId::HOST, coop::GUEST].map(|id| {
+    let [host, guest] = [PlayerId::HOST, PlayerId(1)].map(|id| {
         let mut stats = Vitals::new(data.physiology);
         stats.recalculate(&data);
         stats.health = 1.;

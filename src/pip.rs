@@ -10,7 +10,7 @@ use crate::{
     play::summon::pet::Kind as Pet,
     play::{
         CombatNumber, Cue, Drop, Focus, Journey, LandEntry, LootRolls, NumberKind, PlayerId,
-        QuestUpdate, Vitals, coop::Session,
+        QuestUpdate, Vitals,
     },
     room::{Language, LootSpec, Quantity, Room},
     story::{Lessons, StoryCommand, StoryState},
@@ -36,18 +36,20 @@ pub(crate) mod shortcut;
 pub(crate) use selector::Selector;
 mod stand;
 mod status;
-pub use status::spend_points;
 mod trade;
-pub use trade::Trade;
 pub(crate) use trade::{OpenTrade, VendorLedger};
 mod vault;
 mod view;
-pub(crate) use view::{FitLine, save_preview, stand::Silhouette};
+pub(crate) use view::{FitLine, save_preview};
 mod surface;
+#[cfg(feature = "coop")]
 mod window;
 mod work;
-pub(crate) use window::PipBuck;
-pub use work::{WorkAt, craft};
+pub use work::WorkAt;
+#[cfg(feature = "coop")]
+pub use {status::spend_points, trade::Trade, work::craft};
+#[cfg(feature = "coop")]
+pub(crate) use {view::stand::Silhouette, window::PipBuck};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Panel {
@@ -76,7 +78,8 @@ pub(crate) fn open_panels(world: &mut World) {
 }
 
 fn pause_between_steps(world: &mut World) {
-    if world.contains_resource::<Session>() {
+    #[cfg(feature = "coop")]
+    if world.contains_resource::<crate::play::coop::Session>() {
         return;
     }
     let fixed = world.resource::<Time<Fixed>>();
@@ -141,10 +144,13 @@ fn a_panel_stops_the_fixed_batch_and_consumes_each_request_once() {
     world.write_message(OpenPanel(PlayerId::HOST, Panel::Map));
     world.run_schedule(RunFixedMainLoop);
     assert!(world.resource::<Menu>().open);
-    world.init_resource::<Session>();
-    world.resource_mut::<Time<Virtual>>().advance_by(step * 4);
-    bevy::time::run_fixed_main_schedule(world);
-    assert_eq!(world.resource::<Time<Fixed>>().elapsed(), step * 6);
+    #[cfg(feature = "coop")]
+    {
+        world.init_resource::<crate::play::coop::Session>();
+        world.resource_mut::<Time<Virtual>>().advance_by(step * 4);
+        bevy::time::run_fixed_main_schedule(world);
+        assert_eq!(world.resource::<Time<Fixed>>().elapsed(), step * 6);
+    }
 }
 
 fn can_manage(id: PlayerId, bag: &Inventory, stats: &Vitals, story: &StoryState) -> bool {
@@ -259,6 +265,7 @@ fn menu_systems(schedule: &mut Schedule) {
     ));
 }
 
+#[cfg(feature = "coop")]
 pub(crate) fn install_session(app: &mut App) {
     app.init_resource::<Menu>()
         .init_resource::<crate::client::console::Console>()
@@ -755,6 +762,14 @@ impl Browser {
 }
 
 impl Menu {
+    pub(crate) fn open_for(&self, seat: PlayerId) -> bool {
+        (self.open && self.owner == seat) || self.panels[0] & (1 << seat.0) != 0
+    }
+
+    pub(crate) fn covers_for(&self, seat: PlayerId) -> bool {
+        (self.covers_gameplay_hud() && self.owner == seat) || self.panels[1] & (1 << seat.0) != 0
+    }
+
     pub(crate) fn install_saves(&mut self, browser: Browser) {
         self.saves = Some(browser);
     }
@@ -1622,9 +1637,7 @@ struct Interaction<'w, 's> {
     #[deref]
     items: ItemEffects<'w, 's>,
     props: Query<'w, 's, crate::play::TargetBody>,
-    clients: Query<'w, 's, &'static mut crate::play::coop::Client>,
     story: Res<'w, StoryState>,
-    session: Option<Res<'w, Session>>,
     mix: ResMut<'w, crate::sound::Mix>,
     options: ResMut<'w, crate::options::GameOptions>,
 }
@@ -2029,7 +2042,7 @@ impl Interaction<'_, '_> {
         let right = button == MouseButton::Right || m.control();
         if m.blocked_in_rat_form() {
             // Solo scripted pages can own input while the story is paused.
-            let allowed = if self.session.is_some() {
+            let allowed = if m.actor.is_some() {
                 can_manage(m.owner, bag, stats, &self.story)
             } else {
                 !bag.rat_form() && !stats.rat_form()
@@ -2342,7 +2355,7 @@ impl Interaction<'_, '_> {
                 m.reset_list();
             }
             Target::Fullscreen => {
-                if self.session.is_some() {
+                if m.actor.is_some() {
                     m.toggle_fullscreen = !m.toggle_fullscreen;
                 } else {
                     self.commands
@@ -2350,13 +2363,7 @@ impl Interaction<'_, '_> {
                 }
                 self.cue(2);
             }
-            Target::Preference(option, true) => {
-                if let (options::Toggle::Pickup(rule), Some(actor)) = (option, m.actor) {
-                    self.clients.get_mut(actor).unwrap().pickups.toggle(rule);
-                } else {
-                    option.toggle(&mut self.options);
-                }
-            }
+            Target::Preference(option, true) => option.toggle(&mut self.options),
             Target::Preference(_, false) | Target::Selector(_, None) => return,
             Target::Selector(selector, Some(step)) => {
                 selector.change(&mut self.options, step);
@@ -2443,7 +2450,6 @@ struct WorldInput<'w, 's> {
     clock: ResMut<'w, Time<Virtual>>,
     title: Option<Res<'w, crate::client::title::Title>>,
     story: Res<'w, StoryState>,
-    session: Option<Res<'w, Session>>,
 }
 
 // Read the fixed-step script commands after the player and journey have
@@ -2463,7 +2469,6 @@ fn scripted_page(
     mut requests: PageRequests,
     mut menu: ResMut<Menu>,
     mut clock: ResMut<Time<Virtual>>,
-    session: Option<Res<Session>>,
     c: Content,
     actor: Query<(&Inventory, &Vitals, &mut Selector)>,
 ) {
@@ -2472,7 +2477,7 @@ fn scripted_page(
     };
     let owner = menu.owner;
     let mut sync_pause = |menu: &mut Menu| {
-        if session.is_none() {
+        if menu.actor.is_none() {
             menu.pause(&mut clock, false);
         }
     };
@@ -2620,7 +2625,7 @@ fn process(
     let Some(window) = selected(input.window, m.window) else {
         return;
     };
-    let coop = input.session.is_some();
+    let coop = m.actor.is_some();
     m.played_secs = io.real.elapsed().as_secs();
     input.capture.through = None;
     input.capture.selector_through = None;

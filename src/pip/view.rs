@@ -1527,16 +1527,12 @@ pub(super) fn draw(
     surface: surface::Surface,
     c: Content,
     (server, font, mut outlines): (Res<crate::vector::Artwork>, Res<UiFont>, stand::Outlines),
-    actor: Query<(Ref<Inventory>, &Vitals, Option<&crate::play::coop::Client>)>,
+    actor: Query<(Ref<Inventory>, &Vitals)>,
     mut portraits: crate::client::title::PortraitView,
 ) {
-    let Some((bag, stats, client)) = selected(actor, m.actor) else {
+    let Some((bag, stats)) = selected(actor, m.actor) else {
         return;
     };
-    let mut settings = *preferences;
-    if let Some(client) = client {
-        settings.pickups = client.pickups;
-    }
     let bag_changed = bag.is_changed();
     let bag = &*bag;
     // Keep the hidden shell through one PostUpdate for layout, glyphs and
@@ -1571,7 +1567,7 @@ pub(super) fn draw(
                 footer_end: None,
             };
             canvas.frame(&c, &mut shell);
-            canvas.tabs(&c, &shell, settings);
+            canvas.tabs(&c, &shell, *preferences);
             canvas.stats(&mut shell, &c, bag, stats, None);
         });
         let root = root.id();
@@ -1685,7 +1681,7 @@ pub(super) fn draw(
                 }
                 return;
             }
-            canvas.tabs(&c, &m, settings);
+            canvas.tabs(&c, &m, *preferences);
             if m.mode == MenuMode::Game {
                 canvas.stats(&mut m, &c, bag, stats, weight);
             }

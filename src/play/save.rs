@@ -6,10 +6,13 @@ mod debug;
 pub use debug::write_debug_save;
 mod file;
 pub(crate) mod flash;
+#[cfg(feature = "coop")]
 mod guest;
+#[cfg(feature = "coop")]
 pub(super) use guest::GuestSave;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(feature = "coop", test, not(target_arch = "wasm32")))]
 pub(super) use guest::campaign_app;
+#[cfg(feature = "coop")]
 pub use guest::{CoopStart, export_player};
 mod opening;
 #[cfg_attr(target_arch = "wasm32", path = "save/web.rs")]
@@ -595,7 +598,7 @@ pub(super) fn install_travel(app: &mut App) {
         FixedFirst,
         travel
             .before(crate::breakable::enter)
-            .in_set(coop::Authority::Campaign)
+            .in_set(Authority::Campaign)
             .run_if(resource_exists::<Atlas>)
             .run_if(departed),
     );
@@ -627,7 +630,9 @@ type Scenery = Or<(With<Terrain>, With<Transient>)>;
 
 #[derive(SystemParam)]
 struct Session<'w, 's> {
+    #[cfg(feature = "coop")]
     coop: Option<Res<'w, coop::Session>>,
+    #[cfg(feature = "coop")]
     rooms: Option<Res<'w, journey::active::Rooms>>,
     rolls: ResMut<'w, LootRolls>,
     catalog: Res<'w, Catalog>,
@@ -883,6 +888,17 @@ impl Session<'_, '_> {
         }
     }
 
+    fn multiplayer(&self) -> bool {
+        #[cfg(feature = "coop")]
+        {
+            self.coop.is_some()
+        }
+        #[cfg(not(feature = "coop"))]
+        {
+            false
+        }
+    }
+
     fn snapshot(&self, storage: &Storage) -> Result<Save, String> {
         let (_, bag, stats, _) = &*self.actor;
         let mut character = Character::snapshot(stats);
@@ -893,6 +909,7 @@ impl Session<'_, '_> {
         let mut visited = self
             .journey
             .saved_visits(|id| !self.atlas.temporary_land(id))?;
+        #[cfg(feature = "coop")]
         if let Some(rooms) = &self.rooms {
             for (id, world) in &rooms.camps {
                 visited.insert(id.clone(), self.capture_camp(id, world, None)?);
@@ -1000,6 +1017,7 @@ impl Session<'_, '_> {
 
     // The camp owns its placement level. The campaign owns its seed, including
     // when a visitor reopened a generated camp before the host arrived.
+    #[cfg(feature = "coop")]
     fn capture_camp(
         &self,
         id: &str,
@@ -1027,6 +1045,7 @@ impl Session<'_, '_> {
             vision,
             self.props.iter(),
             self.drops.iter().map(|(_, drop)| drop),
+            #[cfg(feature = "coop")]
             self.rooms.as_deref(),
         )?)
     }
@@ -1037,6 +1056,7 @@ impl Session<'_, '_> {
         storage: &mut Storage,
         save: Save,
     ) -> Result<(), String> {
+        #[cfg(feature = "coop")]
         if self.coop.is_some() {
             save.campaign.allow_coop()?;
         }
@@ -1294,7 +1314,8 @@ fn process(
         return;
     };
     browser.played_secs = played_seconds(storage.played_ms(session.real.elapsed()));
-    let multiplayer = session.coop.is_some();
+    let multiplayer = session.multiplayer();
+    #[cfg(feature = "coop")]
     if multiplayer {
         levels.clear();
         browser.auto_requested = false;
@@ -1310,10 +1331,9 @@ fn process(
             menu.report("info/noAct", session.real.elapsed_secs_f64());
             return;
         }
-    } else {
-        // Retain a level-up request while a script owns input or play is paused.
-        browser.auto_requested |= levels.read().count() != 0;
     }
+    // Retain a level-up request while a script owns input or play is paused.
+    browser.auto_requested |= levels.read().count() != 0;
     let blocked = !can_export(&session.actor.2, &session.story, &triggers, &requests);
     if browser.loading() && screen.is_some_and(|s| !s.ready) {
         return;
@@ -1455,6 +1475,7 @@ fn process(
             menu.loaded();
             return Ok(None);
         }
+        #[cfg(feature = "coop")]
         if multiplayer && target.is_some() {
             return Ok(Some("info/noAct"));
         }

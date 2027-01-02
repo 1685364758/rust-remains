@@ -22,15 +22,18 @@
 
 脚本会先检查输入。`rr-import` 将原版资源转换到 `.build/reference/`，`rr-pack` 再把玩法、图形、地形、音频和三种语言打成七个资源包，放入 `.build/play/`。
 
-构建脚本用打包后的程序检查中文教程、英文营地、俄文调试存档和本地双人工厂场景。全部通过后才更新 `.build/Rust-Remains-v<版本号>/`，并保留已有的 `user/`。打开里面的 `rust-remains.exe` 就能玩。
+构建脚本用打包后的程序检查中文教程、英文营地和俄文调试存档。默认构建还会检查本地双人工厂场景。全部通过后才更新 `.build/Rust-Remains-v<版本号>/`，并保留已有的 `user/`。打开里面的 `rust-remains.exe` 就能玩。
 
 | 选项 | 用途 |
 | --- | --- |
 | `-Zip` | 生成或替换 `.build/Rust-Remains.zip`，包含游戏、手册和许可声明，排除存档和设置。 |
 | `-ReuseArt` | 原版文件和房间清单都没变时，复用已导出的图形和音频。修改导出规则后，请去掉这个选项重新构建。 |
 | `-FromStage` | 只改了游戏代码时，运行 `./tools/Build.ps1 -FromStage`，沿用上次导入的中间文件。 |
+| `-Solo` | 只构建单机版，跳过多人模块和双人启动检查。输出目录、存档和资源包与默认构建相同。 |
 | `-Optimized` | 将发布版的代码生成单元设为 1，编译时间更长。 |
-| `-Verify` | 检查整个 Cargo 工作区并运行测试。要一起测试原版存档，先将 `$env:FLASH_SAVE_DIR` 设为存档目录。 |
+| `-Verify` | 检查整个 Cargo 工作区并运行测试。默认构建还会检查纯单机配置。要一起测试原版存档，先将 `$env:FLASH_SAVE_DIR` 设为存档目录。 |
+
+已有资源时，可用 `./tools/Build.ps1 -FromStage -Solo -Zip` 重新打包单机版。直接用 Cargo 编译客户端时，加上 `--no-default-features --features client` 即可关闭默认启用的 `coop`。
 
 导入成功后，`.build/reference/manifest.csv` 会记录本次输入的文件大小和 SHA-256。启动检查的错误日志在 `.build/temp/`。
 
@@ -54,5 +57,7 @@
 rustup target add wasm32-unknown-unknown
 ./tools/web/Build.ps1
 ```
+
+网页构建也支持 `./tools/web/Build.ps1 -Solo`。两次构建各自选择是否编译多人模块。
 
 用本机静态文件服务器把 `.build/site/` 设为站点根目录，为 `.wasm` 文件返回 `application/wasm`。用支持 WebGPU 的 64 位浏览器打开本机地址。浏览器会按站点保存游戏进度，换地址或端口后会使用另一套存档。清除站点数据前，可以在游戏里导出 `.rrsav`。

@@ -407,7 +407,7 @@ mod view {
     }
 
     #[derive(Component)]
-    #[require(crate::client::scene::ViewEffect)]
+    #[require(crate::client::ViewEffect)]
     struct Effect {
         clip: Clip,
         age: f32,

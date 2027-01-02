@@ -35,7 +35,7 @@ pub(crate) struct Swing {
 }
 
 impl Swing {
-    #[cfg(feature = "client")]
+    #[cfg(all(feature = "client", feature = "coop"))]
     pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
         if let Some(cycle) = &mut self.cycle {
             cycle.trace.designated = cycle.trace.designated.and_then(&target);
@@ -630,6 +630,7 @@ pub(super) fn advance(
     (mut hits, mut preparations): (MessageWriter<Blow>, MessageWriter<MotorCue>),
 ) {
     let data = &*tick.data;
+    #[cfg(feature = "coop")]
     targets.avoidance.sample_team(
         &room,
         None,

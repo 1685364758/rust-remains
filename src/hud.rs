@@ -46,7 +46,10 @@ impl Plugin for HudPlugin {
                 Update,
                 (
                     // Multiplayer rooms use the scale of the real windows.
+                    #[cfg(feature = "coop")]
                     scale.run_if(not(resource_exists::<crate::play::coop::Session>)),
+                    #[cfg(not(feature = "coop"))]
+                    scale,
                     gauges,
                     effects::update,
                     quick::draw,

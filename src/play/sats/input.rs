@@ -186,6 +186,7 @@ impl Sats {
         }
     }
 
+    #[cfg(any(feature = "coop", test))]
     fn refresh(&mut self, screen: Screen, cap: f32) {
         // A moving target can leave sight, die or be replaced while the plan is open.
         // Keep point shots intact. Only live locks and affordable orders survive.
@@ -431,6 +432,7 @@ impl Targets<'_, '_> {
 
 /// Live planning receives each seat's world-space edges, never another
 /// window's mouse. Rescan at the simulation's reference rate and before clicks.
+#[cfg(feature = "coop")]
 pub(super) fn streamed(
     time: Res<Time<Fixed>>,
     targets: Targets,
@@ -541,6 +543,7 @@ fn live_plan_follows_a_lock_then_refunds_it_without_discarding_aimed_shots() {
     assert_eq!(state.available(), SATS_MAX_OD);
 }
 
+#[cfg(feature = "coop")]
 #[test]
 #[ignore = "requires the compiled starting inventory"]
 fn live_sats_consumes_only_its_seats_controls_and_confirms_the_click_position() {

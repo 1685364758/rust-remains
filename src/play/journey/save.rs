@@ -404,6 +404,7 @@ struct LiveRoom<'a> {
 }
 
 impl<'a> LiveRoom<'a> {
+    #[cfg(feature = "coop")]
     fn from_world(current: &'a Room, world: &'a World) -> Result<Self, &'static str> {
         let mut props = world
             .try_query::<ActiveProp>()
@@ -1153,7 +1154,16 @@ impl JourneySave {
         props: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
         drops: impl IntoIterator<Item = &'a Drop>,
     ) -> Result<Self, &'static str> {
-        Self::snapshot_with_guests(base, journey, current, vision, props, drops, None)
+        Self::snapshot_with_guests(
+            base,
+            journey,
+            current,
+            vision,
+            props,
+            drops,
+            #[cfg(feature = "coop")]
+            None,
+        )
     }
 
     pub(in crate::play) fn snapshot_with_guests<'a, 's>(
@@ -1163,16 +1173,24 @@ impl JourneySave {
         vision: Option<&Vision>,
         props: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
         drops: impl IntoIterator<Item = &'a Drop>,
-        occupants: Option<&super::active::Rooms>,
+        #[cfg(feature = "coop")] occupants: Option<&super::active::Rooms>,
     ) -> Result<Self, &'static str> {
         let current = if vision.is_none() && current.trial.is_some() {
             None
         } else {
             Some(LiveRoom::capture(current, props, drops)?)
         };
-        Self::capture_live(base, journey, vision, current, occupants)
+        Self::capture_live(
+            base,
+            journey,
+            vision,
+            current,
+            #[cfg(feature = "coop")]
+            occupants,
+        )
     }
 
+    #[cfg(feature = "coop")]
     pub(in crate::play) fn snapshot_camp(
         base: &Region,
         world: &World,
@@ -1197,12 +1215,13 @@ impl JourneySave {
         journey: &'a Journey,
         vision: Option<&Vision>,
         current: Option<LiveRoom<'a>>,
-        occupants: Option<&'a super::active::Rooms>,
+        #[cfg(feature = "coop")] occupants: Option<&'a super::active::Rooms>,
     ) -> Result<Self, &'static str> {
         let mut live = BTreeMap::new();
         if let Some(current) = current {
             live.insert(journey.scene.at, current);
         }
+        #[cfg(feature = "coop")]
         if let Some(occupants) = occupants {
             for (&at, world) in &occupants.live {
                 let room = &journey.region.rooms[&at];

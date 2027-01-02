@@ -26,12 +26,6 @@ pub(super) struct Campaign {
     scenes: Vec<Scene>,
 }
 
-pub(super) struct Windows<'a> {
-    pub start: Start<'a>,
-    pub primary: PlayerId,
-    pub dual: bool,
-}
-
 #[derive(Component)]
 pub(super) struct Seat(pub(super) PlayerId);
 
@@ -43,8 +37,31 @@ struct WindowView {
     camera: Entity,
 }
 
-pub(super) fn install(shell: &mut App, mut sim: App, windows: Windows<'_>) -> Result<(), String> {
-    windows.start.install(&mut sim)?;
+/// Factory test harness. A single seat can be used without a second window.
+pub fn coop_at(
+    root: &Path,
+    lang: &str,
+    visible: bool,
+    seat: Option<u8>,
+) -> Result<App, Box<dyn Error>> {
+    campaign_at(root, lang, visible, seat, Start::Factory)
+}
+
+pub fn campaign_at(
+    root: &Path,
+    lang: &str,
+    visible: bool,
+    seat: Option<u8>,
+    start: Start<'_>,
+) -> Result<App, Box<dyn Error>> {
+    if seat.is_some_and(|id| id > 1) {
+        return Err("expected seat 0 or 1".into());
+    }
+    let primary = PlayerId(seat.unwrap_or(0).into());
+    let mut sim = App::new();
+    let mut shell = super::build(root, lang, visible, None, Some(&mut sim))?;
+
+    start.install(&mut sim)?;
     sim.insert_resource(TimeUpdateStrategy::ManualDuration(
         Duration::from_secs(1) / crate::SIMULATION_HZ,
     ));
@@ -58,24 +75,24 @@ pub(super) fn install(shell: &mut App, mut sim: App, windows: Windows<'_>) -> Re
     install_room(
         &mut sim,
         shell.world().resource::<BodyMaterials>().clone(),
-        coop::Listening(windows.primary),
+        coop::Listening(primary),
     );
     sim.finish();
     sim.cleanup();
     sim.update();
-    windows.start.connect(sim.world_mut())?;
+    start.connect(sim.world_mut())?;
 
-    console::install_view(shell);
-    crate::pip::install_layout(shell);
-    crate::pip::material(shell);
-    crate::sound::install_client(shell);
+    console::install_view(&mut shell);
+    crate::pip::install_layout(&mut shell);
+    crate::pip::material(&mut shell);
+    crate::sound::install_client(&mut shell);
     shell
         .init_resource::<crate::input::UiCapture>()
         .init_resource::<Bindings>()
         .init_resource::<GameOptions>()
         .insert_resource(Time::<Fixed>::from_hz(crate::SIMULATION_HZ.into()))
         .add_systems(PostStartup, move |world: &mut World| {
-            connect(world, windows.primary)
+            connect(world, primary)
         })
         .add_systems(PreUpdate, duo::capture.after(bevy::input::InputSystems))
         .add_systems(FixedUpdate, step)
@@ -84,11 +101,11 @@ pub(super) fn install(shell: &mut App, mut sim: App, windows: Windows<'_>) -> Re
             display.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
         )
         .add_systems(PreUpdate, crate::hud::scale);
-    if windows.dual {
+    if seat.is_none() {
         shell.add_systems(Startup, duo::guest_window);
     }
     shell.world_mut().insert_non_send(Campaign::new(sim));
-    Ok(())
+    Ok(shell)
 }
 
 pub fn split_party(shell: &mut App) -> Result<usize, String> {
@@ -442,12 +459,6 @@ fn draw_room(shell: &mut World, room: &mut World, draw: impl FnOnce(&mut World, 
     lend(room, shell);
     swap_text(shell, room);
 }
-
-/// A one-shot drawn in this room. It must not resume when a hidden room
-/// becomes visible again, even if its simulation never stopped.
-#[derive(Component, Default)]
-#[require(crate::play::Terrain)]
-pub(crate) struct ViewEffect;
 
 struct CameraPair {
     view: WindowView,

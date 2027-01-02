@@ -110,6 +110,7 @@ fn pistol_shot(world: &World, origin: Vec2) -> Flights {
 }
 
 #[cfg(feature = "client")]
+#[cfg(feature = "coop")]
 #[test]
 #[ignore = "requires the compiled player and pistol tables"]
 fn friendly_fire_only_hits_other_players_with_direct_player_shots() {

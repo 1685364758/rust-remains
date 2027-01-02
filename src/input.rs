@@ -118,7 +118,7 @@ pub(crate) fn cursor_event(event: &WindowEvent) -> Option<(Entity, Option<Vec2>)
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "coop"))]
 pub(crate) fn event_window(event: &WindowEvent) -> Option<Entity> {
     match event {
         WindowEvent::WindowFocused(e) => Some(e.window),
@@ -305,7 +305,7 @@ impl Controls {
         self.held = held & !consumed;
     }
 
-    #[cfg(feature = "physics")]
+    #[cfg(feature = "coop")]
     pub(crate) fn retain_movement(&mut self) {
         let keep = Action::mask(MOVEMENT);
         self.held &= keep;
@@ -590,13 +590,13 @@ impl Controls {
 
 // Only ongoing locomotion survives a gap in the command stream. Jump
 // and hover are sustained actions too; a new jump still requires an edge.
-#[cfg(feature = "physics")]
+#[cfg(feature = "coop")]
 const MOVEMENT: &[Action] = {
     use Action::*;
     &[Left, Right, Up, Down, Run, Jump, Hover]
 };
 
-#[cfg(feature = "physics")]
+#[cfg(feature = "coop")]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Step {
     pickups: crate::options::PickupFilter,
@@ -606,7 +606,7 @@ pub(crate) struct Step {
     separate_hover: bool,
 }
 
-#[cfg(feature = "physics")]
+#[cfg(feature = "coop")]
 impl Step {
     pub fn apply(&self, controls: &mut Controls) {
         controls.suppressed = false;
@@ -678,7 +678,7 @@ impl ViewButtons {
 }
 
 impl Pending {
-    #[cfg(feature = "physics")]
+    #[cfg(feature = "coop")]
     pub(crate) fn cross_room(&mut self) {
         self.down.retain(|_, a| MOVEMENT.contains(a));
         self.held &= Action::mask(MOVEMENT);
@@ -686,7 +686,7 @@ impl Pending {
         self.edges.clear();
     }
 
-    #[cfg(feature = "physics")]
+    #[cfg(feature = "coop")]
     pub(crate) fn take_step(
         &mut self,
         cursor: Option<Vec2>,

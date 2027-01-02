@@ -45,7 +45,6 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
-    use rust_remains::{client::Start, play::save::CoopStart};
     use std::env;
 
     let started = std::time::Instant::now();
@@ -84,6 +83,45 @@ fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
     } else {
         env::current_dir()?.join(".build/play")
     };
+    #[cfg(feature = "coop")]
+    let multiplayer = local_campaign(&directory, &profile, lang, probe)?;
+    #[cfg(not(feature = "coop"))]
+    let multiplayer = None;
+    let solo = multiplayer.is_none();
+    let mut app = if let Some(app) = multiplayer {
+        app
+    } else if training {
+        let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
+        rust_remains::client::application_at(&directory, code, true, Some([4, 1]))?
+    } else {
+        game(&directory, &profile, lang, probe)?
+    };
+    if probe {
+        eprintln!("application built at {:?}", started.elapsed());
+    }
+    if solo && skip_training {
+        app.insert_resource(rust_remains::play::Loadout::SkipTraining);
+    }
+    if probe {
+        rust_remains::client::check_startup(
+            &mut app,
+            started,
+            env::args().any(|arg| arg == "--skip-tutorial"),
+            env::args().any(|arg| arg == "--debug-save"),
+        );
+    }
+    Ok(app.run())
+}
+
+#[cfg(all(feature = "coop", not(target_arch = "wasm32")))]
+fn local_campaign(
+    directory: &Path,
+    profile: &Path,
+    lang: Option<&str>,
+    probe: bool,
+) -> Result<Option<bevy::prelude::App>, Box<dyn Error>> {
+    use rust_remains::{client::Start, play::save::CoopStart};
+    use std::env;
     let value = |name: &str| -> Result<Option<String>, String> {
         let mut args = env::args().skip(1);
         if !args.any(|arg| arg == name) {
@@ -112,42 +150,20 @@ fn main() -> Result<bevy::prelude::AppExit, Box<dyn Error>> {
     if export.is_some() && !matches!(start, Some(Start::Campaign { .. })) {
         return Err("--coop-export-dir requires --coop-host and --coop-guest".into());
     }
-    let solo = start.is_none();
-    let mut app = if let Some(start) = start {
-        let settings = if probe {
-            Settings::default()
-        } else {
-            Settings::load(&profile)
-        };
-        let code = lang.unwrap_or(settings.language());
-        let seat = value("--seat")?.map(|id| id.parse()).transpose()?;
-        let mut app = rust_remains::client::campaign_at(&directory, code, !probe, seat, start)?;
-        if !probe {
-            settings.enable(&mut app, &profile);
-        }
-        if let Some(folder) = export {
-            Start::enable_export(&mut app, folder.into());
-        }
-        app
-    } else if training {
-        let code = lang.unwrap_or(rust_remains::content::LANGUAGES[0]);
-        rust_remains::client::application_at(&directory, code, true, Some([4, 1]))?
+    let Some(start) = start else { return Ok(None) };
+    let settings = if probe {
+        Settings::default()
     } else {
-        game(&directory, &profile, lang, probe)?
+        Settings::load(profile)
     };
-    if probe {
-        eprintln!("application built at {:?}", started.elapsed());
+    let code = lang.unwrap_or(settings.language());
+    let seat = value("--seat")?.map(|id| id.parse()).transpose()?;
+    let mut app = rust_remains::client::campaign_at(directory, code, !probe, seat, start)?;
+    if !probe {
+        settings.enable(&mut app, profile);
     }
-    if solo && skip_training {
-        app.insert_resource(rust_remains::play::Loadout::SkipTraining);
+    if let Some(folder) = export {
+        Start::enable_export(&mut app, folder.into());
     }
-    if probe {
-        rust_remains::client::check_startup(
-            &mut app,
-            started,
-            env::args().any(|arg| arg == "--skip-tutorial"),
-            env::args().any(|arg| arg == "--debug-save"),
-        );
-    }
-    Ok(app.run())
+    Ok(Some(app))
 }

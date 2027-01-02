@@ -52,11 +52,17 @@ impl Object {
         true
     }
 
-    fn has_key(&self, bag: &Inventory, catalog: &Catalog, journey: &Journey) -> bool {
+    fn has_key(&self, bag: &Inventory, catalog: &Catalog, _journey: &Journey) -> bool {
         !self.lock_key.is_empty()
             && catalog
                 .find(GoodKind::Item, &self.lock_key, 0)
-                .is_some_and(|id| bag.quantity(id) > 0 || journey.campaign.host_keys.contains(&id))
+                .is_some_and(|id| {
+                    #[cfg(feature = "coop")]
+                    if _journey.campaign.host_keys.contains(&id) {
+                        return true;
+                    }
+                    bag.quantity(id) > 0
+                })
     }
 
     // Consulted after traps and before a hold. A key even works on a

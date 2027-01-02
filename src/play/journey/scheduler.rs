@@ -52,6 +52,7 @@ impl RoomSchedule {
         self.occupied.contains(&key)
     }
 
+    #[cfg(any(test, feature = "coop"))]
     pub(super) fn set_occupied(&mut self, key: RoomKey, live: bool) {
         if live {
             self.occupied.insert(key);

@@ -151,6 +151,7 @@ enum StreamMode {
 
 // A room can reuse another room's entity indices. Stop its machines and
 // pending one-shots before accepting requests from the new scene.
+#[cfg(feature = "coop")]
 pub(super) fn disconnect(
     mut commands: Commands,
     time: Res<Time<Real>>,

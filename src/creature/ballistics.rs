@@ -93,6 +93,7 @@ impl Travel {
 
     // Retiring an ECS world keeps the room's slots, but a new world can
     // reuse any Entity value for an unrelated pet, guard or target.
+    #[cfg(feature = "coop")]
     pub(super) fn retire(&mut self, world: &World) {
         if let Some(target) = self.pending.take() {
             self.rival = world
@@ -607,6 +608,7 @@ pub(super) fn dexterity(stats: &Vitals, gear: &Protection) -> f32 {
 
 // Unit.udarBullet checks base dexterity before adding UnitPlayer.dexterPlus.
 // Cover replaces the crouch bonus. Dash affects dodge, never gun accuracy.
+#[cfg(feature = "coop")]
 pub(crate) fn projectile_dexterity(player: &Player, stats: &Vitals, gear: &Protection) -> f32 {
     shot_dexterity(player, dexterity(stats, gear))
 }

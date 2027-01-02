@@ -98,6 +98,7 @@ impl Default for Campaign {
 }
 
 impl Campaign {
+    #[cfg(feature = "coop")]
     pub(super) fn allow_coop(&self) -> Result<(), &'static str> {
         if self.rules.hardcore.is_some() {
             return Err("single-life campaigns cannot join multiplayer");
@@ -307,6 +308,7 @@ impl Session<'_, '_> {
     ) -> Result<Option<usize>, String> {
         let skip = multiplayer || setup.options[0];
         let campaign = setup.campaign()?;
+        #[cfg(feature = "coop")]
         if multiplayer {
             campaign.allow_coop()?;
         }
@@ -351,7 +353,7 @@ impl Session<'_, '_> {
         request: Start,
     ) -> Result<(), String> {
         let slot = match request {
-            Start::New(setup) => self.new_game(commands, storage, setup, self.coop.is_some())?,
+            Start::New(setup) => self.new_game(commands, storage, setup, self.multiplayer())?,
             Start::Load(source) => {
                 let (path, slot) = match source {
                     SaveTarget::Slot(i) if i <= 10 => (storage.path(i), Some(i)),
@@ -404,7 +406,7 @@ impl Session<'_, '_> {
             return true;
         }
         let stats = &self.actor.2;
-        if self.coop.is_none()
+        if !self.multiplayer()
             && let Some(slot) = stats.progress.rules.hardcore.filter(|_| stats.health <= 0.)
         {
             // UnitPlayer.die saves a memorial in the only permitted slot.

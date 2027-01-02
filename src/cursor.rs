@@ -70,14 +70,16 @@ struct Context<'w, 's> {
         's,
         (
             &'static PlayerId,
+            Entity,
             &'static Vitals,
             &'static Focus,
             &'static crate::play::sats::Sats,
-            Option<&'static crate::play::coop::Client>,
             Option<&'static crate::creature::Senses>,
         ),
         With<Player>,
     >,
+    #[cfg(feature = "coop")]
+    clients: Query<'w, 's, &'static crate::play::coop::Client>,
     charges: Query<'w, 's, (&'static crate::play::toss::Toss, Option<&'static Health>)>,
     objects: Query<
         'w,
@@ -93,18 +95,25 @@ struct Context<'w, 's> {
 
 impl Context<'_, '_> {
     fn shape(&self, id: PlayerId) -> Shape {
-        let Some((_, stats, focus, sats, client, senses)) =
+        let Some((_, _actor, stats, focus, sats, senses)) =
             self.players.iter().find(|(owner, ..)| **owner == id)
         else {
             return Shape::Arrow;
         };
+        #[cfg(feature = "coop")]
+        if self
+            .clients
+            .get(_actor)
+            .is_ok_and(crate::play::coop::Client::inspecting)
+        {
+            return Shape::Arrow;
+        }
         if self.clock.is_paused()
             || self.menu.open_for(id)
             || self
                 .story
                 .for_actor(id)
                 .is_some_and(|s| s.input_blocked() || s.pose().is_some())
-            || client.is_some_and(crate::play::coop::Client::inspecting)
             || sats.planning()
             || stats.health <= 0.
         {
@@ -154,6 +163,7 @@ struct Installed {
 
 // A real window outlives the room that selected its cursor. Preserve its own
 // previous icon and any later override across room changes.
+#[cfg(feature = "coop")]
 pub(crate) fn publish(room: &World, source: Entity, shell: &mut World, window: Entity) {
     let request = room
         .get::<Installed>(source)
@@ -264,6 +274,7 @@ fn update(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "coop")]
     #[test]
     fn changing_rooms_restores_the_windows_own_cursor_and_respects_overrides() {
         use bevy::window::SystemCursorIcon;

@@ -7,12 +7,14 @@ use crate::pip_data::ArmorSpec;
 use crate::play::health::Protection;
 use crate::progression::{GrowthData, Operation, Progress, Step};
 
+#[cfg(feature = "coop")]
 pub fn spend_points(world: &mut World, actor: Entity, pending: BTreeMap<String, u16>) -> bool {
     world
         .run_system_cached_with(invest, (actor, pending))
         .unwrap()
 }
 
+#[cfg(feature = "coop")]
 fn invest(
     In((actor, pending)): In<(Entity, BTreeMap<String, u16>)>,
     mut players: Query<(&PlayerId, &Inventory, &mut Vitals, &mut Focus)>,

@@ -10,7 +10,7 @@ pub(super) fn install(app: &mut App) {
             .after(settle)
             .before(share_experience)
             .in_set(RoomTransition)
-            .in_set(coop::Authority::Campaign)
+            .in_set(Authority::Campaign)
             .run_if(|land: Res<Journey>| !land.campaign.guest_travel.is_empty()),
     );
 }

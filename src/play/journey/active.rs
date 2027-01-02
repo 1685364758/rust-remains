@@ -51,7 +51,7 @@ impl Rooms {
 }
 
 pub(in crate::play) fn install(app: &mut App) {
-    use coop::Authority::{Campaign, Land};
+    use Authority::{Campaign, Land};
     app.configure_sets(
         FixedFirst,
         Campaign.run_if(not(resource_exists::<Secondary>)),

@@ -77,6 +77,7 @@ pub fn check_startup(
 ) {
     let mut frames = 0;
     let mut committed = false;
+    #[cfg(feature = "coop")]
     if super::scene::probe(app) {
         return;
     }

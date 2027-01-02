@@ -43,23 +43,6 @@ pub(super) fn pending(story: Res<StoryState>) -> bool {
     !story.room_commands.is_empty()
 }
 
-impl Journey {
-    // Only the active expedition has a floor exit. A camp can occupy the
-    // same grid coordinates without unlocking that expedition's next floor.
-    pub(in crate::play) fn clear_exit(&mut self, region: &str, at: RoomKey) {
-        if self.region_id == region
-            && self.region.exit == Some(at)
-            && let Some(run) = self.campaign.runs.get_mut(region)
-        {
-            run.cleared = true;
-        }
-    }
-
-    pub(in crate::play) fn mark_passed(&mut self, region: &str) {
-        self.campaign.triggers.insert(format!("passed_{region}"));
-    }
-}
-
 pub(super) fn dispatch(main: &mut World) {
     main.resource_scope(|main, mut story: Mut<StoryState>| {
         for (source, command) in story.room_commands.drain(..) {

@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod animation;
 mod ballistics;
-pub(crate) use ballistics::{
-    Passed, Penetration, ResidentRound, damage_roll, hit_player, projectile_dexterity,
-};
+pub(crate) use ballistics::{Passed, Penetration, ResidentRound, damage_roll};
+#[cfg(feature = "coop")]
+pub(crate) use ballistics::{hit_player, projectile_dexterity};
 mod barrel;
 mod blood_moon;
 mod crossing;
@@ -49,7 +49,7 @@ pub(crate) use resident::{ResidentField, ResidentMark};
 mod flight;
 pub(crate) use flight::{CrossingProjectile, entry_fraction};
 mod ghoul;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "coop"))]
 pub(crate) use ghoul::Wave as GhoulWave;
 mod ground;
 /// Untargetable by physical contacts while buried, or throughout a spectre's life.

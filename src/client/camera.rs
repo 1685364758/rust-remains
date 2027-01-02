@@ -1,11 +1,7 @@
 //! Camera projection uses logical pixels. Native size is defined in physical pixels.
 //! The room's Y axis points up in Bevy and the pointer's Y axis points down.
 use super::*;
-use crate::{
-    input::ViewButtons,
-    options::Zoom,
-    play::{coop::Session, sats::Planner},
-};
+use crate::{input::ViewButtons, options::Zoom, play::sats::Planner};
 use bevy::{
     camera::{
         CameraUpdateSystems, RenderTarget,
@@ -82,6 +78,13 @@ impl Plugin for CameraPlugin {
             },
         );
         install(app);
+        app.add_systems(
+            PostUpdate,
+            retarget
+                .after(CameraUpdateSystems)
+                .after(TransformSystems::Propagate)
+                .before(Projected),
+        );
     }
 }
 pub(super) fn install(app: &mut App) {
@@ -99,14 +102,6 @@ pub(super) fn install(app: &mut App) {
         )
         .add_systems(FixedLast, shake.after(crate::play::RoomTransition))
         .add_systems(Update, (sky, room_borders, super::animate))
-        .add_systems(
-            PostUpdate,
-            retarget
-                .run_if(not(resource_exists::<Session>))
-                .after(CameraUpdateSystems)
-                .after(TransformSystems::Propagate)
-                .before(Projected),
-        )
         // The caption and work meter change together. Propagating visibility
         // before projection leaves the old children's state for one frame.
         .configure_sets(
@@ -453,7 +448,6 @@ impl Tracking {
 #[derive(bevy::ecs::system::SystemParam)]
 struct ViewTarget<'w, 's> {
     windows: Query<'w, 's, (&'static Window, &'static ViewButtons)>,
-    session: Option<Res<'w, Session>>,
     players: Query<
         'w,
         's,
@@ -631,7 +625,7 @@ fn follow(
     (fixed, time, sats): (
         Res<Time<Fixed>>,
         Res<Time<Real>>,
-        Query<&crate::play::sats::Sats>,
+        Query<&crate::play::sats::Sats, Without<crate::input::Streamed>>,
     ),
 ) {
     for (source, guest, mut player, mut tracking, mut projection, mut transform) in &mut cameras {
@@ -642,12 +636,11 @@ fn follow(
         // intervening fraction without advancing the fixed tracking state.
         let mut sample = *tracking;
         let planning = sats.get(player.operator).is_ok_and(|s| s.planning());
-        let (view, seconds) =
-            if target.session.is_none() && planning && !menu.open && !menu.unfocused {
-                (&mut *tracking, time.delta_secs())
-            } else {
-                (&mut sample, fixed.overstep().as_secs_f32())
-            };
+        let (view, seconds) = if planning && !menu.open && !menu.unfocused {
+            (&mut *tracking, time.delta_secs())
+        } else {
+            (&mut sample, fixed.overstep().as_secs_f32())
+        };
         let Some((center, tile)) = target.project(
             view,
             source.0,
@@ -673,6 +666,7 @@ fn follow(
     }
 }
 
+#[cfg(feature = "coop")]
 #[test]
 fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     use bevy::ecs::system::RunSystemOnce;
@@ -727,7 +721,6 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     assert!(layers.intersects(&host_layers));
     assert!(!layers.clone().without(0).intersects(&host_layers));
     // The spectator sees the host but view commands still belong to the guest.
-    world.init_resource::<Session>();
     world.get_mut::<Tracking>(other).unwrap().target = PlayerId::HOST;
     world.run_system_once(follow).unwrap();
     assert_eq!(world.get::<PlayerView>(other).unwrap().owner, main);

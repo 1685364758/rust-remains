@@ -186,6 +186,7 @@ pub(in crate::creature) fn advance_projectiles(
 }
 
 impl Projectile {
+    #[cfg(feature = "coop")]
     pub(in crate::creature) fn retire(&mut self, world: &World) {
         self.path.gunner = crate::pulse::Gunner::Fixed;
         self.travel.retire(world);

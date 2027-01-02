@@ -39,14 +39,6 @@ pub struct Rules {
     pub shared_sight: bool,
 }
 
-/// Only co-op installs conditions on these sets. An occupied camp
-/// schedules its own land while the host advances the shared campaign.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Authority {
-    Land,
-    Campaign,
-}
-
 pub const GUEST: PlayerId = PlayerId(1);
 pub const MAX_PLAYERS: usize = 32;
 const STEP: f32 = 1. / crate::SIMULATION_HZ as f32;

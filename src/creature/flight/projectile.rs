@@ -46,6 +46,7 @@ impl CrossingProjectile {
 
     // When the last player leaves, keep flying rounds with the background
     // simulation. Afterglows finish with the old scene.
+    #[cfg(feature = "coop")]
     pub(crate) fn drain(world: &mut World) -> Vec<Self> {
         let mut shots =
             world.query_filtered::<Entity, Or<(With<raider::Projectile>, With<Droplet>)>>();

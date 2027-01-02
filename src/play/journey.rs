@@ -9,6 +9,7 @@ use crate::{
 use bevy::ecs::{change_detection::Tick, system::SystemChangeTick};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "coop")]
 pub(super) mod active;
 mod alarm;
 #[cfg(feature = "client")]
@@ -316,7 +317,9 @@ pub struct Journey {
     #[cfg(feature = "client")]
     evacuation: Option<Box<evacuation::Evacuation>>,
     traffic: transfer::Traffic,
+    #[cfg(feature = "coop")]
     transits: Vec<active::Transit>,
+    #[cfg(feature = "coop")]
     pub(super) survey: vision::Survey,
     bosses: BTreeMap<RoomKey, BTreeMap<usize, SleepingCreature>>,
 }
@@ -328,8 +331,9 @@ pub struct CampaignState {
     /// Persistent story flags, including quest starts and one-shot item lessons.
     pub triggers: BTreeSet<String>,
     /// Borrowed for one multiplayer step. Never part of either actor's save.
+    #[cfg(feature = "coop")]
     pub(super) host_keys: Vec<crate::catalog::Id>,
-    #[cfg(feature = "client")]
+    #[cfg(all(feature = "client", feature = "coop"))]
     pub(crate) host_barter: f32,
     pub notes: Vec<String>,
     /// A recorded zero also reveals the entry for a rescued phoenix.
@@ -338,6 +342,7 @@ pub struct CampaignState {
     /// Current session reservations, including unclaimed rolls on the floor.
     /// Permanent pickup counts live in the corresponding trigger.
     pub(crate) book_drops: BTreeMap<String, u32>,
+    #[cfg(feature = "coop")]
     pub(super) guest_travel: Vec<(PlayerId, String, LandEntry)>,
     /// Unlocked floors loaded without a live expedition. Once entered, the
     /// running floor owns its progress until the next save.
@@ -684,6 +689,21 @@ impl Journey {
             || self.campaign.triggers.contains(&format!("{id}_visited"))
     }
 
+    // Only the active expedition has a floor exit. A camp can occupy the
+    // same grid coordinates without unlocking that expedition's next floor.
+    pub(super) fn clear_exit(&mut self, region: &str, at: RoomKey) {
+        if self.region_id == region
+            && self.region.exit == Some(at)
+            && let Some(run) = self.campaign.runs.get_mut(region)
+        {
+            run.cleared = true;
+        }
+    }
+
+    pub(super) fn mark_passed(&mut self, region: &str) {
+        self.campaign.triggers.insert(format!("passed_{region}"));
+    }
+
     /// The world map tracks the whole location, independent of individual floor exits.
     pub(crate) fn land_cleared(&self, id: &str) -> bool {
         self.campaign.triggers.contains(&format!("passed_{id}"))
@@ -703,9 +723,10 @@ impl Journey {
         if owner == PlayerId::HOST {
             self.travel = Some((destination, via));
             story.depart();
-        } else {
-            self.campaign.guest_travel.push((owner, destination, via));
+            return;
         }
+        #[cfg(feature = "coop")]
+        self.campaign.guest_travel.push((owner, destination, via));
     }
 
     pub(super) fn reach_home(&mut self) {
@@ -1360,6 +1381,7 @@ impl Room {
 
     // Move just past each overlapping body on the same ledge. If both
     // sides are blocked, sharing the original landing is safer.
+    #[cfg(any(test, feature = "coop"))]
     pub(super) fn beside_entry(&self, feet: Vec2, size: Vec2, occupied: &[(Vec2, Vec2)]) -> Vec2 {
         let beside = |side: f32| {
             let mut at = feet;
@@ -1389,6 +1411,7 @@ impl Room {
             .unwrap_or(feet)
     }
 
+    #[cfg(any(test, feature = "coop"))]
     fn floor_below(&self, feet: Vec2, size: Vec2, depth: f32) -> Option<Vec2> {
         let hit = self.vertical_contact(feet, size, -depth, crate::terrain::Platforms::All);
         (hit.support.is_some() && hit.y > 0.).then_some(vec2(feet.x, hit.y))
@@ -1396,6 +1419,7 @@ impl Room {
 
     // A hovering teammate can be directly above the same cliff. Respawning
     // cancels flight, so prefer a real floor over an empty patch of air.
+    #[cfg(any(test, feature = "coop"))]
     pub(super) fn rescue_feet(&self, feet: Vec2, size: Vec2) -> Option<Vec2> {
         // A bigger body may need to leave a crawlspace, but never put
         // the revived player on the other side of a wall.
@@ -1874,6 +1898,7 @@ pub(super) fn track_encounter(
 // A multiplayer death advances without taking over the story clock.
 #[derive(Component, Default)]
 pub(crate) struct Downed {
+    #[cfg(feature = "coop")]
     elapsed: f32,
 }
 
@@ -1906,23 +1931,22 @@ impl Object {
 impl Passage {
     fn dispatch(
         self,
-        journey: &mut Journey,
-        id: PlayerId,
-        multiplayer: bool,
+        #[cfg(feature = "coop")] transit: Option<(&mut Journey, PlayerId)>,
         commands: &mut Commands,
     ) {
-        if multiplayer {
+        #[cfg(feature = "coop")]
+        if let Some((journey, id)) = transit {
             journey.transits.push(active::Transit {
                 from: journey.scene.at,
                 id,
                 passage: self,
             });
-        } else {
-            commands.queue(move |world: &mut World| {
-                self.settle_trial(world);
-                world.run_system_cached_with(enter_primary, self).unwrap();
-            });
+            return;
         }
+        commands.queue(move |world: &mut World| {
+            self.settle_trial(world);
+            world.run_system_cached_with(enter_primary, self).unwrap();
+        });
     }
 
     fn settle_trial(self, world: &mut World) {
@@ -2011,13 +2035,16 @@ pub(super) fn cross(
     time: Res<Time<Fixed>>,
     mut story: ResMut<StoryState>,
     mut residents: Residents,
-    session: Option<Res<coop::Session>>,
+    #[cfg(feature = "coop")] session: Option<Res<coop::Session>>,
     mut players: Query<Passenger>,
 ) {
     let dt = time.delta_secs() * REFERENCE_HZ;
     let mut recall = None;
     let mut blast = None;
+    #[cfg(feature = "coop")]
     let multiplayer = session.is_some();
+    #[cfg(not(feature = "coop"))]
+    let multiplayer = false;
     for mut player in &mut players {
         let recovered = player.stats.finish_rescue(&residents.pip, |id| {
             Focus::queue_effect_end(&mut commands, player.entity, id, false, player.position.0);
@@ -2027,6 +2054,7 @@ pub(super) fn cross(
         }
         let id = *player.id;
         let defeated = player.downed.is_some() || player.stats.health <= 0.;
+        #[cfg(feature = "coop")]
         if defeated && multiplayer && !(player.stats.alicorn && id == PlayerId::HOST) {
             // Clinic travel uses the same owner and destination rules as a
             // terminal. A rejected transfer leaves the local revive clock intact.
@@ -2084,6 +2112,7 @@ pub(super) fn cross(
                 player.actor.stop_at_bottom();
                 continue;
             };
+            #[cfg(feature = "coop")]
             if multiplayer {
                 residents.forget_player(&mut journey, id);
                 journey.take_combat(id);
@@ -2098,10 +2127,15 @@ pub(super) fn cross(
         }
         if let Some(passage) = player.request_passage(&mut room, &mut journey, exit, &mut commands)
         {
+            #[cfg(feature = "coop")]
             if id != PlayerId::HOST {
                 residents.forget_player(&mut journey, id);
             }
-            passage.dispatch(&mut journey, id, multiplayer, &mut commands);
+            passage.dispatch(
+                #[cfg(feature = "coop")]
+                multiplayer.then_some((&mut *journey, id)),
+                &mut commands,
+            );
         }
     }
     if journey.travel.is_some() || story.game_over() {
@@ -2125,7 +2159,11 @@ pub(super) fn cross(
             &mut commands,
             &mut sounds,
         ) {
-            passage.dispatch(&mut journey, *player.id, multiplayer, &mut commands);
+            passage.dispatch(
+                #[cfg(feature = "coop")]
+                multiplayer.then_some((&mut *journey, *player.id)),
+                &mut commands,
+            );
         }
     }
     if journey
@@ -2279,15 +2317,16 @@ impl PassengerItem<'_, '_> {
         };
         // Only the host may start an encounter. A guest leaving it does not
         // close its gates or settle it for the remaining players.
-        let wait_for_host = !host
+        #[cfg(feature = "coop")]
+        if !host
             && !journey.occupied(passage.to)
-            && journey.region.rooms[&passage.to].guarded_entry();
-        if wait_for_host || journey.room_locked() && !matches!(passage.arrival, Arrival::Script) {
-            let reason = if wait_for_host {
-                "info/coopFirst"
-            } else {
-                "info/noOutLoc"
-            };
+            && journey.region.rooms[&passage.to].guarded_entry()
+        {
+            self.block_exit(room, passage.to[1] > journey.scene.at[1], "info/coopFirst");
+            return None;
+        }
+        if journey.room_locked() && !matches!(passage.arrival, Arrival::Script) {
+            let reason = "info/noOutLoc";
             if host && !matches!(passage.arrival, Arrival::Crossing) {
                 self.focus.notify(reason);
             } else {
@@ -2461,6 +2500,7 @@ impl PassengerItem<'_, '_> {
         }
     }
 
+    #[cfg(feature = "coop")]
     fn clear_input(&mut self) {
         self.input.retain_movement();
         *self.waiting = default();
@@ -2474,6 +2514,7 @@ impl PassengerItem<'_, '_> {
         self.position.0 = at + Vec2::Y * size.y * 0.5;
     }
 
+    #[cfg(feature = "coop")]
     pub(super) fn rejoin(&mut self, room: &Room, at: Vec2) {
         self.respawn(room, at);
         self.enter(room, at, Arrival::Recall, None);

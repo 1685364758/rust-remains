@@ -966,7 +966,7 @@ fn recoverable_body_defers_xp_and_script_until_final_conversion() {
     world.resource_mut::<Room>().objects[0].id = "zombie9".into();
     spawn_guest(&mut world, pos);
     HitEffects {
-        owner: coop::GUEST,
+        owner: PlayerId(1),
         ..HitEffects::plain()
     }
     .silent_damage(&mut world.commands(), target, pos, 2., 100);
@@ -984,7 +984,7 @@ fn recoverable_body_defers_xp_and_script_until_final_conversion() {
     assert_eq!(events.len(), 1);
     assert!(matches!(
         events.iter_current_update_messages().next(),
-        Some(Trigger::Destroy(0, coop::GUEST))
+        Some(Trigger::Destroy(0, PlayerId(1)))
     ));
 
     // A trial wave keeps the physical death effect but skips revival.

@@ -4,7 +4,7 @@
 use super::*;
 
 #[derive(Component)]
-#[require(crate::client::scene::ViewEffect)]
+#[require(crate::client::ViewEffect)]
 pub(super) struct Bolt {
     source: ElectricArc,
     age: f32,

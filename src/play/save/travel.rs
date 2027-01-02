@@ -65,6 +65,7 @@ pub(crate) enum MapTravel {
     Finale,
 }
 
+#[cfg(feature = "coop")]
 impl Atlas {
     // Joining the expedition resumes its live instance, even when the
     // matching pin would normally start a new floor or a story detour.
@@ -133,7 +134,9 @@ impl Atlas {
         journey.campaign.visited.insert(id.into(), visit);
         Ok(())
     }
+}
 
+impl Atlas {
     pub(crate) fn can_start(
         &self,
         mission: &str,
@@ -400,15 +403,15 @@ impl Session<'_, '_> {
             )?
         };
         let mut evacuation = self.journey.evacuation_snapshot()?;
-        let old = if fresh.is_some() {
-            None
-        } else if let Some(camp) = self.rooms.as_ref().and_then(|rooms| rooms.camps.get(id)) {
-            let vision = &camp.resource::<journey::active::Camp>().vision;
-            Some(self.capture_camp(id, camp, Some(vision))?)
-        } else if evacuation.as_ref().is_some_and(|save| save.region == id) {
-            evacuation.take()
-        } else {
-            self.journey.campaign.visited.get(id).cloned()
+        let old = match fresh {
+            Some(_) => None,
+            #[cfg(feature = "coop")]
+            None if let Some(camp) = self.rooms.as_ref().and_then(|rooms| rooms.camps.get(id)) => {
+                let vision = &camp.resource::<journey::active::Camp>().vision;
+                Some(self.capture_camp(id, camp, Some(vision))?)
+            }
+            None if evacuation.as_ref().is_some_and(|save| save.region == id) => evacuation.take(),
+            None => self.journey.campaign.visited.get(id).cloned(),
         };
         let revisit = old.is_some();
         let home = id == Journey::HOME;
@@ -576,6 +579,7 @@ impl Session<'_, '_> {
         }
         // Keep all occupants where they are until the host's trip has
         // succeeded. Only the replacement of the live entities needs a handoff.
+        #[cfg(feature = "coop")]
         if self.rooms.is_some() {
             let destination = id.to_owned();
             commands.queue(move |world: &mut World| {
@@ -588,6 +592,7 @@ impl Session<'_, '_> {
             (journey, room, vision, drops),
             story,
         );
+        #[cfg(feature = "coop")]
         if self.rooms.is_some() {
             commands.queue(journey::active::arrive_host);
         }
@@ -635,17 +640,21 @@ pub(super) fn departed(
     story: Res<StoryState>,
     screen: Option<Res<LoadScreen>>,
     triggers: Res<Messages<Trigger>>,
-    session: Option<Res<coop::Session>>,
-    requests: Res<Messages<StoryRequest>>,
+    #[cfg(feature = "coop")] session: Option<Res<coop::Session>>,
+    #[cfg(feature = "coop")] requests: Res<Messages<StoryRequest>>,
 ) -> bool {
     // Pit pickups can enqueue take scripts and quotas in FixedLast. Settle
     // them on the old land before replacing its scripts and recounting drops.
-    journey.travel.is_some()
-        && triggers.is_empty()
-        && (journey.respawn_pending || (story.departed() && screen.is_none_or(|s| s.ready)))
-        // A guest can trigger a one-shot script even on the last step of
-        // departure. Finish it before the destination replaces StoryState.
-        && (session.is_none() || (story.scripts_idle() && !script_requested(&requests)))
+    if journey.travel.is_none() || !triggers.is_empty() {
+        return false;
+    }
+    // A guest can trigger a one-shot script even on the last step of
+    // departure. Finish it before the destination replaces StoryState.
+    #[cfg(feature = "coop")]
+    if session.is_some() && (!story.scripts_idle() || script_requested(&requests)) {
+        return false;
+    }
+    journey.respawn_pending || (story.departed() && screen.is_none_or(|s| s.ready))
 }
 
 pub(super) fn travel(
@@ -842,6 +851,7 @@ fn travel_checks_the_real_first_encounter_and_rune_availability() {
     assert_eq!(bag.quantity(rune), 1);
 }
 
+#[cfg(feature = "coop")]
 #[test]
 #[ignore = "requires the compiled campaign atlas"]
 fn guests_resume_a_camp_without_taking_the_expeditions_return_point() {
