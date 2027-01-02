@@ -78,19 +78,27 @@ impl Rows {
 
 pub(in crate::pip) fn sync_rows(
     mut commands: Commands,
-    rows: Option<Single<(Entity, &mut Rows, Option<&Children>)>>,
+    mut rows: Query<(Entity, &mut Rows, Option<&Children>)>,
+    surface: surface::Surface,
     mut nodes: Query<&mut Node>,
     mut m: ResMut<Menu>,
     c: Content,
     server: Res<crate::vector::Artwork>,
     font: Res<UiFont>,
     mut portraits: crate::client::title::PortraitView,
-    actor: crate::LocalActor<(&Inventory, &Vitals)>,
+    actor: Operator<(&Inventory, &Vitals)>,
 ) {
-    let Some(rows) = rows else { return };
-    let (entity, mut rows, children) = rows.into_inner();
-    if m.showing(Section::Log) && c.history.0.len() != m.log_len {
-        m.sync_history(c.history.0.len());
+    let rows = if m.camera.is_some() {
+        rows.iter_mut().find(|(id, ..)| surface.owns(&m, *id))
+    } else {
+        rows.single_mut().ok()
+    };
+    let Some((entity, mut rows, children)) = rows else {
+        return;
+    };
+    let length = m.showing(Section::Log).then(|| c.history(&m).len());
+    if let Some(len) = length.filter(|&n| n != m.log_len) {
+        m.sync_history(len);
     } else if !rows.is_added() && rows.first == m.offset && m.changed_items.is_empty() {
         return;
     }
@@ -122,7 +130,7 @@ pub(in crate::pip) fn sync_rows(
                     return canvas.controls_row(&c, &m, index);
                 }
                 if m.showing(Section::Log) {
-                    return canvas.log_row(&c, index);
+                    return canvas.log_row(&c, &m, index);
                 }
                 match m.line(index) {
                     Line::Item(id) => canvas.inventory_row(

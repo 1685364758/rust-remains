@@ -92,12 +92,12 @@ impl Sats {
 #[cfg(feature = "client")]
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Planner<'w, 's> {
-    state: crate::LocalActor<'w, 's, &'static mut Sats>,
-    pub(crate) focus: crate::LocalActor<'w, 's, &'static mut Focus>,
+    state: crate::pip::Operator<'w, 's, &'static mut Sats>,
+    pub(crate) focus: crate::pip::Operator<'w, 's, &'static mut Focus>,
     keys: Res<'w, Bindings>,
-    vision: crate::LocalActor<'w, 's, &'static vision::Vision>,
-    aim: crate::LocalActor<'w, 's, &'static ranged::Aim>,
-    swing: crate::LocalActor<'w, 's, &'static swing::Swing>,
+    vision: crate::pip::Operator<'w, 's, &'static vision::Vision>,
+    aim: crate::pip::Operator<'w, 's, &'static ranged::Aim>,
+    swing: crate::pip::Operator<'w, 's, &'static swing::Swing>,
     camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), crate::client::MainCamera>,
     targets: Targets<'w, 's>,
 }

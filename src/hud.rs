@@ -6,7 +6,7 @@ use crate::{
     motor::Player,
     pip::FitLine,
     pip_data::Align,
-    play::{CriticalHealth, Drop, Focus, Journey, PlayerId, TargetBody, Vitals},
+    play::{CriticalHealth, Drop, Focus, Journey, PlayerId, TargetBody, Vitals, coop::Client},
     room::{HudArt, Kind as ObjectKind, Language, REFERENCE_HZ, Room},
     story::{Content, StoryState},
 };
@@ -38,13 +38,15 @@ impl Plugin for HudPlugin {
         tele::install(app);
         vitals::install(app);
         app.register_required_components::<Camera2d, Sightline>()
+            .register_required_components::<Camera2d, info::History>()
             .register_required_components::<Camera2d, numbers::Labels>()
             .add_systems(PostStartup, effects::load_icons)
             .add_systems(PreUpdate, (info::setup, setup))
             .add_systems(
                 Update,
                 (
-                    scale,
+                    // Multiplayer rooms use the scale of the real windows.
+                    scale.run_if(not(resource_exists::<crate::play::coop::Session>)),
                     gauges,
                     effects::update,
                     quick::draw,
@@ -98,10 +100,8 @@ pub(crate) struct PipDisplay<'w> {
 impl PipDisplay<'_> {
     pub(crate) fn visible(&self, seat: PlayerId, stats: &Vitals) -> bool {
         !stats.pip_off()
-            && self
-                .story
-                .for_actor(seat)
-                .is_none_or(|story| story.hud && !self.menu.covers_gameplay_hud())
+            && !self.menu.covers_for(seat)
+            && self.story.for_actor(seat).is_none_or(|story| story.hud)
     }
 
     pub(crate) fn controls_visible(&self, seat: PlayerId, stats: &Vitals) -> bool {
@@ -579,6 +579,7 @@ type WorkBars<'w, 's> = Query<
 #[derive(bevy::ecs::query::QueryData)]
 struct Viewer {
     id: &'static PlayerId,
+    client: Option<&'static Client>,
     bag: &'static Inventory,
     stats: &'static Vitals,
     actor: &'static Player,
@@ -643,17 +644,18 @@ impl HoverInfo<'_, '_> {
         PreviousPose::center(previous, brain, at.0, t) - at.0
     }
 
-    fn key(&self, action: Action) -> String {
-        self.dialogue.texts.action_name(&self.keys, action)
+    fn key(&self, keys: &Bindings, action: Action) -> String {
+        self.dialogue.texts.action_name(keys, action)
     }
 
     fn viewer(&self, view: &ViewOf) -> Option<(ViewerItem<'_, '_>, &Camera, &GlobalTransform)> {
         let (camera, transform, actors) = self.cameras.get(view.0).ok()?;
         if actors.operator != actors.owner
+            || self.menu.open_for(actors.seat)
             || self
                 .story
                 .for_actor(actors.seat)
-                .is_some_and(|s| self.menu.open || self.lessons.active() || s.input_blocked())
+                .is_some_and(|s| self.lessons.active() || s.input_blocked())
         {
             return None;
         }
@@ -702,7 +704,8 @@ fn hover(
             hide();
             continue;
         };
-        let tr = |key: &str| translate(&info.language, key, &info.keys);
+        let keys = bindings(viewer.client, &info.keys);
+        let tr = |key: &str| translate(&info.language, key, keys);
         let mut drop_top = None;
         let mut warning = false;
         let mut perception = None;
@@ -866,7 +869,7 @@ fn hover(
             if info.preferences.telekinesis_hints {
                 description = format!(
                     "\n[{}] - {}{description}",
-                    info.key(Action::Telekinesis),
+                    info.key(keys, Action::Telekinesis),
                     tr("gui/tele")
                 );
             }
@@ -905,7 +908,7 @@ fn hover(
                 TargetHint::Pins => (pins > 0).then(|| (pins.to_string(), message_color(2))),
                 TargetHint::Bypass => bypass.map(|key| {
                     (
-                        format!("\n[{}] - {}", info.key(Action::Crack), tr(key)),
+                        format!("\n[{}] - {}", info.key(keys, Action::Crack), tr(key)),
                         message_color(3),
                     )
                 }),
@@ -959,6 +962,10 @@ fn progress(bars: &mut WorkBars, target: &Target, focus: &Focus, ui: f32) {
         transform.set_if_neq(placement);
         display.set_if_neq(Visibility::Inherited);
     }
+}
+
+fn bindings<'a>(client: Option<&'a Client>, fallback: &'a Bindings) -> &'a Bindings {
+    client.map_or(fallback, |client| &client.bindings)
 }
 
 fn translate(language: &Language, key: &str, keys: &Bindings) -> String {
@@ -1069,11 +1076,7 @@ fn clear_sightline(
             (*visible != Visibility::Hidden).then_some(slot.bounds)
         });
         let alpha = sight.group_opacity(areas, previous.unwrap_or(1.));
-        let effect_alpha = if menu.open && view.seat == PlayerId::HOST {
-            0.2
-        } else {
-            alpha
-        };
+        let effect_alpha = if menu.open_for(view.seat) { 0.2 } else { alpha };
         for part in parts.iter() {
             if let Ok((gauge, _, mut image)) = gauges.get_mut(part) {
                 if matches!(gauge.key, "blood" | "xp" | "xp_frame") {
@@ -1111,7 +1114,7 @@ fn gauges(
         &ComputedNode,
         &mut Visibility,
     )>,
-    cameras: Query<(&PlayerView, &ViewParts)>,
+    cameras: Query<(Ref<PlayerView>, &ViewParts)>,
     hud: PipDisplay,
     players: Query<(&PlayerId, &Vitals)>,
     journey: Res<Journey>,
@@ -1135,6 +1138,10 @@ fn gauges(
             let Ok((mut bar, mut node, mut image, layout, mut visible)) = bars.get_mut(part) else {
                 continue;
             };
+            // The camera survives a change of spectator target.
+            if view.is_changed() && bar.started.is_some() {
+                bar.started = None;
+            }
             let show = enabled
                 && match bar.key {
                     "pet_icon" => pet.is_some() && stats.pets.recovery <= 0.,
@@ -1227,7 +1234,6 @@ fn gauges(
 
 #[test]
 fn second_screen_tracks_its_own_health_magic_and_critical_flash() {
-    use bevy::ecs::system::RunSystemOnce;
     let mut world = World::new();
     world.init_resource::<crate::pip::Menu>();
     world.init_resource::<StoryState>();
@@ -1243,7 +1249,7 @@ fn second_screen_tracks_its_own_health_magic_and_critical_flash() {
         stats.max_magic_health = 100.;
         world.spawn((owner, stats)).id()
     });
-    let [first, second] = players.map(|owner| {
+    let [(_, first), (camera, second)] = players.map(|owner| {
         let seat = *world.get::<PlayerId>(owner).unwrap();
         let camera = world
             .spawn(PlayerView {
@@ -1252,7 +1258,7 @@ fn second_screen_tracks_its_own_health_magic_and_critical_flash() {
                 owner,
             })
             .id();
-        ["hp", "mana", "blood"].map(|key| {
+        let bars = ["hp", "mana", "blood"].map(|key| {
             world
                 .spawn((
                     ViewOf(camera),
@@ -1268,16 +1274,23 @@ fn second_screen_tracks_its_own_health_magic_and_critical_flash() {
                     ImageNode::default(),
                 ))
                 .id()
-        })
+        });
+        (camera, bars)
     });
     world.write_message(CriticalHealth(guest));
-    world.run_system_once(gauges).unwrap();
-    let read = |[hp, mana, flash]: [Entity; 3]| {
+    let mut schedule = Schedule::default();
+    schedule.add_systems(gauges);
+    schedule.run(&mut world);
+    let read = |world: &World, [hp, mana, flash]: [Entity; 3]| {
         let node = |e| world.get::<Node>(e).unwrap();
         (node(hp).width, node(mana).width, node(flash).display)
     };
-    assert_eq!(read(first), (px(75.), px(25.), Display::None));
-    assert_eq!(read(second), (px(10.), px(90.), Display::Flex));
+    assert_eq!(read(&world, first), (px(75.), px(25.), Display::None));
+    schedule.run(&mut world);
+    assert_eq!(read(&world, second), (px(10.), px(90.), Display::Flex));
+    world.get_mut::<PlayerView>(camera).unwrap().owner = players[0];
+    schedule.run(&mut world);
+    assert_eq!(read(&world, second), read(&world, first));
 }
 
 #[derive(Default, PartialEq)]
@@ -1394,6 +1407,7 @@ fn update(
     hud: PipDisplay,
     cameras: Query<&PlayerView>,
     players: Query<(&Vitals, &Inventory, &Player, &Focus)>,
+    clients: Query<&Client>,
     language: Res<Language>,
     keys: Res<Bindings>,
 ) {
@@ -1434,7 +1448,8 @@ fn update(
                 if color.0.alpha() != alpha {
                     color.0.set_alpha(alpha);
                 }
-                reading.display(|key| translate(&language, key, &keys))
+                let keys = bindings(clients.get(actors.operator).ok(), &keys);
+                reading.display(|key| translate(&language, key, keys))
             }
         };
         text.set_if_neq(Text::new(value));

@@ -23,8 +23,7 @@ fn invest(
     let Ok((&owner, bag, mut stats, mut focus)) = players.get_mut(actor) else {
         return false;
     };
-    !pending.is_empty()
-        && can_manage(owner, bag, &stats, &story)
+    can_manage(owner, bag, &stats, &story)
         && stats.invest_points(&data, &pending, &mut focus, &mut sound)
 }
 
@@ -36,6 +35,9 @@ impl Vitals {
         focus: &mut Focus,
         sound: &mut MessageWriter<Cue>,
     ) -> bool {
+        if pending.is_empty() {
+            return false;
+        }
         let Some(learned) = self.progress.spend(&data.progression, pending) else {
             return false;
         };

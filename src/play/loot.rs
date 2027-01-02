@@ -1015,25 +1015,34 @@ pub(super) struct HostPickup(Id, u32);
 
 pub(super) fn install(app: &mut App) {
     app.add_message::<HostPickup>();
-    app.add_systems(FixedFirst, share_keys.in_set(coop::Authority::Campaign))
-        .add_systems(
-            FixedLast,
-            give_host_pickups
-                .after(journey::offscreen::step)
-                .before(quests::resolve)
-                .in_set(coop::Authority::Campaign)
-                .run_if(on_message::<HostPickup>),
-        );
+    app.add_systems(
+        FixedFirst,
+        share_host_access.in_set(coop::Authority::Campaign),
+    )
+    .add_systems(
+        FixedLast,
+        give_host_pickups
+            .after(journey::offscreen::step)
+            .before(quests::resolve)
+            .in_set(coop::Authority::Campaign)
+            .run_if(on_message::<HostPickup>),
+    );
 }
 
-// Journey visits every active room, so one list serves the whole party.
-fn share_keys(
+// Journey visits every active room. Guests can use the host's keys and
+// roll a new field shop from the host's barter level even in another room.
+fn share_host_access(
     host: crate::LocalActor<&Inventory>,
+    #[cfg(feature = "client")] stats: crate::LocalActor<&Vitals>,
     mut journey: ResMut<Journey>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
     mut keys: Local<Option<Vec<Id>>>,
 ) {
+    #[cfg(feature = "client")]
+    {
+        journey.campaign.host_barter = stats.bonuses.value("barterLvl", 0.);
+    }
     let keys = keys.get_or_insert_with(|| {
         data.entries[&GoodKind::Item]
             .values()

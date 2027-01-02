@@ -293,6 +293,10 @@ pub(crate) struct InteractStep;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AttackStep;
 
+/// The last effects in the outgoing room, including sounds from its neighbours.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RoomEffects;
+
 /// Publish the destination and local poses before the last views of this step.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RoomTransition;
@@ -428,10 +432,10 @@ mod events;
 pub(crate) mod hazards;
 mod journey;
 mod quests;
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 pub(crate) use quests::Change as QuestChange;
 #[cfg(feature = "client")]
-pub(crate) use quests::vendors::{AcceptAllQuests, TaskState, VendorQuest};
+pub(crate) use quests::vendors::{AcceptAllQuests, QuestUpdate, TaskState, VendorQuest};
 mod burst;
 pub(crate) use burst::{creature_blast, creature_cloud, creature_death};
 pub(crate) mod ranged;
@@ -514,6 +518,7 @@ impl Plugin for PlayPlugin {
             .add_message::<crate::creature::view::Fleck>()
             .add_message::<VendorQuest>()
             .add_message::<AcceptAllQuests>()
+            .add_message::<QuestUpdate>()
             .add_systems(
                 PreUpdate,
                 quests::vendors::transact
@@ -770,11 +775,12 @@ impl Plugin for PlayPlugin {
                         electrical::conduct
                             .run_if(|room: Res<Room>| !room.power_sources.is_empty()),
                         journey::transfer::collect_exits,
-                        journey::track_encounter,
+                        journey::track_encounter.in_set(RoomEffects),
                         journey::cross.in_set(RoomTransition),
                     )
                         .chain(),
                     trials::shutter_sounds
+                        .in_set(RoomEffects)
                         .before(journey::cross)
                         .run_if(any_with_component::<trials::Shutter>),
                     (health::feedback, vision::update, hazards::reveal).after(journey::cross),
@@ -1363,9 +1369,13 @@ struct Hands {
 impl Hands {
     fn new(bag: &Inventory, stats: &Vitals, focus: &Focus) -> Self {
         let switching = bag.is_switching();
+        let unarmed =
+            !switching && bag.held().is_none() && !stats.alicorn && !stats.forced_attack();
+        #[cfg(feature = "client")]
+        let unarmed = unarmed && bag.active_paint().is_none();
         Self {
             switching,
-            unarmed: !switching && bag.held().is_none() && !stats.alicorn && !stats.forced_attack(),
+            unarmed,
             alicorn: stats.alicorn,
             tele_key: focus.tele_key,
         }

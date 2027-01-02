@@ -56,7 +56,7 @@ pub(super) struct Step<'a, 'w, 's> {
     pub ear_mult: f32,
     pub hardcore: bool,
     pub pacified: &'a dyn Fn(Option<&Brain>) -> bool,
-    pub feet: Vec2,
+    pub listener: (RoomKey, Vec2),
     pub effects: &'a mut offscreen::Effects<'w, 's>,
     pub sounds: &'a mut Vec<SpatialCue>,
     pub mines: &'a mut offscreen::MineSamples,

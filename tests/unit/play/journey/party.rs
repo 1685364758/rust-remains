@@ -73,6 +73,55 @@ fn the_last_frame_of_a_boss_fight_still_blocks_guest_exits() {
 }
 
 #[test]
+#[ignore = "requires the home camp, mountain and story programs"]
+fn a_clinic_transfer_waits_for_the_guests_one_time_amulet_story() {
+    use bevy::{
+        input::{ButtonState, mouse::MouseButtonInput},
+        window::WindowEvent,
+    };
+    let (mut app, guest, _) = party();
+    travel(&mut app, "mtn", LandEntry::Transfer(None));
+    move_one(app.world_mut(), guest, "mtn", &LandEntry::Checkpoint).unwrap();
+    app.insert_resource(crate::story::Content::test_programs())
+        .add_message::<WindowEvent>();
+    crate::story::StoryPlugin.build(&mut app);
+
+    // A guest can collect the boss drop while the host awaits evacuation.
+    let world = app.world_mut();
+    let host = world.resource::<coop::Session>().seats[0].unwrap();
+    world
+        .get_mut::<Vitals>(host)
+        .unwrap()
+        .apply_injury(10_000., 7);
+    world.entity_mut(host).insert(Downed { elapsed: 149.9 });
+    world.write_message(Trigger::Take("amul_al".into(), guest));
+    for _ in 0..320 {
+        coop::advance(&mut app);
+    }
+    let world = app.world();
+    let land = world.resource::<Journey>();
+    let story = world.resource::<StoryState>();
+    assert!(land.campaign.triggers.contains("take/mtn/amul_al"));
+    assert!(land.travel.is_some() && story.speaking() && !story.departed());
+    assert!(!land.campaign.triggers.contains("story_canter"));
+
+    app.world_mut()
+        .write_message(WindowEvent::MouseButtonInput(MouseButtonInput {
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+            window: Entity::PLACEHOLDER,
+        }));
+    for _ in 0..350 {
+        coop::advance(&mut app);
+    }
+    let world = app.world();
+    assert_eq!(world.resource::<Room>().region, Journey::HOME);
+    let land = world.resource::<Journey>();
+    assert!(land.campaign.triggers.contains("story_canter"));
+    assert!(land.land_cleared("mtn"));
+}
+
+#[test]
 #[ignore = "requires the factory and campaign packs"]
 fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
     let (mut app, scout, trader) = party();

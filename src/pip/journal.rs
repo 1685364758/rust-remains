@@ -177,7 +177,12 @@ impl Journal {
     }
 
     /// Rebind the pinned destination to its row when the visible map changes.
-    pub(super) fn refresh(&mut self, c: &Content, stats: &Vitals) -> Option<usize> {
+    pub(super) fn refresh(
+        &mut self,
+        c: &Content,
+        owner: PlayerId,
+        stats: &Vitals,
+    ) -> Option<usize> {
         let mut pinned = None;
         self.accept_all = false;
         match self.tab {
@@ -191,7 +196,9 @@ impl Journal {
                             done: q.done(&c.journey),
                             body: Body::Quest(index),
                         });
-                    } else if q.bulk_available(&c.room, &c.journey, &c.data, &stats.progress) {
+                    } else if owner == PlayerId::HOST
+                        && q.bulk_available(&c.room, &c.journey, &c.data, &stats.progress)
+                    {
                         self.accept_all = true;
                     }
                 }

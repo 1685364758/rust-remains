@@ -787,19 +787,35 @@ pub(in crate::play) fn step(
     live: Query<(&Brain, &Health)>,
     mut effects: Effects,
     mut sounds: Local<Vec<SpatialCue>>,
+    seat: Option<Res<coop::Listening>>,
+    party: Option<Res<coop::Session>>,
+    mut rooms: Option<ResMut<active::Rooms>>,
     mut mines: Local<MineSamples>,
     mut field: Local<health::ExposureField>,
 ) {
     let journey = &mut *journey;
-    // Match the listener of the shared sound mix, preferring living players.
-    let listener = effects
+    // The local audio mix must not change how far the simulation hears alarms.
+    let lead = effects
         .players
         .iter()
         .min_by_key(|p| (p.stats.health <= 0., *p.id))
         .expect("a running room has a player");
-    let feet = listener.actor.feet;
-    let ear_mult = listener.stats.ear_mult();
-    let hardcore = listener.stats.difficulty == 4;
+    let ear_mult = lead.stats.ear_mult();
+    let hardcore = lead.stats.difficulty == 4;
+    let mut listener = (journey.scene.at, lead.actor.feet);
+    if let (Some(seat), Some(party)) = (seat, party) {
+        let id = party.observing(seat.0);
+        if let Some(p) = effects.players.iter().find(|p| *p.id == id) {
+            listener.1 = p.actor.feet;
+        } else if let Some((at, feet)) = rooms.as_ref().and_then(|rooms| {
+            rooms.live.iter().find_map(|(&at, room)| {
+                let actor = room.resource::<coop::Session>().seats[id.0 as usize]?;
+                Some((at, room.get::<Player>(actor)?.feet))
+            })
+        }) {
+            listener = (at, feet);
+        }
+    }
     let dt = time.delta_secs();
     let batch = journey.schedule.begin(journey.scene.at);
     let mut simulate = |land: &mut Journey, active: Option<&mut Room>, batch: &scheduler::Batch| {
@@ -809,7 +825,7 @@ pub(in crate::play) fn step(
             ear_mult,
             hardcore,
             pacified: &|brain| traps::pacified(&senses, brain),
-            feet,
+            listener,
             effects: &mut effects,
             sounds: &mut sounds,
             mines: &mut mines,
@@ -822,7 +838,14 @@ pub(in crate::play) fn step(
         simulate(old, None, batch);
     });
     if !sounds.is_empty() {
-        effects.sounds.write_batch(sounds.drain(..));
+        if let Some(room) = rooms
+            .as_mut()
+            .and_then(|rooms| rooms.live.get_mut(&listener.0))
+        {
+            room.write_message_batch(sounds.drain(..));
+        } else {
+            effects.sounds.write_batch(sounds.drain(..));
+        }
     }
 }
 
@@ -880,7 +903,7 @@ fn simulate_rooms(
         let mut residents = std::mem::take(entry);
         let first_event = residents.motion.pending.len();
         let mut impacts = std::mem::take(&mut residents.after.impacts);
-        let earshot = Earshot::between(journey, frame.active.as_deref(), key, frame.feet);
+        let earshot = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
         let source = ScheduledRoom { key, earshot };
         with_targets(
             journey,
@@ -897,7 +920,7 @@ fn simulate_rooms(
     }
     let mut pursuers = dynamics::Pursuers::default();
     for &key in batch.keys() {
-        let earshot = Earshot::between(journey, frame.active.as_deref(), key, frame.feet);
+        let earshot = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
         let Some(room) = journey.region.rooms.get_mut(&key) else {
             continue;
         };
@@ -1074,15 +1097,40 @@ pub(super) struct ScheduledRoom {
     pub(super) earshot: Option<Earshot>,
 }
 
-/// A neighbour shares one edge with the current room. Project its local
-/// sounds through that edge into camera coordinates. A different map
-/// (e.g. a rescue) has no shared space.
+/// The active simulation and the listener need not be in the same room.
 #[derive(Clone, Copy)]
 pub(super) struct Earshot {
-    room: RoomKey,
+    route: Option<(RoomKey, Vec2)>,
+    audio: Option<Projection>,
+}
+
+#[derive(Clone, Copy)]
+struct Projection {
     offset: Vec2,
     listener: Vec2,
     scale: f32,
+}
+
+#[test]
+fn a_guest_hears_their_neighbour_without_rerouting_the_alarm() {
+    let mut map = Journey::default();
+    let main = crate::creature::tests::arena();
+    for x in 1..=4 {
+        map.region
+            .rooms
+            .insert([x, 0, 0], crate::creature::tests::arena());
+    }
+    let mix = |x| Earshot::between(&map, Some(&main), [x, 0, 0], ([3, 0, 0], Vec2::ZERO)).unwrap();
+    let mut cues = Vec::new();
+    let near_host = mix(1);
+    near_host.play(&mut cues, Vec2::ZERO, "shot", 1.);
+    assert!(near_host.route.is_some() && cues.is_empty());
+    for x in [2, 4] {
+        let near_guest = mix(x);
+        assert!(near_guest.route.is_none());
+        near_guest.play(&mut cues, Vec2::ZERO, "shot", 1.);
+    }
+    assert!(cues[0].1.x < 0. && cues[1].1.x > 0.);
 }
 
 impl Earshot {
@@ -1091,13 +1139,18 @@ impl Earshot {
         self.play(frame.sounds, origin, sample, 1.);
         // The occupied neighbour hears a sound across the edge. It must
         // not inherit the other room's alarm clock or reinforcement gates.
-        if frame.active.as_deref().is_some_and(|room| {
-            !room.base && !room.player_only_exits() && room.trial.is_none() && !room.has_live_boss()
-        }) {
+        if let Some((_, offset)) = self.route
+            && frame.active.as_deref().is_some_and(|room| {
+                !room.base
+                    && !room.player_only_exits()
+                    && room.trial.is_none()
+                    && !room.has_live_boss()
+            })
+        {
             frame
                 .effects
                 .commands
-                .write_message(crate::creature::Alarm::at(origin + self.offset, reach));
+                .write_message(crate::creature::Alarm::at(origin + offset, reach));
         }
     }
 
@@ -1105,45 +1158,58 @@ impl Earshot {
         journey: &Journey,
         active: Option<&Room>,
         key: RoomKey,
-        feet: Vec2,
+        (at, listener): (RoomKey, Vec2),
     ) -> Option<Self> {
         let current = active?;
-        let [x, y, z] = journey.scene.at;
+        let main = journey.scene.at;
         let [nx, ny, nz] = key;
-        if nz != z || x.abs_diff(nx) + y.abs_diff(ny) != 1 {
-            return None;
+        let edge = |[x, y, z]: RoomKey, room: &Room| {
+            if nz != z {
+                return None;
+            }
+            match (nx - x, ny - y) {
+                (-1, 0) => Some(Vec2::NEG_X * journey.region.rooms.get(&key)?.columns as f32),
+                (1, 0) => Some(Vec2::X * room.columns as f32),
+                (0, -1) => Some(Vec2::Y * room.rows as f32),
+                (0, 1) => Some(Vec2::NEG_Y * journey.region.rooms.get(&key)?.rows as f32),
+                _ => None,
+            }
+        };
+        let offset = edge(main, current);
+        let audio = if at == main {
+            offset.map(|d| (d, current))
+        } else {
+            journey
+                .region
+                .rooms
+                .get(&at)
+                .and_then(|r| edge(at, r).map(|d| (d, r)))
         }
-        let source = journey.region.rooms.get(&key)?;
-        let offset = vec2(
-            if nx < x {
-                -source.columns
-            } else if nx > x {
-                current.columns
-            } else {
-                0
-            } as f32,
-            if ny < y {
-                current.rows
-            } else if ny > y {
-                -source.rows
-            } else {
-                0
-            } as f32,
-        );
-        Some(Self {
-            room: journey.scene.at,
+        .map(|(offset, room)| Projection {
             offset,
-            listener: feet,
-            scale: current.columns.max(current.rows) as f32,
+            listener,
+            scale: room.columns.max(room.rows) as f32,
+        });
+        (offset.is_some() || audio.is_some()).then_some(Self {
+            route: offset.map(|d| (main, d)),
+            audio,
         })
     }
 
     pub(super) fn play(self, out: &mut Vec<SpatialCue>, point: Vec2, key: &str, gain: f32) {
+        let Some(Projection {
+            offset,
+            listener,
+            scale,
+        }) = self.audio
+        else {
+            return;
+        };
         if key.is_empty() || gain <= 0. {
             return;
         }
-        let point = point + self.offset;
-        let gain = gain * self.scale / (self.scale + self.listener.distance(point));
+        let point = point + offset;
+        let gain = gain * scale / (scale + listener.distance(point));
         // Two moving bodies can report the same impact from opposite sides.
         // Merge only co-located copies in this tick, never future strikes.
         if let Some(SpatialCue(Cue(_, level), _)) =
@@ -1475,7 +1541,7 @@ fn resolve_impacts(
                         .offscreen_feedback(bodies.room, &mut |sample, volume| {
                             listener.play(out.sounds, blast.hit.center, sample, volume)
                         });
-                    if shake > 0. {
+                    if shake > 0. && listener.route.is_some() {
                         out.effects
                             .camera
                             .write(CameraImpulse(vec2(fastrand::f32() * 8. - 4., 0.8) * shake));

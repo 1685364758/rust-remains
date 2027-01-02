@@ -13,6 +13,8 @@ use std::{
     num::NonZeroU16,
 };
 
+mod client;
+pub(crate) use client::{collect, install_client, install_room, listen};
 mod mixer;
 #[cfg(not(target_arch = "wasm32"))]
 mod music_stream;
@@ -24,28 +26,33 @@ pub struct SoundPlugin;
 
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Mix>();
-        output::install(app);
-        mixer::install(app);
+        speakers(app);
         pan::install(app);
-        app.add_systems(Startup, preload)
-            .add_systems(
-                Update,
-                (
-                    music,
-                    stop_effects.run_if(resource_added::<Title>),
-                    work_sound.run_if(not(resource_exists::<Title>)),
-                ),
-            )
-            .add_systems(
-                PostUpdate,
-                (
-                    play.before(pan::resolve),
-                    levels.before(TransformSystems::Propagate),
-                ),
-            )
-            .add_systems(Last, discard_unplayable);
+        app.add_systems(
+            Update,
+            (
+                music,
+                stop_effects.run_if(resource_added::<Title>),
+                work_sound.run_if(not(resource_exists::<Title>)),
+            ),
+        );
     }
+}
+
+fn speakers(app: &mut App) {
+    app.init_resource::<Mix>();
+    output::install(app);
+    mixer::install(app);
+    app.add_systems(Startup, preload)
+        .add_systems(
+            PostUpdate,
+            (
+                play.before(pan::resolve),
+                pan::resolve.before(levels),
+                levels.before(TransformSystems::Propagate),
+            ),
+        )
+        .add_systems(Last, (discard_unplayable, pan::discard_unplayable));
 }
 
 #[derive(Resource)]
@@ -165,11 +172,17 @@ type MusicScene<'w> = (
     Res<'w, crate::story::StoryState>,
 );
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct MusicPlayer<'w, 's> {
+    commands: Commands<'w, 's>,
+    server: Res<'w, AssetServer>,
+    time: Res<'w, Time<Real>>,
+    current: Query<'w, 's, (Entity, &'static Track, Has<Fading>)>,
+    playing: Query<'w, 's, (), output::Playing>,
+}
+
 fn music(
-    mut commands: Commands,
-    (server, time): (Res<AssetServer>, Res<Time<Real>>),
-    current: Query<(Entity, &Track, Has<Fading>)>,
-    playing: Query<(), output::Playing>,
+    player: MusicPlayer,
     (music, journey, room, creatures, story): MusicScene,
     (title, mix): (Option<Res<Title>>, Res<Mix>),
     mut visit: Local<Visit>,
@@ -214,6 +227,22 @@ fn music(
             (visit.ambient.as_str(), visit.plays, false)
         }
     };
+    select_track(player, id, plays, combat, memorial);
+}
+
+fn select_track(
+    MusicPlayer {
+        mut commands,
+        server,
+        time,
+        current,
+        playing,
+    }: MusicPlayer,
+    id: &str,
+    plays: Option<NonZeroU16>,
+    combat: bool,
+    memorial: bool,
+) {
     if current
         .iter()
         .any(|(_, track, fading)| !fading && track.id == id)
@@ -306,46 +335,69 @@ struct ActionSound {
     started: std::time::Duration,
 }
 
-fn work_sound(
-    mut commands: Commands,
-    server: Res<AssetServer>,
-    mut sounds: ResMut<Sounds>,
-    players: Query<(&PlayerId, &Focus)>,
+#[derive(bevy::ecs::system::SystemParam)]
+struct Work<'w, 's> {
+    players: Query<'w, 's, (&'static PlayerId, &'static Focus)>,
+    positions: Query<'w, 's, &'static avian2d::prelude::Position>,
+}
+
+type Actions = smallvec::SmallVec<[(ActionSound, f32); 2]>;
+
+impl Work<'_, '_> {
+    fn collect(&self) -> Actions {
+        self.players
+            .iter()
+            .filter_map(|(&owner, focus)| {
+                let work = focus.working?;
+                let sound = ActionSound {
+                    owner,
+                    target: work.entity,
+                    name: work.sound?,
+                    started: work.started,
+                };
+                Some((sound, self.positions.get(work.entity).ok()?.x))
+            })
+            .collect()
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct Stage<'w, 's> {
+    commands: Commands<'w, 's>,
+    server: Res<'w, AssetServer>,
+    sounds: ResMut<'w, Sounds>,
+    camera: Single<'w, 's, &'static Transform, crate::client::MainCamera>,
+    variation: Local<'s, Variation>,
+}
+
+fn work_sound(stage: Stage, work: Work, playing: Query<(Entity, &ActionSound)>) {
+    play_work(stage, work.collect(), playing);
+}
+
+fn play_work(
+    Stage {
+        mut commands,
+        server,
+        mut sounds,
+        camera,
+        mut variation,
+    }: Stage,
+    mut requested: Actions,
     playing: Query<(Entity, &ActionSound)>,
-    (camera, positions): (
-        Single<&Transform, crate::client::MainCamera>,
-        Query<&avian2d::prelude::Position>,
-    ),
-    mut variation: Local<Variation>,
 ) {
     // Pausing freezes work without starting a new attempt on resume.
-    let mut requested = players
-        .iter()
-        .filter_map(|(&owner, focus)| {
-            let work = focus.working?;
-            Some(ActionSound {
-                owner,
-                target: work.entity,
-                name: work.sound?,
-                started: work.started,
-            })
-        })
-        .collect::<smallvec::SmallVec<[_; 2]>>();
     for (id, track) in &playing {
-        if let Some(index) = requested.iter().position(|r| r == track) {
+        if let Some(index) = requested.iter().position(|(r, _)| r == track) {
             requested.swap_remove(index);
         } else {
             commands.entity(id).despawn();
         }
     }
-    for track in requested {
-        let Ok(pos) = positions.get(track.target) else {
-            continue;
-        };
+    for (track, x) in requested {
         commands.spawn((
             pan::Pending::new(
                 sounds.effect(&server, track.name),
-                pos.x,
+                x,
                 &camera,
                 Voice(Channel::Effects, effect_gain(1., &mut variation)),
             ),
@@ -441,8 +493,21 @@ fn effect_gain(level: f32, noise: &mut Variation) -> f32 {
     level * (0.9 + 0.1 * noise.unit())
 }
 
+fn kick(rear: bool, variation: &mut Variation) -> (&'static str, f32) {
+    (
+        if rear { "m_big" } else { "m_med" },
+        0.1 + variation.unit() * 0.2,
+    )
+}
+
 fn play(
-    mut commands: Commands,
+    Stage {
+        mut commands,
+        server,
+        mut sounds,
+        camera,
+        mut variation,
+    }: Stage,
     (mut motions, mut kicks, mut cues): (
         MessageReader<MotionEvent>,
         MessageReader<Kick>,
@@ -450,10 +515,6 @@ fn play(
     ),
     mix: Res<Mix>,
     players: Query<&Player>,
-    camera: Single<&Transform, crate::client::MainCamera>,
-    server: Res<AssetServer>,
-    mut sounds: ResMut<Sounds>,
-    mut variation: Local<Variation>,
 ) {
     const HOOF: f32 = 0.2;
     if mix.effects == 0 {
@@ -541,8 +602,7 @@ fn play(
         let Ok(player) = players.get(owner) else {
             continue;
         };
-        let key = if strike.rear() { "m_big" } else { "m_med" };
-        let volume = 0.1 + variation.unit() * 0.2;
+        let (key, volume) = kick(strike.rear(), &mut variation);
         emit(
             player.feet.x,
             Channel::Effects,

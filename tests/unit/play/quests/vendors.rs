@@ -13,6 +13,7 @@ fn merchant_world() -> (World, Entity) {
     world.init_resource::<Messages<Cue>>();
     world.init_resource::<Messages<VendorQuest>>();
     world.init_resource::<Messages<AcceptAllQuests>>();
+    world.init_resource::<Messages<QuestUpdate>>();
     (world, player)
 }
 
@@ -387,6 +388,12 @@ fn vendor_quest_partial_payment_survives_a_save_and_never_pays_twice() {
     assert_eq!(world.get::<Inventory>(player).unwrap().quantity(paint), 1);
     assert!(world.resource::<Messages<StoryRequest>>().is_empty());
     assert!(world.resource::<Messages<Cue>>().is_empty());
+    let updates = world.resource::<Messages<QuestUpdate>>();
+    let mut cursor = updates.get_cursor();
+    assert!(matches!(
+        cursor.read(updates).last(),
+        Some(QuestUpdate::Journal)
+    ));
     world
         .get_mut::<Inventory>(player)
         .unwrap()
@@ -430,6 +437,13 @@ fn vendor_quest_partial_payment_survives_a_save_and_never_pays_twice() {
         2
     );
     assert_eq!(world.resource::<Messages<StoryRequest>>().len(), 1);
+    assert_eq!(
+        cursor
+            .read(world.resource())
+            .filter(|update| matches!(update, QuestUpdate::Dialogue))
+            .count(),
+        1
+    );
 }
 
 /// Resolve the authored area and death scripts with just the local room

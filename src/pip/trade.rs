@@ -16,6 +16,14 @@ pub(super) use tasks::Task;
 #[derive(Message, Clone, Copy)]
 pub(crate) struct OpenTrade(pub Entity, pub Shop, pub PlayerId);
 
+pub(super) fn host_barter(owner: PlayerId, stats: &Vitals, journey: &Journey) -> f32 {
+    if owner == PlayerId::HOST {
+        stats.bonuses.value("barterLvl", 0.)
+    } else {
+        journey.campaign.host_barter
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Shop {
     initial: Tab,
@@ -35,6 +43,9 @@ impl crate::room::Object {
     pub(crate) fn shop(&self) -> Option<Shop> {
         use Tab::*;
         use clinic::Service::*;
+        if self.kind != crate::room::Kind::Npc {
+            return None;
+        }
         let (initial, retail): (Tab, Tabs) = match self.all_action.as_str() {
             "v" => (Buy, &[(Buy, "vend1"), (Sell, "vend2")]),
             "vr" => (Buy, &[(Buy, "vend1"), (Sell, "vend2"), (Repair, "vend3")]),
@@ -417,6 +428,23 @@ fn local_vendor(vendor: &str) -> bool {
 }
 
 impl Trade {
+    pub(super) fn reachable(
+        &self,
+        c: &ItemData,
+        props: &Query<crate::play::TargetBody>,
+        owner: PlayerId,
+        player: &Player,
+    ) -> bool {
+        let Some(actor) = self.source.and_then(|id| c.reachable(props, id, player)) else {
+            return false;
+        };
+        self.owner == owner
+            && self.vendor == actor.id
+            && actor.shop().is_some_and(|shop| {
+                shop.retail == self.retail && (!self.retail.is_empty() || self.tab == shop.initial)
+            })
+    }
+
     pub(super) fn treating(&self) -> bool {
         matches!(self.tab, Tab::Clinic(_))
     }
@@ -600,6 +628,26 @@ impl Trade {
             .fold(0, u64::saturating_add)
     }
 
+    fn current_quote(
+        &self,
+        tab: Tab,
+        id: Id,
+        c: &ItemData,
+        bag: &Inventory,
+        stats: &Vitals,
+    ) -> Option<Quote> {
+        match tab {
+            Tab::Sell => Quote::sale(c.entry(id), bag.quantity(id)),
+            Tab::Buy => {
+                self.stock
+                    .goods
+                    .get(&c.lot_key(id))?
+                    .quote(&self.offers_key, id, c, bag, stats)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn total(&self) -> u64 {
         self.tab.round_total(self.subtotal())
     }
@@ -663,7 +711,15 @@ impl Trade {
         focus: &mut Focus,
     ) -> Result<bool, &'static str> {
         let (catalog, data) = (&*c.catalog, &*c.data);
-        if self.basket.is_empty() || !self.valid_order(catalog) {
+        // The character can change while a live menu is open. Never charge
+        // a different price or silently process only part of a stale basket.
+        if self.basket.is_empty()
+            || !self.valid_order(catalog)
+            || self.basket.iter().any(|(&id, &n)| {
+                self.current_quote(tab, id, c, bag, stats)
+                    .is_none_or(|live| live.price != self.quotes[&id].price || n > live.available)
+            })
+        {
             return Ok(false);
         }
         let money = catalog.find(Kind::Item, "money", 0).expect("camp currency");
@@ -672,9 +728,7 @@ impl Trade {
             return Ok(false);
         };
         if tab == Tab::Sell {
-            if total > bag.stack_space(money)
-                || self.basket.iter().any(|(&id, &n)| bag.quantity(id) < n)
-            {
+            if total > bag.stack_space(money) {
                 return Ok(false);
             }
             self.stock.pay_sale(subtotal)?;
@@ -696,9 +750,7 @@ impl Trade {
             bag.add_stack(money, total);
         } else {
             if total > bag.quantity(money)
-                || self.basket.iter().any(|(&id, &n)| {
-                    n > bag.purchase_limit(catalog, data, id) || n > bag.stack_space(id)
-                })
+                || self.basket.iter().any(|(&id, &n)| n > bag.stack_space(id))
             {
                 return Ok(false);
             }
@@ -737,6 +789,7 @@ impl Trade {
 mod tests {
     use super::*;
     use crate::catalog::{Definition, Detail};
+    use avian2d::prelude::Position;
 
     fn field_market() -> (App, [OpenTrade; 2]) {
         let game = crate::content::test_game();
@@ -754,6 +807,9 @@ mod tests {
         room.objects.truncate(2);
         for (actor, count) in room.objects.iter_mut().zip([2, 3]) {
             actor.kind = crate::room::Kind::Npc;
+            actor.interactive = true;
+            actor.enabled = true;
+            actor.size = [1., 1.];
             actor.id = "vendor".into();
             actor.all_action = "vr".into();
             actor.code = format!("shop{count}");
@@ -777,11 +833,10 @@ mod tests {
             .init_resource::<Language>()
             .init_resource::<Bindings>()
             .init_resource::<Time<Virtual>>()
+            .init_resource::<StoryState>()
             .init_resource::<Menu>()
             .add_message::<StoryCommand>()
-            .add_message::<crate::story::StoryRequest>()
-            .add_message::<crate::play::VendorQuest>()
-            .add_message::<crate::play::AcceptAllQuests>()
+            .add_message::<QuestUpdate>()
             .add_message::<OpenPanel>()
             .add_message::<OpenTrade>()
             .add_message::<OpenReturnRune>()
@@ -792,7 +847,9 @@ mod tests {
         let vendors = [0, 1].map(|index| {
             let shop = world.resource::<Room>().objects[index].shop().unwrap();
             OpenTrade(
-                world.spawn(crate::play::Prop(index)).id(),
+                world
+                    .spawn((crate::play::Prop(index), Position::default()))
+                    .id(),
                 shop,
                 PlayerId::HOST,
             )
@@ -818,6 +875,23 @@ mod tests {
         world.despawn(first.0);
         world.run_schedule(Update);
         assert!(!world.resource::<Menu>().open);
+    }
+
+    #[test]
+    #[ignore = "requires compiled field shops"]
+    fn quest_dialogue_only_closes_the_hosts_trade_window() {
+        let (mut app, [mut request, _]) = field_market();
+        let world = app.world_mut();
+        for owner in [PlayerId::HOST, PlayerId(1)] {
+            world.resource_mut::<Menu>().owner = owner;
+            request.2 = owner;
+            world.write_message(request);
+            world.run_schedule(Update);
+            assert!(world.resource::<Menu>().open);
+            world.write_message(QuestUpdate::Dialogue);
+            world.run_schedule(Update);
+            assert_eq!(world.resource::<Menu>().open, owner != PlayerId::HOST);
+        }
     }
 
     #[test]
@@ -849,10 +923,21 @@ mod tests {
             if owner != PlayerId::HOST {
                 stats.progress.gain(5000);
             }
-            world.spawn((owner, bag, stats)).id()
+            world
+                .spawn((owner, Player::new(Vec2::ZERO), bag, stats))
+                .id()
         });
         assert!(Trade::visit(world, guest, vendor.0, 0.));
         assert_eq!(world.get::<Trade>(guest).unwrap().available(ammo), 2);
+        // A moving shopkeeper can leave reach after the player opens a page.
+        world.get_mut::<Position>(vendor.0).unwrap().0.x = crate::play::REACH + 1.;
+        assert_eq!(Trade::buy(world, guest, potion, 1), Err("info/noAct"));
+        assert!(!Trade::visit(world, guest, vendor.0, 0.));
+        world.get_mut::<Position>(vendor.0).unwrap().0.x = 0.;
+        assert_eq!(
+            world.get::<Inventory>(guest).unwrap().quantity(money),
+            10_000
+        );
         // A teammate may hand over the weapon while the shop is open.
         let plan = world.resource::<Catalog>().grant_id("s_hsword").unwrap();
         assert_eq!(world.get::<Trade>(guest).unwrap().available(plan), 1);
@@ -968,6 +1053,11 @@ mod tests {
         bag.set_stored(potion, 5);
         let caps = bag.quantity(money);
         let held = bag.quantity(potion);
+        // A price displayed before a barter change needs a fresh confirmation.
+        trade.basket.insert(ammo, 1);
+        trade.quotes.get_mut(&ammo).unwrap().price += CAP;
+        assert!(checkout(&mut trade, &mut bag).is_empty());
+        trade.refresh(&c, &bag, stats, &mut Vec::new());
         trade.basket.extend([(ammo, 1), (potion, 1)]);
         assert!(checkout(&mut trade, &mut bag).is_empty());
         assert_eq!((bag.quantity(money), bag.quantity(ammo)), (caps, 0));

@@ -16,6 +16,7 @@ pub(crate) fn install(app: &mut App) {
     app.register_required_components::<Inventory, Selector>()
         .add_message::<OpenPanel>()
         .add_message::<OpenTrade>()
+        .add_message::<OpenReturnRune>()
         .add_message::<Equip>()
         .add_systems(
             FixedUpdate,
@@ -163,7 +164,7 @@ fn use_shortcut(
             } else if let Activation::ConfirmReturn =
                 io.activate(&c, (id, action), (owner, player), bag, stats, &mut focus)
             {
-                io.commands.write_message(OpenReturnRune(id));
+                io.commands.write_message(OpenReturnRune(owner, id));
             }
         }
         let next = controls.pressed(Action::ItemNext);

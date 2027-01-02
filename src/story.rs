@@ -79,6 +79,14 @@ impl StoryCommand {
 }
 
 impl Content {
+    #[cfg(test)]
+    pub(crate) fn test_programs() -> Self {
+        Self {
+            programs: crate::content::test_game().decode("story").unwrap(),
+            texts: default(),
+        }
+    }
+
     pub(crate) fn destination(&self, script: &str) -> Option<&str> {
         self.programs
             .scripts
@@ -359,7 +367,11 @@ impl StoryState {
     /// Manual travel replaces this state, so it must not discard those steps.
     /// A script's own GoToLand instruction still calls depart directly.
     pub(crate) fn can_travel(&self) -> bool {
-        !self.input_blocked() && self.running.is_none() && self.queue.is_empty()
+        !self.input_blocked() && self.scripts_idle()
+    }
+
+    pub(crate) fn scripts_idle(&self) -> bool {
+        self.running.is_none() && self.queue.is_empty()
     }
 
     pub fn can_save(&self) -> bool {
@@ -752,6 +764,7 @@ pub(crate) fn play(
     mut requests: MessageReader<StoryRequest>,
     levels: Option<MessageReader<crate::play::LevelUp>>,
     (journey, room): (Option<Res<Journey>>, Option<Res<crate::room::Room>>),
+    session: Option<Res<crate::play::coop::Session>>,
     mut commands: MessageWriter<StoryCommand>,
 ) {
     // Pers.repGood controls both the graveyard score and the epilogue.
@@ -831,6 +844,15 @@ pub(crate) fn play(
             }
             other => warn!("Missing tutorial data for {other:?}"),
         }
+    }
+    // A clinic transfer can start while the host is reading a guest's
+    // pickup dialogue. Keep the scene visible until the host answers.
+    if session.is_some()
+        && state.departure.is_some()
+        && state.caption.is_some()
+        && !state.scripts_idle()
+    {
+        state.departure = Some(0.);
     }
 }
 
@@ -1142,10 +1164,7 @@ mod tests {
     #[ignore = "requires the compiled storm handoff"]
     fn storm_handoff_blocks_manual_travel_until_the_next_quest_even_when_skipping() {
         use bevy::ecs::system::RunSystemOnce;
-        let content = Content {
-            programs: crate::content::test_game().decode("story").unwrap(),
-            texts: default(),
-        };
+        let content = Content::test_programs();
         let mut world = World::new();
         world.init_resource::<Messages<StoryCommand>>();
         world

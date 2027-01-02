@@ -342,10 +342,11 @@ pub(super) fn sync(
     mix: Res<Mix>,
     data: Res<PipData>,
     menu: Res<Menu>,
-    mut readings: Query<(Ref<Reading>, &mut Node, Option<&mut Text>)>,
+    surface: surface::Surface,
+    mut readings: Query<(Entity, Ref<Reading>, &mut Node, Option<&mut Text>)>,
 ) {
-    for (reading, mut node, text) in &mut readings {
-        if !mix.is_changed() && !reading.is_added() {
+    for (id, reading, mut node, text) in &mut readings {
+        if (!mix.is_changed() && !reading.is_added()) || !surface.owns(&menu, id) {
             continue;
         }
         let value = mix.percent(reading.0);

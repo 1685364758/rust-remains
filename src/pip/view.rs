@@ -48,10 +48,10 @@ struct Canvas<'a, 'w, 'world, 'state> {
 
 /// Single-line fields use the actual shaped text, including fallbacks and
 /// colored spans. The trailing number has priority over the item's name.
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 pub(crate) struct FitLine {
     align: Align,
-    trailing: Option<(Entity, f32)>,
+    pub(crate) trailing: Option<(Entity, f32)>,
 }
 
 impl FitLine {
@@ -204,6 +204,24 @@ impl Stage {
         }
     }
 
+    pub(super) fn resize(&mut self, size: Vec2, dpi: f32, shared: Option<f32>) -> bool {
+        if size.min_element() <= 0.
+            || (self.size == size
+                && self.dpi == dpi
+                && shared.is_none_or(|ui| self.unit == self.scale / ui))
+        {
+            return false;
+        }
+        *self = Self::fit(size);
+        self.dpi = dpi;
+        // The other window can change Bevy's scale without resizing this one.
+        // Keep this player's pointer and authored coordinates in local pixels.
+        if let Some(ui) = shared {
+            self.unit = self.scale / ui;
+        }
+        true
+    }
+
     pub(super) fn text_size(self, size: f32) -> f32 {
         UiFont::snap(size * self.unit, self.dpi * self.scale / self.unit)
     }
@@ -264,6 +282,20 @@ impl Stage {
             ..default()
         }
     }
+}
+
+#[test]
+fn shared_hud_resizing_keeps_the_other_pip_page_under_its_pointer() {
+    let size = vec2(1920., 1080.);
+    let mut stage = Stage::fit(size);
+    let point = vec2(650., 327.);
+    let pointer = stage.pixel(point);
+    assert!(stage.resize(size, 1., Some(0.75)));
+    assert_eq!(stage.point(pointer), point);
+    let drawn = (stage.origin / stage.scale + point) * stage.unit * 0.75;
+    assert!(drawn.distance(pointer) < 0.001);
+    assert!(!stage.resize(size, 1., Some(0.75)));
+    assert!(stage.resize(size, 1., Some(1.)));
 }
 
 #[test]
@@ -656,8 +688,8 @@ impl Canvas<'_, '_, '_, '_> {
             self.label("tab", by, c.pip(&format!("{prefix}{tab}")));
         }
     }
-    fn log_row(&mut self, c: &Content, index: usize) {
-        let Some(line) = c.history.0.get(index) else {
+    fn log_row(&mut self, c: &Content, menu: &Menu, index: usize) {
+        let Some(line) = c.history(menu).get(index) else {
             return;
         };
         let font = self.font.text(self.stage.text_size(12.));
@@ -1492,9 +1524,10 @@ pub(super) fn draw(
     title: Option<Res<crate::client::title::Title>>,
     mut preview: Local<Option<Entity>>,
     screens: Query<Entity, With<Screen>>,
+    surface: surface::Surface,
     c: Content,
     (server, font, mut outlines): (Res<crate::vector::Artwork>, Res<UiFont>, stand::Outlines),
-    actor: crate::LocalActor<(Ref<Inventory>, &Vitals)>,
+    actor: Operator<(Ref<Inventory>, &Vitals)>,
     mut portraits: crate::client::title::PortraitView,
 ) {
     let (bag, stats) = actor.into_inner();
@@ -1503,7 +1536,7 @@ pub(super) fn draw(
     // Keep the hidden shell through one PostUpdate for layout, glyphs and
     // vector sizing. It never owns input, menu state or inventory rows.
     if let Some(root) = preview.take() {
-        commands.entity(root).despawn();
+        commands.entity(root).try_despawn();
     }
     if title.is_none() && !m.open && m.frame_images.is_empty() {
         let stage = m.stage;
@@ -1535,7 +1568,9 @@ pub(super) fn draw(
             canvas.tabs(&c, &shell, *preferences);
             canvas.stats(&mut shell, &c, bag, stats, None);
         });
-        *preview = Some(root.id());
+        let root = root.id();
+        m.bind_root(&mut commands, root);
+        *preview = Some(root);
         m.frame_images = shell.frame_images;
     }
     // A deferred use can finish after the click has rebuilt the rows.
@@ -1552,7 +1587,7 @@ pub(super) fn draw(
     }
     m.dirty = false;
     m.changed_items.clear();
-    for e in &screens {
+    for e in screens.iter().filter(|&e| surface.owns(&m, e)) {
         commands.entity(e).despawn();
     }
     if !m.open || !m.showing(Section::Stand) {
@@ -1566,7 +1601,7 @@ pub(super) fn draw(
     let stage = m.stage;
     let offset = stage.origin / stage.scale;
     let extent = stage.size / stage.scale;
-    commands
+    let screen = commands
         .spawn((
             Screen,
             // Flash adds vpip below vgui in World. All in-game pages share
@@ -1702,7 +1737,9 @@ pub(super) fn draw(
                 canvas.footer_end = Some(footer_end);
                 canvas.colored("footer", Vec2::ZERO, c.text(key), YELLOW);
             }
-        });
+        })
+        .id();
+    m.bind_root(&mut commands, screen);
 }
 
 /// Mouse movement updates inspection and hints separately. Adding a fresh pane
@@ -1710,13 +1747,14 @@ pub(super) fn draw(
 pub(super) fn inspect(
     mut commands: Commands,
     mut panels: Query<(Entity, &mut Panel)>,
+    surface: surface::Surface,
     mut m: ResMut<Menu>,
     options: Res<crate::options::GameOptions>,
     c: Content,
     server: Res<crate::vector::Artwork>,
     font: Res<UiFont>,
     mut portraits: crate::client::title::PortraitView,
-    actor: crate::LocalActor<(&Inventory, &Vitals)>,
+    actor: Operator<(&Inventory, &Vitals)>,
 ) {
     if !m.open {
         portraits.clear();
@@ -1724,6 +1762,9 @@ pub(super) fn inspect(
     }
     let (bag, stats) = *actor;
     for (entity, mut panel) in &mut panels {
+        if !surface.owns(&m, entity) {
+            continue;
+        }
         let added = panel.is_added();
         match panel.kind {
             Layer::Detail => {

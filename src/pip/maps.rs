@@ -226,13 +226,20 @@ impl Floor {
 pub(super) fn populate(
     mut commands: Commands,
     panels: Query<Entity, Added<Panel>>,
-    (room, journey, vision): (Res<Room>, Res<Journey>, crate::LocalActor<&Vision>),
-    player: crate::LocalActor<&Player>,
+    m: Res<Menu>,
+    surface: surface::Surface,
+    (room, journey, vision): (Res<Room>, Res<Journey>, Operator<&Vision>),
+    player: Operator<&Player>,
     props: Query<(&Prop, &Position)>,
     art: Res<crate::vector::Artwork>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let Ok(panel) = panels.single() else { return };
+    let panel = if m.camera.is_some() {
+        panels.iter().find(|&id| surface.owns(&m, id))
+    } else {
+        panels.single().ok()
+    };
+    let Some(panel) = panel else { return };
     let rooms = || {
         std::iter::once((journey.scene.at, room.as_ref()))
             .chain(journey.region.rooms.iter().map(|(at, r)| (*at, r)))
@@ -300,11 +307,12 @@ pub(super) fn populate(
 
 pub(super) fn position(
     m: Res<Menu>,
+    surface: surface::Surface,
     data: Res<PipData>,
     time: Res<Time<Real>>,
-    mut tiles: Query<(&Terrain, &mut Node), Without<Animation>>,
-    mut icons: Query<(&Animation, &mut Node, &mut ImageNode)>,
-    mut buttons: Query<(&mut Button, &mut ImageNode), Without<Animation>>,
+    mut tiles: Query<(Entity, &Terrain, &mut Node), Without<Animation>>,
+    mut icons: Query<(Entity, &Animation, &mut Node, &mut ImageNode)>,
+    mut buttons: Query<(Entity, &mut Button, &mut ImageNode), Without<Animation>>,
     art: Res<crate::vector::Artwork>,
 ) {
     if !m.open || !m.showing(Section::Journal) {
@@ -314,7 +322,10 @@ pub(super) fn position(
     let map = &m.journal.map;
     let center = panel.size() * 0.5 + map.pan;
     // Replacing the map panel would also rasterize the whole floor again.
-    for (mut button, mut image) in &mut buttons {
+    for (id, mut button, mut image) in &mut buttons {
+        if !surface.owns(&m, id) {
+            continue;
+        }
         let hovered = m.hover == Target::MapButton(button.key);
         if hovered != button.hovered {
             button.hovered = hovered;
@@ -322,7 +333,10 @@ pub(super) fn position(
             image.image = art.load(format!("pip/{}{suffix}", button.key));
         }
     }
-    for (tile, mut node) in &mut tiles {
+    for (id, tile, mut node) in &mut tiles {
+        if !surface.owns(&m, id) {
+            continue;
+        }
         let size = tile.size * map.scale();
         node.set_if_neq(
             m.stage
@@ -330,7 +344,10 @@ pub(super) fn position(
         );
     }
     let tick = (time.elapsed_secs_f64() * f64::from(crate::room::REFERENCE_HZ)) as usize;
-    for (icon, mut node, mut image) in &mut icons {
+    for (id, icon, mut node, mut image) in &mut icons {
+        if !surface.owns(&m, id) {
+            continue;
+        }
         let (frame, size) = match icon {
             Animation::Destination => (tick % 40, 120.),
             Animation::Player => {

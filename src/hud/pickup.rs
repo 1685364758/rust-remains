@@ -72,7 +72,7 @@ impl CaptiveSpeech {
     }
 }
 
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub(crate) struct SpeakerLine(pub Entity, pub Cow<'static, str>);
 
 fn captive_lines(
@@ -397,7 +397,6 @@ struct Source<'w, 's> {
     menu: Res<'w, Menu>,
     ui: Res<'w, UiScale>,
     time: Res<'w, Time<Fixed>>,
-    vitals: crate::LocalActor<'w, 's, &'static crate::play::Vitals>,
     actors: Query<'w, 's, (&'static Prop, &'static Position)>,
     story: Res<'w, Content>,
     bindings: Res<'w, crate::input::Bindings>,
@@ -420,7 +419,13 @@ fn draw(
         MessageReader<SpeakerLine>,
     ),
     mut views: Query<(Entity, &PlayerView, &Camera, &GlobalTransform, &mut Stack)>,
-    mut players: Query<(&PlayerId, &crate::motor::Player, &Vitals, &mut Focus)>,
+    mut players: Query<(
+        &PlayerId,
+        &crate::motor::Player,
+        &Vitals,
+        &mut Focus,
+        Option<&crate::play::coop::Client>,
+    )>,
     view: Source,
 ) {
     let now = view.time.elapsed_secs_f64();
@@ -437,10 +442,9 @@ fn draw(
             let obj = &view.room.objects[prop.0];
             obj.enabled && obj.is_script_target(uid)
         })?;
-        let text = view.story.remark(id, &view.bindings, &view.vitals.name)?;
         let height = view.room.objects[prop.0].size[1];
         let origin = pos.0 + Vec2::Y * (height * 0.5 + 20. / TILE);
-        Some((text, SPEAKER, origin, Style::Remark))
+        Some((id, origin))
     });
     let overhead = lines
         .read()
@@ -464,13 +468,9 @@ fn draw(
                 _ => false,
             };
             let line = fastrand::choice(view.text.2.get(key)?)?;
-            let text = line.spoken(view.preferences.filter_language, female, &view.vitals.name);
-            if text.is_empty() {
-                return None;
-            }
             let height = 110. + (fastrand::f32() - 0.5) * 50.;
             let origin = pos.0 + Vec2::Y * (height / TILE - obj.size[1] * 0.5);
-            Some((text.into_owned(), SPEAKER, origin, Style::Remark))
+            Some((line, female, origin))
         });
     let replies: SmallVec<[_; 2]> = replies.collect();
     let ambient: SmallVec<[_; 2]> = overhead.collect();
@@ -492,7 +492,7 @@ fn draw(
             }
             true
         });
-        let Ok((&seat, player, stats, mut focus)) = operator else {
+        let Ok((&seat, player, stats, mut focus, client)) = operator else {
             continue;
         };
         let pickups = items
@@ -540,12 +540,25 @@ fn draw(
         });
         let style = &view.data.fields["pickup"];
         let [x, y, w, h] = style.rect;
-        let script = replies.iter().filter(|_| seat == PlayerId::HOST);
+        let script = replies
+            .iter()
+            .filter(|_| seat == PlayerId::HOST)
+            .filter_map(|&(id, origin)| {
+                let text =
+                    view.story
+                        .remark(id, super::bindings(client, &view.bindings), &stats.name)?;
+                Some((text, SPEAKER, origin, Style::Remark))
+            });
+        // Both windows hear the same line with their own character's name.
+        let remarks = ambient.iter().filter_map(|&(line, female, origin)| {
+            let text = line.spoken(view.preferences.filter_language, female, &stats.name);
+            (!text.is_empty()).then(|| (text.into_owned(), SPEAKER, origin, Style::Remark))
+        });
         for (text, color, origin, kind) in pickups
             .chain(results)
             .chain(speech)
-            .chain(script.cloned())
-            .chain(ambient.iter().cloned())
+            .chain(script)
+            .chain(remarks)
         {
             let Some(rise) = stack.bulb.take_rise(now, kind) else {
                 continue;
@@ -597,7 +610,7 @@ fn draw(
                 caption.origin + Vec2::Y * rise,
                 vec2(x, y),
                 view.ui.0,
-                seat == PlayerId::HOST && view.menu.open,
+                view.menu.open_for(seat),
             );
             let remaining = caption.style.lifetime() - age;
             let alpha = if remaining < 9. { remaining / 10. } else { 1. };

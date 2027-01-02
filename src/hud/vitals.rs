@@ -159,7 +159,7 @@ fn boss(
             .filter(|_| {
                 let view = roots.get(parent.parent()).unwrap();
                 let actors = cameras.get(view.0).unwrap();
-                (actors.seat != PlayerId::HOST || !hud.menu.open)
+                !hud.menu.open_for(actors.seat)
                     && players
                         .get(actors.owner)
                         .is_ok_and(|stats| hud.visible(actors.seat, stats))

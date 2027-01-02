@@ -19,6 +19,10 @@ mod retention;
 pub(super) use retention::disengage;
 pub use retention::{leave, resume, suspend};
 
+/// The one local audio mix. This never selects a target for AI or gameplay.
+#[derive(Clone, Copy, Resource)]
+pub(crate) struct Listening(pub PlayerId);
+
 /// Same floor, actors and spawn rules for interactive play and headless tests.
 pub fn factory(
     library: &crate::room::expedition::Library,

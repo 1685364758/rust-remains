@@ -1235,21 +1235,21 @@ impl Session<'_, '_> {
     }
 }
 
-// A crossing queues room links in FixedLast. A late hit can also queue
-// a script after StoryStep. Wait for the next tick before taking a save.
+// A crossing or late hit can queue a script after StoryStep.
+fn script_requested(requests: &Messages<StoryRequest>) -> bool {
+    requests
+        .get_cursor()
+        .read(requests)
+        .any(|r| matches!(r, StoryRequest::Script { .. } | StoryRequest::FromRoom(_)))
+}
+
 fn can_export(
     stats: &Vitals,
     story: &StoryState,
     triggers: &Messages<Trigger>,
     requests: &Messages<StoryRequest>,
 ) -> bool {
-    story.can_save()
-        && stats.health > 0.
-        && triggers.is_empty()
-        && !requests
-            .get_cursor()
-            .read(requests)
-            .any(|r| matches!(r, StoryRequest::Script { .. } | StoryRequest::FromRoom(_)))
+    story.can_save() && stats.health > 0. && triggers.is_empty() && !script_requested(requests)
 }
 
 fn process(

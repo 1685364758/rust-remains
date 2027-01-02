@@ -1288,7 +1288,7 @@ fn activate(
             if let Some(station) = obj.craft_station() {
                 commands.write_message(crate::pip::OpenPanel(
                     owner,
-                    crate::pip::Panel::Station(station),
+                    crate::pip::Panel::Station(station, crate::pip::WorkAt::Station(entity)),
                 ));
             }
             return;

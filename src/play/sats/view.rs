@@ -57,6 +57,7 @@ struct Overlay {
     last: Option<(Entity, u64)>,
     hovered: Option<Entity>,
     help_top: Option<f32>,
+    bindings: Option<Bindings>,
     panel: Option<Entity>,
     names: Vec<Entity>,
     analysis: Option<Entity>,
@@ -497,7 +498,8 @@ fn panel(
     id: Entity,
     top: Option<f32>,
     layout: &Layout,
-    labels: &Labels,
+    story: &Content,
+    keys: &Bindings,
 ) -> Entity {
     commands
         .spawn((
@@ -515,10 +517,10 @@ fn panel(
             if let Some(top) = top {
                 let field = &layout.data.fields["satsTopText"];
                 let [r, g, b] = field.rgb;
-                let caption = labels.story.formatted(
+                let caption = story.formatted(
                     &layout.language,
                     "gui/infosats",
-                    &labels.keys,
+                    keys,
                     (Color::srgb_u8(r, g, b), crate::pip::YELLOW),
                     true,
                 );
@@ -550,7 +552,7 @@ fn panel(
 
 fn overlay(
     mut commands: Commands,
-    players: Query<&Sats>,
+    players: Query<(&Sats, Option<&crate::play::coop::Client>)>,
     labels: Labels,
     layout: Layout,
     ui: Res<UiScale>,
@@ -566,9 +568,12 @@ fn overlay(
             transform,
             ui: &ui,
         };
-        let planning = players.get(actors.operator).ok().filter(|s| s.planning());
-        let Some((sats, origin, tile)) =
-            planning.and_then(|s| Some((s, canvas.point(Vec2::ZERO)?, canvas.tile_size()?)))
+        let planning = players
+            .get(actors.operator)
+            .ok()
+            .filter(|(sats, _)| sats.planning());
+        let Some(((sats, client), origin, tile)) = planning
+            .and_then(|actor| Some((actor, canvas.point(Vec2::ZERO)?, canvas.tile_size()?)))
         else {
             if let Some(root) = overlay.panel.take() {
                 commands.entity(root).despawn();
@@ -582,12 +587,19 @@ fn overlay(
             .find(|(_, parent)| roots.get(parent.parent()).is_ok_and(|v| v.0 == id))
             .map_or(Visibility::Hidden, |(v, _)| *v);
         let top = help_top(&layout.hud, boss);
-        if top != overlay.help_top || labels.keys.is_changed() || layout.language.is_changed() {
+        let keys = client.map_or(labels.keys.as_ref(), |client| &client.bindings);
+        let rebound = if client.is_some() {
+            overlay.bindings.as_ref() != Some(keys)
+        } else {
+            labels.keys.is_changed()
+        };
+        if top != overlay.help_top || rebound || layout.language.is_changed() {
             if let Some(root) = overlay.panel {
                 commands.entity(root).despawn();
             }
             *overlay = Overlay {
                 help_top: top,
+                bindings: client.map(|client| client.bindings.clone()),
                 ..default()
             };
         }
@@ -614,7 +626,7 @@ fn overlay(
         overlay.projection = projection;
         let parent = *overlay
             .panel
-            .get_or_insert_with(|| panel(&mut commands, id, top, &layout, &labels));
+            .get_or_insert_with(|| panel(&mut commands, id, top, &layout, &labels.story, keys));
 
         if let Some((unit, info)) = hover
             && let Some(head) = canvas.point(vec2(unit.bounds.center().x, unit.bounds.max.y))

@@ -349,7 +349,7 @@ fn guests_deliver_world_items_and_borrow_keys_only_from_the_host() {
         ))
         .id();
     world.run_system_once(give_host_pickups).unwrap();
-    world.run_system_once(share_keys).unwrap();
+    world.run_system_once(share_host_access).unwrap();
     let visitor = world.get::<Inventory>(guest).unwrap();
     let owner = world.get::<Inventory>(host).unwrap();
     assert_eq!(

@@ -4,6 +4,7 @@ use super::*;
 use crate::pip_data::Recipe;
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
 pub enum WorkAt {
     Station(Entity),
     Portable(Id),
@@ -44,37 +45,40 @@ fn make(
     if !can_manage(owner, &bag, stats, &story) {
         return None;
     }
-    let station = match at {
-        WorkAt::Station(entity) => {
-            let body = props.get(entity).ok()?;
-            let object = &c.room.objects[body.prop.0];
-            if !object.offers_action(&c.journey)
-                || player.feet.distance(body.pose(object)?.feet) > crate::play::REACH
-            {
-                return None;
-            }
-            object.craft_station()?
-        }
-        WorkAt::Portable(id) => {
-            if bag.quantity(id) == 0 || c.journey.in_combat(owner) {
-                return None;
-            }
-            let (_, ItemUse::Station(station)) =
-                c.data.item_use(&c.catalog, id, SelectionSource::Ordinary)
-            else {
-                return None;
-            };
-            station
-        }
-    };
+    let station = at.resolve(&c, &props, owner, player, &bag)?;
     let product = station.make(&c, recipe, &mut bag, stats, &mut focus, clock.elapsed())?;
     report_items(owner, [product], (&c.catalog, &c.data), items, triggers);
     Some(product)
 }
 
+impl WorkAt {
+    pub(super) fn resolve(
+        self,
+        c: &ItemData,
+        props: &Query<crate::play::TargetBody>,
+        owner: PlayerId,
+        player: &Player,
+        bag: &Inventory,
+    ) -> Option<CraftStation> {
+        match self {
+            Self::Station(entity) => c.reachable(props, entity, player)?.craft_station(),
+            Self::Portable(id) => {
+                if bag.quantity(id) == 0 || c.journey.in_combat(owner) {
+                    return None;
+                }
+                match c.data.item_use(&c.catalog, id, SelectionSource::Ordinary).1 {
+                    ItemUse::Station(station) => Some(station),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Station {
     pub at: Option<CraftStation>,
+    pub source: Option<WorkAt>,
     pub page: u8,
     pub recipes: Vec<usize>,
     pub jobs: Vec<Job>,
@@ -415,7 +419,7 @@ pub(super) fn rewards(
         return;
     }
     report_items(
-        crate::play::PlayerId::HOST,
+        menu.owner,
         menu.received.drain(..),
         (&catalog, &data),
         items,

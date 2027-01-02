@@ -30,7 +30,8 @@ pub(super) fn describe(
     feet: Vec2,
     verb: &str,
 ) -> Caption {
-    let tr = |key: &str| translate(&info.language, key, &info.keys);
+    let keys = bindings(viewer.client, &info.keys);
+    let tr = |key: &str| translate(&info.language, key, keys);
     let mut text = Caption {
         color: message_color(2),
         ..default()
@@ -39,7 +40,11 @@ pub(super) fn describe(
         if !info.preferences.telekinesis_hints {
             return text;
         }
-        text.description = format!("\n[{}] - {}", info.key(Action::Telekinesis), tr("gui/drop"));
+        text.description = format!(
+            "\n[{}] - {}",
+            info.key(keys, Action::Telekinesis),
+            tr("gui/drop")
+        );
         return text;
     }
     let (bag, stats, actor) = (viewer.bag, viewer.stats, viewer.actor);
@@ -102,7 +107,7 @@ pub(super) fn describe(
     if !viewer.focus.can_use {
         return text;
     }
-    let key = info.key(Action::Interact);
+    let key = info.key(keys, Action::Interact);
     let hold = |name: &str| format!("\n[{key}] ({}) - {}", tr("gui/hold"), tr(name));
     if let Some(obj) = object.filter(|_| !info.room.base) {
         text.bypass = obj

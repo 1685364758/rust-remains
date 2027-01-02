@@ -210,8 +210,10 @@ pub(super) struct Panel;
 pub(super) fn draw(
     mut commands: Commands,
     panels: Query<Entity, With<Panel>>,
+    menu: Res<Menu>,
+    surface: surface::Surface,
     c: Content,
-    actor: crate::LocalActor<(&Inventory, &mut Selector)>,
+    actor: Operator<(&Inventory, &mut Selector)>,
     font: Res<UiFont>,
     server: Res<crate::vector::Artwork>,
 ) {
@@ -220,7 +222,7 @@ pub(super) fn draw(
         return;
     }
     selector.dirty = false;
-    for entity in &panels {
+    for entity in panels.iter().filter(|&e| surface.owns(&menu, e)) {
         commands.entity(entity).despawn();
     }
     if selector.rows.is_empty() {
@@ -234,7 +236,7 @@ pub(super) fn draw(
         (offset, selector.rows[i as usize])
     });
     let quantities = c.item_counts(bag, rows.clone().map(|(_, id)| id));
-    commands
+    let root = commands
         .spawn((
             Panel,
             GlobalZIndex(20),
@@ -254,5 +256,7 @@ pub(super) fn draw(
                 }
                 .draw(parent, &c, quantities(id), &server, &font);
             }
-        });
+        })
+        .id();
+    menu.bind_root(&mut commands, root);
 }

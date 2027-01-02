@@ -1,7 +1,7 @@
 //! The authority can open a shop for a player without a window or a menu.
 //! Reopening discards the visitor's local copy and reads today's stock.
 use super::*;
-use crate::play::{ItemTaken, Prop, Trigger};
+use crate::play::{ItemTaken, TargetBody, Trigger};
 
 impl Trade {
     /// The host supplies the barter level used to roll an unvisited field shop.
@@ -41,21 +41,24 @@ impl Trade {
 fn visit(
     In((player, vendor, host_barter)): In<(Entity, Entity, f32)>,
     mut commands: Commands,
-    players: Query<(&PlayerId, &Inventory, &Vitals)>,
-    vendors: Query<&Prop>,
+    players: Query<(&PlayerId, &Player, &Inventory, &Vitals)>,
+    vendors: Query<TargetBody>,
     c: ItemData,
+    story: Res<StoryState>,
 ) -> bool {
-    let (Ok((&owner, bag, stats)), Ok(prop)) = (players.get(player), vendors.get(vendor)) else {
+    let Ok((&owner, actor, bag, stats)) = players.get(player) else {
         return false;
     };
-    let actor = &c.room.objects[prop.0];
-    let Some(shop) = actor.shop() else {
+    let Some(seller) = c.reachable(&vendors, vendor, actor) else {
+        return false;
+    };
+    let Some(shop) = seller.shop() else {
         return false;
     };
     let mut trade = Trade::default();
-    if stats.health <= 0.
+    if !can_manage(owner, bag, stats, &story)
         || shop.retail.is_empty()
-        || !trade.open(actor, shop, &c, (owner, host_barter), &mut commands)
+        || !trade.open(seller, shop, &c, (owner, host_barter), &mut commands)
     {
         return false;
     }
@@ -68,28 +71,27 @@ fn visit(
 fn order(
     In((player, tab, id, count)): In<(Entity, Tab, Id, u32)>,
     mut commands: Commands,
-    mut players: Query<(&mut Trade, &mut Inventory, &Vitals, &mut Focus)>,
-    vendors: Query<(), With<Prop>>,
+    mut players: Query<(
+        &PlayerId,
+        &Player,
+        &mut Trade,
+        &mut Inventory,
+        &Vitals,
+        &mut Focus,
+    )>,
+    vendors: Query<TargetBody>,
     c: ItemData,
+    story: Res<StoryState>,
     clock: Res<Time<Real>>,
     items: MessageWriter<ItemTaken>,
     triggers: MessageWriter<Trigger>,
 ) -> Result<u32, &'static str> {
-    let (mut trade, mut bag, stats, mut focus) =
+    let (&owner, actor, mut trade, mut bag, stats, mut focus) =
         players.get_mut(player).map_err(|_| "info/noAct")?;
-    if stats.health <= 0. || !trade.source.is_some_and(|vendor| vendors.contains(vendor)) {
+    if !can_manage(owner, &bag, stats, &story) || !trade.reachable(&c, &vendors, owner, actor) {
         return Err("info/noAct");
     }
-    let quote = if tab == Tab::Sell {
-        Quote::sale(c.entry(id), bag.quantity(id))
-    } else {
-        trade
-            .stock
-            .goods
-            .get(&c.lot_key(id))
-            .and_then(|lot| lot.quote(&trade.offers_key, id, &c, &bag, stats))
-    };
-    if let Some(q) = quote {
+    if let Some(q) = trade.current_quote(tab, id, &c, &bag, stats) {
         trade.quotes.insert(id, q);
         let caps = c.count(&bag, "money");
         trade.select(tab, &c.catalog, id, Selection::Add(count), caps);

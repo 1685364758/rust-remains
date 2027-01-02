@@ -635,12 +635,17 @@ pub(super) fn departed(
     story: Res<StoryState>,
     screen: Option<Res<LoadScreen>>,
     triggers: Res<Messages<Trigger>>,
+    session: Option<Res<coop::Session>>,
+    requests: Res<Messages<StoryRequest>>,
 ) -> bool {
     // Pit pickups can enqueue take scripts and quotas in FixedLast. Settle
     // them on the old land before replacing its scripts and recounting drops.
     journey.travel.is_some()
         && triggers.is_empty()
         && (journey.respawn_pending || (story.departed() && screen.is_none_or(|s| s.ready)))
+        // A guest can trigger a one-shot script even on the last step of
+        // departure. Finish it before the destination replaces StoryState.
+        && (session.is_none() || (story.scripts_idle() && !script_requested(&requests)))
 }
 
 pub(super) fn travel(

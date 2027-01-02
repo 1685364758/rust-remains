@@ -120,10 +120,8 @@ fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome
         pacified: &|_| false,
         protected: false,
         earshot: Some(Earshot {
-            room: [0; 3],
-            offset: Vec2::X * 8.,
-            listener: Vec2::ZERO,
-            scale: 8.,
+            route: Some(([0; 3], Vec2::X * 8.)),
+            audio: None,
         }),
         room: &mut room,
         motion: &mut default(),
@@ -525,10 +523,12 @@ impl Targets<'_> {
         entrance: Option<Pursuit>,
         out: &Outcome,
     ) {
-        let (Some(route), Some(ear)) = (entrance, self.earshot) else {
+        let (Some(route), Some((room, offset))) =
+            (entrance, self.earshot.and_then(|ear| ear.route))
+        else {
             return;
         };
-        if route.to != ear.room
+        if route.to != room
             || pixels <= 0.
             || self.protected
             || self.room.player_only_exits()
@@ -554,7 +554,7 @@ impl Targets<'_> {
                         .hear((sound, None), (i, obj), stats, feet, out.ear_mult)
             {
                 unit.brain
-                    .respond_to_siren(obj, route, route.exit + ear.offset + (heard - at));
+                    .respond_to_siren(obj, route, route.exit + offset + (heard - at));
             }
         }
     }
@@ -972,10 +972,11 @@ impl Targets<'_> {
                 if threat.alert
                     && hit.amount > 0.
                     && matches!(threat.offender(), Some(Offender::Player(_)))
-                    && let (Some(source), Some(ear)) = (contact.entrance(), self.earshot)
-                    && ear.room == source.to
+                    && let (Some(source), Some((room, offset))) =
+                        (contact.entrance(), self.earshot.and_then(|ear| ear.route))
+                    && room == source.to
                 {
-                    b.respond_to_siren(obj, source, source.exit + ear.offset);
+                    b.respond_to_siren(obj, source, source.exit + offset);
                 }
                 b.record_health_loss(remaining, obj, out.triggers);
             }

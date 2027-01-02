@@ -81,9 +81,7 @@ pub(super) fn update(
         let ratio = senses.indicator().filter(|_| !journey.in_combat(owner));
         let frame = meter.sample(ratio, time.elapsed_secs_f64());
         let Some(frame) = frame.filter(|_| {
-            story
-                .for_actor(actors.seat)
-                .is_none_or(|s| !menu.open && s.hud)
+            !menu.open_for(actors.seat) && story.for_actor(actors.seat).is_none_or(|s| s.hud)
         }) else {
             visible.set_if_neq(Visibility::Hidden);
             continue;

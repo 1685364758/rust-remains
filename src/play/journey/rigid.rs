@@ -502,7 +502,8 @@ fn a_cached_pickup_uses_the_new_impulse_for_its_landing_sound() {
     journey.region.rooms.insert(key, room);
     journey.drops.insert(key, vec![drop]);
     let active = crate::creature::tests::arena();
-    let ear = offscreen::Earshot::between(&journey, Some(&active), key, Vec2::ZERO);
+    let ear =
+        offscreen::Earshot::between(&journey, Some(&active), key, (journey.scene.at, Vec2::ZERO));
     let mut sounds = Vec::new();
     let dt = 1. / crate::SIMULATION_HZ as f32;
     advance(&mut journey, key, &mut motion, dt, ear, &mut sounds, &data);

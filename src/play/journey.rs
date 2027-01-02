@@ -329,6 +329,8 @@ pub struct CampaignState {
     pub triggers: BTreeSet<String>,
     /// Borrowed for one multiplayer step. Never part of either actor's save.
     pub(super) host_keys: Vec<crate::catalog::Id>,
+    #[cfg(feature = "client")]
+    pub(crate) host_barter: f32,
     pub notes: Vec<String>,
     /// A recorded zero also reveals the entry for a rescued phoenix.
     pub defeats: BTreeMap<String, u32>,
@@ -691,7 +693,7 @@ impl Journey {
         self.land_cleared(&self.region_id)
     }
 
-    pub(super) fn depart(
+    pub(crate) fn depart(
         &mut self,
         owner: PlayerId,
         destination: String,
